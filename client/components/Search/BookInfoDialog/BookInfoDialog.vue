@@ -237,10 +237,7 @@
             </q-btn>
         </template>
 
-        <DialogSurface v-model="imageDialogVisible" variant="book-image">
-            <template #header>{{ viewedImage?.label }}</template>
-            <img v-if="viewedImage" :src="viewedImage.src" :alt="viewedImage.label" class="book-info-viewed-image" />
-        </DialogSurface>
+        <BookImageDialog v-model="imageDialogVisible" :src="viewedImage?.src" :label="viewedImage?.label" />
 
         <q-dialog v-model="metadataDialogVisible">
             <q-card class="metadata-edit-card">
@@ -276,6 +273,7 @@
 import vueComponent from '../../vueComponent.js';
 
 import DialogSurface from '../../share/DialogSurface.vue';
+import BookImageDialog from '../../share/BookImageDialog.vue';
 import BookCover from '../../Library/BookCover.vue';
 import {ebookReaderUrl} from '../../Library/libraryModel';
 import LoadingState from '../../share/LoadingState.vue';
@@ -287,6 +285,7 @@ const _ = {cloneDeep};
 
 const componentOptions = {
     components: {
+        BookImageDialog,
         DialogSurface,
         BookCover,
         LoadingState,
@@ -1169,14 +1168,6 @@ export default vueComponent(BookInfoDialog);
     border-radius: 12px;
     background: var(--app-surface-2);
     box-shadow: 0 6px 18px rgba(23, 32, 38, 0.10);
-}
-
-.book-info-viewed-image {
-    display: block;
-    width: 100%;
-    max-height: calc(100vh - 140px);
-    max-height: calc(100dvh - 140px);
-    object-fit: contain;
 }
 
 .annotation-meta,

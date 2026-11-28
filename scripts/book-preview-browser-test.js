@@ -16,10 +16,44 @@ async function fixture(directory) {
     const rows=titles.map((title,index)=>['Первый,Автор:Второй,Автор:',index===2 ? longGenres : 'prose:',title,'Цикл & мир','1',String(index+1),'100',String(index+1),'0',
         index===2 ? 'epub':'fb2','2026-11-07','ru','0',''].join('\x04'));
     await archive(path.join(directory,'sample.inpx'),[['collection.info','Проверка превью'],['version.info','20261107'],['sample.inp',rows.join('\n')+'\n']]);
-    const xml=annotation=>`<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><genre>prose</genre><book-title>Книга превью</book-title>${annotation}<keywords>север, сказка</keywords><date value="2001-01-01">2001</date><lang>ru</lang></title-info><document-info><date value="2026-11-07">2026</date></document-info><publish-info><year>2003</year></publish-info></description><body><section><p>Полный текст не должен загружаться для превью.</p></section></body></FictionBook>`;
-    await archive(path.join(directory,'sample.zip'),[['1.fb2',xml('<annotation><p>Первая строка аннотации.</p><p>Вторая строка и детали.</p></annotation>')],
+    const cover=await fs.readFile(path.join(__dirname,'../client/assets/pwa-icon-192.png'),'base64');
+    const binary=id=>`<binary id="${id}" content-type="image/png">${cover}</binary>`;
+    const xml=(annotation,withImages=false)=>`<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+        <description><title-info><genre>prose</genre><book-title>Книга превью</book-title>${annotation}<keywords>север, сказка</keywords>
+        <date value="2001-01-01">2001</date>${withImages?'<coverpage><image l:href="#cover.png"/></coverpage>':''}<lang>ru</lang></title-info>
+        <document-info><date value="2026-11-07">2026</date></document-info><publish-info><year>2003</year></publish-info></description>
+        <body><section><p>Полный текст не должен загружаться для превью.</p>${withImages?'<image l:href="#illustration.png"/>':''}</section></body>
+        ${withImages?binary('cover.png')+binary('illustration.png'):''}</FictionBook>`;
+    await archive(path.join(directory,'sample.zip'),[['1.fb2',xml('<annotation><p>Первая строка аннотации.</p><p>Вторая строка и детали.</p></annotation>',true)],
         ['2.fb2',xml('')],['3.epub',epubData]]);
     await fs.writeJson(path.join(directory,'config.json'),{loggingEnabled:false,allowAnonymousAccess:true,onlineReaderEnabled:true,discovery:{enabled:true}});
+}
+
+async function checkImageViewer(page, modal, trigger, label, {keyboard = false, sameSource = true} = {}) {
+    if (keyboard) {
+        await trigger.focus();
+        await trigger.press('Enter');
+    } else {
+        await trigger.click();
+    }
+    const viewer = page.getByRole('dialog', {name: label, exact: true});
+    const image = viewer.getByRole('img', {name: label, exact: true});
+    if (sameSource)
+        assert.equal(await image.getAttribute('src'), await trigger.locator('img').getAttribute('src'));
+    assert(await image.evaluate(async node => {
+        await node.decode();
+        const bounds = node.getBoundingClientRect();
+        return node.naturalWidth > 0 && getComputedStyle(node).objectFit === 'contain'
+            && bounds.left >= 0 && bounds.right <= innerWidth + 1 && bounds.height < innerHeight;
+    }), 'The full image fits the viewport');
+    if (keyboard) await page.keyboard.press('Escape');
+    else await viewer.getByRole('button', {name: 'Закрыть окно', exact: true}).click();
+    await viewer.waitFor({state: 'hidden'});
+    await modal.waitFor();
+    if (keyboard) {
+        const element = await trigger.elementHandle();
+        await page.waitForFunction(node => document.activeElement === node, element);
+    }
 }
 
 async function checkMobileActions(modal, formatSeparate = false) {
@@ -113,6 +147,15 @@ async function checkMobileActions(modal, formatSeparate = false) {
         const scoped=()=>{const p=new URLSearchParams(page.url().split('?')[1]);assert.equal(p.get('lang'),'ru');assert.equal(p.get('sourceId'),'main');return p;};
         await open('Книга превью');
         await annotation.getByText(/Первая строка аннотации/).waitFor();assert((await annotation.innerText()).includes('Вторая строка и детали.'));
+        const coverButton = modal.getByRole('button', {name: 'Открыть обложку', exact: true});
+        await checkImageViewer(page, modal, coverButton, 'Обложка', {keyboard: true});
+        await page.setViewportSize({width:320,height:900});
+        await checkImageViewer(page, modal, coverButton, 'Обложка');
+        await page.setViewportSize({width:1440,height:1000});
+        await close();await open('Книга без аннотации');
+        await modal.locator('.book-cover__placeholder').waitFor();
+        assert(await modal.getByRole('button',{name:'Открыть обложку',exact:true}).isDisabled());
+        await close();await open('Книга превью');
         const lightReader = new URL(await modal.getByRole('link',{name:'Лёгкая читалка',exact:true}).getAttribute('href'),base);
         assert.equal(lightReader.pathname,'/ebook/read');assert(lightReader.searchParams.get('uid'));
         assert.equal(await modal.locator('.book-actions-secondary, .book-actions-card-link').count(),0,'No extra actions below the annotation');
@@ -175,7 +218,7 @@ async function checkMobileActions(modal, formatSeparate = false) {
         await page.setViewportSize({width:430,height:900});
         await page.waitForFunction(selector=>{
             const cover=document.querySelector(selector);
-            const genres=cover?.parentElement.querySelector('.book-actions-genres');
+            const genres=cover?.closest('.book-actions-summary').querySelector('.book-actions-genres');
             return cover && genres && Math.abs(cover.getBoundingClientRect().bottom-genres.getBoundingClientRect().bottom)<=2;
         },coverSelector);
         await checkMobileActions(modal);
@@ -221,7 +264,13 @@ async function checkMobileActions(modal, formatSeparate = false) {
             await full.getByRole('button',{name:'Назад к книге',exact:true}).waitFor();
             await full.getByText('Первая строка аннотации.',{exact:true}).waitFor();
             await modal.waitFor({state:'hidden'});
-            if(method==='back') {await page.screenshot({path:path.join(directory,'full-description-back-420.png')});await full.getByRole('button',{name:'Назад к книге',exact:true}).click();}
+            if(method==='back') {
+                await checkImageViewer(page, full, full.getByRole('button',{name:'Обложка: Книга превью',exact:true}), 'Обложка', {sameSource: false});
+                await full.locator('.fb2-gallery').scrollIntoViewIfNeeded();
+                await checkImageViewer(page, full, full.getByRole('button',{name:'Открыть иллюстрацию 1',exact:true}), 'Иллюстрация 1');
+                await page.screenshot({path:path.join(directory,'full-description-back-420.png')});
+                await full.getByRole('button',{name:'Назад к книге',exact:true}).click();
+            }
             else if(method==='cross')await full.getByRole('button',{name:'Закрыть окно',exact:true}).click();
             else await page.keyboard.press('Escape');
             await modal.getByRole('button',{name:'Полное описание',exact:true}).waitFor();await full.waitFor({state:'hidden'});
