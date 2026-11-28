@@ -12,6 +12,7 @@ import threading
 import time
 import unicodedata
 import urllib.request
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from speech_options import normalize_options, validate_segments, tuned_chunks, trailing_pause
@@ -41,6 +42,10 @@ SPEED = max(1.0, float(os.environ.get("SILERO_ESTIMATED_CHARS_PER_SECOND", "15")
 SPEED_MEASURED = False
 INVALID_XML_CHARACTERS = re.compile(r"[\x00-\x08\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 COMBINING_STRESS = re.compile(r"\+?([аеёиоуыэюя])\u0301+", re.I)
+WHITESPACE_RUN = re.compile(r"\s+")
+DIGIT_RUN = re.compile(r"\d+")
+TEXT_PREP_CACHE_SIZE = 2048
+TEXT_PREP_CACHE_MAX_CHARS = 4096
 
 
 def update_job(request_id, **values):
@@ -75,7 +80,12 @@ def cancel_job(request_id):
         CANCELLATIONS[request_id] = True
 
 
-def normalize_numbers(text):
+@lru_cache(maxsize=TEXT_PREP_CACHE_SIZE)
+def _digits_to_words(digits):
+    return num2words(int(digits), lang="ru")
+
+
+def _normalize_numbers_uncached(text):
     length = len(text)
 
     def words(match):
@@ -83,22 +93,44 @@ def normalize_numbers(text):
         digits = match.group()
         # Read long identifiers digit by digit rather than as enormous cardinals.
         if len(digits) > 15:
-            value = " ".join(num2words(int(digit), lang="ru") for digit in digits)
+            value = " ".join(_digits_to_words(digit) for digit in digits)
         else:
-            value = num2words(int(digits), lang="ru")
+            value = _digits_to_words(digits)
         expanded = f" {value} "
         length += len(expanded) - len(digits)
         if length > MAX_TEXT:
             raise ValueError("Normalized text exceeds synthesis limit")
         return expanded
 
-    return re.sub(r"\s+", " ", re.sub(r"\d+", words, text)).strip()
+    return WHITESPACE_RUN.sub(" ", DIGIT_RUN.sub(words, text)).strip()
 
 
-def normalize_text(text):
+@lru_cache(maxsize=TEXT_PREP_CACHE_SIZE)
+def _normalize_numbers_cached(text):
+    return _normalize_numbers_uncached(text)
+
+
+def normalize_numbers(text):
+    if len(text) <= TEXT_PREP_CACHE_MAX_CHARS:
+        return _normalize_numbers_cached(text)
+    return _normalize_numbers_uncached(text)
+
+
+def _normalize_text_uncached(text):
     text = INVALID_XML_CHARACTERS.sub("", text)
     text = unicodedata.normalize("NFC", text).replace("\u200b", " ")
     return normalize_numbers(COMBINING_STRESS.sub(r"+\1", text))
+
+
+@lru_cache(maxsize=TEXT_PREP_CACHE_SIZE)
+def _normalize_text_cached(text):
+    return _normalize_text_uncached(text)
+
+
+def normalize_text(text):
+    if len(text) <= TEXT_PREP_CACHE_MAX_CHARS:
+        return _normalize_text_cached(text)
+    return _normalize_text_uncached(text)
 
 
 def split_text(text, limit=700, accentuate=None):

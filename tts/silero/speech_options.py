@@ -1,10 +1,14 @@
 """Validated speech controls; book text is always escaped before creating SSML."""
+from functools import lru_cache
+import hashlib
 import re
 from xml.sax.saxutils import escape
 
 
 # The Russian model skips other alphabets in plain text but rejects them in SSML.
 FOREIGN_LETTERS = re.compile(r"(?![А-Яа-яЁё])[^\W\d_]")
+TEXT_PREP_CACHE_SIZE = 2048
+TEXT_PREP_CACHE_MAX_CHARS = 4096
 
 
 def normalize_options(value=None):
@@ -43,22 +47,61 @@ def normalize_options(value=None):
     return options
 
 
-def dictionary_replacer(dictionary):
-    rules = {word.strip().lower(): pronunciation.strip() for word, pronunciation in
-             (line.split("=", 1) for line in dictionary.splitlines())}
+def dictionary_fingerprint(dictionary):
+    if not dictionary:
+        return ""
+    return hashlib.sha256(dictionary.encode("utf-8")).hexdigest()
+
+
+@lru_cache(maxsize=64)
+def _compiled_dictionary(dictionary):
+    rules = {
+        word.strip().lower(): pronunciation.strip()
+        for word, pronunciation in (
+            line.split("=", 1) for line in dictionary.splitlines() if line.strip()
+        )
+    }
     if not rules:
+        return dictionary, None, {}
+    pattern = re.compile(
+        r"(?<!\w)(?:" + "|".join(re.escape(word) for word in sorted(rules, key=len, reverse=True)) + r")(?!\w)",
+        re.I,
+    )
+    return dictionary, pattern, rules
+
+
+def _apply_dictionary_uncached(text, pattern, rules):
+    length = len(text)
+
+    def replacement(match):
+        nonlocal length
+        value = rules[match.group().lower()]
+        length += len(value) - len(match.group())
+        if length > 3000000:
+            raise ValueError("Dictionary expansion exceeds text limit")
+        return value
+
+    return pattern.sub(replacement, text)
+
+
+@lru_cache(maxsize=TEXT_PREP_CACHE_SIZE)
+def _apply_dictionary_cached(text, dictionary):
+    _, pattern, rules = _compiled_dictionary(dictionary)
+    if pattern is None:
+        return text
+    return _apply_dictionary_uncached(text, pattern, rules)
+
+
+def dictionary_replacer(dictionary):
+    canonical, pattern, rules = _compiled_dictionary(dictionary or "")
+    if pattern is None:
         return lambda text: text
-    pattern = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(word) for word in sorted(rules, key=len, reverse=True)) + r")(?!\w)", re.I)
+
     def replace(text):
-        length = len(text)
-        def replacement(match):
-            nonlocal length
-            value = rules[match.group().lower()]
-            length += len(value) - len(match.group())
-            if length > 3000000:
-                raise ValueError("Dictionary expansion exceeds text limit")
-            return value
-        return pattern.sub(replacement, text)
+        if len(text) <= TEXT_PREP_CACHE_MAX_CHARS:
+            return _apply_dictionary_cached(text, canonical)
+        return _apply_dictionary_uncached(text, pattern, rules)
+
     return replace
 
 
@@ -107,14 +150,17 @@ def _split_sentences(paragraph):
 
 
 def tuned_chunks(segments, options, normalize_text, limit=700, accentuate=None):
-    replace = dictionary_replacer(options["dictionary"])
+    dictionary = options["dictionary"]
+    replace = dictionary_replacer(dictionary)
+    dict_fingerprint = dictionary_fingerprint(dictionary)
+    use_cache_key = bool(getattr(accentuate, "supports_cache_key", False))
     processed = 0
     for segment in segments:
         paragraphs = [paragraph.strip() for paragraph in re.split(r"\n\s*\n", segment["text"]) if paragraph.strip()]
         for index, original in enumerate(paragraphs):
             paragraph = normalize_text(replace(original))
             if accentuate is not None:
-                paragraph = accentuate(paragraph)
+                paragraph = accentuate(paragraph, cache_key=dict_fingerprint) if use_cache_key else accentuate(paragraph)
             paragraph = FOREIGN_LETTERS.sub("", paragraph)
             if not re.search(r"[А-Яа-яЁё]", paragraph):
                 continue
