@@ -5,7 +5,7 @@ use inpx_catalog::reader_state::{INVALID_CREDENTIALS, ProfileChange, ProfileSess
 use serde_json::{Value, json};
 
 use super::{
-    Access, BLOCKED_PROFILE, BrowserAccess, BrowserProfileRequest, Identity, PROXY_SCOPE, State,
+    Access, BLOCKED_PROFILE, BrowserAccess, BrowserProfileRequest, Identity, PROXY_SCOPE,
     bound_profile, now_ms, profile_scope,
 };
 
@@ -15,10 +15,9 @@ impl Access {
         access: &BrowserAccess,
         owner: &str,
     ) -> inpx_catalog::Result<Value> {
-        self.state
+        self.reader
             .lock()
             .map_err(|_| "Хранилище профилей недоступно")?
-            .reader
             .profile_settings(owner, &access.stamp)
     }
 
@@ -42,24 +41,24 @@ impl Access {
                 _ => (),
             }
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
         let browser = self
             .sessions
             .load(query.browser, query.token)
             .ok_or("need_profile_login")?;
-        let profiles = state.profiles.browser_profiles(&self.file)?;
+        let profiles = self
+            .profiles
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?
+            .browser_profiles(&self.file)?;
         let transport = self.profile_transport(admission);
         let bound = bound_profile(&profiles, admission.proxy_login.as_deref())
             .map_err(|_| BLOCKED_PROFILE)?;
         let required = action == "profile-totp-enrollment";
-        let (owner, token) = if required {
-            if !self.login_permitted(&mut state, admission, text(&request["payload"], "login"))? {
+        let (owner, token): (String, String) = if required {
+            if !self.login_permitted(&profiles, admission, text(&request["payload"], "login")) {
                 return Err(INVALID_CREDENTIALS.into());
             }
-            ("", "")
+            (String::new(), String::new())
         } else if let Some(profile) = bound {
             if !transport.permits(profile.is_admin) {
                 return Err("need_profile_login".into());
@@ -78,7 +77,7 @@ impl Access {
             {
                 return Err("Логин профиля закреплён за пользователем proxy".into());
             }
-            (profile.id.as_str(), "")
+            (profile.id.clone(), String::new())
         } else if let Some((token, identity)) = browser.profile.as_ref() {
             let current = profiles
                 .users
@@ -92,7 +91,7 @@ impl Access {
             if !profile_scope(current, query.user) {
                 return Err("need_profile_login".into());
             }
-            (current.id.as_str(), token.as_str())
+            (current.id.clone(), token.clone())
         } else if !self.request_access.current().local_login_required()
             && !profiles.require_otp
             && query.token.is_empty()
@@ -111,12 +110,16 @@ impl Access {
                         && !profile.otp_required
                 })
                 .ok_or("need_profile_login")?;
-            (current.id.as_str(), "")
+            (current.id.clone(), String::new())
         } else {
             return Err("need_profile_login".into());
         };
         if action == "profile-totp" && operation == "status" {
-            return state.reader.profile_totp_status(owner, &profiles.stamp);
+            return self
+                .reader
+                .lock()
+                .map_err(|_| "Хранилище профилей недоступно")?
+                .profile_totp_status(&owner, &profiles.stamp);
         }
         let rate_limited = matches!(
             action,
@@ -129,8 +132,10 @@ impl Access {
         let peer = admission.client.to_string();
         let rate = self.login_rate_policy();
         if rate_limited {
-            let retry = state
+            let retry = self
                 .attempts
+                .lock()
+                .map_err(|_| "Хранилище профилей недоступно")?
                 .check(Kind::Profile, &peer, now_ms(), rate, true);
             if retry != 0 {
                 return Ok(
@@ -139,35 +144,51 @@ impl Access {
                 );
             }
         }
-        let State {
-            reader,
-            profile_security,
-            ..
-        } = &mut *state;
         let stamp = &profiles.stamp;
-        let result = match action {
-            "profile-totp-enrollment" => {
-                reader.required_profile_totp(profile_security, stamp, query.browser, request)
+        let result = {
+            let reader = self
+                .reader
+                .lock()
+                .map_err(|_| "Хранилище профилей недоступно")?;
+            match action {
+                "profile-totp-enrollment" => {
+                    let mut profile_security = self
+                        .profile_security
+                        .lock()
+                        .map_err(|_| "Хранилище профилей недоступно")?;
+                    reader.required_profile_totp(
+                        &mut profile_security,
+                        stamp,
+                        query.browser,
+                        request,
+                    )
+                }
+                "profile-totp" => {
+                    let mut profile_security = self
+                        .profile_security
+                        .lock()
+                        .map_err(|_| "Хранилище профилей недоступно")?;
+                    reader.change_profile_totp(
+                        &mut profile_security,
+                        &self.totp,
+                        (&owner, &token),
+                        stamp,
+                        request,
+                        |token| self.sessions.has_profile(token),
+                    )
+                }
+                "set-profile-auth-policy"
+                | "set-user-profile-totp-required"
+                | "reset-user-profile-totp" => reader.admin_profile_security(
+                    &self.totp,
+                    &owner,
+                    stamp,
+                    action,
+                    request,
+                    self.opds().shared.is_some(),
+                ),
+                _ => reader.manage_profile(&owner, stamp, action, request, root),
             }
-            "profile-totp" => reader.change_profile_totp(
-                profile_security,
-                &self.totp,
-                (owner, token),
-                stamp,
-                request,
-                |token| self.sessions.has_profile(token),
-            ),
-            "set-profile-auth-policy"
-            | "set-user-profile-totp-required"
-            | "reset-user-profile-totp" => reader.admin_profile_security(
-                &self.totp,
-                owner,
-                stamp,
-                action,
-                request,
-                self.opds().shared.is_some(),
-            ),
-            _ => reader.manage_profile(owner, stamp, action, request, root),
         };
         let invalid = result
             .as_ref()
@@ -176,18 +197,20 @@ impl Access {
             let success = result.as_ref().is_ok_and(|change| {
                 !required || matches!(change.sessions, ProfileSessionsChange::Login(_))
             });
-            state.attempts.finish(
-                Kind::Profile,
-                &peer,
-                now_ms(),
-                rate,
-                rate.enabled,
-                if invalid {
-                    Some(false)
-                } else {
-                    success.then_some(true)
-                },
-            );
+            if let Ok(mut attempts) = self.attempts.lock() {
+                attempts.finish(
+                    Kind::Profile,
+                    &peer,
+                    now_ms(),
+                    rate,
+                    rate.enabled,
+                    if invalid {
+                        Some(false)
+                    } else {
+                        success.then_some(true)
+                    },
+                );
+            }
         }
         if invalid {
             return Ok(
@@ -199,26 +222,36 @@ impl Access {
             sessions,
         } = result?;
         if action == "set-profile-auth-policy" && request["otpRequired"] == false {
-            state.profile_security.clear_required();
+            self.profile_security
+                .lock()
+                .map_err(|_| "Хранилище профилей недоступно")?
+                .clear_required();
         }
         match sessions {
             ProfileSessionsChange::None => (),
             ProfileSessionsChange::Revoke(user) => {
-                state.profile_security.revoke(&user);
+                self.profile_security
+                    .lock()
+                    .map_err(|_| "Хранилище профилей недоступно")?
+                    .revoke(&user);
                 self.totp.lock().expect("TOTP attempts").reset(&user);
                 self.sessions.revoke_owner(&user);
             }
             ProfileSessionsChange::KeepCurrent | ProfileSessionsChange::KeepCurrentOnly => {
-                let identity = self.find_identity(&mut state, owner)?;
+                let identity = self.find_identity(&owner)?;
                 self.sessions.refresh_profile(
-                    token,
+                    &token,
                     identity,
                     matches!(sessions, ProfileSessionsChange::KeepCurrent),
                     matches!(sessions, ProfileSessionsChange::KeepCurrentOnly),
                 );
             }
             ProfileSessionsChange::RefreshScope(scope) => {
-                let latest = state.profiles.browser_profiles(&self.file)?;
+                let latest = self
+                    .profiles
+                    .lock()
+                    .map_err(|_| "Хранилище профилей недоступно")?
+                    .browser_profiles(&self.file)?;
                 let old: HashMap<_, _> = profiles
                     .users
                     .iter()
@@ -237,11 +270,14 @@ impl Access {
                     .collect();
                 self.sessions.refresh_credentials(&versions);
                 if let Some(owner) = scope {
-                    state.profile_security.revoke(&owner);
+                    self.profile_security
+                        .lock()
+                        .map_err(|_| "Хранилище профилей недоступно")?
+                        .revoke(&owner);
                 }
             }
             ProfileSessionsChange::Login(owner) => {
-                let identity = self.find_identity(&mut state, &owner)?;
+                let identity = self.find_identity(&owner)?;
                 self.sessions.revoke_owner(&owner);
                 let token = self.sessions.login(query.browser, identity)?;
                 reply["userId"] = owner.into();
@@ -251,8 +287,12 @@ impl Access {
         Ok(reply)
     }
 
-    fn find_identity(&self, state: &mut State, owner: &str) -> inpx_catalog::Result<Identity> {
-        let profiles = state.profiles.browser_profiles(&self.file)?;
+    fn find_identity(&self, owner: &str) -> inpx_catalog::Result<Identity> {
+        let profiles = self
+            .profiles
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?
+            .browser_profiles(&self.file)?;
         let profile = profiles
             .users
             .iter()

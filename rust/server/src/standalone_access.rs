@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
@@ -16,6 +18,7 @@ use inpx_catalog::reader_state::{
     CatalogueReading, ProfileSecurity, PublishedReading, ReaderState,
 };
 use serde_json::{Value, value::RawValue};
+use sha2::{Digest, Sha256};
 
 use crate::http::{Body, error};
 use crate::opds::standalone::Opds;
@@ -26,13 +29,26 @@ use crate::standalone_library::Library;
 #[path = "standalone_profile_commands.rs"]
 mod profile_commands;
 
+const OPDS_AUTH_CACHE_TTL: Duration = Duration::from_secs(30);
+const OPDS_AUTH_CACHE_MAX_ENTRIES: usize = 512;
+
+/// Lock ordering when more than one mutex is acquired:
+/// `reader` -> `profile_security` -> `totp`.
+/// `profiles`, `kosync`, `attempts`, and `opds_auth_cache` are leaf locks and must not be
+/// held while acquiring another lock or while running `scrypt`, archive extraction, or ZIP I/O.
 pub(crate) struct Access {
     file: PathBuf,
     key_file: PathBuf,
     opds: RwLock<Arc<LiveOpds>>,
+    opds_revision: AtomicU64,
     request_access: Arc<Live>,
     kosync_enabled: AtomicBool,
-    state: Mutex<State>,
+    profiles: Mutex<Store>,
+    reader: Mutex<ReaderState>,
+    profile_security: Mutex<ProfileSecurity>,
+    kosync: Mutex<KoSync>,
+    attempts: Mutex<LoginRate>,
+    opds_auth_cache: Mutex<OpdsAuthCache>,
     totp: Mutex<TotpAttempts>,
     pub(crate) sessions: Sessions,
     pub(crate) library: Library,
@@ -57,12 +73,77 @@ impl LiveOpds {
     }
 }
 
-struct State {
-    profiles: Store,
-    attempts: LoginRate,
-    reader: ReaderState,
-    profile_security: ProfileSecurity,
-    kosync: KoSync,
+struct CachedGrant {
+    grant: Grant,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct OpdsAuthCache {
+    entries: HashMap<[u8; 32], CachedGrant>,
+}
+
+impl OpdsAuthCache {
+    fn get(&mut self, key: &[u8; 32], now: Instant) -> Option<Grant> {
+        if let Some(entry) = self.entries.get(key) {
+            if now < entry.expires_at {
+                return Some(entry.grant.clone());
+            }
+            self.entries.remove(key);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: [u8; 32], grant: Grant, now: Instant) {
+        self.entries.retain(|_, entry| now < entry.expires_at);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= OPDS_AUTH_CACHE_MAX_ENTRIES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| *k)
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            CachedGrant {
+                grant,
+                expires_at: now + OPDS_AUTH_CACHE_TTL,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn opds_cache_key(
+    authorization: &[u8],
+    profile_stamp: &str,
+    scope: &str,
+    resource: Resource,
+    opds_revision: u64,
+    require_profile: bool,
+    opds_enabled: bool,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in [authorization, profile_stamp.as_bytes(), scope.as_bytes()] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hasher.update([
+        match resource {
+            Resource::Catalogue => 1,
+            Resource::Download => 2,
+        },
+        u8::from(require_profile),
+        u8::from(opds_enabled),
+    ]);
+    hasher.update(opds_revision.to_le_bytes());
+    hasher.finalize().into()
 }
 
 pub(crate) enum Rejection {
@@ -130,23 +211,18 @@ impl Access {
 
     fn login_permitted(
         &self,
-        state: &mut State,
+        profiles: &BrowserProfiles,
         admission: &Admission,
         login: &str,
-    ) -> inpx_catalog::Result<bool> {
+    ) -> bool {
         let transport = self.profile_transport(admission);
         if transport == ProfileTransport::All {
-            return Ok(true);
+            return true;
         }
         let login = trim_js(login).to_lowercase();
-        Ok(state
-            .profiles
-            .browser_profiles(&self.file)?
-            .users
-            .iter()
-            .any(|profile| {
-                !login.is_empty() && profile.login == login && transport.permits(profile.is_admin)
-            }))
+        profiles.users.iter().any(|profile| {
+            !login.is_empty() && profile.login == login && transport.permits(profile.is_admin)
+        })
     }
 
     fn login_rate_policy(&self) -> Policy {
@@ -159,10 +235,9 @@ impl Access {
 
     pub(super) fn set_kosync_enabled(&self, enabled: bool) {
         self.kosync_enabled.store(enabled, Ordering::Release);
-        self.state
+        self.kosync
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .kosync
             .set_enabled(enabled);
     }
 
@@ -190,21 +265,29 @@ impl Access {
         &self,
         run: impl FnOnce(&ReaderState, &str) -> inpx_catalog::Result<Value>,
     ) -> inpx_catalog::Result<Value> {
-        let mut state = self
-            .state
+        let stamp = self.profile_stamp()?;
+        let reader = self
+            .reader
             .lock()
             .map_err(|_| "Хранилище профилей недоступно")?;
-        let stamp = state.profiles.browser_profiles(&self.file)?.stamp;
-        run(&state.reader, &stamp)
+        run(&reader, &stamp)
+    }
+
+    fn profile_stamp(&self) -> inpx_catalog::Result<String> {
+        Ok(self
+            .profiles
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?
+            .browser_profiles(&self.file)?
+            .stamp)
     }
 
     pub(crate) fn login_metrics(&self) -> (bool, [u64; inpx_auth_state::login_rate::METRIC_COUNT]) {
         let rate = self.login_rate_policy();
         let mut metrics = self
-            .state
-            .lock()
-            .expect("profile access")
             .attempts
+            .lock()
+            .expect("login attempts")
             .metrics(now_ms(), rate.max_attempts);
         for (total, library) in metrics.iter_mut().zip(self.library.login_metrics()) {
             *total = total.saturating_add(library);
@@ -225,10 +308,9 @@ impl Access {
         }
         let (_, owner) = self.sessions.http_owner(headers, port)?;
         let profiles = self
-            .state
+            .profiles
             .lock()
             .ok()?
-            .profiles
             .browser_profiles(&self.file)
             .ok()?;
         profiles
@@ -239,14 +321,14 @@ impl Access {
             })
             .then_some(owner.owner)
     }
+
     pub(crate) fn published_reading(&self, grant: &Grant) -> Result<PublishedReading, Rejection> {
-        let mut state = self.state.lock().map_err(|_| Rejection::Unavailable)?;
-        let profiles = state
-            .profiles
-            .browser_profiles(&self.file)
-            .map_err(report)?;
-        state
-            .reader
+        let profiles = {
+            let mut profiles = self.profiles.lock().map_err(|_| Rejection::Unavailable)?;
+            profiles.browser_profiles(&self.file).map_err(report)?
+        };
+        let reader = self.reader.lock().map_err(|_| Rejection::Unavailable)?;
+        reader
             .published_reading(&grant.profile_stamp, profiles)
             .map_err(report)
     }
@@ -296,15 +378,15 @@ impl Access {
             file: data.join("reading-lists.json"),
             key_file: data.join("secret.key"),
             opds: RwLock::new(Arc::new(opds)),
+            opds_revision: AtomicU64::new(0),
             request_access: request_access.clone(),
             kosync_enabled: AtomicBool::new(kosync_enabled),
-            state: Mutex::new(State {
-                profiles: Store::default(),
-                attempts: LoginRate::default(),
-                reader: ReaderState::new(data),
-                profile_security: ProfileSecurity::default(),
-                kosync: KoSync::new(data, kosync_enabled),
-            }),
+            profiles: Mutex::new(Store::default()),
+            reader: Mutex::new(ReaderState::new(data)),
+            profile_security: Mutex::new(ProfileSecurity::default()),
+            kosync: Mutex::new(KoSync::new(data, kosync_enabled)),
+            attempts: Mutex::new(LoginRate::default()),
+            opds_auth_cache: Mutex::new(OpdsAuthCache::default()),
             totp: Mutex::new(TotpAttempts::default()),
             sessions: Sessions::new(config["server"]["root"].as_str().unwrap_or_default())?,
             library: Library::open(data, password, timeout, request_access, on_lease_lost)?,
@@ -316,9 +398,12 @@ impl Access {
         query: BrowserProfileRequest<'_>,
         run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<Value>,
     ) -> inpx_catalog::Result<Value> {
-        self.with_profile_state(query, false, |state, owner, stamp| {
-            run(&state.reader, owner, stamp)
-        })
+        let (owner, stamp) = self.authorize_browser_profile(query, false)?;
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?;
+        run(&reader, &owner, &stamp)
     }
 
     pub(super) fn backup<T>(
@@ -327,41 +412,59 @@ impl Access {
         restore: bool,
         run: impl FnOnce(&ReaderState, &str) -> inpx_catalog::Result<T>,
     ) -> inpx_catalog::Result<T> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        let profiles = state.profiles.browser_profiles(&self.file)?;
-        if let Some(query) = query {
-            if !self.profile_transport(query.admission).permits(true) {
-                return Err("Требуются права администратора".into());
-            }
-            let browser = self
-                .sessions
-                .load(query.browser, query.token)
-                .ok_or("need_profile_login")?;
-            let bound = bound_profile(&profiles, query.admission.proxy_login.as_deref())
-                .map_err(|_| BLOCKED_PROFILE)?;
-            let profile = bound.or_else(|| {
-                browser.profile.as_ref().and_then(|(_, identity)| {
-                    profiles.users.iter().find(|profile| {
-                        profile.id == identity.owner
-                            && profile.credential_version == identity.credential_version
+        let stamp = {
+            let mut profiles_store = self
+                .profiles
+                .lock()
+                .map_err(|_| "Хранилище профилей недоступно")?;
+            let profiles = profiles_store.browser_profiles(&self.file)?;
+            if let Some(query) = query {
+                if !self.profile_transport(query.admission).permits(true) {
+                    return Err("Требуются права администратора".into());
+                }
+                let browser = self
+                    .sessions
+                    .load(query.browser, query.token)
+                    .ok_or("need_profile_login")?;
+                let bound = bound_profile(&profiles, query.admission.proxy_login.as_deref())
+                    .map_err(|_| BLOCKED_PROFILE)?;
+                let profile = bound.or_else(|| {
+                    browser.profile.as_ref().and_then(|(_, identity)| {
+                        profiles.users.iter().find(|profile| {
+                            profile.id == identity.owner
+                                && profile.credential_version == identity.credential_version
+                        })
                     })
-                })
-            });
-            if !profile
-                .is_some_and(|profile| profile.is_admin && profile_scope(profile, query.user))
-            {
-                return Err("Требуются права администратора".into());
+                });
+                if !profile
+                    .is_some_and(|profile| profile.is_admin && profile_scope(profile, query.user))
+                {
+                    return Err("Требуются права администратора".into());
+                }
             }
-        }
-        let result = run(&state.reader, &profiles.stamp)?;
+            profiles.stamp
+        };
+        // Profiles lock is released before backup snapshot/restore I/O.
+        let result = {
+            let reader = self
+                .reader
+                .lock()
+                .map_err(|_| "Хранилище профилей недоступно")?;
+            run(&reader, &stamp)?
+        };
         if restore {
-            state.profiles = Store::default();
-            state.profile_security = ProfileSecurity::default();
+            *self.profiles.lock().unwrap_or_else(|e| e.into_inner()) = Store::default();
+            *self
+                .profile_security
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = ProfileSecurity::default();
+            self.opds_revision.fetch_add(1, Ordering::AcqRel);
+            self.opds_auth_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.sessions.revoke_all_profiles();
-            *self.totp.lock().expect("TOTP attempts") = TotpAttempts::default();
+            *self.totp.lock().unwrap_or_else(|e| e.into_inner()) = TotpAttempts::default();
         }
         Ok(result)
     }
@@ -374,9 +477,10 @@ impl Access {
         if !self.profile_transport(admission).permits(true) {
             return Err(Rejection::ProxyScope);
         }
-        let mut state = self.state.lock().map_err(|_| Rejection::Unavailable)?;
-        let profiles = state
+        let profiles = self
             .profiles
+            .lock()
+            .map_err(|_| Rejection::Unavailable)?
             .browser_profiles(&self.file)
             .map_err(report)?;
         let bound = bound_profile(&profiles, admission.proxy_login.as_deref())?;
@@ -403,9 +507,12 @@ impl Access {
         query: BrowserProfileRequest<'_>,
         run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<Value>,
     ) -> inpx_catalog::Result<Value> {
-        self.with_profile_state(query, true, |state, owner, stamp| {
-            run(&state.reader, owner, stamp)
-        })
+        let (owner, stamp) = self.authorize_browser_profile(query, true)?;
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?;
+        run(&reader, &owner, &stamp)
     }
 
     pub(crate) fn reader_background(
@@ -425,44 +532,48 @@ impl Access {
         let identity = self
             .sessions
             .http_profile(headers, admission.cookie_port, token);
-        let mut state = self.state.lock().map_err(|_| Rejection::Unavailable)?;
-        let profiles = state
-            .profiles
-            .browser_profiles(&self.file)
-            .map_err(report)?;
-        let transport = self.profile_transport(admission);
-        let bound = bound_profile(&profiles, admission.proxy_login.as_deref())?;
-        let profile = if let Some(bound) = bound {
-            Some(bound)
-        } else if let Some((token, identity)) = identity {
-            let current = profiles.users.iter().find(|profile| {
-                profile.id == identity.owner
-                    && profile.credential_version == identity.credential_version
-            });
-            if current.is_none() {
-                self.sessions.revoke(&token);
+        let stamp = {
+            let profiles = self
+                .profiles
+                .lock()
+                .map_err(|_| Rejection::Unavailable)?
+                .browser_profiles(&self.file)
+                .map_err(report)?;
+            let transport = self.profile_transport(admission);
+            let bound = bound_profile(&profiles, admission.proxy_login.as_deref())?;
+            let profile = if let Some(bound) = bound {
+                Some(bound)
+            } else if let Some((token, identity)) = identity {
+                let current = profiles.users.iter().find(|profile| {
+                    profile.id == identity.owner
+                        && profile.credential_version == identity.credential_version
+                });
+                if current.is_none() {
+                    self.sessions.revoke(&token);
+                }
+                current
+            } else if token.is_empty()
+                && !self.request_access.current().local_login_required()
+                && !profiles.require_otp
+            {
+                profiles
+                    .users
+                    .iter()
+                    .find(|profile| profile.id == "default" && profile.anonymous_profile)
+            } else {
+                None
+            };
+            let profile = profile
+                .filter(|profile| transport.permits(profile.is_admin))
+                .ok_or(Rejection::Unauthorized)?;
+            if profile.id != owner {
+                return Err(Rejection::ProxyScope);
             }
-            current
-        } else if token.is_empty()
-            && !self.request_access.current().local_login_required()
-            && !profiles.require_otp
-        {
-            profiles
-                .users
-                .iter()
-                .find(|profile| profile.id == "default" && profile.anonymous_profile)
-        } else {
-            None
+            profiles.stamp
         };
-        let profile = profile
-            .filter(|profile| transport.permits(profile.is_admin))
-            .ok_or(Rejection::Unauthorized)?;
-        if profile.id != owner {
-            return Err(Rejection::ProxyScope);
-        }
-        state
-            .reader
-            .background(owner, &profiles.stamp, name)
+        let reader = self.reader.lock().map_err(|_| Rejection::Unavailable)?;
+        reader
+            .background(owner, &stamp, name)
             .map_err(report)?
             .ok_or(Rejection::Missing)
     }
@@ -472,58 +583,57 @@ impl Access {
         access: &BrowserAccess,
         permitted: bool,
     ) -> inpx_catalog::Result<CatalogueReading> {
-        let state = self
-            .state
+        let reader = self
+            .reader
             .lock()
             .map_err(|_| "Хранилище профилей недоступно")?;
         let owner = access.owner.as_deref().filter(|_| permitted);
-        state.reader.catalogue_reading(&access.stamp, owner)
+        reader.catalogue_reading(&access.stamp, owner)
     }
 
     pub(crate) fn discovery_scores(
         &self,
     ) -> inpx_catalog::Result<std::collections::HashMap<String, u64>> {
-        let mut state = self
-            .state
+        let stamp = self.profile_stamp()?;
+        let reader = self
+            .reader
             .lock()
             .map_err(|_| "Хранилище профилей недоступно")?;
-        let stamp = state.profiles.browser_profiles(&self.file)?.stamp;
-        state.reader.discovery_scores(&stamp)
+        reader.discovery_scores(&stamp)
     }
 
     pub(crate) fn metadata_overrides(&self) -> inpx_catalog::Result<std::sync::Arc<Value>> {
-        let mut state = self
-            .state
+        let stamp = self.profile_stamp()?;
+        let reader = self
+            .reader
             .lock()
             .map_err(|_| "Хранилище профилей недоступно")?;
-        let stamp = state.profiles.browser_profiles(&self.file)?.stamp;
-        state.reader.metadata_overrides(&stamp)
+        reader.metadata_overrides(&stamp)
     }
 
     pub(crate) fn shared_discovery_config(&self) -> inpx_catalog::Result<Value> {
-        let mut state = self
-            .state
+        let stamp = self.profile_stamp()?;
+        let reader = self
+            .reader
             .lock()
             .map_err(|_| "Хранилище профилей недоступно")?;
-        let stamp = state.profiles.browser_profiles(&self.file)?.stamp;
-        state.reader.shared_discovery_config(&stamp)
+        reader.shared_discovery_config(&stamp)
     }
 
-    fn with_profile_state(
+    fn authorize_browser_profile(
         &self,
         query: BrowserProfileRequest<'_>,
         personal: bool,
-        run: impl FnOnce(&mut State, &str, &str) -> inpx_catalog::Result<Value>,
-    ) -> inpx_catalog::Result<Value> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
+    ) -> inpx_catalog::Result<(String, String)> {
         let browser = self
             .sessions
             .load(query.browser, query.token)
             .ok_or("need_profile_login")?;
-        let profiles = state.profiles.browser_profiles(&self.file)?;
+        let profiles = self
+            .profiles
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?
+            .browser_profiles(&self.file)?;
         let requested = query.user.trim();
         let transport = self.profile_transport(query.admission);
         if let Some(profile) = bound_profile(&profiles, query.admission.proxy_login.as_deref())
@@ -538,7 +648,7 @@ impl Access {
             if personal && profile.anonymous_profile {
                 return Err("need_profile_login".into());
             }
-            return run(&mut state, &profile.id, &profiles.stamp);
+            return Ok((profile.id.clone(), profiles.stamp));
         }
         let owner = browser
             .profile
@@ -571,7 +681,7 @@ impl Access {
         {
             return Err("need_profile_login".into());
         }
-        run(&mut state, &profile.id, &profiles.stamp)
+        Ok((profile.id.clone(), profiles.stamp))
     }
 
     pub(crate) fn kosync_settings(
@@ -581,34 +691,55 @@ impl Access {
         operation: &str,
         password: String,
     ) -> inpx_catalog::Result<Value> {
-        self.with_profile_state(profile, false, |state, owner, stamp| {
-            let confirm = operation == "use-web-password";
-            let client = peer.to_string();
-            let rate = self.login_rate_policy();
-            if confirm {
-                let retry = state
-                    .attempts
-                    .check(Kind::Profile, &client, now_ms(), rate, true);
-                if retry != 0 {
-                    return Ok(serde_json::json!({
-                        "error":"Слишком много попыток входа. Повторите позже.",
-                        "errorCode":"INPX_LOGIN_RATE_LIMIT","retryAfterMs":u64::from(retry)*1000,
-                    }));
-                }
+        let (owner, stamp) = self.authorize_browser_profile(profile, false)?;
+        let confirm = operation == "use-web-password";
+        let client = peer.to_string();
+        let rate = self.login_rate_policy();
+        if confirm {
+            let retry = self
+                .attempts
+                .lock()
+                .map_err(|_| "Хранилище профилей недоступно")?
+                .check(Kind::Profile, &client, now_ms(), rate, true);
+            if retry != 0 {
+                return Ok(serde_json::json!({
+                    "error":"Слишком много попыток входа. Повторите позже.",
+                    "errorCode":"INPX_LOGIN_RATE_LIMIT","retryAfterMs":u64::from(retry)*1000,
+                }));
             }
-            let result =
-                state
-                    .kosync
-                    .settings(&mut state.profiles, owner, stamp, operation, password);
-            if confirm {
-                let outcome = match &result {
-                    Ok(_) => Some(true),
-                    Err(error) if error.to_string() == "INPX_INVALID_PROFILE_CREDENTIALS" => {
-                        Some(false)
-                    }
-                    _ => None,
-                };
-                state.attempts.finish(
+        }
+        let result = (|| {
+            let snapshot = {
+                let mut profiles = self
+                    .profiles
+                    .lock()
+                    .map_err(|_| "Хранилище профилей недоступно")?;
+                KoSync::find_personal_by_id(&mut profiles, &self.file, &owner)?
+                    .ok_or("need_profile_login")?
+            };
+            let action = KoSync::prepare_settings(
+                self.kosync_enabled(),
+                &snapshot,
+                &stamp,
+                operation,
+                password,
+            )?;
+            let mut kosync = self
+                .kosync
+                .lock()
+                .map_err(|_| "Хранилище KOSync недоступно")?;
+            kosync.finish_settings(&snapshot, &stamp, action)
+        })();
+        if confirm {
+            let outcome = match &result {
+                Ok(_) => Some(true),
+                Err(error) if error.to_string() == "INPX_INVALID_PROFILE_CREDENTIALS" => {
+                    Some(false)
+                }
+                _ => None,
+            };
+            if let Ok(mut attempts) = self.attempts.lock() {
+                attempts.finish(
                     Kind::Profile,
                     &client,
                     now_ms(),
@@ -617,8 +748,8 @@ impl Access {
                     outcome,
                 );
             }
-            result
-        })
+        }
+        result
     }
 
     pub(crate) fn kosync_auth(
@@ -627,23 +758,44 @@ impl Access {
         user: &str,
         key: &str,
     ) -> Result<Session, Rejection> {
-        let mut state = self.state.lock().map_err(|_| Rejection::Unavailable)?;
         let client = peer.to_string();
         let rate = self.login_rate_policy();
-        let retry = state
+        let retry = self
             .attempts
+            .lock()
+            .map_err(|_| Rejection::Unavailable)?
             .check(Kind::Opds, &client, now_ms(), rate, true);
         if retry != 0 {
             return Err(Rejection::RateLimited(retry));
         }
-        let State {
-            kosync, profiles, ..
-        } = &mut *state;
-        let result = kosync.authenticate(profiles, user, key);
+        let result = (|| -> inpx_catalog::Result<Option<Session>> {
+            if !KoSync::valid_auth_input(self.kosync_enabled(), user, key) {
+                return Ok(None);
+            }
+            let Some(profile) = ({
+                let mut profiles = self
+                    .profiles
+                    .lock()
+                    .map_err(|_| "Хранилище профилей недоступно")?;
+                KoSync::find_personal_by_username(&mut profiles, &self.file, user)?
+            }) else {
+                return Ok(None);
+            };
+            let Some(pending) = ({
+                let mut kosync = self
+                    .kosync
+                    .lock()
+                    .map_err(|_| "Хранилище KOSync недоступно")?;
+                kosync.prepare_authenticate(&profile, key)?
+            }) else {
+                return Ok(None);
+            };
+            KoSync::verify_authenticate(pending, key)
+        })();
         let outcome = result.as_ref().ok().map(Option::is_some);
-        state
-            .attempts
-            .finish(Kind::Opds, &client, now_ms(), rate, rate.enabled, outcome);
+        if let Ok(mut attempts) = self.attempts.lock() {
+            attempts.finish(Kind::Opds, &client, now_ms(), rate, rate.enabled, outcome);
+        }
         result.map_err(report)?.ok_or(Rejection::Unauthorized)
     }
 
@@ -654,23 +806,116 @@ impl Access {
         fb2: impl FnOnce(&Book) -> inpx_catalog::Result<Option<PathBuf>>,
         notify: impl FnOnce(&str, &str),
     ) -> Result<Box<RawValue>, Rejection> {
-        let mut state = self.state.lock().map_err(|_| Rejection::Unavailable)?;
-        let State {
-            kosync,
-            profiles,
-            reader,
-            ..
-        } = &mut *state;
-        kosync
-            .progress(profiles, reader, request, book, fb2, notify)
-            .map_err(|error| {
-                if error.to_string() == "need_profile_login" {
-                    Rejection::Unauthorized
-                } else {
-                    report(error)
+        if !self.kosync_enabled() || !KoSync::valid_document(request.document) {
+            return Err(Rejection::Unauthorized);
+        }
+        let map_err = |error: Box<dyn std::error::Error>| {
+            if error.to_string() == "need_profile_login" {
+                Rejection::Unauthorized
+            } else {
+                report(error)
+            }
+        };
+        let profile = {
+            let mut profiles = self.profiles.lock().map_err(|_| Rejection::Unavailable)?;
+            KoSync::find_personal_by_id(&mut profiles, &self.file, request.session.owner())
+                .map_err(map_err)?
+                .ok_or(Rejection::Unauthorized)?
+        };
+        let prepared = {
+            let mut kosync = self.kosync.lock().map_err(|_| Rejection::Unavailable)?;
+            kosync
+                .prepare_progress(&profile, &request)
+                .map_err(map_err)?
+                .ok_or(Rejection::Unauthorized)?
+        };
+        let linked = match prepared.book_uid() {
+            Some(uid) => book(uid).map_err(map_err)?,
+            None => None,
+        };
+        let position = match &linked {
+            Some(book) => {
+                let reader = self.reader.lock().map_err(|_| Rejection::Unavailable)?;
+                Some(
+                    reader
+                        .request(profile.id(), profile.stamp(), &book.uid, None)
+                        .map_err(map_err)?,
+                )
+            }
+            None => None,
+        };
+        let current = position
+            .as_ref()
+            .map_or(&Value::Null, |value| &value["progress"]);
+        let anchor = if let Some(book) = linked.as_ref().filter(|_| prepared.is_fb2()) {
+            let cached = {
+                let mut kosync = self.kosync.lock().map_err(|_| Rejection::Unavailable)?;
+                kosync
+                    .lookup_anchor(&prepared, request.patch, current)
+                    .ok()
+                    .flatten()
+            };
+            match cached {
+                Some(value) => Some(value),
+                None => {
+                    // Build FB2 index outside all Access mutexes.
+                    if let Ok(Some(source)) = fb2(book)
+                        && KoSync::build_anchor(prepared.index_file(), &source, request.document)
+                            .is_ok()
+                    {
+                        let mut kosync = self.kosync.lock().map_err(|_| Rejection::Unavailable)?;
+                        kosync
+                            .lookup_anchor(&prepared, request.patch, current)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    }
                 }
-            })?
-            .ok_or(Rejection::Unauthorized)
+            }
+        } else {
+            None
+        };
+        KoSync::require_profile_stamp_at(&self.file, profile.stamp()).map_err(map_err)?;
+        let saved_reader = if let (Some(linked), Some(patch)) = (&linked, request.patch) {
+            if let Some(patch_data) =
+                KoSync::compute_reader_patch(&prepared, &profile, patch, current, anchor.as_ref())
+            {
+                let reader = self.reader.lock().map_err(|_| Rejection::Unavailable)?;
+                Some(
+                    reader
+                        .request(
+                            profile.id(),
+                            profile.stamp(),
+                            &linked.uid,
+                            Some(&patch_data),
+                        )
+                        .map_err(map_err)?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (reply, changed) = {
+            let mut kosync = self.kosync.lock().map_err(|_| Rejection::Unavailable)?;
+            kosync
+                .finish_progress(
+                    &profile,
+                    prepared,
+                    &request,
+                    linked.is_some(),
+                    current,
+                    anchor,
+                    saved_reader.as_ref(),
+                )
+                .map_err(map_err)?
+        };
+        if changed && let Some(book) = &linked {
+            notify(profile.id(), &book.uid);
+        }
+        Ok(reply)
     }
 
     pub(crate) fn kosync_link(
@@ -679,11 +924,25 @@ impl Access {
         ext: &str,
         raw: impl FnOnce() -> inpx_catalog::Result<PathBuf>,
     ) -> inpx_catalog::Result<()> {
-        self.state
+        if !self.kosync_enabled() {
+            return Ok(());
+        }
+        let needed = {
+            let mut kosync = self
+                .kosync
+                .lock()
+                .map_err(|_| "Хранилище KOSync недоступно")?;
+            kosync.should_link(uid, ext)?
+        };
+        if !needed {
+            return Ok(());
+        }
+        // Extract and fingerprint up to 64 MiB outside all Access mutexes.
+        let (document, cache_file) = KoSync::prepare_link(raw)?;
+        self.kosync
             .lock()
             .map_err(|_| "Хранилище KOSync недоступно")?
-            .kosync
-            .link(uid, ext, raw)
+            .finish_link(uid, ext, document, &cache_file)
     }
 
     pub(crate) fn browser(
@@ -697,10 +956,9 @@ impl Access {
             .load(id, supplied)
             .ok_or(Rejection::Unauthorized)?;
         let mut profiles = self
-            .state
+            .profiles
             .lock()
             .map_err(|_| Rejection::Unavailable)?
-            .profiles
             .browser_profiles(&self.file)
             .map_err(report)?;
         let policy = self.request_access.current();
@@ -784,16 +1042,21 @@ impl Access {
             trust,
         );
         let lookup = {
-            let Ok(mut state) = self.state.lock() else {
+            let Ok(mut attempts) = self.attempts.lock() else {
                 return BrowserLogin::Unavailable;
             };
-            let retry = state
-                .attempts
-                .check(Kind::Profile, &client, now_ms(), rate, true);
+            let retry = attempts.check(Kind::Profile, &client, now_ms(), rate, true);
             if retry != 0 {
                 return BrowserLogin::RateLimited(retry);
             }
-            profile_login::prepare_login(request, &mut state.profiles)
+            drop(attempts);
+            let Ok(mut profiles) = self.profiles.lock() else {
+                if let Ok(mut attempts) = self.attempts.lock() {
+                    attempts.finish(Kind::Profile, &client, now_ms(), rate, rate.enabled, None);
+                }
+                return BrowserLogin::Unavailable;
+            };
+            profile_login::prepare_login(request, &mut profiles)
         };
         let policy = self.request_access.current();
         let transport = policy.profile_transport(admission.peer, admission.admin_client);
@@ -809,15 +1072,8 @@ impl Access {
                 Ok(None)
             }
             Ok(profile_login::LoginLookup::Legacy) => {
-                if let Ok(mut state) = self.state.lock() {
-                    state.attempts.finish(
-                        Kind::Profile,
-                        &client,
-                        now_ms(),
-                        rate,
-                        rate.enabled,
-                        None,
-                    );
+                if let Ok(mut attempts) = self.attempts.lock() {
+                    attempts.finish(Kind::Profile, &client, now_ms(), rate, rate.enabled, None);
                 }
                 return BrowserLogin::Unavailable;
             }
@@ -827,11 +1083,23 @@ impl Access {
             Err(error) => Err(error),
         };
         let decision = {
-            let Ok(mut state) = self.state.lock() else {
-                return BrowserLogin::Unavailable;
-            };
             let decision = match verified {
-                Ok(Some(verified)) => profile_login::finish_verified(verified, &mut state.profiles),
+                Ok(Some(verified)) => {
+                    let Ok(mut profiles) = self.profiles.lock() else {
+                        if let Ok(mut attempts) = self.attempts.lock() {
+                            attempts.finish(
+                                Kind::Profile,
+                                &client,
+                                now_ms(),
+                                rate,
+                                rate.enabled,
+                                None,
+                            );
+                        }
+                        return BrowserLogin::Unavailable;
+                    };
+                    profile_login::finish_verified(verified, &mut profiles)
+                }
                 Ok(None) => Ok(profile_login::Decision::Denied),
                 Err(error) => Err(error),
             };
@@ -842,14 +1110,16 @@ impl Access {
                 }
                 _ => None,
             };
-            state.attempts.finish(
-                Kind::Profile,
-                &client,
-                now_ms(),
-                rate,
-                rate.enabled,
-                outcome,
-            );
+            if let Ok(mut attempts) = self.attempts.lock() {
+                attempts.finish(
+                    Kind::Profile,
+                    &client,
+                    now_ms(),
+                    rate,
+                    rate.enabled,
+                    outcome,
+                );
+            }
             decision
         };
         match decision {
@@ -906,6 +1176,54 @@ impl Access {
 
     pub(crate) fn set_opds(&self, policy: LiveOpds) {
         *self.opds.write().expect("OPDS policy") = Arc::new(policy);
+        self.opds_revision.fetch_add(1, Ordering::AcqRel);
+        self.opds_auth_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn authorize_opds_unlocked(
+        &self,
+        policy: &LiveOpds,
+        require_profile: bool,
+        opds_enabled: bool,
+        resource: Resource,
+        scope: &str,
+        authorization: Option<&[u8]>,
+    ) -> Result<Decision, Rejection> {
+        for _ in 0..2 {
+            let request = opds_access::Request {
+                profile_file: &self.file,
+                shared: policy.shared.as_ref(),
+                require_profile,
+                opds_enabled,
+                resource,
+                scope,
+                authorization,
+            };
+            let prepared = {
+                let mut profiles = self.profiles.lock().map_err(|_| Rejection::Unavailable)?;
+                opds_access::prepare_authorize(&mut profiles, &request).map_err(report)?
+            };
+            let decision = match prepared {
+                opds_access::Prepared::Done(decision) => decision,
+                opds_access::Prepared::Verify(pending) => {
+                    match opds_access::verify_prepared(*pending).map_err(report)? {
+                        opds_access::Verified::Ready(decision) => decision,
+                        opds_access::Verified::Upgrade(upgrade) => {
+                            let mut profiles =
+                                self.profiles.lock().map_err(|_| Rejection::Unavailable)?;
+                            opds_access::commit_upgrade(&mut profiles, *upgrade).map_err(report)?
+                        }
+                    }
+                }
+            };
+            if !matches!(decision, Decision::Unavailable) {
+                return Ok(decision);
+            }
+        }
+        Ok(Decision::Unavailable)
     }
 
     pub(crate) fn check_with_opds(
@@ -927,13 +1245,14 @@ impl Access {
         } else {
             Some(&[][..])
         };
-        let mut state = self.state.lock().map_err(|_| Rejection::Unavailable)?;
         let local = self
             .sessions
             .http_owner(request.headers(), admission.cookie_port);
         if local.is_some() || admission.proxy_login.is_some() {
-            let profiles = state
+            let profiles = self
                 .profiles
+                .lock()
+                .map_err(|_| Rejection::Unavailable)?
                 .browser_profiles(&self.file)
                 .map_err(report)?;
             let transport = self.profile_transport(admission);
@@ -967,40 +1286,93 @@ impl Access {
                 }
             }
         }
-        let inspect = |store: &mut Store, authorization| {
-            opds_access::authorize(
-                store,
-                opds_access::Request {
-                    profile_file: &self.file,
-                    shared: policy.shared.as_ref(),
-                    require_profile: self.request_access.current().local_login_required(),
-                    opds_enabled: policy.route.is_some(),
-                    resource,
-                    scope: &scope,
-                    authorization,
-                },
-            )
-        };
-        let mut decision = inspect(&mut state.profiles, None).map_err(report)?;
-        if authorization.is_some() && matches!(decision, Decision::Deny) {
+        let require_profile = self.request_access.current().local_login_required();
+        let opds_enabled = policy.route.is_some();
+        let opds_revision = self.opds_revision.load(Ordering::Acquire);
+        let mut decision = self.authorize_opds_unlocked(
+            policy,
+            require_profile,
+            opds_enabled,
+            resource,
+            &scope,
+            None,
+        )?;
+        if let Some(auth_bytes) = authorization
+            && matches!(decision, Decision::Deny)
+        {
             let client = admission.client.to_string();
             let rate = self.login_rate_policy();
-            let retry = state
+            let blocked = self
                 .attempts
+                .lock()
+                .map_err(|_| Rejection::Unavailable)?
+                .check(Kind::Opds, &client, now_ms(), rate, false);
+            if blocked != 0 {
+                return Err(Rejection::RateLimited(blocked));
+            }
+            if let Ok(Some(stamp)) = opds_access::current_stamp(&self.file) {
+                let key = opds_cache_key(
+                    auth_bytes,
+                    &stamp,
+                    &scope,
+                    resource,
+                    opds_revision,
+                    require_profile,
+                    opds_enabled,
+                );
+                let hit = self
+                    .opds_auth_cache
+                    .lock()
+                    .map_err(|_| Rejection::Unavailable)?
+                    .get(&key, Instant::now());
+                if let Some(grant) = hit
+                    && self.opds_revision.load(Ordering::Acquire) == opds_revision
+                {
+                    return Ok(grant);
+                }
+            }
+            let retry = self
+                .attempts
+                .lock()
+                .map_err(|_| Rejection::Unavailable)?
                 .check(Kind::Opds, &client, now_ms(), rate, true);
             if retry != 0 {
                 return Err(Rejection::RateLimited(retry));
             }
-            let verified = inspect(&mut state.profiles, authorization);
+            let verified = self.authorize_opds_unlocked(
+                policy,
+                require_profile,
+                opds_enabled,
+                resource,
+                &scope,
+                Some(auth_bytes),
+            );
             let outcome = match &verified {
                 Ok(Decision::Allow(grant)) if grant.authenticated => Some(true),
                 Ok(Decision::Deny) => Some(false),
                 _ => None,
             };
-            state
-                .attempts
-                .finish(Kind::Opds, &client, now_ms(), rate, rate.enabled, outcome);
-            decision = verified.map_err(report)?;
+            if let Ok(mut attempts) = self.attempts.lock() {
+                attempts.finish(Kind::Opds, &client, now_ms(), rate, rate.enabled, outcome);
+            }
+            decision = verified?;
+            if let Decision::Allow(grant) = &decision
+                && grant.authenticated
+                && self.opds_revision.load(Ordering::Acquire) == opds_revision
+            {
+                let key = opds_cache_key(
+                    auth_bytes,
+                    &grant.profile_stamp,
+                    &scope,
+                    resource,
+                    opds_revision,
+                    require_profile,
+                    opds_enabled,
+                );
+                if let Ok(mut cache) = self.opds_auth_cache.lock() {
+                    cache.insert(key, grant.clone(), Instant::now());
+                }
+            }
         }
         match decision {
             Decision::Allow(grant) => Ok(grant),
@@ -1108,5 +1480,175 @@ impl Rejection {
             _ => (),
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use inpx_catalog::opds_access::{Grant, Resource, Scope};
+
+    use super::{OPDS_AUTH_CACHE_MAX_ENTRIES, OPDS_AUTH_CACHE_TTL, OpdsAuthCache, opds_cache_key};
+
+    fn sample_grant(id: &str, stamp: &str) -> Grant {
+        Grant {
+            scope: Some(Scope {
+                id: id.into(),
+                preferred_format: "fb2".into(),
+            }),
+            authenticated: true,
+            profile_stamp: stamp.into(),
+        }
+    }
+
+    #[test]
+    fn opds_auth_cache_hit_ttl_bound_and_clear() {
+        let mut cache = OpdsAuthCache::default();
+        let start = Instant::now();
+        let key = opds_cache_key(
+            b"Basic dXNlcjpwYXNz",
+            "stamp-1",
+            "alice",
+            Resource::Catalogue,
+            0,
+            true,
+            true,
+        );
+        cache.insert(key, sample_grant("alice", "stamp-1"), start);
+
+        let hit = cache.get(&key, start + Duration::from_secs(10));
+        assert_eq!(
+            hit.as_ref()
+                .and_then(|g| g.scope.as_ref())
+                .map(|s| s.id.as_str()),
+            Some("alice")
+        );
+        assert!(hit.unwrap().authenticated);
+
+        // Expired after 30s TTL.
+        assert!(cache.get(&key, start + OPDS_AUTH_CACHE_TTL).is_none());
+
+        // Clear removes active entries immediately.
+        cache.insert(key, sample_grant("alice", "stamp-1"), start);
+        cache.clear();
+        assert!(cache.get(&key, start).is_none());
+
+        // Bounded to OPDS_AUTH_CACHE_MAX_ENTRIES (512).
+        for i in 0..(OPDS_AUTH_CACHE_MAX_ENTRIES + 20) {
+            let auth = format!("Basic user-{i}");
+            let k = opds_cache_key(
+                auth.as_bytes(),
+                "stamp-1",
+                "",
+                Resource::Catalogue,
+                0,
+                true,
+                true,
+            );
+            cache.insert(
+                k,
+                sample_grant(&format!("u-{i}"), "stamp-1"),
+                start + Duration::from_millis(i as u64),
+            );
+        }
+        assert!(cache.entries.len() <= OPDS_AUTH_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn opds_auth_cache_key_isolates_all_dimensions() {
+        let base = opds_cache_key(
+            b"Basic A",
+            "stamp-1",
+            "alice",
+            Resource::Catalogue,
+            1,
+            true,
+            true,
+        );
+        assert_ne!(
+            base,
+            opds_cache_key(
+                b"Basic B",
+                "stamp-1",
+                "alice",
+                Resource::Catalogue,
+                1,
+                true,
+                true
+            )
+        );
+        assert_ne!(
+            base,
+            opds_cache_key(
+                b"Basic A",
+                "stamp-2",
+                "alice",
+                Resource::Catalogue,
+                1,
+                true,
+                true
+            )
+        );
+        assert_ne!(
+            base,
+            opds_cache_key(
+                b"Basic A",
+                "stamp-1",
+                "bob",
+                Resource::Catalogue,
+                1,
+                true,
+                true
+            )
+        );
+        assert_ne!(
+            base,
+            opds_cache_key(
+                b"Basic A",
+                "stamp-1",
+                "alice",
+                Resource::Download,
+                1,
+                true,
+                true
+            )
+        );
+        assert_ne!(
+            base,
+            opds_cache_key(
+                b"Basic A",
+                "stamp-1",
+                "alice",
+                Resource::Catalogue,
+                2,
+                true,
+                true
+            )
+        );
+        assert_ne!(
+            base,
+            opds_cache_key(
+                b"Basic A",
+                "stamp-1",
+                "alice",
+                Resource::Catalogue,
+                1,
+                false,
+                true
+            )
+        );
+        assert_ne!(
+            base,
+            opds_cache_key(
+                b"Basic A",
+                "stamp-1",
+                "alice",
+                Resource::Catalogue,
+                1,
+                true,
+                false
+            )
+        );
     }
 }

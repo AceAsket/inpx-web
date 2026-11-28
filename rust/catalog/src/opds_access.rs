@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{
     Engine, alphabet,
@@ -91,11 +91,13 @@ pub struct Request<'a> {
     pub authorization: Option<&'a [u8]>,
 }
 
+#[derive(Clone)]
 pub struct Scope {
     pub id: String,
     pub preferred_format: String,
 }
 
+#[derive(Clone)]
 pub struct Grant {
     pub scope: Option<Scope>,
     pub authenticated: bool,
@@ -115,20 +117,61 @@ pub enum Decision {
     Unavailable,
 }
 
+pub enum Prepared {
+    Done(Decision),
+    Verify(Box<PendingCredential>),
+}
+
+pub struct PendingCredential {
+    profile_file: PathBuf,
+    stamp: String,
+    index: usize,
+    login: String,
+    password_hash: String,
+    opds_app_password_hash: String,
+    needs_app_password: bool,
+    credentials: Credentials,
+    account_scope: Scope,
+    fallback: Decision,
+}
+
+pub enum Verified {
+    Ready(Decision),
+    Upgrade(Box<PendingUpgrade>),
+}
+
+pub struct PendingUpgrade {
+    profile_file: PathBuf,
+    stamp: String,
+    index: usize,
+    grant: Grant,
+    patch: CredentialPatch,
+}
+
+pub fn current_stamp(profile_file: &Path) -> Result<Option<String>> {
+    atomic_file::current_stamp(profile_file)
+}
+
 pub fn authorize(store: &mut Store, request: Request<'_>) -> Result<Decision> {
     for _ in 0..2 {
-        match authorize_snapshot(store, &request)? {
-            Decision::Unavailable => (),
-            decision => return Ok(decision),
+        let decision = match prepare_authorize(store, &request)? {
+            Prepared::Done(decision) => decision,
+            Prepared::Verify(pending) => match verify_prepared(*pending)? {
+                Verified::Ready(decision) => decision,
+                Verified::Upgrade(upgrade) => commit_upgrade(store, *upgrade)?,
+            },
+        };
+        if !matches!(decision, Decision::Unavailable) {
+            return Ok(decision);
         }
     }
     Ok(Decision::Unavailable)
 }
 
-fn authorize_snapshot(store: &mut Store, request: &Request<'_>) -> Result<Decision> {
+pub fn prepare_authorize(store: &mut Store, request: &Request<'_>) -> Result<Prepared> {
     let (profiles, stamp) = match store.snapshot(request.profile_file)? {
         Snapshot::Ready(profiles, stamp) => (profiles, stamp),
-        Snapshot::Legacy | Snapshot::Changed => return Ok(Decision::Unavailable),
+        Snapshot::Legacy | Snapshot::Changed => return Ok(Prepared::Done(Decision::Unavailable)),
     };
     let global_otp = profiles.policy.otp_required;
     let require_profile = request.require_profile || global_otp;
@@ -139,10 +182,10 @@ fn authorize_snapshot(store: &mut Store, request: &Request<'_>) -> Result<Decisi
             } else {
                 Decision::Unavailable
             };
-        return Ok(decision);
+        return Ok(Prepared::Done(decision));
     }
     if !request.opds_enabled {
-        return Ok(Decision::Deny);
+        return Ok(Prepared::Done(Decision::Deny));
     }
     let credentials = request.authorization.and_then(Credentials::parse);
     let login = credentials
@@ -182,19 +225,18 @@ fn authorize_snapshot(store: &mut Store, request: &Request<'_>) -> Result<Decisi
     };
     let shared = request.shared;
     let stamp = stamp.to_owned();
-    let mut upgrade = None;
-    let fallback = || {
+    let fallback = |credentials: Option<&Credentials>| {
         shared_or_public(
             scoped,
             scoped_profile,
             shared,
-            credentials.as_ref(),
+            credentials,
             require_profile,
             global_otp,
             &stamp,
         )
     };
-    let decision = if let Some((index, account)) = requested
+    if let Some((index, account)) = requested
         && (account.profile_totp.is_some()
             || scoped && account.otp_required
             || global_otp
@@ -202,54 +244,122 @@ fn authorize_snapshot(store: &mut Store, request: &Request<'_>) -> Result<Decisi
     {
         let needs_app_password =
             global_otp || account.otp_required || account.profile_totp.is_some();
-        let credential = profile_credential(
-            account,
-            login.as_deref(),
-            credentials.as_ref(),
-            needs_app_password,
-        )?;
-        match credential {
-            Credential::Password | Credential::AppPassword => {
-                if credential == Credential::Password && account.password_hash.len() == 64 {
-                    upgrade = Some((*index, credentials.as_ref().expect("checked password")));
-                }
-                allow(Some(account), true, &stamp)
-            }
-            Credential::Invalid if scoped && (needs_app_password || shared.is_none()) => {
-                Decision::Deny
-            }
-            Credential::Invalid => fallback(),
-        }
-    } else {
-        fallback()
-    };
-    let Decision::Allow(mut grant) = decision else {
-        return Ok(decision);
-    };
-    if let Some((index, credentials)) = upgrade {
-        let patch = CredentialPatch {
-            password_hash: Some(profile_password::hash(credentials.password())?),
-            ..CredentialPatch::default()
+        let fallback_decision = if scoped && (needs_app_password || shared.is_none()) {
+            Decision::Deny
+        } else {
+            fallback(credentials.as_ref())
         };
-        return match store.finish_login(
-            request.profile_file,
-            Position { stamp, index },
-            Some(&patch),
-        ) {
-            Ok(stamp) => {
-                grant.profile_stamp = stamp;
+        let can_verify = credentials.is_some()
+            && login.as_deref() == Some(account.login.as_str())
+            && !account.login.is_empty()
+            && !account.password_hash.is_empty()
+            && !(needs_app_password && account.profile_totp.is_none());
+        if can_verify {
+            return Ok(Prepared::Verify(Box::new(PendingCredential {
+                profile_file: request.profile_file.to_path_buf(),
+                stamp,
+                index: *index,
+                login: account.login.clone(),
+                password_hash: account.password_hash.clone(),
+                opds_app_password_hash: account.opds_app_password_hash.clone(),
+                needs_app_password,
+                credentials: credentials.expect("checked credentials"),
+                account_scope: Scope {
+                    id: account.id.clone(),
+                    preferred_format: account.default_opds_format.clone(),
+                },
+                fallback: fallback_decision,
+            })));
+        }
+        return finish_immediate(request.profile_file, &stamp, fallback_decision)
+            .map(Prepared::Done);
+    }
+    let decision = fallback(credentials.as_ref());
+    finish_immediate(request.profile_file, &stamp, decision).map(Prepared::Done)
+}
+
+pub fn verify_prepared(pending: PendingCredential) -> Result<Verified> {
+    let credential = if opds_password::verify(
+        &pending.opds_app_password_hash,
+        pending.credentials.password(),
+    ) {
+        Credential::AppPassword
+    } else if !pending.needs_app_password
+        && profile_password::verify(
+            &pending.password_hash,
+            pending.login.as_bytes(),
+            pending.credentials.password(),
+        )?
+    {
+        Credential::Password
+    } else {
+        Credential::Invalid
+    };
+    match credential {
+        Credential::Password | Credential::AppPassword => {
+            let grant = Grant {
+                scope: Some(pending.account_scope),
+                authenticated: true,
+                profile_stamp: pending.stamp.clone(),
+            };
+            if credential == Credential::Password && pending.password_hash.len() == 64 {
+                let patch = CredentialPatch {
+                    password_hash: Some(profile_password::hash(pending.credentials.password())?),
+                    ..CredentialPatch::default()
+                };
+                return Ok(Verified::Upgrade(Box::new(PendingUpgrade {
+                    profile_file: pending.profile_file,
+                    stamp: pending.stamp,
+                    index: pending.index,
+                    grant,
+                    patch,
+                })));
+            }
+            Ok(Verified::Ready(finish_immediate(
+                &pending.profile_file,
+                &pending.stamp,
+                Decision::Allow(grant),
+            )?))
+        }
+        Credential::Invalid => Ok(Verified::Ready(finish_immediate(
+            &pending.profile_file,
+            &pending.stamp,
+            pending.fallback,
+        )?)),
+    }
+}
+
+pub fn commit_upgrade(store: &mut Store, mut upgrade: PendingUpgrade) -> Result<Decision> {
+    match store.finish_login(
+        &upgrade.profile_file,
+        Position {
+            stamp: upgrade.stamp,
+            index: upgrade.index,
+        },
+        Some(&upgrade.patch),
+    ) {
+        Ok(stamp) => {
+            upgrade.grant.profile_stamp = stamp;
+            Ok(Decision::Allow(upgrade.grant))
+        }
+        Err(error) if error.to_string() == crate::profile_store::CHANGED => {
+            Ok(Decision::Unavailable)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn finish_immediate(profile_file: &Path, stamp: &str, decision: Decision) -> Result<Decision> {
+    match decision {
+        Decision::Allow(grant) => {
+            if atomic_file::current_stamp(profile_file)?.as_deref() != Some(stamp) {
+                Ok(Decision::Unavailable)
+            } else {
                 Ok(Decision::Allow(grant))
             }
-            Err(error) if error.to_string() == crate::profile_store::CHANGED => {
-                Ok(Decision::Unavailable)
-            }
-            Err(error) => Err(error),
-        };
+        }
+        other => Ok(other),
     }
-    if atomic_file::current_stamp(request.profile_file)?.as_deref() != Some(&stamp) {
-        return Ok(Decision::Unavailable);
-    }
-    Ok(Decision::Allow(grant))
 }
 
 fn shared_or_public(
@@ -295,35 +405,4 @@ enum Credential {
     Password,
     AppPassword,
     Invalid,
-}
-
-fn profile_credential(
-    account: &Account,
-    login: Option<&str>,
-    credentials: Option<&Credentials>,
-    needs_app_password: bool,
-) -> Result<Credential> {
-    let Some(credentials) = credentials.filter(|_| {
-        login == Some(account.login.as_str())
-            && !account.login.is_empty()
-            && !account.password_hash.is_empty()
-    }) else {
-        return Ok(Credential::Invalid);
-    };
-    if needs_app_password && account.profile_totp.is_none() {
-        return Ok(Credential::Invalid);
-    }
-    if opds_password::verify(&account.opds_app_password_hash, credentials.password()) {
-        return Ok(Credential::AppPassword);
-    }
-    if !needs_app_password
-        && profile_password::verify(
-            &account.password_hash,
-            account.login.as_bytes(),
-            credentials.password(),
-        )?
-    {
-        return Ok(Credential::Password);
-    }
-    Ok(Credential::Invalid)
 }
