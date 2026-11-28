@@ -1139,6 +1139,12 @@ impl Socket {
                 (online && state.downloads.remote().is_none()).into(),
             );
             config.insert("ttsEnabled".into(), state.speech.enabled().into());
+            config.insert("ttsProvider".into(), state.speech.provider_name().into());
+            config.insert("ttsVoices".into(), state.speech.voices_json());
+            config.insert(
+                "ttsSupportsOptions".into(),
+                state.speech.supports_options().into(),
+            );
             config.insert(
                 "opdsRoot".into(),
                 current["opds"]["root"].as_str().unwrap_or("/opds").into(),

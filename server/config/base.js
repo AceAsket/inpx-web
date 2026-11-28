@@ -172,9 +172,14 @@ module.exports = {
     emailTo: process.env.EMAIL_TO || '',
     onlineReaderEnabled: true,
     ttsEnabled: process.env.INPX_TTS_ENABLED === 'true',
+    ttsProvider: String(process.env.INPX_TTS_PROVIDER || 'silero').trim().toLowerCase() || 'silero',
     ttsUrl: String(process.env.INPX_TTS_URL || '').trim(),
-    ttsModel: String(process.env.INPX_TTS_MODEL || 'v5_6_ru').trim(),
+    ttsModel: String(
+        process.env.INPX_TTS_MODEL
+        || ((String(process.env.INPX_TTS_PROVIDER || 'silero').trim().toLowerCase() === 'openai') ? 'tts-1' : 'v5_6_ru'),
+    ).trim(),
     ttsApiKey: String(process.env.INPX_TTS_API_KEY || '').trim(),
+    ttsVoices: String(process.env.INPX_TTS_VOICES || '').trim(),
     ttsCacheSizeMb: numberFromEnv('INPX_TTS_CACHE_SIZE_MB', 4096),
     ttsTimeoutMs: numberFromEnv('INPX_TTS_TIMEOUT_MS', 3600000),
     discovery: {

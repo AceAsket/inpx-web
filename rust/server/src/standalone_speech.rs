@@ -30,8 +30,47 @@ const META_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSUMER_LIFETIME: Duration = Duration::from_secs(600);
 const PARTS_LIFETIME: Duration = Duration::from_secs(900);
 const MIB: u64 = 1024 * 1024;
+const OPENAI_CHUNK_CHARS: usize = 2500;
+const OPENAI_DEFAULT_SPEED: f64 = 60.0;
+const OPENAI_DEFAULT_VOICES: &[&str] = &["alloy", "echo", "fable", "onyx", "nova", "shimmer"];
+const SILERO_VOICES: &[(&str, &str)] = &[
+    ("xenia", "Ксения (Xenia)"),
+    ("kseniya", "Ксения (Kseniya)"),
+    ("baya", "Бая"),
+    ("aidar", "Айдар"),
+    ("eugene", "Евгений"),
+];
 const DISABLED: &str = "Серверная озвучка не настроена.";
 const SAMPLE: &str = "Откройте книгу и устройтесь поудобнее. За окном тихо шумел дождь, а в комнате было тепло и спокойно. Каждая новая история — это путешествие. Послушайте мой голос и выберите удобную скорость чтения.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProviderKind {
+    Silero,
+    OpenAi,
+}
+
+impl ProviderKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Silero => "silero",
+            Self::OpenAi => "openai",
+        }
+    }
+}
+
+struct SpeedEstimate {
+    characters_per_second: f64,
+    measured: bool,
+}
+
+impl Default for SpeedEstimate {
+    fn default() -> Self {
+        Self {
+            characters_per_second: OPENAI_DEFAULT_SPEED,
+            measured: false,
+        }
+    }
+}
 
 pub(super) struct Speech {
     root: String,
@@ -40,12 +79,15 @@ pub(super) struct Speech {
     signer: Hmac<Sha256>,
     scheduler: Mutex<Scheduler>,
     parts: Mutex<VecDeque<CachedParts>>,
+    openai_speed: Mutex<SpeedEstimate>,
 }
 
 pub(super) struct Provider {
+    kind: ProviderKind,
     url: Option<String>,
     api_key: String,
     model: String,
+    voices: Vec<String>,
     limit: u64,
     timeout: Duration,
     client: reqwest::Client,
@@ -87,6 +129,7 @@ impl Phase {
 
 struct Job {
     provider: Option<Arc<Provider>>,
+    provider_name: &'static str,
     attempt: String,
     speaker: String,
     engine: String,
@@ -98,10 +141,20 @@ struct Job {
     owners: HashSet<String>,
     consumers: HashSet<ConsumerKey>,
     cancel: watch::Sender<bool>,
-    payload: Option<Vec<u8>>,
-    options: bool,
+    task: Option<SynthesisTask>,
     created: Instant,
     error: String,
+}
+
+enum SynthesisTask {
+    Silero {
+        payload: Vec<u8>,
+        options: bool,
+    },
+    OpenAi {
+        speaker: String,
+        chunks: Vec<String>,
+    },
 }
 
 struct Work {
@@ -109,9 +162,25 @@ struct Work {
     id: String,
     attempt: String,
     engine: String,
-    options: bool,
-    payload: Vec<u8>,
+    task: SynthesisTask,
     cancel: watch::Receiver<bool>,
+}
+
+struct OpenAiWork {
+    provider: Arc<Provider>,
+    id: String,
+    attempt: String,
+    speaker: String,
+    chunks: Vec<String>,
+    cancel: watch::Receiver<bool>,
+}
+
+#[derive(Serialize)]
+struct OpenAiSpeechRequest<'a> {
+    model: &'a str,
+    input: &'a str,
+    voice: &'a str,
+    response_format: &'a str,
 }
 
 #[derive(Serialize)]
@@ -144,23 +213,31 @@ struct SpeechSelection<'a> {
 
 impl Provider {
     pub(super) fn new(config: &Value) -> Result<Arc<Self>> {
+        Self::from_lookup(config, |name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(config: &Value, env: impl Fn(&str) -> Option<String>) -> Result<Arc<Self>> {
         let setting = |name: &str, key: &str| {
-            std::env::var(name)
-                .ok()
+            env(name)
                 .unwrap_or_else(|| config[key].as_str().unwrap_or_default().into())
                 .trim()
                 .to_owned()
         };
         let bounded_setting = |name: &str, key: &str, default| {
-            std::env::var(name)
-                .ok()
+            env(name)
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .or_else(|| config[key].as_u64())
                 .filter(|value| *value > 0)
                 .unwrap_or(default)
         };
-        let enabled = std::env::var("INPX_TTS_ENABLED")
-            .map_or(config["ttsEnabled"] == true, |value| value == "true");
+        let kind_raw = setting("INPX_TTS_PROVIDER", "ttsProvider").to_ascii_lowercase();
+        let kind = match kind_raw.as_str() {
+            "" | "silero" => ProviderKind::Silero,
+            "openai" => ProviderKind::OpenAi,
+            _ => return Err("Неизвестный провайдер озвучки. Допустимы: silero, openai.".into()),
+        };
+        let enabled =
+            env("INPX_TTS_ENABLED").map_or(config["ttsEnabled"] == true, |value| value == "true");
         let url = setting("INPX_TTS_URL", "ttsUrl");
         let validated_url = if enabled && !url.is_empty() {
             let parsed = url::Url::parse(&url).map_err(|_| "Некорректный адрес сервиса озвучки")?;
@@ -175,14 +252,27 @@ impl Provider {
             None
         };
         let model = setting("INPX_TTS_MODEL", "ttsModel");
+        let model = if model.is_empty() {
+            match kind {
+                ProviderKind::Silero => "v5_6_ru".into(),
+                ProviderKind::OpenAi => "tts-1".into(),
+            }
+        } else {
+            model
+        };
+        let voices = match kind {
+            ProviderKind::Silero => SILERO_VOICES
+                .iter()
+                .map(|(id, _)| (*id).to_owned())
+                .collect(),
+            ProviderKind::OpenAi => parse_openai_voices(config, env("INPX_TTS_VOICES").as_deref()),
+        };
         Ok(Arc::new(Self {
+            kind,
             url: validated_url,
             api_key: setting("INPX_TTS_API_KEY", "ttsApiKey"),
-            model: if model.is_empty() {
-                "v5_6_ru".into()
-            } else {
-                model
-            },
+            model,
+            voices,
             limit: bounded_setting("INPX_TTS_CACHE_SIZE_MB", "ttsCacheSizeMb", 4096)
                 .max(64)
                 .saturating_mul(MIB),
@@ -208,6 +298,23 @@ impl Provider {
         }
         request
     }
+
+    fn voices_json(&self) -> Value {
+        match self.kind {
+            ProviderKind::Silero => Value::Array(
+                SILERO_VOICES
+                    .iter()
+                    .map(|(id, name)| json!({"id": id, "name": name}))
+                    .collect(),
+            ),
+            ProviderKind::OpenAi => Value::Array(
+                self.voices
+                    .iter()
+                    .map(|id| json!({"id": id, "name": openai_voice_label(id)}))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 impl Speech {
@@ -221,11 +328,13 @@ impl Speech {
             signer: Hmac::new_from_slice(&secret).expect("HMAC key"),
             scheduler: Mutex::new(Scheduler::default()),
             parts: Mutex::new(VecDeque::new()),
+            openai_speed: Mutex::new(SpeedEstimate::default()),
         }))
     }
 
     pub(super) fn configure(&self, provider: Arc<Provider>) {
         *self.provider.write().expect("speech provider") = provider;
+        *self.openai_speed.lock().expect("speech speed") = SpeedEstimate::default();
     }
 
     fn provider(&self) -> Arc<Provider> {
@@ -234,6 +343,18 @@ impl Speech {
 
     pub(super) fn enabled(&self) -> bool {
         self.provider().url.is_some()
+    }
+
+    pub(super) fn provider_name(&self) -> &'static str {
+        self.provider().kind.as_str()
+    }
+
+    pub(super) fn voices_json(&self) -> Value {
+        self.provider().voices_json()
+    }
+
+    pub(super) fn supports_options(&self) -> bool {
+        self.provider().kind == ProviderKind::Silero
     }
 
     pub(super) fn request(
@@ -269,18 +390,30 @@ impl Speech {
         if self.cancelled(&consumer) {
             return Ok(json!({"state":"cancelled"}));
         }
-        if !self.enabled() {
+        let provider = self.provider();
+        if provider.url.is_none() {
             return Err(DISABLED.into());
         }
         if action == "preview-reader-voice" {
-            let text = request
-                .get("sampleText")
-                .map_or(Some(SAMPLE), Value::as_str)
-                .filter(|text| {
-                    text.encode_utf16().count() <= 500 && text.chars().any(plan::russian)
-                })
-                .ok_or("Для пробы введите русский текст, до 500 символов.")?
-                .trim();
+            let text = match provider.kind {
+                ProviderKind::Silero => request
+                    .get("sampleText")
+                    .map_or(Some(SAMPLE), Value::as_str)
+                    .filter(|text| {
+                        text.encode_utf16().count() <= 500 && text.chars().any(plan::russian)
+                    })
+                    .ok_or("Для пробы введите русский текст, до 500 символов.")?
+                    .trim(),
+                ProviderKind::OpenAi => request
+                    .get("sampleText")
+                    .map_or(Some(SAMPLE), Value::as_str)
+                    .filter(|text| {
+                        text.encode_utf16().count() <= 500
+                            && text.chars().any(char::is_alphanumeric)
+                    })
+                    .ok_or("Для пробы введите текст, до 500 символов.")?
+                    .trim(),
+            };
             let parts = [SpeechPart {
                 title: String::new(),
                 text: text.into(),
@@ -288,6 +421,7 @@ impl Speech {
                 paragraph_end: None,
             }];
             return self.enqueue(
+                provider,
                 consumer,
                 SpeechSelection {
                     book: "voice-preview-v1",
@@ -316,20 +450,36 @@ impl Speech {
         let parts = self.parts(&path, &version, parsed)?;
         if !preparing {
             let (chapters, start, characters) = plan::chapters(&parts, &request["anchor"])?;
-            let estimate = Self::metadata(&self.provider(), "/estimate")
-                .ok()
-                .zip(chapters.first());
-            let (engine, estimate) = estimate
-                .and_then(|(data, first)| {
-                    Some((
-                        engine_id(&data)?.to_owned(),
-                        self.estimate(&data, first, characters),
-                    ))
-                })
-                .unwrap_or_default();
-            return Ok(
-                json!({"chapters":chapters,"characters":characters,"startChapter":start,"engineId":engine,"estimate":estimate}),
-            );
+            let (engine, estimate) = match provider.kind {
+                ProviderKind::Silero => Self::metadata(&provider, "/estimate")
+                    .ok()
+                    .zip(chapters.first())
+                    .and_then(|(data, first)| {
+                        Some((
+                            engine_id(&data)?.to_owned(),
+                            self.estimate(&data, first, characters),
+                        ))
+                    })
+                    .unwrap_or_default(),
+                ProviderKind::OpenAi => {
+                    let engine = openai_engine_id(&provider.model);
+                    let estimate = chapters
+                        .first()
+                        .map(|first| self.local_openai_estimate(first, characters))
+                        .unwrap_or(Value::Null);
+                    (engine, estimate)
+                }
+            };
+            return Ok(json!({
+                "chapters": chapters,
+                "characters": characters,
+                "startChapter": start,
+                "engineId": engine,
+                "estimate": estimate,
+                "provider": provider.kind.as_str(),
+                "voices": provider.voices_json(),
+                "supportsOptions": provider.kind == ProviderKind::Silero,
+            }));
         }
         if parts.is_empty() {
             return Err("В книге нет текста для озвучки.".into());
@@ -349,7 +499,8 @@ impl Speech {
         } else {
             format!("{uid}:{mode}:{index}")
         };
-        let segments = if parsed == SpeechMode::Book
+        let segments = if provider.kind == ProviderKind::Silero
+            && parsed == SpeechMode::Book
             && plan::Options::parse(request.get("options"))?.is_some()
         {
             Some(self.parts(&path, &version, SpeechMode::Chapters)?)
@@ -357,6 +508,7 @@ impl Speech {
             None
         };
         self.enqueue(
+            provider,
             consumer,
             SpeechSelection {
                 book: &key,
@@ -434,6 +586,25 @@ impl Speech {
         let warmup = plan::number(&data["warmupSeconds"])
             .unwrap_or_default()
             .max(0.0);
+        self.build_estimate(speed, warmup, data["measured"] == true, first, characters)
+    }
+
+    fn local_openai_estimate(&self, first: &Value, characters: usize) -> Value {
+        let (speed, measured) = {
+            let state = self.openai_speed.lock().expect("speech speed");
+            (state.characters_per_second.max(1.0), state.measured)
+        };
+        self.build_estimate(speed, 0.0, measured, first, characters)
+    }
+
+    fn build_estimate(
+        &self,
+        speed: f64,
+        warmup: f64,
+        measured: bool,
+        first: &Value,
+        characters: usize,
+    ) -> Value {
         let scheduler = self.scheduler.lock().expect("speech scheduler");
         let pending: f64 = scheduler
             .jobs
@@ -444,7 +615,29 @@ impl Speech {
         json!({"charactersPerSecond":speed,"warmupSeconds":warmup,
             "firstSeconds":(first["characters"].as_f64().unwrap_or_default()/speed+warmup).ceil(),
             "totalSeconds":(characters as f64/speed+warmup).ceil(),"queueSeconds":(pending/speed).ceil(),
-            "measured":data["measured"] == true})
+            "measured":measured})
+    }
+
+    fn openai_speed(&self) -> f64 {
+        self.openai_speed
+            .lock()
+            .expect("speech speed")
+            .characters_per_second
+            .max(1.0)
+    }
+
+    fn record_openai_speed(&self, observed: f64) {
+        if !observed.is_finite() || observed <= 0.0 {
+            return;
+        }
+        let observed = observed.clamp(1.0, 100_000.0);
+        let mut state = self.openai_speed.lock().expect("speech speed");
+        state.characters_per_second = if state.measured {
+            state.characters_per_second * 0.7 + observed * 0.3
+        } else {
+            observed
+        };
+        state.measured = true;
     }
 
     fn cancelled(&self, key: &ConsumerKey) -> bool {
@@ -466,7 +659,7 @@ impl Speech {
         for (id, job) in &mut scheduler.jobs {
             if job.consumers.remove(&key) && job.consumers.is_empty() && job.state.active() {
                 job.state = Phase::Cancelled;
-                job.payload = None;
+                job.task = None;
                 job.cancel.send_replace(true);
                 cancelled.insert(id.clone());
             }
@@ -477,6 +670,7 @@ impl Speech {
 
     fn enqueue(
         self: &Arc<Self>,
+        provider: Arc<Provider>,
         key: ConsumerKey,
         selection: SpeechSelection<'_>,
         parts: &[SpeechPart],
@@ -489,43 +683,82 @@ impl Speech {
         let speaker = request["speaker"]
             .as_str()
             .filter(|speaker| !speaker.is_empty())
-            .unwrap_or("xenia");
-        if !matches!(speaker, "aidar" | "baya" | "kseniya" | "xenia" | "eugene") {
-            return Err("Неизвестный голос Silero.".into());
+            .unwrap_or_else(|| provider.voices.first().map_or("xenia", String::as_str))
+            .to_owned();
+        if !provider.voices.iter().any(|voice| voice == &speaker) {
+            return Err(match provider.kind {
+                ProviderKind::Silero => "Неизвестный голос Silero.",
+                ProviderKind::OpenAi => "Неизвестный голос озвучки.",
+            }
+            .into());
         }
-        let options = plan::Options::parse(request.get("options"))?;
         let index = selection.index;
         let part = parts.get(index).ok_or("Глава озвучки не найдена.")?;
         let text = &part.text;
-        let segments = options
-            .as_ref()
-            .map(|_| segments.unwrap_or(&parts[index..index + 1]));
-        let provider = self.provider();
-        let engine = Self::metadata(&provider, "/health")
-            .ok()
-            .and_then(|data| engine_id(&data).map(str::to_owned))
-            .ok_or("Не удалось проверить сервис Silero. Проверьте контейнер озвучки.")?;
-        let id = cache_id(
-            &provider.model,
-            speaker,
-            &selection,
-            text,
-            &engine,
-            options.as_ref(),
-            segments,
-        )?;
-        let attempt = random_id()?;
-        let payload = serde_json::to_vec(&Synthesis {
-            text,
-            speaker,
-            model: &provider.model,
-            request_id: &attempt,
-            options: options.as_ref(),
-            segments,
-        })?;
-        if payload.len() as u64 > 16 * MIB {
-            return Err("Текст книги слишком большой для озвучки.".into());
-        }
+        let (engine, id, attempt, task) = match provider.kind {
+            ProviderKind::Silero => {
+                let options = plan::Options::parse(request.get("options"))?;
+                let segments = options
+                    .as_ref()
+                    .map(|_| segments.unwrap_or(&parts[index..index + 1]));
+                let engine = Self::metadata(&provider, "/health")
+                    .ok()
+                    .and_then(|data| engine_id(&data).map(str::to_owned))
+                    .ok_or("Не удалось проверить сервис Silero. Проверьте контейнер озвучки.")?;
+                let id = cache_id(
+                    &provider,
+                    &speaker,
+                    &selection,
+                    text,
+                    &engine,
+                    options.as_ref(),
+                    segments,
+                )?;
+                let attempt = random_id()?;
+                let payload = serde_json::to_vec(&Synthesis {
+                    text,
+                    speaker: &speaker,
+                    model: &provider.model,
+                    request_id: &attempt,
+                    options: options.as_ref(),
+                    segments,
+                })?;
+                if payload.len() as u64 > 16 * MIB {
+                    return Err("Текст книги слишком большой для озвучки.".into());
+                }
+                (
+                    engine,
+                    id,
+                    attempt,
+                    SynthesisTask::Silero {
+                        payload,
+                        options: options.is_some(),
+                    },
+                )
+            }
+            ProviderKind::OpenAi => {
+                if text.len() as u64 > 16 * MIB {
+                    return Err("Текст книги слишком большой для озвучки.".into());
+                }
+                let chunks = plan::split_openai_chunks(text, OPENAI_CHUNK_CHARS);
+                if chunks.is_empty() {
+                    return Err("В книге нет текста для озвучки.".into());
+                }
+                let engine = openai_engine_id(&provider.model);
+                let id = cache_id(&provider, &speaker, &selection, text, &engine, None, None)?;
+                let attempt = random_id()?;
+                (
+                    engine,
+                    id,
+                    attempt,
+                    SynthesisTask::OpenAi {
+                        speaker: speaker.clone(),
+                        chunks,
+                    },
+                )
+            }
+        };
+        let provider_name = provider.kind.as_str();
         let characters = text.encode_utf16().count();
         let mut scheduler = self.scheduler.lock().expect("speech scheduler");
         if scheduler.is_cancelled(&key) {
@@ -561,8 +794,9 @@ impl Speech {
             id.clone(),
             Job {
                 provider: (!cached).then_some(provider),
+                provider_name,
                 attempt,
-                speaker: speaker.into(),
+                speaker,
                 engine,
                 state: if cached { Phase::Ready } else { Phase::Queued },
                 phase: String::new(),
@@ -572,8 +806,7 @@ impl Speech {
                 owners: HashSet::from([key.0.clone()]),
                 consumers: HashSet::from([key]),
                 cancel: watch::channel(false).0,
-                payload: (!cached).then_some(payload),
-                options: options.is_some(),
+                task: (!cached).then_some(task),
                 created: Instant::now(),
                 error: String::new(),
             },
@@ -597,6 +830,7 @@ impl Speech {
         let mut state = scheduler.describe(id, job);
         state["speaker"] = job.speaker.as_str().into();
         state["engineId"] = job.engine.as_str().into();
+        state["provider"] = job.provider_name.into();
         if job.state == Phase::Ready {
             let expires = now_ms() as u64 + LIFETIME.as_millis() as u64;
             let signature = self.signature(id, &expires.to_string());
@@ -698,8 +932,7 @@ impl Speech {
                     id,
                     attempt: job.attempt.clone(),
                     engine: job.engine.clone(),
-                    options: job.options,
-                    payload: job.payload.take().expect("queued synthesis payload"),
+                    task: job.task.take().expect("queued synthesis task"),
                     cancel: job.cancel.subscribe(),
                 }
             };
@@ -709,6 +942,7 @@ impl Speech {
                 .join(format!("{}.{}.partial", work.id, work.attempt));
             let id = work.id.clone();
             let attempt = work.attempt.clone();
+            let provider_name = work.provider.kind.as_str();
             let result = self.generate(work, &temporary).await;
             let should_publish = result.is_ok() && {
                 let scheduler = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
@@ -746,7 +980,7 @@ impl Speech {
                             super::logging::warn_limited(
                                 "inpx::speech",
                                 "synthesis-failed",
-                                format_args!("provider=silero"),
+                                format_args!("provider={provider_name}"),
                             );
                         }
                     }
@@ -769,46 +1003,242 @@ impl Speech {
                     .into(),
             );
         }
+        let available = limit - used;
         let Work {
             provider,
             id,
             attempt,
             engine,
-            options,
-            payload,
+            task,
             mut cancel,
         } = work;
         if *cancel.borrow() {
             return Ok(());
         }
-        let progress_path = format!("/jobs/{attempt}");
-        let mut worker = Box::pin(Self::synthesize(
-            &provider,
-            payload,
-            &engine,
-            options,
-            temporary,
-            limit - used,
-            cancel.clone(),
-        ));
-        let tracking = self.track(&provider, &id, &attempt, &progress_path);
-        tokio::pin!(tracking);
-        tokio::select! {
-            biased;
-            result = &mut worker => result,
-            _ = cancel.changed() => {
-                // Let Silero release its single worker even with older containers
-                // that only implement synthesis.
-                let cancellation = provider.http(reqwest::Method::POST, &format!("{progress_path}/cancel"))
-                    .timeout(META_TIMEOUT).send();
-                tokio::pin!(cancellation);
+        match task {
+            SynthesisTask::Silero { payload, options } => {
+                let progress_path = format!("/jobs/{attempt}");
+                let mut worker = Box::pin(Self::synthesize(
+                    &provider,
+                    payload,
+                    &engine,
+                    options,
+                    temporary,
+                    available,
+                    cancel.clone(),
+                ));
+                let tracking = self.track(&provider, &id, &attempt, &progress_path);
+                tokio::pin!(tracking);
                 tokio::select! {
+                    biased;
                     result = &mut worker => result,
-                    _ = &mut cancellation => worker.await,
+                    _ = cancel.changed() => {
+                        // Let Silero release its single worker even with older containers
+                        // that only implement synthesis.
+                        let cancellation = provider.http(reqwest::Method::POST, &format!("{progress_path}/cancel"))
+                            .timeout(META_TIMEOUT).send();
+                        tokio::pin!(cancellation);
+                        tokio::select! {
+                            result = &mut worker => result,
+                            _ = &mut cancellation => worker.await,
+                        }
+                    }
+                    _ = &mut tracking => unreachable!("progress polling ends with the job"),
                 }
             }
-            _ = &mut tracking => unreachable!("progress polling ends with the job"),
+            SynthesisTask::OpenAi { speaker, chunks } => {
+                self.synthesize_openai(
+                    OpenAiWork {
+                        provider,
+                        id,
+                        attempt,
+                        speaker,
+                        chunks,
+                        cancel,
+                    },
+                    temporary,
+                    available,
+                )
+                .await
+            }
         }
+    }
+
+    async fn synthesize_openai(
+        &self,
+        mut work: OpenAiWork,
+        temporary: &Path,
+        available: u64,
+    ) -> std::result::Result<(), String> {
+        let started = Instant::now();
+        let deadline = started + work.provider.timeout;
+        let total_chars: usize = work
+            .chunks
+            .iter()
+            .map(|chunk| chunk.encode_utf16().count())
+            .sum::<usize>()
+            .max(1);
+        let initial_speed = self.openai_speed();
+        {
+            let mut scheduler = self.scheduler.lock().expect("speech scheduler");
+            if let Some(job) = scheduler.jobs.get_mut(&work.id)
+                && job.attempt == work.attempt
+                && job.state == Phase::Generating
+            {
+                job.phase = "generating".into();
+                job.remaining = Some((total_chars as f64 / initial_speed).max(0.0));
+            }
+        }
+        let storage = |_| "Не удалось сохранить аудиофайл.".to_owned();
+        let mut file = tokio::fs::File::create(temporary).await.map_err(storage)?;
+        let path = openai_speech_path(work.provider.url.as_deref().expect("speech enabled"));
+        let mut written = 0u64;
+        let mut done_chars = 0usize;
+        let mut scratch = Vec::new();
+        for (chunk_idx, chunk_text) in work.chunks.iter().enumerate() {
+            if *work.cancel.borrow() {
+                return Ok(());
+            }
+            let Some(remaining_timeout) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("Истекло время подготовки аудио.".into());
+            };
+            let body = serde_json::to_vec(&OpenAiSpeechRequest {
+                model: &work.provider.model,
+                input: chunk_text,
+                voice: &work.speaker,
+                response_format: "mp3",
+            })
+            .map_err(|_| "Не удалось сформировать запрос к сервису озвучки.".to_owned())?;
+            let send_fut = work
+                .provider
+                .http(reqwest::Method::POST, path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .timeout(remaining_timeout)
+                .body(body)
+                .send();
+            let mut response = tokio::select! {
+                biased;
+                _ = work.cancel.changed() => return Ok(()),
+                res = send_fut => res.map_err(|error| transport_error(error, ProviderKind::OpenAi))?,
+            };
+            if *work.cancel.borrow() {
+                return Ok(());
+            }
+            if !response.status().is_success() {
+                return Err(format!(
+                    "Ошибка сервиса озвучки (HTTP {}). Проверьте его журнал.",
+                    response.status().as_u16()
+                ));
+            }
+            if !valid_openai_audio_content_type(response.headers()) {
+                return Err("Сервис озвучки вернул некорректный аудиофайл.".into());
+            }
+            let mut stripper = (chunk_idx > 0).then(plan::Id3v2Stripper::new);
+            let mut chunk_written = 0u64;
+            loop {
+                if *work.cancel.borrow() {
+                    return Ok(());
+                }
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = work.cancel.changed() => return Ok(()),
+                    res = response.chunk() => res.map_err(|error| transport_error(error, ProviderKind::OpenAi))?,
+                };
+                let Some(net_chunk) = next_chunk else {
+                    break;
+                };
+                if *work.cancel.borrow() {
+                    return Ok(());
+                }
+                if let Some(stripper) = stripper.as_mut() {
+                    if stripper.is_passthrough() {
+                        write_limited(
+                            &mut file,
+                            &net_chunk,
+                            &mut written,
+                            &mut chunk_written,
+                            available,
+                        )
+                        .await?;
+                    } else {
+                        scratch.clear();
+                        stripper.feed(&net_chunk, |slice| {
+                            scratch.extend_from_slice(slice);
+                            Ok(())
+                        })?;
+                        if !scratch.is_empty() {
+                            write_limited(
+                                &mut file,
+                                &scratch,
+                                &mut written,
+                                &mut chunk_written,
+                                available,
+                            )
+                            .await?;
+                        }
+                    }
+                } else {
+                    write_limited(
+                        &mut file,
+                        &net_chunk,
+                        &mut written,
+                        &mut chunk_written,
+                        available,
+                    )
+                    .await?;
+                }
+            }
+            if let Some(stripper) = stripper.as_mut() {
+                scratch.clear();
+                stripper.finish(|slice| {
+                    scratch.extend_from_slice(slice);
+                    Ok(())
+                })?;
+                if !scratch.is_empty() {
+                    write_limited(
+                        &mut file,
+                        &scratch,
+                        &mut written,
+                        &mut chunk_written,
+                        available,
+                    )
+                    .await?;
+                }
+            }
+            if chunk_written == 0 {
+                return Err("Сервис озвучки вернул пустой аудиофайл.".into());
+            }
+            done_chars += chunk_text.encode_utf16().count();
+            let elapsed = started.elapsed().as_secs_f64().max(0.01);
+            let progress = (done_chars as f64 / total_chars as f64).clamp(0.0, 1.0);
+            let remaining = if done_chars < total_chars {
+                Some(
+                    ((total_chars - done_chars) as f64 * elapsed / done_chars.max(1) as f64)
+                        .max(0.0),
+                )
+            } else {
+                Some(0.0)
+            };
+            let mut scheduler = self.scheduler.lock().expect("speech scheduler");
+            if let Some(job) = scheduler.jobs.get_mut(&work.id)
+                && job.attempt == work.attempt
+                && job.state == Phase::Generating
+            {
+                job.phase = "generating".into();
+                job.progress = job.progress.max(progress);
+                job.remaining = remaining;
+            }
+        }
+        if *work.cancel.borrow() {
+            return Ok(());
+        }
+        if written == 0 {
+            return Err("Сервис озвучки вернул пустой аудиофайл.".into());
+        }
+        file.flush().await.map_err(storage)?;
+        let elapsed = started.elapsed().as_secs_f64().max(0.01);
+        self.record_openai_speed(total_chars as f64 / elapsed);
+        Ok(())
     }
 
     async fn track(&self, provider: &Provider, id: &str, attempt: &str, path: &str) {
@@ -860,7 +1290,7 @@ impl Speech {
             .body(payload)
             .send()
             .await
-            .map_err(transport_error)?;
+            .map_err(|error| transport_error(error, ProviderKind::Silero))?;
         if *cancel.borrow() {
             return Ok(());
         }
@@ -897,7 +1327,11 @@ impl Speech {
         let storage = |_| "Не удалось сохранить аудиофайл.".to_owned();
         let mut file = tokio::fs::File::create(temporary).await.map_err(storage)?;
         let mut bytes = 0;
-        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| transport_error(error, ProviderKind::Silero))?
+        {
             if *cancel.borrow() {
                 return Ok(());
             }
@@ -1006,7 +1440,7 @@ impl Scheduler {
 }
 
 fn cache_id(
-    model: &str,
+    provider: &Provider,
     speaker: &str,
     selection: &SpeechSelection<'_>,
     text: &str,
@@ -1019,9 +1453,13 @@ fn cache_id(
         index,
         preview,
     } = *selection;
+    let prefix = match provider.kind {
+        ProviderKind::Silero => "silero-mp3-v1",
+        ProviderKind::OpenAi => "openai-mp3-v1",
+    };
     let mut key = vec![
-        json!("silero-mp3-v1"),
-        json!(model),
+        json!(prefix),
+        json!(&provider.model),
         json!(speaker),
         json!(book),
         json!(text),
@@ -1062,6 +1500,111 @@ fn cache_id(
         bytes.extend_from_slice(&serde_json::to_vec(&key)?[1..]);
     }
     Ok(hex(&Sha256::digest(bytes)))
+}
+
+fn parse_openai_voices(config: &Value, env_value: Option<&str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut voices = Vec::new();
+    let mut push_voice = |raw: &str| {
+        let voice = raw.trim();
+        if !voice.is_empty()
+            && voice.len() <= 128
+            && !voice.chars().any(char::is_control)
+            && seen.insert(voice.to_owned())
+        {
+            voices.push(voice.to_owned());
+        }
+    };
+    if let Some(raw) = env_value {
+        for item in raw.split(',') {
+            push_voice(item);
+        }
+    } else if let Some(raw) = config["ttsVoices"].as_str() {
+        for item in raw.split(',') {
+            push_voice(item);
+        }
+    } else if let Some(items) = config["ttsVoices"].as_array() {
+        for item in items.iter().filter_map(Value::as_str) {
+            push_voice(item);
+        }
+    }
+    if voices.is_empty() {
+        OPENAI_DEFAULT_VOICES
+            .iter()
+            .map(|voice| (*voice).to_owned())
+            .collect()
+    } else {
+        voices
+    }
+}
+
+fn openai_voice_label(id: &str) -> &str {
+    match id {
+        "alloy" => "Alloy",
+        "echo" => "Echo",
+        "fable" => "Fable",
+        "onyx" => "Onyx",
+        "nova" => "Nova",
+        "shimmer" => "Shimmer",
+        other => other,
+    }
+}
+
+fn openai_speech_path(base_url: &str) -> &'static str {
+    if base_url.ends_with("/v1/audio/speech") {
+        ""
+    } else if base_url.ends_with("/v1") {
+        "/audio/speech"
+    } else {
+        "/v1/audio/speech"
+    }
+}
+
+fn openai_engine_id(model: &str) -> String {
+    if !model.is_empty()
+        && model.len() <= 100
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b":._-".contains(&byte))
+    {
+        format!("openai:{model}")
+    } else {
+        let digest = hex(&Sha256::digest(model.as_bytes()));
+        format!("openai:{}", &digest[..16])
+    }
+}
+
+fn valid_openai_audio_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|mime| mime.split(';').next())
+        .map(str::trim)
+        .is_some_and(|mime| {
+            mime.eq_ignore_ascii_case("audio/mpeg")
+                || mime.eq_ignore_ascii_case("audio/mp3")
+                || mime.eq_ignore_ascii_case("audio/x-mpeg")
+                || mime.eq_ignore_ascii_case("application/octet-stream")
+        })
+}
+
+async fn write_limited(
+    file: &mut tokio::fs::File,
+    data: &[u8],
+    total_written: &mut u64,
+    chunk_written: &mut u64,
+    available: u64,
+) -> std::result::Result<(), String> {
+    let next = total_written.saturating_add(data.len() as u64);
+    if next > available {
+        return Err("Недостаточно места в кэше озвучки.".into());
+    }
+    file.write_all(data)
+        .await
+        .map_err(|_| "Не удалось сохранить аудиофайл.".to_owned())?;
+    *total_written = next;
+    *chunk_written = chunk_written.saturating_add(data.len() as u64);
+    Ok(())
 }
 
 fn engine_id(data: &Value) -> Option<&str> {
@@ -1115,10 +1658,143 @@ async fn response_json(mut response: reqwest::Response) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn transport_error(error: reqwest::Error) -> String {
+fn transport_error(error: reqwest::Error, kind: ProviderKind) -> String {
     if error.is_timeout() {
         "Истекло время подготовки аудио.".into()
     } else {
-        "Сервис Silero недоступен. Проверьте контейнер озвучки.".into()
+        match kind {
+            ProviderKind::Silero => "Сервис Silero недоступен. Проверьте контейнер озвучки.".into(),
+            ProviderKind::OpenAi => "Сервис озвучки недоступен. Проверьте INPX_TTS_URL.".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_defaults_and_openai_config() {
+        let silero = Provider::from_lookup(
+            &json!({"ttsEnabled": true, "ttsUrl": "http://127.0.0.1:8000/"}),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(silero.kind.as_str(), "silero");
+        assert_eq!(silero.model, "v5_6_ru");
+        assert_eq!(silero.url.as_deref(), Some("http://127.0.0.1:8000"));
+        assert_eq!(
+            silero.voices,
+            ["xenia", "kseniya", "baya", "aidar", "eugene"]
+        );
+
+        let openai = Provider::from_lookup(
+            &json!({
+                "ttsEnabled": true,
+                "ttsProvider": "openai",
+                "ttsUrl": "http://127.0.0.1:8880/"
+            }),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(openai.kind.as_str(), "openai");
+        assert_eq!(openai.model, "tts-1");
+        assert_eq!(openai.voices, OPENAI_DEFAULT_VOICES);
+
+        let custom = Provider::from_lookup(&json!({}), |name| match name {
+            "INPX_TTS_ENABLED" => Some("true".into()),
+            "INPX_TTS_PROVIDER" => Some("OpenAI".into()),
+            "INPX_TTS_URL" => Some("http://127.0.0.1:8880/v1/".into()),
+            "INPX_TTS_MODEL" => Some("kokoro".into()),
+            "INPX_TTS_VOICES" => Some(" af_heart, alloy , af_heart , ".into()),
+            "INPX_TTS_API_KEY" => Some("secret-token".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(custom.kind.as_str(), "openai");
+        assert_eq!(custom.model, "kokoro");
+        assert_eq!(custom.api_key, "secret-token");
+        assert_eq!(custom.voices, ["af_heart", "alloy"]);
+        assert_eq!(
+            custom.voices_json(),
+            json!([{"id":"af_heart","name":"af_heart"},{"id":"alloy","name":"Alloy"}])
+        );
+    }
+
+    #[test]
+    fn provider_rejects_unknown_kind_and_metadata_ssrf() {
+        assert!(Provider::from_lookup(&json!({"ttsProvider": "unknown"}), |_| None).is_err());
+        assert!(
+            Provider::from_lookup(
+                &json!({
+                    "ttsEnabled": true,
+                    "ttsProvider": "openai",
+                    "ttsUrl": "http://169.254.169.254"
+                }),
+                |_| None,
+            )
+            .is_err()
+        );
+        assert!(
+            Provider::from_lookup(
+                &json!({
+                    "ttsEnabled": true,
+                    "ttsProvider": "openai",
+                    "ttsUrl": "http://metadata.google.internal"
+                }),
+                |_| None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn openai_path_engine_and_cache_isolation() {
+        assert_eq!(openai_speech_path("http://host:8880"), "/v1/audio/speech");
+        assert_eq!(openai_speech_path("http://host:8880/v1"), "/audio/speech");
+        assert_eq!(openai_speech_path("http://host:8880/v1/audio/speech"), "");
+        assert_eq!(openai_engine_id("tts-1"), "openai:tts-1");
+        assert!(openai_engine_id("model with spaces").starts_with("openai:"));
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("audio/mpeg; charset=binary"),
+        );
+        assert!(valid_openai_audio_content_type(&headers));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        assert!(valid_openai_audio_content_type(&headers));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(!valid_openai_audio_content_type(&headers));
+
+        let silero = Provider::from_lookup(
+            &json!({"ttsEnabled": true, "ttsUrl": "http://127.0.0.1:8000", "ttsModel": "same"}),
+            |_| None,
+        )
+        .unwrap();
+        let openai = Provider::from_lookup(
+            &json!({
+                "ttsEnabled": true,
+                "ttsProvider": "openai",
+                "ttsUrl": "http://127.0.0.1:8880",
+                "ttsModel": "same"
+            }),
+            |_| None,
+        )
+        .unwrap();
+        let selection = SpeechSelection {
+            book: "book-1",
+            index: 0,
+            preview: false,
+        };
+        let s_id = cache_id(&silero, "alloy", &selection, "Hello", "", None, None).unwrap();
+        let o_id = cache_id(&openai, "alloy", &selection, "Hello", "", None, None).unwrap();
+        assert_ne!(s_id, o_id);
     }
 }

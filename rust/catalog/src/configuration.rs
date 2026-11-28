@@ -347,3 +347,70 @@ fn truthy(value: &Value) -> bool {
         _ => true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Load, Loaded, load, save};
+
+    #[test]
+    fn rust_config_save_and_load_preserves_tts_provider_and_voices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let file = data.join("config.json");
+        let config = json!({
+            "dataDir": data,
+            "ttsEnabled": true,
+            "ttsProvider": "openai",
+            "ttsUrl": "http://127.0.0.1:8880",
+            "ttsModel": "kokoro",
+            "ttsVoices": "af_heart,af_bella",
+        });
+        save(&file, &data, &config).expect("save config");
+
+        let Loaded::Ready {
+            config: Some(loaded),
+            ..
+        } = load(
+            Load {
+                file: file.clone(),
+                default_data_dir: data.clone(),
+                exec_dir: dir.path().to_path_buf(),
+                name: "inpx-web".into(),
+                version: None,
+            },
+            "rust",
+        )
+        .expect("load rust config")
+        else {
+            panic!("expected ready rust config");
+        };
+        assert_eq!(loaded.get("ttsProvider"), Some(&json!("openai")));
+        assert_eq!(loaded.get("ttsVoices"), Some(&json!("af_heart,af_bella")));
+        assert_eq!(loaded.get("ttsEnabled"), Some(&json!(true)));
+        assert_eq!(loaded.get("ttsModel"), Some(&json!("kokoro")));
+
+        // Node compatibility runtime excludes rustProperties consistently across all tts* fields.
+        let Loaded::Ready {
+            config: Some(node_loaded),
+            ..
+        } = load(
+            Load {
+                file,
+                default_data_dir: data,
+                exec_dir: dir.path().to_path_buf(),
+                name: "inpx-web".into(),
+                version: None,
+            },
+            "node",
+        )
+        .expect("load node config")
+        else {
+            panic!("expected ready node config");
+        };
+        assert!(!node_loaded.contains_key("ttsEnabled"));
+        assert!(!node_loaded.contains_key("ttsProvider"));
+        assert!(!node_loaded.contains_key("ttsVoices"));
+    }
+}

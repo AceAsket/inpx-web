@@ -33,7 +33,7 @@ const EXPORT: &str = "libDir inpx librarySources inpxFilterFile extendedSearch b
     discovery uiDefaults resourceTotal resourceImages resourceReviews resourceConversions resourceBackground
     resourceTaskTimeoutMs resourceBenchEnabled resourceBenchTimeoutMs
     isbnMaxBookBytes conversionEnabled conversionFormats conversionQueueLimit conversionQueueTimeoutMs conversionTimeoutMs
-    bookFilenameTemplate onlineReaderEnabled jxlDecoder coverMemoryMb ttsEnabled ttsUrl ttsModel ttsCacheSizeMb ttsTimeoutMs
+    bookFilenameTemplate onlineReaderEnabled jxlDecoder coverMemoryMb ttsEnabled ttsProvider ttsUrl ttsModel ttsVoices ttsCacheSizeMb ttsTimeoutMs
     kosyncEnabled opdsFeedsFile absEnabled absPublicUrl absMaxResults
     wsMessageLimitMb importLimitMb backupUploadLimitMb backupExpandedLimitMb";
 

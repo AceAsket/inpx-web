@@ -124,9 +124,11 @@
         "jxlDecoder",
         "coverMemoryMb",
         "ttsEnabled",
+        "ttsProvider",
         "ttsUrl",
         "ttsModel",
         "ttsApiKey",
+        "ttsVoices",
         "ttsCacheSizeMb",
         "ttsTimeoutMs"
     ],

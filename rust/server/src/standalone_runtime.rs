@@ -30,9 +30,11 @@ pub(super) const MEDIA_KEYS: &[&str] = &[
 pub(super) const COVER_KEYS: &[&str] = &["jxlDecoder", "coverMemoryMb", "bookFilenameTemplate"];
 pub(super) const SPEECH_KEYS: &[&str] = &[
     "ttsEnabled",
+    "ttsProvider",
     "ttsUrl",
     "ttsModel",
     "ttsApiKey",
+    "ttsVoices",
     "ttsCacheSizeMb",
     "ttsTimeoutMs",
 ];
@@ -126,9 +128,11 @@ const FIELDS: &[(&str, &[&str])] = &[
         &["INPX_RESOURCE_BENCH_TIMEOUT_MS"],
     ),
     ("ttsEnabled", &["INPX_TTS_ENABLED"]),
+    ("ttsProvider", &["INPX_TTS_PROVIDER"]),
     ("ttsUrl", &["INPX_TTS_URL"]),
     ("ttsModel", &["INPX_TTS_MODEL"]),
     ("ttsApiKey", &["INPX_TTS_API_KEY"]),
+    ("ttsVoices", &["INPX_TTS_VOICES"]),
     ("ttsCacheSizeMb", &["INPX_TTS_CACHE_SIZE_MB"]),
     ("ttsTimeoutMs", &["INPX_TTS_TIMEOUT_MS"]),
 ];
@@ -290,6 +294,23 @@ pub(super) fn patch(value: &Value) -> Result<Value> {
                     })
                     .map(|_| Value::from(path))
             }),
+            "ttsProvider" => string()
+                .map(|provider| provider.trim().to_ascii_lowercase())
+                .filter(|provider| matches!(provider.as_str(), "" | "silero" | "openai"))
+                .map(Value::from),
+            "ttsVoices" => string().map(Value::from).or_else(|| {
+                value
+                    .as_array()
+                    .filter(|voices| {
+                        voices.len() <= 64
+                            && voices.iter().all(|item| {
+                                item.as_str().is_some_and(|name| {
+                                    name.len() <= 128 && !name.chars().any(char::is_control)
+                                })
+                            })
+                    })
+                    .map(|_| value.clone())
+            }),
             "ttsUrl" | "absPublicUrl" => string()
                 .filter(|address| {
                     address.is_empty()
@@ -325,7 +346,7 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
         "bookTitleTemplate":"", "bookFilenameTemplate":"", "onlineReaderEnabled":true,
         "inpxCheckInterval":60, "jxlDecoder":"native", "coverMemoryMb":64,
         "resourceTaskTimeoutMs":120_000, "resourceBenchEnabled":true, "resourceBenchTimeoutMs":60_000,
-        "ttsEnabled":false, "ttsUrl":"", "ttsModel":"v5_6_ru", "ttsApiKey":"",
+        "ttsEnabled":false, "ttsProvider":"silero", "ttsUrl":"", "ttsModel":"v5_6_ru", "ttsApiKey":"", "ttsVoices":"",
         "fb2cngArgs":[], "fb2cngConfigPath":"", "kosyncEnabled":true,
         "loginRateLimitEnabled":true, "loginRateLimitMaxAttempts":8, "loginRateLimitWindowMs":900_000,
         "metricsEnabled":false, "metricsPath":"/metrics", "metricsToken":"", "metricsExemptAuth":false,
@@ -418,6 +439,28 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
     } else {
         settings["jxlDecoder"] = "native".into();
     }
+    let provider = settings["ttsProvider"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    settings["ttsProvider"] = if provider.is_empty() {
+        "silero".into()
+    } else {
+        provider.clone().into()
+    };
+    if provider == "openai"
+        && std::env::var("INPX_TTS_MODEL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .is_none()
+        && config
+            .get("ttsModel")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.trim().is_empty())
+    {
+        settings["ttsModel"] = "tts-1".into();
+    }
     for key in SECRET_KEYS {
         let key_set = settings[*key]
             .as_str()
@@ -436,4 +479,34 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
         "djxl":state.downloads.covers.has_djxl(), "ttsActive":state.speech.enabled(), "tools":tools,
         "limits":state.resources.policy().selected.limits
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::patch;
+
+    #[test]
+    fn runtime_patch_validates_tts_provider_and_voices() {
+        let patched = patch(&json!({
+            "ttsProvider": "OpenAI",
+            "ttsVoices": "alloy,nova",
+        }))
+        .expect("valid openai patch");
+        assert_eq!(patched["ttsProvider"], "openai");
+        assert_eq!(patched["ttsVoices"], "alloy,nova");
+
+        let array_voices = patch(&json!({
+            "ttsProvider": "",
+            "ttsVoices": ["alloy", "shimmer"],
+        }))
+        .expect("valid empty provider and array voices");
+        assert_eq!(array_voices["ttsProvider"], "");
+        assert_eq!(array_voices["ttsVoices"], json!(["alloy", "shimmer"]));
+
+        assert!(patch(&json!({"ttsProvider": "unknown"})).is_err());
+        assert!(patch(&json!({"ttsVoices": "bad\nvoice"})).is_err());
+        assert!(patch(&json!({"ttsVoices": [123]})).is_err());
+    }
 }

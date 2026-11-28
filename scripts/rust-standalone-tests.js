@@ -46,7 +46,7 @@ async function bundle(file) {
 function environment() {
     const env = {...process.env};
     for (const name of Object.keys(env))
-        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
+        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*|TTS_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
             delete env[name];
     return {...env,PATH:'',INPX_BOOK_FILENAME_TEMPLATE:'[${TITLE}] Тест.${EXT}'};
 }
@@ -3494,6 +3494,258 @@ async function verifyLeaseLoss(binary, root) {
     console.log('ok standalone server closes stores and exits non-zero on catalogue or web-access lease loss');
 }
 
+async function verifyOpenAiSpeech(binary, root) {
+    const library = join(root,'library'), data = join(root,'data');
+    const config = join(root,'config.json'), web = join(root,'web.json');
+    await fs.mkdir(library,{recursive:true});
+    const sentence1 = 'The rain tapped softly against the observatory glass while the navigator charted a fresh constellation across the northern sky.';
+    const sentence2 = 'Every chapter brought a new horizon, carrying quiet lanterns across distant harbors and winding coastal paths.';
+    const fb2 = `<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+        <description><title-info><book-title>OpenAI Speech Fixture</book-title><lang>en</lang></title-info></description>
+        <body>
+            <section><title><p>Chapter One</p></title>
+                <p>${Array(24).fill(sentence1).join(' ')}</p>
+                <p>***</p>
+            </section>
+            <section><title><p>Chapter Two</p></title>
+                <p>${Array(24).fill(sentence2).join(' ')}</p>
+            </section>
+        </body></FictionBook>`;
+    const inpx = join(library,'openai-speech.inpx');
+    const row = ['Tester,OpenAI:','sf:','OpenAI Speech Fixture','','0','1',String(Buffer.byteLength(fb2)),'1','0','fb2','2026-11-28','en','0',''].join('\x04');
+    await fs.writeFile(inpx,await zip([['collection.info','OpenAI TTS fixture\n'],['openai-speech.inp',row+'\n']]));
+    await fs.writeFile(join(library,'openai-speech.zip'),await zip([['1.fb2',fb2]]));
+    await bundle(web);
+    await fs.writeFile(config,JSON.stringify({
+        server:{host:'127.0.0.1',root:'/reader'},
+        librarySources:[{id:'speech',inpx}],
+        inpxCheckInterval:0,
+    }));
+    const args = ['--standalone','--data-dir='+data,'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
+
+    // SSRF protection must reject cloud metadata URLs for OpenAI TTS too.
+    const ssrf = spawnSync(binary,[...args,'--port=0'],{
+        env:{...environment(),INPX_TTS_ENABLED:'true',INPX_TTS_PROVIDER:'openai',INPX_TTS_URL:'http://169.254.169.254'},
+        encoding:'utf8',timeout:10000,windowsHide:true,
+    });
+    assert.notEqual(ssrf.status,0,'OpenAI TTS must reject cloud metadata URLs');
+    assert.match(ssrf.stderr,/метаданных/i);
+
+    const makeMp3Chunk = (fillByte, label) => {
+        const tagPayload = Buffer.from(label,'ascii');
+        const size = tagPayload.length;
+        const id3 = Buffer.concat([
+            Buffer.from([0x49,0x44,0x33,0x03,0x00,0x00,
+                (size >> 21) & 0x7f,(size >> 14) & 0x7f,(size >> 7) & 0x7f,size & 0x7f]),
+            tagPayload,
+        ]);
+        const frame = Buffer.alloc(417,fillByte);
+        frame[0] = 0xff; frame[1] = 0xfb; frame[2] = 0x90; frame[3] = 0x00;
+        return {full:Buffer.concat([id3,frame]),frame};
+    };
+
+    const unexpectedPaths = [];
+    const requests = [];
+    const voiceChunks = new Map();
+    const gates = new Map();
+    const armGate = key => {
+        let onHit, release;
+        const hit = new Promise(resolve=>{onHit = resolve;});
+        const wait = new Promise(resolve=>{release = resolve;});
+        gates.set(key,{hit,onHit,wait,release});
+        return {hit,release};
+    };
+
+    const mock = createServer(async(req,res)=>{
+        if (req.method !== 'POST' || req.url !== '/v1/audio/speech') {
+            unexpectedPaths.push(`${req.method} ${req.url}`);
+            res.writeHead(404,{'content-type':'application/json'}).end('{"error":"not found"}');
+            return;
+        }
+        if (req.headers.authorization !== 'Bearer openai-fixture-secret') {
+            res.writeHead(401,{'content-type':'application/json'}).end('{"error":"unauthorized"}');
+            return;
+        }
+        const raw = [];
+        for await (const part of req) raw.push(part);
+        const body = JSON.parse(Buffer.concat(raw).toString('utf8'));
+        const list = voiceChunks.get(body.voice) || [];
+        const chunkIndex = list.length;
+        const chunk = makeMp3Chunk(0x10 + (chunkIndex % 200),`CHUNK-${body.voice}-${chunkIndex}`);
+        list.push({body,chunk});
+        voiceChunks.set(body.voice,list);
+        requests.push({auth:req.headers.authorization,body,chunkIndex});
+
+        const gate = gates.get(`${body.voice}:${chunkIndex}`);
+        if (gate) {
+            gate.onHit();
+            await gate.wait;
+        }
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200,{'content-type':'audio/mpeg','content-length':String(chunk.full.length)});
+        res.end(chunk.full);
+    });
+    mock.listen(0,'127.0.0.1');
+    await once(mock,'listening');
+    const mockUrl = 'http://127.0.0.1:'+mock.address().port;
+
+    const env = {
+        INPX_TTS_ENABLED:'true',
+        INPX_TTS_PROVIDER:'openai',
+        INPX_TTS_URL:mockUrl,
+        INPX_TTS_MODEL:'kokoro-test',
+        INPX_TTS_API_KEY:'openai-fixture-secret',
+        INPX_TTS_VOICES:'af_heart, alloy , custom-ru',
+    };
+    const server = await start(binary,args,env);
+    let ws;
+    const waitStatus = async (send, jobId, predicate, label) => {
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+            const status = await send('get-reader-audio-status',{jobId});
+            if (predicate(status)) return status;
+            await sleep(30);
+        }
+        assert.fail(`Timed out waiting for ${label}`);
+    };
+    try {
+        const cookie = await browserCookie(server.url);
+        ws = await wsClient(server.url,cookie);
+        const configReply = await ws.request({action:'get-config'});
+        assert.equal(configReply.ttsEnabled,true);
+        assert.equal(configReply.ttsProvider,'openai');
+        assert.equal(configReply.ttsSupportsOptions,false);
+        const expectedVoices = [
+            {id:'af_heart',name:'af_heart'},
+            {id:'alloy',name:'Alloy'},
+            {id:'custom-ru',name:'custom-ru'},
+        ];
+        assert.deepEqual(configReply.ttsVoices,expectedVoices);
+
+        const login = await ws.request({action:'login-user-profile',login:'admin',password:'fixture-admin',csrfToken:configReply.csrfToken});
+        assert(login.profileAccessToken,login.error);
+        const send = (action, fields = {}) => ws.request({
+            action,userId:login.userId,profileAccessToken:login.profileAccessToken,csrfToken:configReply.csrfToken,...fields,
+        });
+        const bookUid = (await send('bookSearch',{query:{title:'=OpenAI Speech Fixture'}})).found[0]._uid;
+
+        const plan = await send('get-reader-audio-plan',{bookUid,mode:'book'});
+        assert.equal(plan.error,undefined);
+        assert.equal(plan.provider,'openai');
+        assert.equal(plan.supportsOptions,false);
+        assert.equal(plan.engineId,'openai:kokoro-test');
+        assert.deepEqual(plan.voices,expectedVoices);
+        assert.equal(plan.estimate.charactersPerSecond,60);
+        assert.equal(plan.estimate.measured,false);
+        assert.equal(plan.estimate.warmupSeconds,0);
+        assert(plan.estimate.totalSeconds > 0);
+        assert.deepEqual(unexpectedPaths,[],'OpenAI provider must not require Silero /health or /estimate');
+
+        const badVoice = await send('preview-reader-voice',{speaker:'xenia',sampleText:'English preview text.'});
+        assert.match(badVoice.error,/Неизвестный голос/);
+
+        const previewStart = await send('preview-reader-voice',{sampleText:'Hello world from OpenAI TTS preview.'});
+        assert.equal(previewStart.error,'');
+        assert.equal(previewStart.speaker,'af_heart');
+        assert.equal(previewStart.provider,'openai');
+        assert.equal(previewStart.engineId,'openai:kokoro-test');
+        const previewReady = await waitStatus(send,previewStart.id,s=>s.state==='ready','OpenAI English preview');
+        assert(previewReady.url);
+        const previewAudio = await fetch(server.url+previewReady.url);
+        assert.equal(previewAudio.status,200);
+        assert.equal(previewAudio.headers.get('content-type'),'audio/mpeg');
+        assert.equal(previewAudio.headers.get('cache-control'),'private, no-store');
+        assert.deepEqual(await bytes(previewAudio),voiceChunks.get('af_heart')[0].chunk.full);
+        assert.equal((await fetch(server.url+previewReady.url.split('?')[0])).status,404);
+        assert.equal(requests[0].body.model,'kokoro-test');
+        assert.equal(requests[0].body.voice,'af_heart');
+        assert.equal(requests[0].body.response_format,'mp3');
+        assert.equal(requests[0].body.input,'Hello world from OpenAI TTS preview.');
+
+        // Multi-chunk synthesis: verify chunking, progress, ID3v2 stripping on chunks 1..N, playback, and speed measurement.
+        const progressGate = armGate('alloy:1');
+        const synth = await send('prepare-reader-audio',{
+            bookUid,mode:'book',chapterIndex:0,speaker:'alloy',consumerId:'openai-multi-chunk-consumer',
+        });
+        assert.equal(synth.error,'');
+        assert.equal(synth.provider,'openai');
+        try {
+            await Promise.race([progressGate.hit,sleep(10000).then(()=>{throw new Error('Chunk 2 did not start');})]);
+            const mid = await waitStatus(send,synth.id,s=>s.state==='generating' && s.progress > 0 && s.progress < 1,'chunk progress update');
+            assert.equal(mid.provider,'openai');
+            assert(mid.remainingSeconds !== null && mid.remainingSeconds >= 0);
+        } finally {
+            progressGate.release();
+        }
+        const synthReady = await waitStatus(send,synth.id,s=>s.state==='ready','OpenAI multi-chunk completion');
+        const alloyParts = voiceChunks.get('alloy') || [];
+        assert(alloyParts.length >= 3,`Expected >= 3 chunks, got ${alloyParts.length}`);
+        for (const entry of alloyParts) {
+            assert.equal(entry.body.model,'kokoro-test');
+            assert.equal(entry.body.voice,'alloy');
+            assert.equal(entry.body.response_format,'mp3');
+            assert(entry.body.input.length > 0 && entry.body.input.length <= 2500);
+            assert(!entry.body.input.includes('***'));
+        }
+        const expectedMp3 = Buffer.concat([
+            alloyParts[0].chunk.full,
+            ...alloyParts.slice(1).map(entry=>entry.chunk.frame),
+        ]);
+        const downloaded = await fetch(server.url+synthReady.url);
+        assert.equal(downloaded.status,200);
+        assert.deepEqual(await bytes(downloaded),expectedMp3,'Subsequent chunks must strip leading ID3v2 tags before concatenation');
+        const range = await fetch(server.url+synthReady.url,{headers:{range:'bytes=0-63'}});
+        assert.equal(range.status,206);
+        assert.deepEqual(await bytes(range),expectedMp3.subarray(0,64));
+
+        const planAfter = await send('get-reader-audio-plan',{bookUid,mode:'book'});
+        assert.equal(planAfter.estimate.measured,true);
+        assert(planAfter.estimate.charactersPerSecond > 0);
+
+        const requestsBeforeCache = requests.length;
+        const cached = await send('prepare-reader-audio',{bookUid,mode:'book',chapterIndex:0,speaker:'alloy'});
+        assert.equal(cached.state,'ready');
+        assert.equal(cached.id,synth.id);
+        assert.equal(requests.length,requestsBeforeCache,'Cached OpenAI MP3 must not call provider again');
+
+        // Mid-synthesis cancellation must abort the in-flight chunk and skip remaining chunks.
+        const cancelGate = armGate('custom-ru:1');
+        const cancelConsumer = 'openai-cancel-test-consumer';
+        const cancelling = await send('prepare-reader-audio',{
+            bookUid,mode:'book',chapterIndex:0,speaker:'custom-ru',consumerId:cancelConsumer,
+        });
+        assert.equal(cancelling.error,'');
+        try {
+            await Promise.race([cancelGate.hit,sleep(10000).then(()=>{throw new Error('Cancel chunk 2 did not start');})]);
+            const cancelled = await send('cancel-reader-audio',{consumerId:cancelConsumer});
+            assert.equal(cancelled.state,'cancelled');
+            const afterCancel = await send('get-reader-audio-status',{jobId:cancelling.id});
+            assert.equal(afterCancel.state,'cancelled');
+            assert.equal(afterCancel.url,undefined);
+        } finally {
+            cancelGate.release();
+        }
+        const cleanupDeadline = Date.now() + 2000;
+        let speechFiles = [];
+        while (Date.now() < cleanupDeadline) {
+            speechFiles = await fs.readdir(join(data,'speech'));
+            if (!speechFiles.some(name=>name.endsWith('.partial'))) break;
+            await sleep(50);
+        }
+        assert.equal((voiceChunks.get('custom-ru') || []).length,2,'Cancelled synthesis must not request chunk 3');
+        assert(!speechFiles.some(name=>name.endsWith('.partial')),'Partial file must be cleaned up after cancellation');
+        assert(!speechFiles.includes(cancelling.id+'.mp3'),'Cancelled audio must not be published');
+        assert.deepEqual(unexpectedPaths,[]);
+        console.log('ok OpenAI-compatible TTS provider (multilingual chunking, auth, progress, ID3v2 stripping, playback, cache, cancel, SSRF)');
+    } finally {
+        for (const gate of gates.values()) gate.release();
+        ws?.close();
+        await server.stop();
+        mock.closeAllConnections?.();
+        await new Promise(resolve=>mock.close(resolve));
+    }
+}
+
 (async()=>{
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
@@ -3518,6 +3770,7 @@ async function verifyLeaseLoss(binary, root) {
         await verifyRuntimeSettings(binary,join(root,'runtime-settings'));
         await verifyResourceProfiles(binary,join(root,'resource-profiles'));
         await verifyMobileEvents(binary,join(root,'mobile-events'));
+        await verifyOpenAiSpeech(binary,join(root,'openai-speech'));
         await verifyJembaUpgrade(binary,join(root,'jemba-upgrade'));
         await verifyLeaseLoss(binary,join(root,'lease-loss'));
     }
