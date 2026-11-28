@@ -329,9 +329,12 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     }
 
     let sources = settings.sources(&config)?;
+    let index_files = settings.index_files(&config);
+    let read_cache = index::read_cache_bytes(&config, index_files.low_memory, memory);
     let index = index::Index::new(
-        settings.index_files(&config),
+        index_files,
         sources,
+        read_cache,
         lease_lost_flag,
         on_lease_lost,
     );
@@ -788,6 +791,9 @@ impl State {
         let config = self.settings.snapshot();
         let sources = self.settings.sources(&config)?;
         let files = self.settings.index_files(&config);
+        let (_, memory) = diagnostics::hardware();
+        self.index
+            .set_cache_bytes(index::read_cache_bytes(&config, files.low_memory, memory));
         if !self.index.start(true) {
             return Ok(json!({"started":false}));
         }

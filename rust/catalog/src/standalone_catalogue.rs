@@ -120,6 +120,17 @@ impl CatalogueFiles {
         &self,
         sources: &[Source],
         on_lost: Option<OnLost>,
+        report: impl FnMut(Value) -> Result<()>,
+    ) -> Result<Catalogue> {
+        let cache_bytes = BookStore::recommended_read_cache_bytes(self.low_memory, None, None);
+        self.open_or_create_with_cache(sources, cache_bytes, on_lost, report)
+    }
+
+    pub fn open_or_create_with_cache(
+        &self,
+        sources: &[Source],
+        cache_bytes: usize,
+        on_lost: Option<OnLost>,
         mut report: impl FnMut(Value) -> Result<()>,
     ) -> Result<Catalogue> {
         fs::create_dir_all(&self.data)?;
@@ -132,7 +143,7 @@ impl CatalogueFiles {
         }
         if !directory.try_exists()? {
             let mut stage = self.build(sources, None, &mut report)?;
-            stage.validate(self.low_memory, &mut report)?;
+            stage.validate(self.low_memory, cache_bytes, &mut report)?;
             if directory.try_exists()? {
                 return Err("Catalogue was published by another process".into());
             }
@@ -142,7 +153,7 @@ impl CatalogueFiles {
             save_folder_caches(&directory);
             return Catalogue::open_with_on_lost(
                 &directory,
-                self.low_memory,
+                cache_bytes,
                 true,
                 on_lost,
                 &mut report,
@@ -152,17 +163,25 @@ impl CatalogueFiles {
         if !directory.join(METADATA).try_exists()? && book_table.is_dir() {
             report(startup_step("migration", "Перенос каталога JembaDB → Redb"))?;
             let legacy = CatalogueLease::open_with_on_lost(&directory, on_lost.clone())?;
-            let pending = self.prepare_migration(sources, &book_table, &mut |patch| {
-                legacy.check()?;
-                report(patch)
-            })?;
+            let pending =
+                self.prepare_migration(sources, &book_table, cache_bytes, &mut |patch| {
+                    legacy.check()?;
+                    report(patch)
+                })?;
             legacy.check()?;
             remove_previous(&previous)?;
             report(startup_step("publish", "Подключение готового индекса"))?;
             // Directory renames on Windows require closing the lease handle.
             drop(legacy);
-            let catalogue =
-                self.replace(&pending, &directory, &previous, true, on_lost, &mut report)?;
+            let catalogue = self.replace(
+                &pending,
+                &directory,
+                &previous,
+                cache_bytes,
+                true,
+                on_lost,
+                &mut report,
+            )?;
             return Ok(catalogue);
         }
         let resuming_publication =
@@ -175,7 +194,7 @@ impl CatalogueFiles {
         }
         let catalogue = Catalogue::open_with_on_lost(
             &directory,
-            self.low_memory,
+            cache_bytes,
             resuming_publication,
             on_lost,
             &mut report,
@@ -190,10 +209,12 @@ impl CatalogueFiles {
         &self,
         sources: &[Source],
         book_table: &Path,
+        cache_bytes: usize,
         report: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<PathBuf> {
         let pending = self.data.join(MIGRATION_READY);
         let legacy = legacy_revision(book_table)?;
+        let validation_cache = cache_bytes.min(crate::index::REDUCED_CACHE_BYTES);
         if pending.try_exists()? {
             let input: MigrationInput =
                 serde_json::from_reader(File::open(pending.join(MIGRATION_INPUT))?)?;
@@ -202,7 +223,7 @@ impl CatalogueFiles {
                     "resume",
                     "Использую готовый индекс после прерванного переноса",
                 ))?;
-                let (_, _, header) = Catalogue::load(&pending, self.low_memory)?;
+                let (_, _, header) = Catalogue::load(&pending, validation_cache)?;
                 if header.inpx_hash != input.source_hash {
                     return Err(
                         "В готовом индексе и состоянии переноса указаны разные источники".into(),
@@ -222,7 +243,7 @@ impl CatalogueFiles {
             &mut *report,
         )?;
         report(startup_step("validate", "Проверка готового индекса"))?;
-        let (_, _, header) = Catalogue::load(stage.0.path(), self.low_memory)?;
+        let (_, _, header) = Catalogue::load(stage.0.path(), validation_cache)?;
         if legacy_revision(book_table)? != legacy {
             return Err("Таблица JembaDB изменилась во время переноса".into());
         }
@@ -259,6 +280,24 @@ impl CatalogueFiles {
         sources: &[Source],
         previous_generation: &str,
         previous_store: &BookStore,
+        report: impl FnMut(Value) -> Result<()>,
+    ) -> Result<PreparedCatalogue> {
+        let cache_bytes = BookStore::recommended_read_cache_bytes(self.low_memory, None, None);
+        self.prepare_with_cache(
+            sources,
+            previous_generation,
+            previous_store,
+            cache_bytes,
+            report,
+        )
+    }
+
+    pub fn prepare_with_cache(
+        &self,
+        sources: &[Source],
+        previous_generation: &str,
+        previous_store: &BookStore,
+        cache_bytes: usize,
         mut report: impl FnMut(Value) -> Result<()>,
     ) -> Result<PreparedCatalogue> {
         let mut stage = self.build(
@@ -269,7 +308,7 @@ impl CatalogueFiles {
             )),
             &mut report,
         )?;
-        stage.validate(self.low_memory, &mut report)?;
+        stage.validate(self.low_memory, cache_bytes, &mut report)?;
         Ok(stage)
     }
 
@@ -281,6 +320,17 @@ impl CatalogueFiles {
         &self,
         stage: PreparedCatalogue,
         active: &mut Option<Catalogue>,
+        on_lost: Option<OnLost>,
+    ) -> Result<()> {
+        let cache_bytes = BookStore::recommended_read_cache_bytes(self.low_memory, None, None);
+        self.publish_with_cache(stage, active, cache_bytes, on_lost)
+    }
+
+    pub fn publish_with_cache(
+        &self,
+        stage: PreparedCatalogue,
+        active: &mut Option<Catalogue>,
+        cache_bytes: usize,
         on_lost: Option<OnLost>,
     ) -> Result<()> {
         if active.as_ref().is_some_and(Catalogue::is_lease_lost) {
@@ -300,6 +350,7 @@ impl CatalogueFiles {
             stage.0.path(),
             &directory,
             &previous,
+            cache_bytes,
             false,
             on_lost.clone(),
             &mut |_| Ok(()),
@@ -311,7 +362,7 @@ impl CatalogueFiles {
             Err(error) => {
                 match Catalogue::open_with_on_lost(
                     &directory,
-                    self.low_memory,
+                    cache_bytes,
                     false,
                     on_lost,
                     &mut |_| Ok(()),
@@ -328,11 +379,13 @@ impl CatalogueFiles {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replace(
         &self,
         stage: &Path,
         directory: &Path,
         previous: &Path,
+        cache_bytes: usize,
         created: bool,
         on_lost: Option<OnLost>,
         report: &mut impl FnMut(Value) -> Result<()>,
@@ -345,7 +398,7 @@ impl CatalogueFiles {
             moved = true;
             atomic_file::sync_parent(directory)?;
             synced = true;
-            Catalogue::open_with_on_lost(directory, self.low_memory, created, on_lost, report)
+            Catalogue::open_with_on_lost(directory, cache_bytes, created, on_lost, report)
         })();
         let catalogue = match install {
             Ok(catalogue) => catalogue,
@@ -401,10 +454,12 @@ impl CatalogueFiles {
 impl PreparedCatalogue {
     fn validate(
         &mut self,
-        low_memory: bool,
+        _low_memory: bool,
+        cache_bytes: usize,
         report: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
-        let catalogue = Catalogue::open(self.0.path(), low_memory, false, report)?;
+        let validation_cache = cache_bytes.min(crate::index::REDUCED_CACHE_BYTES);
+        let catalogue = Catalogue::open(self.0.path(), validation_cache, false, report)?;
         self.1 = catalogue
             .prepared_browse
             .and_then(|browse| browse.isbn_inputs);
@@ -434,22 +489,22 @@ impl Catalogue {
 
     fn open(
         directory: &Path,
-        low_memory: bool,
+        cache_bytes: usize,
         created: bool,
         report: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<Self> {
-        Self::open_with_on_lost(directory, low_memory, created, None, report)
+        Self::open_with_on_lost(directory, cache_bytes, created, None, report)
     }
 
     fn open_with_on_lost(
         directory: &Path,
-        low_memory: bool,
+        cache_bytes: usize,
         created: bool,
         on_lost: Option<OnLost>,
         report: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<Self> {
         let lease = CatalogueLease::open_with_on_lost(directory, on_lost)?;
-        let (store, lookup, header) = Self::load(directory, low_memory)?;
+        let (store, lookup, header) = Self::load(directory, cache_bytes)?;
         let mut catalogue = Self {
             store: Arc::new(store),
             lookup,
@@ -493,7 +548,7 @@ impl Catalogue {
         Ok(catalogue)
     }
 
-    fn load(directory: &Path, low_memory: bool) -> Result<(BookStore, LookupIndex, Header)> {
+    fn load(directory: &Path, cache_bytes: usize) -> Result<(BookStore, LookupIndex, Header)> {
         let header_file = File::open(directory.join(METADATA)).map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
                 io::Error::other("Missing native catalogue metadata or legacy JembaDB book table")
@@ -508,11 +563,7 @@ impl Catalogue {
         {
             return Err("Invalid Rust catalogue header".into());
         }
-        let store = if low_memory {
-            BookStore::open_low_memory(directory)?
-        } else {
-            BookStore::open(directory)?
-        };
+        let store = BookStore::open_with_cache(directory, cache_bytes)?;
         store.query(serde_json::from_value(
             json!({"generation":header.rust_book_store_generation,"op":"probe"}),
         )?)?;

@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use flate2::{Compression, write::GzEncoder};
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
@@ -37,6 +38,8 @@ pub struct Assets {
 
 struct Asset {
     bytes: Bytes,
+    gzip: Option<Bytes>,
+    gzip_etag: Option<HeaderValue>,
     headers: HeaderMap,
     modified: SystemTime,
 }
@@ -45,6 +48,7 @@ pub struct Delivery<'a> {
     asset: &'a Asset,
     status: StatusCode,
     range: Option<Range<usize>>,
+    gzip: bool,
     head: bool,
     pub needs_probe: bool,
 }
@@ -113,7 +117,8 @@ impl Assets {
             if let Some(asset) =
                 Asset::read(&root, &name, !prefix.is_empty(), remaining.min(FILE_LIMIT))
             {
-                remaining -= asset.bytes.len();
+                let stored = asset.bytes.len() + asset.gzip.as_ref().map_or(0, Bytes::len);
+                remaining = remaining.saturating_sub(stored);
                 files.insert(path, asset);
             }
         }
@@ -125,6 +130,8 @@ impl Assets {
                 home,
                 Asset {
                     bytes: index.bytes.clone(),
+                    gzip: index.gzip.clone(),
+                    gzip_etag: index.gzip_etag.clone(),
                     headers: index.headers.clone(),
                     modified: index.modified,
                 },
@@ -134,14 +141,28 @@ impl Assets {
     }
 
     pub fn select(&self, request: &Request<Incoming>, gate: bool) -> Option<Delivery<'_>> {
-        if !matches!(*request.method(), Method::GET | Method::HEAD)
-            || !request.body().is_end_stream()
-        {
+        if !request.body().is_end_stream() {
             return None;
         }
-        let path = request.uri().path();
+        self.select_parts(
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+            gate,
+        )
+    }
+
+    fn select_parts(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+        gate: bool,
+    ) -> Option<Delivery<'_>> {
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            return None;
+        }
         let asset = self.files.get(path)?;
-        let headers = request.headers();
         if [
             header::UPGRADE,
             header::IF_MATCH,
@@ -161,7 +182,9 @@ impl Assets {
         {
             return None;
         }
-        let (status, range) = if asset.is_fresh(headers) {
+        let has_range = headers.contains_key(header::RANGE);
+        let use_gzip = !has_range && asset.gzip.is_some() && accepts_gzip(headers);
+        let (status, range) = if asset.is_fresh(headers, use_gzip) {
             (StatusCode::NOT_MODIFIED, None)
         } else if let Some(value) = single_header(headers, header::RANGE)? {
             // Delegate less common range requests to the existing static handler.
@@ -187,7 +210,8 @@ impl Assets {
             asset,
             status,
             range,
-            head: *request.method() == Method::HEAD,
+            gzip: use_gzip,
+            head: *method == Method::HEAD,
             needs_probe,
         })
     }
@@ -259,6 +283,14 @@ impl Asset {
         if bytes.len() != length {
             return None;
         }
+        let compressible = is_compressible(name);
+        let gzip = compressible.then(|| gzip_bytes(&bytes)).flatten();
+        let gzip_etag = match &gzip {
+            Some(_) => {
+                Some(HeaderValue::from_str(&format!("W/\"{length:x}-{millis:x}-gz\"")).ok()?)
+            }
+            None => None,
+        };
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
         headers.insert(
@@ -278,22 +310,34 @@ impl Asset {
             "x-robots-tag",
             HeaderValue::from_static("noindex, nofollow"),
         );
+        if compressible {
+            headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
         Some(Self {
             bytes: Bytes::from(bytes),
+            gzip,
+            gzip_etag,
             headers,
             modified,
         })
     }
 
-    fn is_fresh(&self, headers: &HeaderMap) -> bool {
+    fn is_fresh(&self, headers: &HeaderMap, use_gzip: bool) -> bool {
         let has_no_cache = headers
             .get_all(header::CACHE_CONTROL)
             .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(','))
             .any(|token| token.trim() == "no-cache");
+        let active_etag = if use_gzip {
+            self.gzip_etag
+                .as_ref()
+                .unwrap_or(&self.headers[header::ETAG])
+        } else {
+            &self.headers[header::ETAG]
+        };
         let matches_etag = |value: &str| {
-            let tag = self.headers[header::ETAG].to_str().expect("ASCII ETag");
+            let tag = active_etag.to_str().expect("ASCII ETag");
             value == "*"
                 || value
                     .split(',')
@@ -333,9 +377,20 @@ impl Delivery<'_> {
                 }
             }
         }
+        if self.gzip
+            && let Some(etag) = &self.asset.gzip_etag
+        {
+            headers.insert(header::ETAG, etag.clone());
+        }
         let bytes = if self.status == StatusCode::NOT_MODIFIED {
             headers.remove(header::CONTENT_TYPE);
             Bytes::new()
+        } else if self.gzip {
+            let gz = self.asset.gzip.as_ref().expect("gzip asset bytes");
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            headers.remove(header::ACCEPT_RANGES);
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(gz.len()));
+            if self.head { Bytes::new() } else { gz.clone() }
         } else {
             let bytes = if let Some(range) = self.range {
                 headers.insert(
@@ -360,6 +415,79 @@ impl Delivery<'_> {
         *response.headers_mut() = headers;
         response
     }
+}
+
+pub(crate) fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut explicit_q: Option<f32> = None;
+    let mut wildcard_q: Option<f32> = None;
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for item in text.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or_default().trim();
+            if coding.is_empty() {
+                continue;
+            }
+            let mut q = 1.0_f32;
+            let mut valid = true;
+            for param in parts {
+                let param = param.trim();
+                if param.is_empty() {
+                    continue;
+                }
+                let Some((key, val)) = param.split_once('=') else {
+                    valid = false;
+                    break;
+                };
+                if key.trim().eq_ignore_ascii_case("q") {
+                    match parse_qvalue(val.trim()) {
+                        Some(parsed) => q = parsed,
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !valid {
+                continue;
+            }
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                explicit_q = Some(explicit_q.map_or(q, |prev| prev.min(q)));
+            } else if coding == "*" {
+                wildcard_q = Some(wildcard_q.map_or(q, |prev| prev.min(q)));
+            }
+        }
+    }
+    explicit_q.or(wildcard_q).is_some_and(|q| q > 0.0)
+}
+
+fn parse_qvalue(text: &str) -> Option<f32> {
+    if text.is_empty()
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return None;
+    }
+    let q: f32 = text.parse().ok()?;
+    (q.is_finite() && (0.0..=1.0).contains(&q)).then_some(q)
+}
+
+fn is_compressible(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next(),
+        Some("js" | "css" | "html" | "svg" | "json" | "webmanifest" | "txt" | "wasm")
+    )
+}
+
+fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < raw.len()).then(|| Bytes::from(compressed))
 }
 
 fn single_header(headers: &HeaderMap, name: HeaderName) -> Option<Option<&str>> {
@@ -432,4 +560,285 @@ fn content_type(name: &str) -> Option<(&'static str, bool)> {
         "wasm" => ("application/wasm", false),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Read;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use flate2::read::GzDecoder;
+    use http_body_util::BodyExt;
+    use hyper::Method;
+    use hyper::StatusCode;
+    use hyper::header::{self, HeaderMap, HeaderValue};
+
+    use super::{Assets, Config, accepts_gzip};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "inpx-assets-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                header::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                HeaderValue::from_str(value).expect("header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn accepts_gzip_respects_q_values() {
+        assert!(!accepts_gzip(&HeaderMap::new()));
+        assert!(accepts_gzip(&headers_with(&[("accept-encoding", "gzip")])));
+        assert!(accepts_gzip(&headers_with(&[(
+            "accept-encoding",
+            "deflate, br, GZIP"
+        )])));
+        assert!(accepts_gzip(&headers_with(&[(
+            "accept-encoding",
+            "x-gzip"
+        )])));
+        assert!(accepts_gzip(&headers_with(&[(
+            "accept-encoding",
+            "br, gzip;q=0.5"
+        )])));
+        assert!(accepts_gzip(&headers_with(&[("accept-encoding", "*")])));
+        assert!(!accepts_gzip(&headers_with(&[(
+            "accept-encoding",
+            "gzip;q=0"
+        )])));
+        assert!(!accepts_gzip(&headers_with(&[(
+            "accept-encoding",
+            "gzip; q=0.000"
+        )])));
+        assert!(!accepts_gzip(&headers_with(&[(
+            "accept-encoding",
+            "*, gzip;q=0"
+        )])));
+        assert!(!accepts_gzip(&headers_with(&[(
+            "accept-encoding",
+            "*;q=0"
+        )])));
+        assert!(!accepts_gzip(&headers_with(&[(
+            "accept-encoding",
+            "br, deflate"
+        )])));
+        assert!(!accepts_gzip(&headers_with(&[(
+            "accept-encoding",
+            "gzip;q=invalid"
+        )])));
+        assert!(accepts_gzip(&headers_with(&[
+            ("accept-encoding", "deflate"),
+            ("accept-encoding", "gzip"),
+        ])));
+    }
+
+    #[tokio::test]
+    async fn precompressed_assets_serve_gzip_vary_etag_and_range() {
+        let dir = TempDir::new("gzip");
+        let app_dir = dir.0.join("app");
+        fs::create_dir_all(&app_dir).expect("app dir");
+        let js_raw = "// repeated static asset payload\n".repeat(400);
+        let html_raw = "<!doctype html><html><body>".to_owned()
+            + &"hello world ".repeat(100)
+            + "</body></html>";
+        let tiny_raw = b"ok";
+        let png_raw = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        fs::write(app_dir.join("bundle.1234abcd.js"), &js_raw).expect("write js");
+        fs::write(dir.0.join("index.html"), &html_raw).expect("write html");
+        fs::write(dir.0.join("version.txt"), tiny_raw).expect("write version");
+        fs::write(dir.0.join("pwa-icon-192.png"), &png_raw).expect("write png");
+        fs::write(
+            dir.0.join(".inpx-web-managed.json"),
+            r#"{"files":["app/bundle.1234abcd.js","index.html","pwa-icon-192.png"]}"#,
+        )
+        .expect("write manifest");
+
+        let assets = Assets::load(Some(Config {
+            directory: dir.0.clone(),
+            prefix: String::new(),
+            app_directory: "app".into(),
+            metrics_path: "/metrics".into(),
+            opds_path: Some("/opds".into()),
+        }));
+
+        // Raw response on compressible JS emits Vary: Accept-Encoding and uncompressed bytes.
+        let raw_resp = assets
+            .select_parts(
+                &Method::GET,
+                "/app/bundle.1234abcd.js",
+                &HeaderMap::new(),
+                false,
+            )
+            .expect("raw delivery")
+            .response(None);
+        assert_eq!(raw_resp.status(), StatusCode::OK);
+        assert!(raw_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(raw_resp.headers()[header::VARY], "Accept-Encoding");
+        let raw_etag = raw_resp.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let raw_body = raw_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(raw_body.as_ref(), js_raw.as_bytes());
+
+        // Gzip response has Content-Encoding: gzip, -gz ETag, Vary, smaller body that decodes to raw.
+        let gz_headers = headers_with(&[("accept-encoding", "br, gzip")]);
+        let gz_resp = assets
+            .select_parts(&Method::GET, "/app/bundle.1234abcd.js", &gz_headers, false)
+            .expect("gzip delivery")
+            .response(None);
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(gz_resp.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(gz_resp.headers()[header::VARY], "Accept-Encoding");
+        let gz_etag = gz_resp.headers()[header::ETAG].to_str().unwrap().to_owned();
+        assert_eq!(gz_etag, format!("{}-gz\"", raw_etag.trim_end_matches('"')));
+        let gz_len: usize = gz_resp.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let gz_body = gz_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(gz_body.len(), gz_len);
+        assert!(gz_body.len() < js_raw.len());
+        let mut decoded = Vec::new();
+        GzDecoder::new(gz_body.as_ref())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, js_raw.as_bytes());
+
+        // HEAD with Accept-Encoding: gzip reports compressed Content-Length and empty body.
+        let head_resp = assets
+            .select_parts(&Method::HEAD, "/app/bundle.1234abcd.js", &gz_headers, false)
+            .expect("head gzip delivery")
+            .response(None);
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(head_resp.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(head_resp.headers()[header::ETAG], gz_etag.as_str());
+        assert_eq!(
+            head_resp.headers()[header::CONTENT_LENGTH],
+            gz_len.to_string().as_str()
+        );
+        assert!(
+            head_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+
+        // If-None-Match with -gz ETag returns 304; mismatched raw ETag returns 200 gzip.
+        let inm_gz = headers_with(&[("accept-encoding", "gzip"), ("if-none-match", &gz_etag)]);
+        let not_mod = assets
+            .select_parts(&Method::GET, "/app/bundle.1234abcd.js", &inm_gz, false)
+            .expect("304 delivery")
+            .response(None);
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_mod.headers()[header::ETAG], gz_etag.as_str());
+        assert_eq!(not_mod.headers()[header::VARY], "Accept-Encoding");
+
+        let inm_raw_with_gz =
+            headers_with(&[("accept-encoding", "gzip"), ("if-none-match", &raw_etag)]);
+        let mismatch = assets
+            .select_parts(
+                &Method::GET,
+                "/app/bundle.1234abcd.js",
+                &inm_raw_with_gz,
+                false,
+            )
+            .expect("mismatch delivery")
+            .response(None);
+        assert_eq!(mismatch.status(), StatusCode::OK);
+        assert_eq!(mismatch.headers()[header::CONTENT_ENCODING], "gzip");
+
+        // gzip;q=0 falls back to raw with raw ETag and Vary.
+        let q0_resp = assets
+            .select_parts(
+                &Method::GET,
+                "/app/bundle.1234abcd.js",
+                &headers_with(&[("accept-encoding", "gzip;q=0")]),
+                false,
+            )
+            .expect("q0 delivery")
+            .response(None);
+        assert_eq!(q0_resp.status(), StatusCode::OK);
+        assert!(q0_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(q0_resp.headers()[header::ETAG], raw_etag.as_str());
+        assert_eq!(q0_resp.headers()[header::VARY], "Accept-Encoding");
+
+        // Range request bypasses gzip even when Accept-Encoding: gzip is present.
+        let range_resp = assets
+            .select_parts(
+                &Method::GET,
+                "/app/bundle.1234abcd.js",
+                &headers_with(&[("accept-encoding", "gzip"), ("range", "bytes=0-9")]),
+                false,
+            )
+            .expect("range delivery")
+            .response(None);
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(range_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            range_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            &js_raw.as_bytes()[..10]
+        );
+
+        // Home "/" inherits gzip from index.html.
+        let home_resp = assets
+            .select_parts(&Method::GET, "/", &gz_headers, false)
+            .expect("home delivery")
+            .response(None);
+        assert_eq!(home_resp.status(), StatusCode::OK);
+        assert_eq!(home_resp.headers()[header::CONTENT_ENCODING], "gzip");
+
+        // Tiny text file where gzip is not smaller serves raw, still with Vary.
+        let tiny_resp = assets
+            .select_parts(&Method::GET, "/version.txt", &gz_headers, false)
+            .expect("tiny delivery")
+            .response(None);
+        assert_eq!(tiny_resp.status(), StatusCode::OK);
+        assert!(tiny_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(tiny_resp.headers()[header::VARY], "Accept-Encoding");
+
+        // Non-compressible PNG does not serve gzip or emit Vary.
+        let png_resp = assets
+            .select_parts(&Method::GET, "/pwa-icon-192.png", &gz_headers, false)
+            .expect("png delivery")
+            .response(None);
+        assert_eq!(png_resp.status(), StatusCode::OK);
+        assert!(png_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert!(png_resp.headers().get(header::VARY).is_none());
+    }
 }

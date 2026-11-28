@@ -1,8 +1,14 @@
 const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
+const {once} = require('node:events');
+const {mkdir,mkdtemp,rm,writeFile} = require('node:fs/promises');
 const http = require('node:http');
-const {resolve} = require('node:path');
+const {tmpdir} = require('node:os');
+const {join,resolve} = require('node:path');
+const {gunzipSync} = require('node:zlib');
 const express = require('express');
 const sax = require('sax');
+const yazl = require('yazl');
 const {start,opdsModelRequested} = require('../server/core/RustHttpServer');
 const nativeFeed = require('../server/core/opds/RustFeed');
 const {mount} = require('../server/core/opds/Compatibility');
@@ -134,6 +140,111 @@ async function checkAtom(before,after) {
     assert.equal(await invalid.text(),'Bad Gateway');
 }
 
+async function rawRequest(port,path,headers={},method='GET') {
+    return new Promise((resolvePromise,reject)=>{
+        const req = http.request({host:'127.0.0.1',port,path,method,headers},res=>{
+            const chunks = [];
+            res.on('data',chunk=>chunks.push(chunk));
+            res.on('end',()=>resolvePromise({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks)}));
+            res.on('error',reject);
+        });
+        req.on('error',reject);
+        req.end();
+    });
+}
+
+async function checkStandaloneGzip(binary) {
+    const rootDir = await mkdtemp(join(tmpdir(),'inpx-opds-gzip-'));
+    const dataDir = join(rootDir,'data');
+    const libDir = join(rootDir,'lib');
+    const inpxPath = join(rootDir,'fixture.inpx');
+    let child;
+    try {
+        await Promise.all([mkdir(dataDir,{recursive:true}),mkdir(libDir,{recursive:true})]);
+        const lines = Array.from({length:25},(_,i)=>
+            `Author ${i}\x04sf\x04Sample Book Title Number ${i} For Gzip Verification\x04Series ${i%3}\x04${i+1}\x04book-${i}\x0412345\x04${1000+i}\x040\x04fb2\x042026-01-01\x04ru\x04\r\n`
+        ).join('');
+        const zip = new yazl.ZipFile();
+        const chunks = [];
+        zip.outputStream.on('data',chunk=>chunks.push(chunk));
+        const done = once(zip.outputStream,'end');
+        zip.addBuffer(Buffer.from('1\n'),'version.info');
+        zip.addBuffer(Buffer.from(lines),'books.inp');
+        zip.end();
+        await done;
+        await writeFile(inpxPath,Buffer.concat(chunks));
+
+        child = spawn(binary,[
+            '--standalone','--host=127.0.0.1','--port=0',
+            `--data-dir=${dataDir}`,`--lib-dir=${libDir}`,`--inpx=${inpxPath}`,
+            '--admin-login=admin','--admin-password=fixture-pass',
+        ],{stdio:['ignore','pipe','pipe']});
+
+        let output = '';
+        const port = await new Promise((resolvePort,rejectPort)=>{
+            const timer = setTimeout(()=>rejectPort(new Error(`Standalone OPDS start timeout: ${output}`)),20000);
+            const onData = chunk=>{
+                output += chunk.toString();
+                const match = output.match(/listening on 127\.0\.0\.1:(\d+)/);
+                if (match) {
+                    clearTimeout(timer);
+                    resolvePort(Number(match[1]));
+                }
+            };
+            child.stdout.on('data',onData);
+            child.stderr.on('data',onData);
+            child.once('exit',code=>{clearTimeout(timer);rejectPort(new Error(`Standalone exited ${code}: ${output}`));});
+        });
+
+        for (let attempt = 0; attempt < 100; attempt++) {
+            const ready = await rawRequest(port,'/ready');
+            if (ready.status === 200) break;
+            await new Promise(r=>setTimeout(r,100));
+        }
+        assert.equal((await rawRequest(port,'/ready')).status,200);
+
+        const raw = await rawRequest(port,'/opds/title',{'accept-encoding':'gzip;q=0'});
+        assert.equal(raw.status,200);
+        assert.equal(raw.headers['content-encoding'],undefined);
+        assert.match(raw.headers.vary || '',/Accept-Encoding/i);
+        assert(raw.body.length > 1024,'fixture OPDS XML must exceed 1024-byte gzip threshold');
+        validateXml(raw.body.toString('utf8'));
+
+        const gz = await rawRequest(port,'/opds/title',{'accept-encoding':'gzip, deflate'});
+        assert.equal(gz.status,200);
+        assert.equal(gz.headers['content-encoding'],'gzip');
+        assert.match(gz.headers.vary || '',/Accept-Encoding/i);
+        assert.notEqual(gz.headers.etag,raw.headers.etag);
+        assert(gz.body.length < raw.body.length,'gzipped OPDS XML must be smaller than raw');
+        assert.equal(Number(gz.headers['content-length']),gz.body.length);
+        const inflated = gunzipSync(gz.body);
+        assert.deepEqual(inflated,raw.body);
+
+        const head = await rawRequest(port,'/opds/title',{'accept-encoding':'gzip'},'HEAD');
+        assert.equal(head.status,200);
+        assert.equal(head.headers['content-encoding'],'gzip');
+        assert.equal(head.headers.etag,gz.headers.etag);
+        assert.equal(head.headers['content-length'],gz.headers['content-length']);
+        assert.equal(head.body.length,0);
+
+        const cached = await rawRequest(port,'/opds/title',{'accept-encoding':'gzip','if-none-match':gz.headers.etag});
+        assert.equal(cached.status,304);
+        assert.equal(cached.headers['content-encoding'],undefined);
+
+        const small = await rawRequest(port,'/opds/opensearch',{'accept-encoding':'gzip'});
+        assert.equal(small.status,200);
+        assert.equal(small.headers['content-encoding'],undefined);
+        assert(small.body.length <= 1024);
+    } finally {
+        if (child && child.exitCode === null) {
+            child.kill('SIGTERM');
+            await Promise.race([once(child,'exit'),new Promise(r=>setTimeout(r,3000))]);
+            if (child.exitCode === null) child.kill('SIGKILL');
+        }
+        await rm(rootDir,{recursive:true,force:true});
+    }
+}
+
 async function main() {
     await new (require('../server/core/AppLogger'))().init({loggingEnabled:false});
     const binary = resolve(process.argv[2]);
@@ -180,7 +291,8 @@ async function main() {
         assert.equal((await fetch(after.url+v2+'/book?uid=missing',{headers:auth})).status,404);
         await checkAtom(before,after);
         assert.deepEqual([...before.failures,...after.failures],[]);
-        console.log('Rust Atom, OpenSearch and OPDS 2 HTTP parity, Tolino, conditional requests and profile scopes passed');
+        await checkStandaloneGzip(binary);
+        console.log('Rust Atom, OpenSearch and OPDS 2 HTTP parity, Tolino, conditional requests, profile scopes and standalone OPDS gzip passed');
     } finally {await Promise.all([before.stop(),after.stop()]);}
 }
 

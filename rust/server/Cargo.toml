@@ -9,6 +9,7 @@ base64 = "0.22"
 bytemuck = "1"
 bytes = "1"
 ctutils = "0.4"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 html-escape = "0.3"

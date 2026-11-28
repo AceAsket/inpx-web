@@ -1,7 +1,8 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use inpx_catalog::BookStore;
 use inpx_catalog::Result;
 use inpx_catalog::catalogue_lock::OnLost;
 use inpx_catalog::isbn_store::IsbnIndex;
@@ -15,10 +16,26 @@ const IDLE: u8 = 0;
 const CHECKING: u8 = 1;
 const UPDATING: u8 = 2;
 
+pub(super) fn read_cache_bytes(config: &Value, low_memory: bool, memory: Option<u64>) -> usize {
+    let budget_mb = std::env::var("INPX_DB_CACHE_BUDGET_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .or_else(|| {
+            config["dbCacheBudgetMb"].as_u64().or_else(|| {
+                config["dbCacheBudgetMb"]
+                    .as_str()
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            })
+        })
+        .filter(|&mb| mb > 0);
+    BookStore::recommended_read_cache_bytes(low_memory, budget_mb, memory)
+}
+
 pub(super) struct Index {
     pub(super) starting: AtomicBool,
     pub(super) isbn: Arc<IsbnIndex>,
     files: RwLock<CatalogueFiles>,
+    cache_bytes: AtomicUsize,
     pub(super) catalogue: RwLock<Option<Catalogue>>,
     sources: RwLock<Arc<Vec<Source>>>,
     status: Mutex<Value>,
@@ -32,6 +49,7 @@ impl Index {
     pub(super) fn new(
         files: CatalogueFiles,
         sources: Arc<Vec<Source>>,
+        cache_bytes: usize,
         lease_lost: Arc<AtomicBool>,
         on_lease_lost: OnLost,
     ) -> Self {
@@ -39,6 +57,7 @@ impl Index {
             starting: AtomicBool::new(true),
             isbn: Arc::new(IsbnIndex::new(files.data.join("isbn-index.json"))),
             files: RwLock::new(files),
+            cache_bytes: AtomicUsize::new(cache_bytes),
             status: Mutex::new(
                 json!({"ready":false,"updating":true,"job":"open","jobMessage":"Открытие каталога"}),
             ),
@@ -49,6 +68,14 @@ impl Index {
             lease_lost,
             on_lease_lost,
         }
+    }
+
+    pub(super) fn set_cache_bytes(&self, cache_bytes: usize) {
+        self.cache_bytes.store(cache_bytes, Ordering::Release);
+    }
+
+    fn cache_bytes(&self) -> usize {
+        self.cache_bytes.load(Ordering::Acquire)
     }
 
     pub(super) fn is_lease_lost(&self) -> bool {
@@ -82,8 +109,9 @@ impl Index {
         let mut message = String::new();
         let sources = self.sources();
         let files = self.files();
-        let mut catalogue = files.open_or_create_with_on_lost(
+        let mut catalogue = files.open_or_create_with_cache(
             &sources,
+            self.cache_bytes(),
             Some(self.on_lease_lost.clone()),
             |patch| {
                 if self.lease_lost.load(Ordering::Acquire) {
@@ -312,19 +340,21 @@ impl Index {
             }
         }
         self.job.store(UPDATING, Ordering::Release);
-        log::info!(target: "inpx::index", "phase=start sources={} forced={force} low_memory={}",
-            sources.len(), files.low_memory);
+        let cache_bytes = self.cache_bytes();
+        log::info!(target: "inpx::index", "phase=start sources={} forced={force} low_memory={} read_cache_mib={}",
+            sources.len(), files.low_memory, cache_bytes / (1024 * 1024));
         self.progress(
             json!({"updating":true,"job":"","jobStep":0,"jobStepCount":3,"progress":0,
             "recsLoaded":0,"jobMessage":"Подготовка нового индекса","error":null}),
         );
-        let stage = files.prepare(&sources, &generation, &store, |patch| {
-            if self.is_lease_lost() {
-                return Err("Catalogue lease lost".into());
-            }
-            self.progress(patch);
-            Ok(())
-        })?;
+        let stage =
+            files.prepare_with_cache(&sources, &generation, &store, cache_bytes, |patch| {
+                if self.is_lease_lost() {
+                    return Err("Catalogue lease lost".into());
+                }
+                self.progress(patch);
+                Ok(())
+            })?;
         let isbn_revision = self
             .isbn
             .has_saved()
@@ -343,8 +373,12 @@ impl Index {
             .as_ref()
             .map(Catalogue::isbn_signature)
             .transpose()?;
-        let published =
-            files.publish_with_on_lost(stage, &mut catalogue, Some(self.on_lease_lost.clone()));
+        let published = files.publish_with_cache(
+            stage,
+            &mut catalogue,
+            cache_bytes,
+            Some(self.on_lease_lost.clone()),
+        );
         if let Some(catalogue) = catalogue.as_mut() {
             catalogue.attach_isbn_index(self.isbn.clone());
             catalogue.set_isbn_revision(if published.is_ok() {

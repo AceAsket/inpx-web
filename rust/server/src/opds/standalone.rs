@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
+use flate2::{Compression, write::GzEncoder};
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming};
 use inpx_catalog::Result;
 use inpx_catalog::opds_access::{Grant, Scope};
 use inpx_catalog::opds_catalogue::{Field, NameQuery};
@@ -24,6 +27,7 @@ const NAV: &str = "application/atom+xml;profile=opds-catalog;kind=navigation";
 const ACQ_FEED: &str = "application/atom+xml;profile=opds-catalog;kind=acquisition";
 const SEARCH: &str = "application/opensearchdescription+xml";
 const UNKNOWN_BOOK: &str = "Без названия";
+const GZIP_MIN_BYTES: usize = 1024;
 
 pub(crate) struct Opds {
     root: String,
@@ -212,22 +216,14 @@ impl Opds {
         let Some((data, media)) = rendered else {
             return Ok(error(StatusCode::NOT_FOUND));
         };
-        let (mut parts, _) = Response::builder()
-            .header(header::CONTENT_TYPE, media)
-            .header(header::CACHE_CONTROL, "no-store")
-            .header("x-robots-tag", "noindex, nofollow")
-            .body(())?
-            .into_parts();
-        if grant.private() {
-            standalone_access::private(&mut parts.headers);
-        }
-        response::document(
-            parts,
+        finish_document(
             data,
+            media,
+            json,
+            grant.private(),
             request.headers(),
             *request.method() == Method::HEAD,
         )
-        .ok_or_else(|| "Invalid catalogue response".into())
     }
 
     pub(crate) fn published_reading(&self, path: &str) -> Option<bool> {
@@ -863,4 +859,186 @@ fn render_atom(
         }}}),
     )?;
     Ok(atom::render(&model))
+}
+
+fn gzip_xml(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < raw.len()).then_some(compressed)
+}
+
+fn finish_document(
+    data: Vec<u8>,
+    media: &'static str,
+    json: bool,
+    private: bool,
+    request_headers: &HeaderMap,
+    head: bool,
+) -> Result<Response<Body>> {
+    let (mut parts, _) = Response::builder()
+        .header(header::CONTENT_TYPE, media)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-robots-tag", "noindex, nofollow")
+        .body(())?
+        .into_parts();
+    if private {
+        standalone_access::private(&mut parts.headers);
+    }
+    if !json {
+        parts
+            .headers
+            .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    let (payload, gzipped) =
+        if !json && data.len() > GZIP_MIN_BYTES && crate::assets::accepts_gzip(request_headers) {
+            match gzip_xml(&data) {
+                Some(compressed) => (compressed, true),
+                None => (data, false),
+            }
+        } else {
+            (data, false)
+        };
+    let mut response = response::document(parts, payload, request_headers, head)
+        .ok_or("Invalid catalogue response")?;
+    if gzipped && response.status() == StatusCode::OK {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use flate2::read::GzDecoder;
+    use http_body_util::BodyExt;
+    use hyper::StatusCode;
+    use hyper::header::{self, HeaderMap, HeaderValue};
+
+    use super::{ATOM, finish_document};
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                header::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                HeaderValue::from_str(value).expect("header value"),
+            );
+        }
+        map
+    }
+
+    #[tokio::test]
+    async fn opds_xml_gzip_negotiation_and_threshold() {
+        let large_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed>{}</feed>",
+            "<entry><title>Sample Book</title></entry>".repeat(60)
+        )
+        .into_bytes();
+        assert!(large_xml.len() > 1024);
+
+        // Large XML with Accept-Encoding: gzip is compressed.
+        let gz_headers = headers_with(&[("accept-encoding", "gzip, deflate")]);
+        let gz_resp =
+            finish_document(large_xml.clone(), ATOM, false, true, &gz_headers, false).unwrap();
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(gz_resp.headers()[header::CONTENT_ENCODING], "gzip");
+        let vary: Vec<_> = gz_resp
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(vary.iter().any(|v| v.contains("Accept-Encoding")));
+        assert!(vary.iter().any(|v| v.contains("Authorization")));
+        let gz_etag = gz_resp.headers()[header::ETAG].to_str().unwrap().to_owned();
+        let gz_len = gz_resp.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let gz_body = gz_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(gz_body.len() < large_xml.len());
+        let mut decoded = Vec::new();
+        GzDecoder::new(gz_body.as_ref())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, large_xml);
+
+        // HEAD matches GET headers with empty body.
+        let head_resp =
+            finish_document(large_xml.clone(), ATOM, false, true, &gz_headers, true).unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(head_resp.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(head_resp.headers()[header::ETAG], gz_etag.as_str());
+        assert_eq!(head_resp.headers()[header::CONTENT_LENGTH], gz_len.as_str());
+        assert!(
+            head_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+
+        // Conditional If-None-Match returns 304 without Content-Encoding.
+        let inm_headers = headers_with(&[("accept-encoding", "gzip"), ("if-none-match", &gz_etag)]);
+        let not_mod =
+            finish_document(large_xml.clone(), ATOM, false, false, &inm_headers, false).unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert!(not_mod.headers().get(header::CONTENT_ENCODING).is_none());
+
+        // gzip;q=0 returns raw XML with different ETag and Vary: Accept-Encoding.
+        let q0_headers = headers_with(&[("accept-encoding", "gzip;q=0")]);
+        let raw_resp =
+            finish_document(large_xml.clone(), ATOM, false, false, &q0_headers, false).unwrap();
+        assert_eq!(raw_resp.status(), StatusCode::OK);
+        assert!(raw_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_ne!(raw_resp.headers()[header::ETAG].to_str().unwrap(), gz_etag);
+        assert_eq!(raw_resp.headers()[header::VARY], "Accept-Encoding");
+        assert_eq!(
+            raw_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            large_xml.as_slice()
+        );
+
+        // Small XML (<= 1024 bytes) stays uncompressed even with Accept-Encoding: gzip.
+        let small_xml = b"<?xml version=\"1.0\"?><feed><title>Tiny</title></feed>".to_vec();
+        let small_resp =
+            finish_document(small_xml.clone(), ATOM, false, false, &gz_headers, false).unwrap();
+        assert_eq!(small_resp.status(), StatusCode::OK);
+        assert!(small_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            small_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            small_xml.as_slice()
+        );
+
+        // OPDS v2 JSON is not gzip-compressed by the XML path.
+        let large_json = format!("{{\"items\":[{}]}}", "\"x\",".repeat(500)).into_bytes();
+        let json_resp = finish_document(
+            large_json,
+            "application/opds+json; charset=utf-8",
+            true,
+            false,
+            &gz_headers,
+            false,
+        )
+        .unwrap();
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        assert!(json_resp.headers().get(header::CONTENT_ENCODING).is_none());
+    }
 }
