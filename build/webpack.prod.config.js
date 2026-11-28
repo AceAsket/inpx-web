@@ -21,7 +21,7 @@ module.exports = merge(baseWpConfig, {
     mode: 'production',
     output: {
         path: `${publicDir}${baseWpConfig.output.publicPath}`,
-        filename: 'bundle.[contenthash].js',
+        filename: '[name].[contenthash].js',
         chunkFilename: 'chunk.[name].[contenthash].js',
     },
     module: {
@@ -36,6 +36,7 @@ module.exports = merge(baseWpConfig, {
         ]
     },
     optimization: {
+        runtimeChunk: 'single',
         splitChunks: {
             chunks: 'all',
             cacheGroups: {

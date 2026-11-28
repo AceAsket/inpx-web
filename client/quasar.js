@@ -6,8 +6,7 @@ import {
     QChip, QSpace, QSpinner, Ripple, ClosePopup, Dark, Notify,
 } from 'quasar';
 import lang from 'quasar/lang/ru';
-import '@quasar/extras/line-awesome/line-awesome.css';
-import lineAwesome from 'quasar/icon-set/line-awesome.js';
+import {lineAwesomeIconMapFn, svgLineAwesomeIconSet} from './lineAwesomeSvg.js';
 
 const components = {
     QLinearProgress, QInput, QBtn, QBtnToggle, QIcon, QTabs, QTab,
@@ -19,13 +18,16 @@ const components = {
 export default {
     quasar: Quasar,
     options: {
-        config: {},
+        config: {
+            iconMapFn: lineAwesomeIconMapFn,
+        },
+        iconSet: svgLineAwesomeIconSet,
         components,
         directives: {Ripple, ClosePopup},
         plugins: {Dark, Notify},
         lang,
     },
     init: () => {
-        Quasar.iconSet.set(lineAwesome);
+        Quasar.iconSet.set(svgLineAwesomeIconSet);
     },
 };

@@ -15,12 +15,12 @@
 .catalog-page__muted {color: var(--app-muted, #52696d); line-height: 1.6;}
 .catalog-page__loading {display: flex; align-items: center; gap: 12px; padding: 30px 0; color: var(--app-muted, #52696d);}
 .catalog-alphabet {display: grid; grid-template-columns: repeat(auto-fill, minmax(90px, 1fr)); gap: 12px;}
-.catalog-alphabet button {display: grid; gap: 4px; padding: 20px 12px; border: 1px solid var(--app-border, #d6e3e3); border-radius: 14px; background: var(--app-surface, white); color: inherit; cursor: pointer; font: inherit;}
+.catalog-alphabet button {display: grid; gap: 4px; padding: 20px 12px; border: 1px solid var(--app-border, #d6e3e3); border-radius: 14px; background: var(--app-surface, white); color: inherit; cursor: pointer; font: inherit; content-visibility: auto; contain-intrinsic-size: auto 96px;}
 .catalog-alphabet strong {font-size: 22px; font-weight: 550; overflow-wrap: anywhere;}
 .catalog-alphabet small {color: var(--app-muted, #52696d);}
 .catalog-alphabet button:hover {border-color: var(--app-primary, #00796f);}
 .catalog-entities {columns: 3 260px; column-gap: 28px;}
-.catalog-entities a {display: flex; align-items: center; gap: 12px; break-inside: avoid; color: inherit; padding: 14px 4px; border-bottom: 1px solid var(--app-border, #d6e3e3);}
+.catalog-entities a {display: flex; align-items: center; gap: 12px; break-inside: avoid; color: inherit; padding: 14px 4px; border-bottom: 1px solid var(--app-border, #d6e3e3); content-visibility: auto; contain-intrinsic-size: auto 52px;}
 .catalog-entities a span {flex: 1; overflow-wrap: anywhere;}
 .catalog-entities small {color: var(--app-muted, #52696d);}
 .catalog-entity-heading {padding: 24px; border-radius: 20px; background: var(--app-surface, white); margin-bottom: 24px;}

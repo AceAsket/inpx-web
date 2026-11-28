@@ -1,7 +1,7 @@
 <template>
     <aside v-if="visible" class="browser-speech" aria-label="Озвучка голосами устройства" @keydown.stop>
         <button v-if="minimized" type="button" class="browser-speech-mini" @click="minimized = false">
-            <i class="la la-volume-up" aria-hidden="true" /> Озвучка · {{ status === 'speaking' ? 'Читаем' : 'Пауза' }}
+            <q-icon name="la la-volume-up" aria-hidden="true" /> Озвучка · {{ status === 'speaking' ? 'Читаем' : 'Пауза' }}
         </button>
         <template v-else>
             <div class="browser-speech-header">
@@ -30,7 +30,7 @@
             <div class="browser-speech-actions">
                 <q-btn outline no-caps icon="la la-volume-up" label="Проба" @click="sample" />
                 <q-btn outline no-caps label="Слушать отсюда" :disable="!parts.length" @click="$emit('listen-here')" />
-                <q-btn v-if="sileroEnabled" flat no-caps label="Silero · MP3" @click="$emit('use-silero')" />
+                <q-btn v-if="sileroEnabled" flat no-caps :label="serverTtsLabel" @click="$emit('use-silero')" />
             </div>
             <div class="browser-speech-playback">
                 <q-btn flat round icon="la la-step-backward" aria-label="Предыдущая фраза" :disable="!parts.length || index === 0" @click="seek(-1)" />
@@ -71,6 +71,7 @@ export default {
         html: {type: String, default: ''}, sourceKey: {type: String, required: true},
         scopeKey: {type: String, default: ''}, title: {type: String, default: ''},
         language: {type: String, default: 'ru'}, sileroEnabled: {type: Boolean, default: false},
+        serverTtsLabel: {type: String, default: 'Silero · MP3'},
     },
     emits: ['listen-here', 'use-silero', 'follow-anchor'],
     data: () => ({visible: false, minimized: false, voices: [], voiceId: '', rate: 1, pitch: 1,

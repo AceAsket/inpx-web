@@ -1,7 +1,7 @@
 <template>
     <div ref="btn" class="button clickable row justify-center items-center" :class="{disabled}" @click.stop.prevent="clickEffect">
         <div class="row justify-center items-center no-wrap" :class="{'button-pressed': pressed}">
-            <i :class="icon" :style="`font-size: ${iconSize}px; margin-top: ${imt}px`" />
+            <q-icon v-if="icon" :name="icon" :size="`${iconSize}px`" :style="`margin-top: ${imt}px`" />
             <slot></slot>
         </div>
         <slot name="tooltip"></slot>
