@@ -1,9 +1,9 @@
 const assert = require('node:assert/strict');
 const {sessionCookieHeader} = require('./test-session-cookie');
 const {spawn,spawnSync,execFileSync} = require('node:child_process');
-const {createHash} = require('node:crypto');
+const {createHash,randomBytes} = require('node:crypto');
 const fs = require('node:fs/promises');
-const {createServer} = require('node:http');
+const {createServer,request:httpRequest} = require('node:http');
 const {createServer:createTcpServer,createConnection} = require('node:net');
 const {once} = require('node:events');
 const {tmpdir} = require('node:os');
@@ -3746,10 +3746,125 @@ async function verifyOpenAiSpeech(binary, root) {
     }
 }
 
+async function verifyAdminBackupHttpUpload(binary, root) {
+    const {connect, signIn} = require('./rust-events-tests');
+    const library = join(root, 'library'), data = join(root, 'data'), web = join(root, 'web.json');
+    const config = join(root, 'config.json');
+    const password = 'backup-upload-fixture';
+    const archivePassword = 'Пароль архива';
+    await createFixture(library);
+    await bundle(web);
+    await fs.writeFile(config, JSON.stringify({server:{host:'127.0.0.1',root:'/reader'}}));
+    const server = await start(binary, [
+        '--standalone', '--config='+config, '--data-dir='+data,
+        '--lib-dir='+library, '--web-bundle='+web, '--admin-password='+password,
+    ], {INPX_WS_MESSAGE_LIMIT_MB:'2'});
+    let admin, reader;
+    try {
+        admin = await connect(server.url, '/reader');
+        assert(admin.config.clientApi.features.includes('adminBackupHttpUpload'));
+        const identity = await signIn(admin, 'admin', password);
+        const send = async (action, fields) => {
+            const result = await admin.send(action, {...identity,...fields});
+            assert(!result.error, result.error);
+            return result;
+        };
+        const adminHeaders = {
+            cookie:admin.cookie,
+            'x-inpx-csrf-token':admin.config.csrfToken,
+            'x-inpx-profile-token':identity.profileAccessToken,
+        };
+        const makeBackup = async () => {
+            const {link} = await send('create-admin-backup');
+            const response = await fetch(server.url+link, {headers:{cookie:admin.cookie}});
+            assert.equal(response.status, 200);
+            return bytes(response);
+        };
+        const plain = await makeBackup();
+        const legacy = await send('preview-admin-backup', {data:{contentBase64:plain.toString('base64')}});
+        assert.equal(legacy.fingerprint, createHash('sha256').update(plain).digest('hex'));
+        await send('create-user-profile', {profile:{login:'reader',name:'Reader',password}});
+        reader = await connect(server.url, '/reader');
+        await signIn(reader, 'reader', password);
+        await send('admin-backup-vault', {operation:'update',options:{password:archivePassword}});
+        await fs.writeFile(join(data,'discovery-cache.json'), JSON.stringify({
+            fixture:randomBytes(13*1024*1024).toString('base64'),
+        }));
+        const encrypted = await makeBackup();
+        assert(encrypted.length > 13*1024*1024);
+        const base = server.url+'/reader/admin-backups/';
+        const upload = async (operation, archive, headers, fields = {}, streamed = false) => {
+            const form = new FormData();
+            for (const [name,value] of Object.entries(fields)) form.append(name,value);
+            form.append('file', new Blob([archive]), 'backup.zip');
+            try {
+                if (!streamed) return await fetch(base+operation, {method:'POST',headers,body:form});
+                const encoded = new Request(base+operation, {method:'POST',body:form});
+                return await fetch(base+operation, {
+                    method:'POST', headers:{...headers,'content-type':encoded.headers.get('content-type')},
+                    body:encoded.body, duplex:'half',
+                });
+            } catch (error) {
+                throw new Error(`Backup ${operation} with ${archive.length} bytes (streamed=${streamed})`, {cause:error});
+            }
+        };
+        const rejectedUpload = (headers, size = plain.length+1024, type = 'multipart/form-data; boundary=fixture') => new Promise((resolve, reject) => {
+            const request = httpRequest(base+'preview', {
+                method:'POST',
+                signal:AbortSignal.timeout(10000),
+                headers:{...headers,expect:'100-continue','content-type':type,'content-length':size},
+            }, response => {
+                response.resume();
+                resolve(response.statusCode);
+                request.destroy();
+            });
+            request.on('error',reject);
+            request.flushHeaders();
+        });
+        assert.equal(await rejectedUpload({}), 401);
+        assert.equal(await rejectedUpload({cookie:admin.cookie}), 403);
+        assert.equal(await rejectedUpload({
+            cookie:reader.cookie, 'x-inpx-csrf-token':reader.config.csrfToken,
+        }), 403);
+        assert.equal(await rejectedUpload(adminHeaders, 7, 'text/plain'), 415);
+        const plainResponse = await upload('preview', plain, adminHeaders);
+        assert.equal(plainResponse.status, 200);
+        assert.equal((await plainResponse.json()).fingerprint, legacy.fingerprint);
+        await send('update-admin-runtime', {settings:{backupUploadLimitMb:12}});
+        assert.equal(await rejectedUpload(adminHeaders, encrypted.length+1024), 413);
+        const overLimit = encrypted.subarray(0, 12*1024*1024+1);
+        assert.equal((await upload('preview', overLimit, adminHeaders, {password:archivePassword}, true)).status, 413);
+        await send('update-admin-runtime', {settings:{backupUploadLimitMb:32}});
+        const preview = await upload('preview', encrypted, adminHeaders, {password:archivePassword}, true);
+        assert.equal(preview.status, 200, preview.status === 200 ? '' : await preview.text());
+        assert.match(preview.headers.get('cache-control'),/private, no-store/);
+        const metadata = await preview.json();
+        assert.equal(metadata.encrypted, true);
+        assert.equal(metadata.fingerprint, createHash('sha256').update(encrypted).digest('hex'));
+        assert.equal((await upload('restore', encrypted, adminHeaders, {password:archivePassword})).status, 400);
+        const wrong = await upload('restore', encrypted, adminHeaders, {password:archivePassword,fingerprint:'0'.repeat(64)});
+        assert.equal(wrong.status, 400);
+        assert.match((await wrong.json()).error,/изменился/);
+        const restored = await upload('restore', encrypted, adminHeaders, {
+            password:archivePassword, fingerprint:metadata.fingerprint,
+        });
+        assert.equal(restored.status, 200, restored.status === 200 ? '' : await restored.text());
+        assert.equal((await restored.json()).success, true);
+        assert.equal(await rejectedUpload(adminHeaders), 403);
+        const sizeMiB = (encrypted.length / (1024 * 1024)).toFixed(1);
+        console.log(`ok ${sizeMiB} MiB multipart backup preview and restore, WebSocket compatibility, permissions, CSRF, and upload limits`);
+    } finally {
+        admin?.close();
+        reader?.close();
+        await server.stop();
+    }
+}
+
 (async()=>{
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        await verifyAdminBackupHttpUpload(binary,join(root,'backup-upload'));
         await verifyStandaloneIpv6(binary,join(root,'ipv6'));
         await verifyDirectAdmin(binary,join(root,'direct-admin'));
         await verify(binary,root);

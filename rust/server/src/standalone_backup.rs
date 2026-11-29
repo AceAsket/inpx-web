@@ -1,27 +1,36 @@
+use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use inpx_catalog::Result;
-use inpx_catalog::backup_snapshot::Backup;
+use inpx_catalog::backup_snapshot::{Archive, Backup};
 use inpx_catalog::backup_vault::{Request as VaultRequest, ScheduleWindow};
-use serde_json::Value;
+use multer::{Constraints, Multipart, SizeLimit};
+use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 
 use super::{NAME, State, VERSION, socket::TransportLimits};
-use crate::http::{Body, error};
-use crate::request_access::Admission;
+use crate::http::{Body, body, error};
+use crate::request_access::{Admission, Protocol, ServiceRoute};
 use crate::standalone_access::{self, BrowserProfileRequest};
+
+const UPLOAD_OVERHEAD: u64 = 64 * 1024;
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(super) struct Backups {
     backup: Backup,
     root: String,
     route: String,
     operation: Mutex<()>,
+    upload_slot: Semaphore,
     running: AtomicBool,
 }
 
@@ -38,6 +47,7 @@ impl Backups {
             root: root.into(),
             route: format!("{root}/admin-backups/"),
             operation: Mutex::new(()),
+            upload_slot: Semaphore::new(1),
             running: AtomicBool::new(false),
         }
     }
@@ -103,6 +113,17 @@ impl Backups {
         } else {
             backup.upload(&request["data"])?
         };
+        self.apply_archive(state, profile, &backup, archive, preview)
+    }
+
+    fn apply_archive(
+        &self,
+        state: &State,
+        profile: BrowserProfileRequest<'_>,
+        backup: &Backup,
+        archive: Archive,
+        preview: bool,
+    ) -> Result<Value> {
         state.settings.with_backup(!preview, |current| {
             state.access.backup(Some(profile), !preview, |reader, _| {
                 backup.restore(archive, current, reader, &self.root, preview, |config| {
@@ -248,6 +269,132 @@ impl Backups {
         path.starts_with(&self.route)
     }
 
+    pub(super) fn upload_route(&self, path: &str) -> Option<bool> {
+        match path.strip_prefix(&self.route)? {
+            "preview" => Some(true),
+            "restore" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn upload(
+        &self,
+        state: &Arc<State>,
+        request: Request<Incoming>,
+        admission: Admission,
+        preview: bool,
+    ) -> Response<Body> {
+        self.handle_upload(state, request, admission, preview)
+            .await
+            .unwrap_or_else(|status| upload_error(status, upload_message(status)))
+    }
+
+    async fn handle_upload(
+        &self,
+        state: &Arc<State>,
+        request: Request<Incoming>,
+        admission: Admission,
+        preview: bool,
+    ) -> std::result::Result<Response<Body>, StatusCode> {
+        let (parts, input) = request.into_parts();
+        let request = Arc::new(Request::from_parts(parts, ()));
+        let peer = admission.peer;
+        let initial = {
+            let state = state.clone();
+            let request = request.clone();
+            tokio::task::spawn_blocking(move || {
+                let (browser, token) = upload_credentials(&state, request.headers(), &admission)?;
+                state
+                    .access
+                    .backup(
+                        Some(upload_profile(&admission, &browser, token)),
+                        false,
+                        |_, _| Ok(()),
+                    )
+                    .map_err(|_| StatusCode::FORBIDDEN)
+            })
+            .await
+        };
+        initial.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        let headers = request.headers();
+        let boundary = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| multer::parse_boundary(value).ok())
+            .filter(|boundary| !boundary.is_empty() && boundary.len() <= 70);
+        let boundary = boundary
+            .filter(|_| !headers.contains_key(header::CONTENT_ENCODING))
+            .ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
+        let limit = state.socket.limits().backup_upload as u64;
+        let total_limit = limit + UPLOAD_OVERHEAD;
+        if headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+            .is_some_and(|size| size > total_limit)
+        {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let _slot = self
+            .upload_slot
+            .try_acquire()
+            .map_err(|_| StatusCode::CONFLICT)?;
+        let backup = self.backup.clone();
+        let file = tokio::task::spawn_blocking(move || backup.open_upload())
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let upload = receive_upload(input, file, boundary, limit, total_limit);
+        let (file, options) = tokio::time::timeout(UPLOAD_TIMEOUT, upload)
+            .await
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
+        if !preview && options["fingerprint"].as_str().is_none() {
+            return Ok(upload_error(
+                StatusCode::BAD_REQUEST,
+                "Сначала проверьте резервную копию",
+            ));
+        }
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let admission = state
+                .request_access
+                .current()
+                .admit(&request, peer, Protocol::Http, ServiceRoute::Other)
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+            let (browser, token) = upload_credentials(&state, request.headers(), &admission)?;
+            let backups = &state.backups;
+            let _operation = backups
+                .operation
+                .try_lock()
+                .map_err(|_| StatusCode::CONFLICT)?;
+            let profile = upload_profile(&admission, &browser, token);
+            state
+                .access
+                .backup(Some(profile), false, |_, _| Ok(()))
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+            let limits = state.socket.limits();
+            let backup = backups
+                .backup
+                .with_limits(limits.backup_upload as u64, limits.backup_expanded as u64);
+            if file
+                .metadata()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .len()
+                > backup.upload_limit
+            {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let result = backup.upload_file(file, &options).and_then(|archive| {
+                backups.apply_archive(&state, profile, &backup, archive, preview)
+            });
+            Ok(match result {
+                Ok(result) => upload_response(StatusCode::OK, result),
+                Err(failure) => upload_error(StatusCode::BAD_REQUEST, &failure.to_string()),
+            })
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    }
+
     pub(super) async fn serve(
         &self,
         state: &Arc<State>,
@@ -301,6 +448,142 @@ impl Backups {
         standalone_access::private(response.headers_mut());
         response
     }
+}
+
+fn upload_credentials<'a>(
+    state: &State,
+    headers: &'a HeaderMap,
+    admission: &Admission,
+) -> std::result::Result<(String, &'a str), StatusCode> {
+    if !state
+        .access
+        .http_library_allowed(headers, admission.cookie_port)
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let sessions = &state.access.sessions;
+    let browser = sessions
+        .existing_browser(headers, admission.cookie_port)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let csrf = headers
+        .get("x-inpx-csrf-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !sessions.has_csrf(&browser, csrf) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let token = match headers.get("x-inpx-profile-token") {
+        Some(value) => value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?,
+        None => "",
+    };
+    Ok((browser, token))
+}
+
+fn upload_profile<'a>(
+    admission: &'a Admission,
+    browser: &'a str,
+    token: &'a str,
+) -> BrowserProfileRequest<'a> {
+    BrowserProfileRequest {
+        browser,
+        token,
+        admission,
+        user: "",
+    }
+}
+
+async fn receive_upload(
+    input: Incoming,
+    file: File,
+    boundary: String,
+    limit: u64,
+    total_limit: u64,
+) -> std::result::Result<(File, Value), StatusCode> {
+    let constraints = Constraints::new()
+        .allowed_fields(vec!["file", "password", "fingerprint"])
+        .size_limit(
+            SizeLimit::new()
+                .whole_stream(total_limit)
+                .per_field(4096)
+                .for_field("file", limit)
+                .for_field("fingerprint", 64),
+        );
+    let mut upload = Multipart::with_constraints(input.into_data_stream(), boundary, constraints);
+    let mut file = tokio::fs::File::from_std(file);
+    let mut has_file = false;
+    let mut options = json!({});
+    while let Some(mut field) = upload.next_field().await.map_err(multipart_error)? {
+        let name = field.name().ok_or(StatusCode::BAD_REQUEST)?.to_owned();
+        if name == "file" {
+            if has_file {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
+                has_file |= !chunk.is_empty();
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            }
+            if !has_file {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        } else {
+            if options.get(&name).is_some() || field.file_name().is_some() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let bytes = field.bytes().await.map_err(multipart_error)?;
+            let value = std::str::from_utf8(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+            if name == "fingerprint"
+                && (value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            options[name] = value.into();
+        }
+    }
+    if !has_file {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    file.flush()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((file.into_std().await, options))
+}
+
+fn multipart_error(error: multer::Error) -> StatusCode {
+    match error {
+        multer::Error::FieldSizeExceeded { .. } | multer::Error::StreamSizeExceeded { .. } => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn upload_message(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::UNAUTHORIZED => "Войдите в профиль администратора",
+        StatusCode::FORBIDDEN => "Требуются права администратора и действующий токен CSRF",
+        StatusCode::PAYLOAD_TOO_LARGE => "Превышен размер бэкапа",
+        StatusCode::CONFLICT => "Выполняется другая операция с резервными копиями",
+        StatusCode::REQUEST_TIMEOUT => "Истекло время загрузки бэкапа",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "Ожидается multipart/form-data",
+        StatusCode::INTERNAL_SERVER_ERROR => "Не удалось обработать резервную копию",
+        _ => "Некорректные данные резервной копии",
+    }
+}
+
+fn upload_error(status: StatusCode, message: &str) -> Response<Body> {
+    upload_response(status, json!({"error":message}))
+}
+
+fn upload_response(status: StatusCode, value: Value) -> Response<Body> {
+    let mut response = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(body(value.to_string().into()))
+        .expect("backup upload response");
+    standalone_access::private(response.headers_mut());
+    response
 }
 
 fn private_error(status: StatusCode) -> Response<Body> {

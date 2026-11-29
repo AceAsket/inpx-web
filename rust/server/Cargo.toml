@@ -24,6 +24,7 @@ ipnet = "2"
 jxl = "0.8"
 log = "0.4"
 mail-send = { version = "0.6.1", default-features = false, features = ["ring", "tls12"] }
+multer = "3.1"
 percent-encoding = "2"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }

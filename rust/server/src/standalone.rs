@@ -981,6 +981,11 @@ impl State {
         if self.ebook.matches(request.uri().path()) {
             return Ok(self.ebook.serve(self, request, admission).await);
         }
+        if request.method() == Method::POST
+            && let Some(preview) = self.backups.upload_route(request.uri().path())
+        {
+            return Ok(self.backups.upload(self, request, admission, preview).await);
+        }
         if self.backups.matches(request.uri().path())
             && matches!(*request.method(), Method::GET | Method::HEAD)
         {
