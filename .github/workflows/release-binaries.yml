@@ -228,6 +228,7 @@ jobs:
           name: release-${{ matrix.target }}
           path: ${{ runner.temp }}/inpx-rust-release/release/*
           if-no-files-found: error
+          retention-days: 3
 
   release:
     name: Upload release assets

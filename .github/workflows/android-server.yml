@@ -149,7 +149,7 @@ jobs:
             dist/android/*.apk.sha256
             dist/android/*.metadata.json
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
       - uses: actions/upload-artifact@v6
         if: always()
         with:

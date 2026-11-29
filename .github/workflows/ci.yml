@@ -126,6 +126,7 @@ jobs:
         if: always()
         with:
           name: catalog-ui-screenshots
+          retention-days: 7
           path: |
             ${{ runner.temp }}/catalog-ui/*.png
             ${{ runner.temp }}/telegram-status-ui/*.png
@@ -282,6 +283,7 @@ jobs:
           name: rc15-compatibility-results
           path: ${{ runner.temp }}/parity/results/
           if-no-files-found: ignore
+          retention-days: 7
       - name: Test packaged Rust application and converters
         run: |
           node scripts/binary-smoke-test.js --image inpx-web:ci-rust --rust
