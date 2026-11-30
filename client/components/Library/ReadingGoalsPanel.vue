@@ -1,8 +1,5 @@
 <template>
-    <section class="profile-section">
-        <button type="button" class="goals-toggle" :aria-expanded="open" @click="open=!open">Мои цели <span aria-hidden="true">{{ open ? '▴' : '▾' }}</span></button>
-        <div v-if="open" ref="panel" class="reading-goals"></div>
-    </section>
+    <div ref="panel" class="reading-goals"></div>
 </template>
 <script setup>
 import {ref,watch,onBeforeUnmount,inject} from 'vue';
@@ -12,7 +9,7 @@ import catalog from '../../../shared/reading-goals.json';
 import './goals/panel.css';
 
 const lib=inject(libraryContextKey);
-const open=ref(false), panel=ref(null);
+const panel=ref(null);
 const profile=()=>lib.settings.value.currentUserId || lib.config.value.currentUserId;
 const artwork=require.context('./goals/art',false,/\.jpg$/);
 let release;
@@ -34,4 +31,7 @@ watch([panel,profile],([node,owner])=>{
 },{flush:'post'});
 onBeforeUnmount(()=>release?.());
 </script>
-<style scoped>.goals-toggle{background:none;border:0;color:inherit;font:inherit;font-weight:600;width:100%;text-align:left;cursor:pointer}.goals-toggle span{float:right}</style>
+<style scoped>
+.reading-goals :deep(h3) {font-size: 17px; font-weight: 550; line-height: 1.4; margin: 16px 0 8px;}
+.reading-goals :deep(h4) {font-size: 15px; font-weight: 550; line-height: 1.4; margin: 12px 0 6px;}
+</style>

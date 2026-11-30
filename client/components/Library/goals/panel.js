@@ -58,6 +58,67 @@ function mountReadingGoals(root, catalog, host) {
         btn(main,'Удалить цель',()=>{page();element('p','Удалить эту цель? Полученные значки сохранятся.',main);
             btn(main,'Отмена',()=>detail(g));btn(main,'Удалить',()=>send('remove',{id:g.id}));});
     }
+    function readingCalendar() {
+        element('h3','Календарь чтения',main);
+        const currentMonth=date.getFullYear()*12+date.getMonth();
+        const todayKey=Date.parse(today)/86400000;
+        const through=view.calendarThroughDay ?? todayKey;
+        const previousStart=Date.UTC(date.getFullYear(),date.getMonth()-1,1)/86400000;
+        const firstKnown=view.calendarComplete
+            ? Object.keys(view.calendar).reduce((first,day)=>Math.min(first,Number(day)),previousStart)
+            : through-84;
+        const oldest=new Date(firstKnown*86400000);
+        const oldestMonth=oldest.getUTCFullYear()*12+oldest.getUTCMonth();
+        let selected=currentMonth;
+        const section=element('div',null,main);
+        const header=element('div',null,section);header.className='rg-month-header';
+        const back=btn(header,'‹',()=>showMonth(selected-1));
+        back.setAttribute('aria-label','Предыдущий месяц');
+        const caption=element('strong',null,header);
+        caption.setAttribute('aria-live','polite');
+        const next=btn(header,'›',()=>showMonth(selected+1));
+        next.setAttribute('aria-label','Следующий месяц');
+        const grid=element('div',null,section);grid.className='rg-calendar';
+        const legend=element('small','День чтения',section);legend.className='rg-calendar-key';
+        let start;
+        grid.addEventListener('touchstart',event=>{
+            start=event.touches.length===1 ? event.touches[0] : null;
+        },{passive:true});
+        grid.addEventListener('touchcancel',()=>{start=null;});
+        grid.addEventListener('touchend',event=>{
+            if(!start || event.touches.length || !event.changedTouches.length)return;
+            const touch=event.changedTouches[0],dx=touch.clientX-start.clientX,dy=touch.clientY-start.clientY;
+            start=null;
+            if(Math.abs(dx)>=48 && Math.abs(dx)>1.5*Math.abs(dy))showMonth(selected+(dx<0?1:-1));
+        },{passive:true});
+        function showMonth(target) {
+            selected=Math.max(oldestMonth,Math.min(currentMonth,target));
+            const year=Math.floor(selected/12),month=selected%12;
+            const first=new Date(Date.UTC(year,month,1));
+            const count=new Date(Date.UTC(year,month+1,0)).getUTCDate();
+            caption.textContent=first.toLocaleDateString('ru-RU',{month:'long',year:'numeric',timeZone:'UTC'});
+            back.disabled=selected<=oldestMonth;next.disabled=selected===currentMonth;
+            grid.replaceChildren();
+            for(const day of ['Пн','Вт','Ср','Чт','Пт','Сб','Вс']) element('span',day,grid);
+            const leading=(first.getUTCDay()+6)%7;
+            for(let i=0;i<leading;i++) element('i',null,grid).setAttribute('aria-hidden','true');
+            for(let n=1;n<=count;n++) {
+                const day=first.getTime()/86400000+n-1;
+                const iso=new Date(day*86400000).toISOString().slice(0,10);
+                const seconds=view.calendar[day] || 0;
+                const cell=element('time',String(n),grid);cell.dateTime=iso;
+                if(iso===today) cell.setAttribute('aria-current','date');
+                if(iso>today) cell.className='rg-future';
+                else if(seconds>0) cell.className='rg-read';
+                const duration=seconds>0 && seconds<60?'меньше минуты':Math.floor(seconds/60)+' мин';
+                const missing=day>through || (!view.calendarComplete && day<=firstKnown && !seconds);
+                if(missing && iso<=today) cell.classList.add('rg-unknown');
+                cell.title=iso+(iso>today?'':missing?' · нет данных':' · '+duration);
+                cell.setAttribute('aria-label',cell.title);
+            }
+        }
+        showMonth(currentMonth);
+    }
     function display() {
         page();if(view.cached)msg.textContent='Сохранённые данные · сервер сейчас недоступен';
         btn(main,'Добавить цель',choose);
@@ -68,15 +129,7 @@ function mountReadingGoals(root, catalog, host) {
             element('small',(g.complete?'Выполнено · ':g.expired?'Срок прошёл · ':'')+g.count+' из '+g.target,b);
             const bar=element('progress',null,b);bar.max=g.target;bar.value=g.count;
         }
-        element('h3','Календарь чтения',main);
-        const cal=element('div',null,main);cal.className='rg-calendar';
-        const end=Math.floor((Date.now()/1000+zone*60)/86400);
-        for(let day=end-27;day<=end;day++) {
-            const d=new Date(day*86400000),minutes=Math.floor((view.calendar[day] || 0)/60);
-            const cell=element('span',String(d.getUTCDate()),cal);
-            cell.className=minutes?'rg-read':'';cell.title=d.toISOString().slice(0,10)+' · '+minutes+' мин';
-            cell.setAttribute('aria-label',cell.title);
-        }
+        readingCalendar();
         if(view.monthNotes?.length) btn(main,'Заметки этого месяца · '+view.monthNotes.length,()=>{
             page();btn(main,'‹ Мои цели',display);
             for(const n of view.monthNotes){element('h4',title(n.uid),main);element('blockquote',n.excerpt,main);element('p',n.note,main);}

@@ -286,6 +286,6 @@
         ...Object.values(state.earned).flatMap(x=>x.books),...monthNotes.map(n=>n.uid),...shelves.flatMap(s=>s.books)]);
     return JSON.stringify({state,view:{goals,earned:state.earned,shelves,monthNotes,
         notes:notes.filter(n=>state.earned.margins?.books?.includes(n.uid)),
-        calendar:Object.fromEntries(daily(textSpans,zone,now-84*DAY)),
+        calendar:Object.fromEntries(daily(textSpans,zone)),calendarComplete:true,calendarThroughDay:utcDay(now,zone),
         books:[...needed].map(uid=>meta.get(uid)||{uid,title:uid})}});
 })

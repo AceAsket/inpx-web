@@ -14,10 +14,11 @@ fn reading_goals_events_are_idempotent_across_devices_and_calendar_midnight() {
     let midnight = NOW - NOW % DAY;
     let event = json!({"uid":"one","mode":"text","start":midnight-30,"end":midnight+30});
     let other = json!({"uid":"two","mode":"text","start":midnight,"end":midnight+50});
+    let old = json!({"uid":"one","mode":"text","start":midnight-160*DAY,"end":midnight-160*DAY+12});
     let mut state = Value::Null;
     for _ in 0..2 {
         state = run(
-            json!({"op":"activity","now":NOW,"request":{"events":[event,other]},"state":state}),
+            json!({"op":"activity","now":NOW,"request":{"events":[event,other,old]},"state":state}),
         )["state"]
             .clone();
     }
@@ -25,9 +26,12 @@ fn reading_goals_events_are_idempotent_across_devices_and_calendar_midnight() {
     let calendar = &out["view"]["calendar"];
     assert_eq!(calendar[(midnight / DAY - 1).to_string()], 30);
     assert_eq!(calendar[(midnight / DAY).to_string()], 50);
+    assert_eq!(calendar[(midnight / DAY - 160).to_string()], 12);
+    assert_eq!(out["view"]["calendarComplete"], true);
+    assert_eq!(out["view"]["calendarThroughDay"], NOW / DAY);
     assert_eq!(
         state["activity"]["one"]["text"].as_array().unwrap().len(),
-        1
+        2
     );
     let merged = run(json!({"op":"import","now":NOW,"state":state,"incoming":state}));
     assert_eq!(merged, state);

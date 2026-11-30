@@ -15,10 +15,18 @@
             <section class="profile-section profile-links" aria-label="Настройки профиля и библиотеки">
                 <button type="button" @click="library.openProfiles()"><q-icon name="la la-users-cog" size="25px" /><span>Профили и личные настройки<small>Вход, синхронизация и получатели книг</small></span><q-icon name="la la-angle-right" /></button>
                 <button type="button" @click="library.openLists()"><q-icon name="la la-bookmark" size="25px" /><span>Полки и списки чтения<small>Ваши подборки и умные полки</small></span><q-icon name="la la-angle-right" /></button>
+                <button v-if="hasReadingGoals" type="button" aria-haspopup="dialog" @click="goalsOpen = true">
+                    <q-icon name="la la-book-open" size="25px" aria-hidden="true" />
+                    <span>Мои цели<small>Цели чтения, календарь и достижения</small></span>
+                    <q-icon name="la la-angle-right" aria-hidden="true" />
+                </button>
                 <button v-if="config.profileAuthorized" type="button" @click="library.openFollows()"><q-icon name="la la-star" size="25px" /><span>Избранные авторы и серии<small>Новые книги любимых авторов</small></span><q-icon name="la la-angle-right" /></button>
                 <button type="button" @click="library.openSettings()"><q-icon name="la la-sliders-h" size="25px" /><span>Настройки библиотеки<small>{{ config.currentUserProfile?.isAdmin ? 'Каталог, источники и администрирование' : 'Каталог, карточки и подборки' }}</small></span><q-icon name="la la-angle-right" /></button>
             </section>
-            <ReadingGoalsPanel v-if="config.profileAuthorized && config.clientApi?.features?.includes('readingGoals')" />
+            <DialogSurface v-if="hasReadingGoals" v-model="goalsOpen" variant="reading-goals">
+                <template #header>Мои цели</template>
+                <ReadingGoalsPanel />
+            </DialogSurface>
             <ProfileTotpPanel v-if="config.profileAuthorized && config.clientApi?.features?.includes('profileTotp')" class="q-mb-lg" />
             <TelegramAccountPanel v-if="config.profileAuthorized" class="q-mb-lg" />
             <div class="profile-bottom"><span>{{ config.name || 'INPX Web' }} {{ config.webAppVersion || config.version }}</span><ProfileLogout /></div>
@@ -27,19 +35,23 @@
 </template>
 
 <script setup>
-import {computed, defineAsyncComponent} from 'vue';
+import {computed, defineAsyncComponent, ref, watch} from 'vue';
 import {useStore} from 'vuex';
 import TelegramAccountPanel from './TelegramAccountPanel.vue';
 import AppConnectionSettings from './AppConnectionSettings.vue';
+import DialogSurface from '../share/DialogSurface.vue';
 import ProfileLogout from '../share/ProfileLogout.vue';
 import {useLibraryPage} from './useLibraryPage';
 
 const ReadingGoalsPanel = defineAsyncComponent(() => import('./ReadingGoalsPanel.vue'));
 const ProfileTotpPanel = defineAsyncComponent(() => import('./ProfileTotpPanel.vue'));
-const {library} = useLibraryPage('Профиль', () => {});
+const {library, active} = useLibraryPage('Профиль', () => {});
 const {config, settings} = library;
 const store = useStore();
 const name = computed(() => config.value.currentUserProfile?.name || 'Общий профиль');
+const hasReadingGoals = computed(() => config.value.profileAuthorized && config.value.clientApi?.features?.includes('readingGoals'));
+const goalsOpen = ref(false);
+watch([active, hasReadingGoals, () => config.value.currentUserId], () => {goalsOpen.value = false;});
 </script>
 
 <style scoped>
