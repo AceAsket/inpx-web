@@ -14,7 +14,7 @@ use inpx_catalog::reader_state::apply_metadata_override;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{State, remote::Unavailable};
+use super::{State, remote::Unavailable, resources::AdmissionPermit};
 use crate::http::{Body, BodyError, body};
 use crate::request_access::Admission;
 use crate::standalone_access::{self, BLOCKED_PROFILE, PROXY_SCOPE, ReaderAuthError};
@@ -44,7 +44,7 @@ pub(super) async fn serve(
         if uid.is_empty() || uid.encode_utf16().count() > 1024 {
             return Err(err(StatusCode::BAD_REQUEST, "bookUid is empty"));
         }
-        let Some(_permit) = state.download_slots.try_take() else {
+        let Some(permit) = state.download_slots.try_take() else {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server_busy"));
         };
         let loaded = state.downloads.book_info(
@@ -67,14 +67,14 @@ pub(super) async fn serve(
                         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                     apply_metadata_override(book, &overrides);
                 }
-                Ok(value)
+                Ok((value, permit))
             }
             Ok(None) => Err(err(StatusCode::NOT_FOUND, "404 Файл не найден")),
             Err(error) => Err(book_info_failure(error.as_ref())),
         }
     })
     .await;
-    let value = match prepared {
+    let (value, permit) = match prepared {
         Ok(Ok(value)) => value,
         Ok(Err((status, message))) => return json_error(status, &message),
         Err(_) => {
@@ -88,7 +88,7 @@ pub(super) async fn serve(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::VARY, "Accept-Encoding")
-        .body(stream_json(value, gzip))
+        .body(stream_json(value, gzip, permit))
         .expect("valid reader book response");
     if gzip {
         response
@@ -229,11 +229,13 @@ impl Write for ChannelWriter {
     }
 }
 
-fn stream_json(value: Value, gzip: bool) -> Body {
+fn stream_json(value: Value, gzip: bool, permit: AdmissionPermit) -> Body {
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
     let err_tx = tx.clone();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let result = write_json(tx, &value, gzip);
+        drop(value);
         if let Err(error) = result
             && error.kind() != io::ErrorKind::BrokenPipe
         {
@@ -264,13 +266,15 @@ fn write_json(
 #[cfg(test)]
 mod tests {
     use std::io::{self, Read};
+    use std::time::Duration;
 
     use flate2::read::GzDecoder;
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
 
-    use super::{stream_json, write_json};
+    use super::super::resources::AdmissionSlots;
+    use super::{CHANNEL_CAPACITY, CHUNK_BYTES, stream_json, write_json};
 
     fn sample_payload() -> Value {
         let paragraphs: Vec<String> = (0..1200)
@@ -288,7 +292,8 @@ mod tests {
     async fn stream_json_gzip_round_trip() {
         let payload = sample_payload();
         let raw_len = serde_json::to_vec(&payload).unwrap().len();
-        let compressed = stream_json(payload.clone(), true)
+        let permit = AdmissionSlots::new(1).try_take().unwrap();
+        let compressed = stream_json(payload.clone(), true, permit)
             .collect()
             .await
             .expect("collect gzipped stream")
@@ -305,13 +310,31 @@ mod tests {
     #[tokio::test]
     async fn stream_json_raw_round_trip() {
         let payload = sample_payload();
-        let raw = stream_json(payload.clone(), false)
+        let permit = AdmissionSlots::new(1).try_take().unwrap();
+        let raw = stream_json(payload.clone(), false, permit)
             .collect()
             .await
             .expect("collect raw stream")
             .to_bytes();
         let parsed: Value = serde_json::from_slice(&raw).expect("parse raw json");
         assert_eq!(parsed, payload);
+    }
+
+    #[tokio::test]
+    async fn stream_releases_admission_after_disconnect() {
+        let slots = AdmissionSlots::new(1);
+        let permit = slots.try_take().unwrap();
+        let payload = Value::String("x".repeat(CHUNK_BYTES * (CHANNEL_CAPACITY + 2)));
+        let mut body = stream_json(payload, false, permit);
+        assert!(body.frame().await.unwrap().is_ok());
+        assert!(slots.try_take().is_none(), "a slow response holds its slot");
+        drop(body);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), slots.take())
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

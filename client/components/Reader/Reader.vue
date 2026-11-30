@@ -1866,6 +1866,7 @@ class Reader {
     readerProgressGeneration = 0;
     readerProgressRevision = 0;
     readerLoadJobId = 0;
+    readerRequestController = null;
     readerBackgroundMaxBytes = 4 * 1024 * 1024;
     statusClockText = '';
     statusClockTimer = null;
@@ -8330,6 +8331,8 @@ class Reader {
     cancelReaderLoad() {
         this.clearPagedOrientation();
         this.readerLoadJobId++;
+        this.readerRequestController?.abort();
+        this.readerRequestController = null;
         if (this.readerImageProbeCancels) {
             for (const cancel of Array.from(this.readerImageProbeCancels))
                 cancel();
@@ -8346,6 +8349,8 @@ class Reader {
         if (!this.readerSourceKey) return;
         this.clearPagedOrientation();
         const loadJobId = ++this.readerLoadJobId;
+        this.readerRequestController?.abort();
+        this.readerRequestController = null;
         if (this.readerImageProbeCancels) {
             for (const cancel of Array.from(this.readerImageProbeCancels))
                 cancel();
@@ -8465,10 +8470,20 @@ class Reader {
                     stateResponse: (source.stateResponse || {}),
                 });
             } else {
-                const [bookResponse, stateResponseRaw] = await Promise.all([
-                    api.getReaderBook(bookUid),
-                    api.getReaderState(bookUid, {suppressProfileLogin: true}).catch(() => ({preferences: {}, progress: {}})),
-                ]);
+                const controller = new AbortController();
+                this.readerRequestController = controller;
+                const {signal} = controller;
+                let bookResponse, stateResponseRaw;
+                try {
+                    [bookResponse, stateResponseRaw] = await Promise.all([
+                        api.getReaderBook(bookUid, {signal}),
+                        api.getReaderState(bookUid, {signal, suppressProfileLogin: true}).catch(() => null),
+                    ]);
+                } finally {
+                    if (this.readerRequestController === controller)
+                        this.readerRequestController = null;
+                    controller.abort();
+                }
                 if (loadJobId !== this.readerLoadJobId) return;
                 const stateResponse = (stateResponseRaw || {preferences: {}, progress: {}});
 

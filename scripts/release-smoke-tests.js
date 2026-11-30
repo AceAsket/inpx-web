@@ -1885,8 +1885,9 @@ async function testChildProcessExitUnblocksLeakedStdioHandles() {
         }
     }
 
-    // Case 3: canDrain defers drain timeout while consumer is still busy, then resolves promptly.
+    // Case 3: canDrain defers drain while a JSON Lines consumer is busy.
     {
+        const readJsonLines = require('../server/core/readJsonLines');
         const script = [
             "const {spawn} = require('node:child_process');",
             "const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {detached: true, stdio: 'inherit', windowsHide: true});",
@@ -1895,8 +1896,9 @@ async function testChildProcessExitUnblocksLeakedStdioHandles() {
         ].join('\n');
         const started = Date.now();
         const child = spawn(process.execPath, ['-e', script], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
-        const lines = createInterface({input: child.stdout, crlfDelay: Infinity});
+        child.stderr.resume();
         let allowDrain = false;
+        let drained = false;
         let exitAt = 0;
         let unblockTimer;
         child.once('exit', () => {
@@ -1904,16 +1906,20 @@ async function testChildProcessExitUnblocksLeakedStdioHandles() {
             unblockTimer = setTimeout(() => { allowDrain = true; }, 220);
             unblockTimer.unref?.();
         });
-        const done = waitForChildClose(child, {onDrainTimeout: () => lines.close(), canDrain: () => allowDrain, drainMs: 80});
+        const done = waitForChildClose(child, {
+            onDrainTimeout: () => {drained = true;},
+            canDrain: () => allowDrain,
+            drainMs: 80,
+        });
         let sleeperPid = 0;
         try {
-            for await (const line of lines) {
-                const message = JSON.parse(line);
+            for await (const message of readJsonLines(child.stdout, () => drained)) {
                 sleeperPid = message.pid;
             }
             const result = await done;
             const finishedAt = Date.now();
             assert.deepStrictEqual(result, {error: undefined, code: 0, signal: null});
+            assert.strictEqual(drained, true, 'The inherited pipe was closed explicitly');
             assert.strictEqual(allowDrain, true, 'waitForChildClose must not resolve while canDrain() returns false');
             assert.ok(exitAt > 0 && finishedAt - exitAt >= 200, 'waitForChildClose must defer drain until canDrain() returns true');
             assert.ok(finishedAt - started < 5000, 'waitForChildClose must resolve promptly once canDrain() returns true');
@@ -1921,7 +1927,6 @@ async function testChildProcessExitUnblocksLeakedStdioHandles() {
         } finally {
             clearTimeout(unblockTimer);
             allowDrain = true;
-            lines.close();
             if (child.exitCode === null && child.signalCode === null) child.kill();
             killPid(sleeperPid);
             await done;

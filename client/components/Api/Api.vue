@@ -88,6 +88,7 @@ class Api {
     currentUserId = '';
     profileAccessToken = '';
     profileSigningOut = false;
+    readerBookRequests = new Set();
     profileLoginPromise = null;
     _configFetchPromise = null;
     indexWaitMessage = '';
@@ -796,6 +797,19 @@ class Api {
         if (!this.usesReaderBookHttp())
             return await this.request({action: 'get-book-info', bookUid, readerOnly: true}, 300, options);
 
+        const controller = new AbortController();
+        const abort = () => controller.abort(options.signal.reason);
+        options.signal?.addEventListener('abort', abort, {once: true});
+        this.readerBookRequests.add(controller);
+        try {
+            return await this.requestReaderBookHttp(bookUid, {...options, signal: controller.signal});
+        } finally {
+            this.readerBookRequests.delete(controller);
+            options.signal?.removeEventListener('abort', abort);
+        }
+    }
+
+    async requestReaderBookHttp(bookUid, options) {
         let retryCount = 0;
         const maxRetries = 5;
         for (;;) {
@@ -1048,6 +1062,8 @@ class Api {
         if (this.$store.state.config.profileBoundId)
             throw new Error('Профиль выбран через SSO. Для выхода завершите сеанс SSO.');
         this.profileSigningOut = true;
+        for (const controller of this.readerBookRequests)
+            controller.abort(new Error('Выполняется выход из профиля'));
         try { await this.logoutUserProfile(); }
         catch (error) { this.profileSigningOut = false; throw error; }
         // Clear the stored credentials before settings watchers can restore them.

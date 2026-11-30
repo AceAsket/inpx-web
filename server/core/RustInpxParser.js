@@ -7,9 +7,12 @@ const infoFiles = ['collection.info', 'structure.info', 'version.info'];
 
 async function parse(binary, file, onFile, onBooks) {
     const child = spawn(binary, ['--stream', file], {windowsHide:true, stdio:['ignore','pipe','pipe']});
-    let stderr = '', busy = false;
+    let stderr = '', busy = false, drained = false;
     child.stderr.setEncoding('utf8').on('data', data => {stderr = (stderr + data).slice(-2048);});
-    const done = waitForChildClose(child, {canDrain: () => !busy}).then(({error, code, signal}) => {
+    const done = waitForChildClose(child, {
+        canDrain: () => !busy,
+        onDrainTimeout: () => {drained = true;},
+    }).then(({error, code, signal}) => {
         if (error) return error;
         return code === 0 ? null : new Error(stderr.trim() || `Rust INPX reader exited (${signal || code})`);
     });
@@ -20,7 +23,7 @@ async function parse(binary, file, onFile, onBooks) {
     };
     let metadata, totalFiles, current = 0, batch = [];
     try {
-        for await (const frame of readJsonLines(child.stdout)) {
+        for await (const frame of readJsonLines(child.stdout, () => drained)) {
             if (!metadata) {
                 if (!Array.isArray(frame.info?.recStruct) || !Number.isSafeInteger(frame.totalFiles) || frame.totalFiles < 3)
                     throw new Error('Invalid Rust INPX header');
