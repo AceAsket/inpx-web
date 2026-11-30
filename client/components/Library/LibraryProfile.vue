@@ -18,6 +18,7 @@
                 <button v-if="config.profileAuthorized" type="button" @click="library.openFollows()"><q-icon name="la la-star" size="25px" /><span>Избранные авторы и серии<small>Новые книги любимых авторов</small></span><q-icon name="la la-angle-right" /></button>
                 <button type="button" @click="library.openSettings()"><q-icon name="la la-sliders-h" size="25px" /><span>Настройки библиотеки<small>{{ config.currentUserProfile?.isAdmin ? 'Каталог, источники и администрирование' : 'Каталог, карточки и подборки' }}</small></span><q-icon name="la la-angle-right" /></button>
             </section>
+            <ReadingGoalsPanel v-if="config.profileAuthorized && config.clientApi?.features?.includes('readingGoals')" />
             <ProfileTotpPanel v-if="config.profileAuthorized && config.clientApi?.features?.includes('profileTotp')" class="q-mb-lg" />
             <TelegramAccountPanel v-if="config.profileAuthorized" class="q-mb-lg" />
             <div class="profile-bottom"><span>{{ config.name || 'INPX Web' }} {{ config.webAppVersion || config.version }}</span><ProfileLogout /></div>
@@ -33,6 +34,7 @@ import AppConnectionSettings from './AppConnectionSettings.vue';
 import ProfileLogout from '../share/ProfileLogout.vue';
 import {useLibraryPage} from './useLibraryPage';
 
+const ReadingGoalsPanel = defineAsyncComponent(() => import('./ReadingGoalsPanel.vue'));
 const ProfileTotpPanel = defineAsyncComponent(() => import('./ProfileTotpPanel.vue'));
 const {library} = useLibraryPage('Профиль', () => {});
 const {config, settings} = library;

@@ -151,7 +151,7 @@ impl Socket {
         web_config.extend(json!({
             "name":NAME,"version":VERSION,"branch":"production","dbVersion":"15",
             "rootPathStatic":root,"freeAccess":free_access,
-            "clientApi":{"version":1,"features":["resumeSession","readerEvents","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","adminDashboard","adminBackupHttpUpload"]},
+            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","adminDashboard","adminBackupHttpUpload"]},
             "libraryProtocol":{"version":1,"features":["metadata","ratings"]},
             "opdsRoot":config["opds"]["root"].as_str().unwrap_or("/opds"),
             "extendedSearch":config["extendedSearch"]!=false,
@@ -365,6 +365,7 @@ impl Socket {
                 | "change-library-follow"
                 | "update-discovery-preferences"
                 | "record-discovery-events"
+                | "reading-goals"
                 | "update-shared-discovery-config"
                 | "update-book-metadata"
                 | "start-isbn-index"
@@ -865,6 +866,23 @@ impl Socket {
                 .access
                 .with_profile(profile_request, |store, owner, stamp| {
                     store.bookmark_request(owner, stamp, &action, &request)
+                })
+                .unwrap_or_else(|failure| fault(&failure.to_string())),
+            "reading-goals" => state
+                .access
+                .with_personal_profile(profile_request, |store, owner, stamp| {
+                    let catalogue = state.index.catalogue.read().expect("open catalogue");
+                    let permit = (request["operation"].as_str().unwrap_or("get") == "get")
+                        .then(|| self.previews.try_take())
+                        .flatten();
+                    let sources = permit.as_ref().map(|_| state.index.sources());
+                    store.reading_goals(
+                        owner,
+                        stamp,
+                        &request,
+                        catalogue.as_ref(),
+                        sources.as_ref().map(|list| list.as_slice()),
+                    )
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "get-library-follows" | "change-library-follow" => state

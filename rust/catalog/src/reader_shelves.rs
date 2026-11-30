@@ -586,6 +586,11 @@ fn change_list(
             let enabled = truthy(&request["enabled"]);
             if enabled {
                 if !entries.iter().any(|entry| entry.book_uid == uid) {
+                    if string(&row["name"]).trim().to_lowercase() == "на потом"
+                        && data["users"][user_index]["readingGoals"]["waiting"][uid].is_null()
+                    {
+                        data["users"][user_index]["readingGoals"]["waiting"][uid] = updated.into();
+                    }
                     entries.push(Entry {
                         book_uid: uid.into(),
                         read: false,
@@ -703,6 +708,11 @@ fn set_progress(user: &mut Value, uids: &[String], read: bool, updated: &str) ->
     let generation = number(&user["readerProgressGeneration"]).max(0.0) as u64;
     if !user["readerProgress"].is_object() {
         user["readerProgress"] = json!({});
+    }
+    if read {
+        for uid in uids {
+            super::goals::transition(user, uid, &json!({"percent":1,"updatedAt":updated}));
+        }
     }
     let progress = user["readerProgress"]
         .as_object_mut()

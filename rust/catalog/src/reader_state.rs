@@ -19,6 +19,8 @@ mod discovery;
 pub use discovery::shared_discovery;
 #[path = "reader_follows.rs"]
 mod follows;
+#[path = "reader_goals.rs"]
+mod goals;
 #[path = "reader_library.rs"]
 mod library;
 #[path = "reader_metadata.rs"]
@@ -241,7 +243,8 @@ impl ReaderState {
         line.push('\n');
         let can_append = progress_journal::valid_checkpoint(&snapshot.checkpoint)
             && snapshot.offset.max(33).saturating_add(line.len()) <= progress_journal::MAX_BYTES;
-        if can_append {
+        let goal_boundary = goals::transition(&mut snapshot.data["users"][index], uid, &progress);
+        if can_append && !goal_boundary {
             let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             if atomic_file::current_stamp(&self.file)?.as_deref() != Some(expected) {
                 return Err("Файл профилей изменился, повторите запрос".into());

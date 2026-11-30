@@ -1619,6 +1619,7 @@ const _ = {cloneDeep, debounce, isEqual};
 import he from 'he';
 import ReaderAudio from './ReaderAudio.vue';
 import ReaderBrowserSpeech from './ReaderBrowserSpeech.vue';
+import {goalClock} from './readingGoalClock';
 import readerPreferencesStorage from './readerPreferencesStorage';
 import {clearStoredReaderProgress, readerProgressStorageKey} from './readerProgressStorage';
 import * as pageCache from './readerPageCache';
@@ -2041,6 +2042,8 @@ class Reader {
     }
 
     mounted() {
+        this.goalClock = goalClock(()=>({owner:this.currentUserId,uid:this.bookUid,index:this.currentSectionIndex,
+            ready:!!(this.currentUserId && this.config.profileAuthorized && this.config.clientApi?.features?.includes('readingGoals') && this.readerActive && !this.loading && !this.isStandaloneMode && this.bookUid)}),()=>this.$root.api,'text');
         window.addEventListener('beforeunload', this.handleBeforeUnload);
         document.addEventListener('fullscreenchange', this.handleFullscreenChange);
         window.addEventListener('resize', this.handleWindowResize);
@@ -2077,6 +2080,7 @@ class Reader {
     }
 
     deactivated() {
+        this.goalClock?.stop();
         this.readerActive = false;
         this.cancelReaderLoad();
         this.flushProgress();
@@ -2089,6 +2093,7 @@ class Reader {
     }
 
     beforeUnmount() {
+        this.goalClock?.dispose();
         this.readerActive = false;
         this.cancelReaderLoad();
         window.removeEventListener('beforeunload', this.handleBeforeUnload);
@@ -9430,6 +9435,8 @@ class Reader {
     }
 
     jumpToBookmark(bookmark = {}) {
+        if(bookmark.note && this.bookUid && this.config.profileAuthorized && this.config.clientApi?.features?.includes('readingGoals'))
+            this.$root.api.request({action:'reading-goals',operation:'visit',bookUid:this.bookUid,markId:bookmark.id},15,{suppressProfileLogin:true}).catch(()=>{});
         this.clearPendingReaderNavigationRestore({clearNoteReturn: true});
         this.bookmarksDialogOpen = false;
         this.chromeHidden = false;
