@@ -117,7 +117,7 @@
             <q-btn v-if="(!src || isPreview) && !busy" class="reader-audio-start" :disabled="planLoading || (supportsOptions && tuningDirty)" no-caps outline icon="la la-headphones" :label="error ? 'Повторить подготовку' : mode === 'book' ? 'Создать аудиокнигу' : 'Подготовить и слушать'" @click="prepare(false)" />
             <audio
                 v-show="src" ref="audio" :src="src || undefined" controls preload="metadata"
-                @loadedmetadata="restorePosition" @play="onPlay" @playing="followCurrentClip" @pause="onPause"
+                @loadedmetadata="restorePosition" @play="onPlay" @playing="followCurrentClip(); goalClock?.sample()" @pause="onPause($event); goalClock?.stop()" @waiting="goalClock?.stop()"
                 @timeupdate="onTimeUpdate" @seeked="savePosition(true)" @ended="onEnded" @error="onAudioError"
             />
             <audio ref="preloadAudio" class="reader-audio-preload" :src="nextSrc || undefined" preload="auto" aria-hidden="true" />
@@ -130,6 +130,7 @@
 </template>
 
 <script>
+const {goalClock} = require('./readingGoalClock');
 const {defaultSpeechOptions, normalizeSpeechOptions, hasSpeechOptions} = require('../../../shared/speechOptions');
 const sleep = require('../../../shared/AudioSleepTimer');
 const speechFollow = require('./readerSpeechFollow');
@@ -205,14 +206,20 @@ export default {
         mode() { this.clearAudio(); this.chapters = []; this.chapterIndex = 0; this.loadPlan(); },
     },
     mounted() {
+        this.goalClock=goalClock(()=>{
+            const config=this.$store.state.config || {}, audio=this.$refs.audio;
+            return {owner:this.$store.state.settings?.currentUserId || config.currentUserId,uid:this.bookUid,
+                ready:!!(this.bookUid && config.profileAuthorized && config.clientApi?.features?.includes('readingGoals') && !this.isPreview && audio && !audio.paused && !audio.ended && audio.readyState>=3)};
+        },()=>this.$root.api,'audio');
         this.pageHideHandler = () => this.close();
         window.addEventListener('pagehide', this.pageHideHandler);
     },
     beforeUnmount() {
+        this.goalClock?.dispose();
         this.close();
         window.removeEventListener('pagehide', this.pageHideHandler);
     },
-    deactivated() { this.close(); },
+    deactivated() { this.goalClock?.stop(); this.close(); },
     methods: {
         syncProviderConfig(source = null) {
             const config = this.$store.state.config || {};
