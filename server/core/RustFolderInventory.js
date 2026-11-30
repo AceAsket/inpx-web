@@ -1,6 +1,7 @@
 const {spawn} = require('node:child_process');
 const {resolve} = require('node:path');
 const {createInterface} = require('node:readline');
+const {waitForChildClose} = require('./ChildProcessExit');
 
 async function readInventory(binary, root, signal) {
     signal?.throwIfAborted();
@@ -9,13 +10,11 @@ async function readInventory(binary, root, signal) {
     });
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', data => {stderr = (stderr + data).slice(-2048);});
-    const done = new Promise(resolve => {
-        let failure;
-        child.once('error', error => {failure = error;});
-        child.once('close', (code, signalCode) => resolve(failure || (code === 0 ? null :
-            new Error(stderr.trim() || `Rust folder inventory exited (${signalCode || code})`))));
-    });
     const lines = createInterface({input:child.stdout, crlfDelay:Infinity});
+    const done = waitForChildClose(child, {onDrainTimeout: () => lines.close()}).then(({error, code, signal: signalCode}) => {
+        if (error) return error;
+        return code === 0 ? null : new Error(stderr.trim() || `Rust folder inventory exited (${signalCode || code})`);
+    });
     const files = [];
     try {
         for await (const line of lines) {

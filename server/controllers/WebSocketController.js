@@ -17,7 +17,7 @@ const cleanPeriod = 1*60*1000;//1 минута
 const closeSocketOnIdle = 5*60*1000;//5 минут
 
 class WebSocketController {
-    constructor(wss, webAccess, config, security = null, readingListStore) {
+    constructor(wss, webAccess, config, security = null, readingListStore, options = {}) {
         this.config = config;
         this.isDevelopment = (config.branch == 'development');
         this.security = security;
@@ -25,7 +25,7 @@ class WebSocketController {
         this.webAccess = webAccess;
 
         this.workerState = new WorkerState();
-        this.webWorker = new WebWorker(config, readingListStore);
+        this.webWorker = new WebWorker(config, readingListStore, options);
         this.profileAccess = security ? new ProfileAccess(config, this.webWorker, security) : null;
 
         this.wss = wss;

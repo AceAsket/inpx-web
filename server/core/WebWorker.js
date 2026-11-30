@@ -686,7 +686,7 @@ function getAuthorArchiveEntryHash(entryName = '') {
 let instance = null;
 
 class WebWorker {
-    constructor(config, readingListStore) {
+    constructor(config, readingListStore, options = {}) {
         if (!instance) {
             this.config = config;
             this.workerState = new WorkerState();
@@ -729,18 +729,20 @@ class WebWorker {
                 await this.closeDb();
             });
 
-            this.indexBootController = new AbortController();
-            this.indexBoot = this.loadOrCreateDb(false, 0, this.indexBootController.signal).finally(() => {
-                this.indexBootController = null;
-                this.indexBoot = null;
-            });
+            this.indexBootController = null;
+            this.indexBoot = null;
+            this.indexBootStarted = false;
+            this.getBackupVault();
+            asyncExit.add(() => this.backupVault?.stop());
+            if (options.deferIndexBoot)
+                this.setMyState(ssDbLoading);
+            else
+                this.startIndexBoot();
             this.periodicLogServerStats();//no await
 
             this.periodicCleanDir();//no await
             this.periodicCheckInpx();//no await
             this.periodicCheckNewRelease();//no await
-            this.getBackupVault().start();
-            asyncExit.add(() => this.backupVault.stop());
             this.getTelegramBot().configure();
             asyncExit.add(async() => {this.telegramBot.stop(); await this.telegramBot.idle();});
 
@@ -748,6 +750,19 @@ class WebWorker {
         }
 
         return instance;
+    }
+
+    startIndexBoot() {
+        this.getBackupVault().start();
+        if (this.indexBoot || this.indexBootStarted || this.indexRefresh)
+            return this.indexBoot || this.indexRefresh;
+        this.indexBootStarted = true;
+        this.indexBootController = new AbortController();
+        this.indexBoot = this.loadOrCreateDb(false, 0, this.indexBootController.signal).finally(() => {
+            this.indexBootController = null;
+            this.indexBoot = null;
+        });
+        return this.indexBoot;
     }
 
     checkMyState() {
@@ -1007,6 +1022,8 @@ class WebWorker {
     recreateDb() {
         if (this.indexBoot && this.myState !== ssNormal) return this.indexBoot;
         if (this.indexRefresh) return this.indexRefresh;
+        this.indexBootStarted = true;
+        this.backupVault?.start();
 
         const controller = new AbortController();
         this.indexRefreshController = controller;

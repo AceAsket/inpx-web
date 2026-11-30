@@ -1,15 +1,14 @@
 const fs = require('fs-extra');
 const path = require('node:path');
-const {execFile,spawn} = require('node:child_process');
+const {spawn} = require('node:child_process');
 const {createInterface} = require('node:readline');
-const {promisify} = require('node:util');
+const {waitForChildClose} = require('./ChildProcessExit');
 const {getEnabledLibrarySources} = require('./LibrarySources');
 const InpxHashCreator = require('./InpxHashCreator');
 const {executable,lookupGeneration} = require('./RustLookupIndex');
 const {preparePatch,writeStoreMarker} = require('./RustBookStoreBuild');
 
 const postingTables = ['author','series','title','word','genre','lang','del','date','librate','ext','source'];
-const runFile = promisify(execFile);
 
 async function prepare(binary, directory, request, report, signal) {
     signal?.throwIfAborted();
@@ -18,9 +17,9 @@ async function prepare(binary, directory, request, report, signal) {
     let stderr = '', inputError;
     child.stderr.setEncoding('utf8').on('data',part => {stderr = (stderr + part).slice(-2048);});
     child.stdin.on('error',error => {inputError = error;});
-    const done = new Promise(resolve => {
-        child.once('error',resolve);
-        child.once('close',(code,signal) => resolve(code === 0 ? null : new Error(stderr.trim() || `Rust catalogue update exited (${signal || code})`)));
+    const done = waitForChildClose(child, {onDrainTimeout: () => lines.close()}).then(({error, code, signal: exitSignal}) => {
+        if (error) return error;
+        return code === 0 ? null : new Error(stderr.trim() || `Rust catalogue update exited (${exitSignal || code})`);
     });
     const abort = () => child.kill();
     signal?.addEventListener('abort',abort,{once:true});
@@ -29,8 +28,11 @@ async function prepare(binary, directory, request, report, signal) {
         child.stdin.end(JSON.stringify(request));
         for await (const line of lines) {
             const message = JSON.parse(line);
-            if (message.summary) summary = message.summary;
-            else report(message);
+            if (message.summary) {
+                summary = message.summary;
+                break;
+            }
+            report(message);
         }
         const error = await done;
         signal?.throwIfAborted();
@@ -119,12 +121,24 @@ async function publishFolderCaches(directory,report,signal) {
     signal?.throwIfAborted();
     const staged=path.join(directory,'.folder-cache');
     if (!await fs.pathExists(staged)) return;
+    let child, done;
     try {
-        await runFile(executable(),['publish-folder-cache',directory],{windowsHide:true,signal});
+        child = spawn(executable(),['publish-folder-cache',directory],{windowsHide:true,stdio:['ignore','ignore','pipe'],signal});
+        let stderr = '';
+        child.stderr.setEncoding('utf8').on('data',part => {stderr = (stderr + part).slice(-2048);});
+        done = waitForChildClose(child);
+        const {error, code, signal: exitSignal} = await done;
+        signal?.throwIfAborted();
+        if (error) throw error;
+        if (code !== 0) throw new Error(stderr.trim() || `Rust folder cache publish exited (${exitSignal || code})`);
     } catch (error) {
         signal?.throwIfAborted();
         report({rustFolderCacheWarning:error.stderr?.trim() || error.message});
-    } finally {await fs.remove(staged);}
+    } finally {
+        if (child && child.exitCode === null && child.signalCode === null) child.kill();
+        await done;
+        await fs.remove(staged);
+    }
 }
 
 module.exports = {prepareRustCatalogueUpdate,publishFolderCaches,readPostings};

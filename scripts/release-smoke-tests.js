@@ -1794,6 +1794,141 @@ async function testPersonalDiscoveryDiversifiesAuthorsAndSeries() {
     });
 }
 
+async function testChildProcessExitUnblocksLeakedStdioHandles() {
+    const {spawn} = require('node:child_process');
+    const {createInterface} = require('node:readline');
+    const {waitForChildClose} = require('../server/core/ChildProcessExit');
+
+    const isAlive = pid => {
+        try {
+            process.kill(pid, 0);
+            return true;
+        } catch {
+            return false;
+        }
+    };
+    const killPid = pid => {
+        if (!pid) return;
+        try { process.kill(pid, 'SIGKILL'); } catch { /* Already exited. */ }
+    };
+
+    // Case 1: success + leaked stdout/stderr handles held by detached sleeper.
+    {
+        const script = [
+            "const {spawn} = require('node:child_process');",
+            "const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {detached: true, stdio: 'inherit', windowsHide: true});",
+            'sleeper.unref();',
+            "process.stdout.write(JSON.stringify({pid: sleeper.pid, summary: true}) + '\\n');",
+        ].join('\n');
+        const started = Date.now();
+        const child = spawn(process.execPath, ['-e', script], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
+        const lines = createInterface({input: child.stdout, crlfDelay: Infinity});
+        const done = waitForChildClose(child, {onDrainTimeout: () => lines.close(), drainMs: 100});
+        let sleeperPid = 0;
+        let summary = false;
+        try {
+            for await (const line of lines) {
+                const message = JSON.parse(line);
+                sleeperPid = message.pid;
+                if (message.summary) {
+                    summary = true;
+                    break;
+                }
+            }
+            const result = await done;
+            assert.strictEqual(summary, true);
+            assert.deepStrictEqual(result, {error: undefined, code: 0, signal: null});
+            assert.ok(Date.now() - started < 5000, 'waitForChildClose must resolve quickly despite leaked stdio handles');
+            assert.strictEqual(isAlive(sleeperPid), true, 'Detached sleeper should still be alive when waitForChildClose resolves');
+        } finally {
+            lines.close();
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            killPid(sleeperPid);
+            await done;
+        }
+    }
+
+    // Case 2: non-zero exit + stderr + leaked stdout/stderr without breaking out of readline loop.
+    {
+        const script = [
+            "const {spawn} = require('node:child_process');",
+            "const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {detached: true, stdio: 'inherit', windowsHide: true});",
+            'sleeper.unref();',
+            "process.stdout.write(JSON.stringify({pid: sleeper.pid}) + '\\n');",
+            "process.stderr.write('boom\\n');",
+            'process.exitCode = 2;',
+        ].join('\n');
+        const started = Date.now();
+        const child = spawn(process.execPath, ['-e', script], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
+        let stderr = '';
+        child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+        const lines = createInterface({input: child.stdout, crlfDelay: Infinity});
+        const done = waitForChildClose(child, {onDrainTimeout: () => lines.close(), drainMs: 100});
+        let sleeperPid = 0;
+        try {
+            for await (const line of lines) {
+                const message = JSON.parse(line);
+                sleeperPid = message.pid;
+            }
+            const result = await done;
+            assert.strictEqual(result.error, undefined);
+            assert.strictEqual(result.code, 2);
+            assert.strictEqual(result.signal, null);
+            assert.ok(stderr.includes('boom'), `Expected stderr to contain boom, got: ${stderr}`);
+            assert.ok(Date.now() - started < 5000, 'Non-zero exit must unblock readline loop and resolve quickly');
+            assert.strictEqual(isAlive(sleeperPid), true, 'Detached sleeper should still be alive when non-zero waitForChildClose resolves');
+        } finally {
+            lines.close();
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            killPid(sleeperPid);
+            await done;
+        }
+    }
+
+    // Case 3: canDrain defers drain timeout while consumer is still busy, then resolves promptly.
+    {
+        const script = [
+            "const {spawn} = require('node:child_process');",
+            "const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {detached: true, stdio: 'inherit', windowsHide: true});",
+            'sleeper.unref();',
+            "process.stdout.write(JSON.stringify({pid: sleeper.pid}) + '\\n');",
+        ].join('\n');
+        const started = Date.now();
+        const child = spawn(process.execPath, ['-e', script], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
+        const lines = createInterface({input: child.stdout, crlfDelay: Infinity});
+        let allowDrain = false;
+        let exitAt = 0;
+        let unblockTimer;
+        child.once('exit', () => {
+            exitAt = Date.now();
+            unblockTimer = setTimeout(() => { allowDrain = true; }, 220);
+            unblockTimer.unref?.();
+        });
+        const done = waitForChildClose(child, {onDrainTimeout: () => lines.close(), canDrain: () => allowDrain, drainMs: 80});
+        let sleeperPid = 0;
+        try {
+            for await (const line of lines) {
+                const message = JSON.parse(line);
+                sleeperPid = message.pid;
+            }
+            const result = await done;
+            const finishedAt = Date.now();
+            assert.deepStrictEqual(result, {error: undefined, code: 0, signal: null});
+            assert.strictEqual(allowDrain, true, 'waitForChildClose must not resolve while canDrain() returns false');
+            assert.ok(exitAt > 0 && finishedAt - exitAt >= 200, 'waitForChildClose must defer drain until canDrain() returns true');
+            assert.ok(finishedAt - started < 5000, 'waitForChildClose must resolve promptly once canDrain() returns true');
+            assert.strictEqual(isAlive(sleeperPid), true, 'Detached sleeper should still be alive when waitForChildClose resolves');
+        } finally {
+            clearTimeout(unblockTimer);
+            allowDrain = true;
+            lines.close();
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            killPid(sleeperPid);
+            await done;
+        }
+    }
+}
+
 const tests = [
     ...require('./rc13-profile-tests'),
     ...require('./rc13-catalog-tests'),
@@ -1895,6 +2030,7 @@ const tests = [
     testPersonalDiscoveryUsesColdStartTaste,
     testPersonalDiscoveryUsesEngagementTopicsAndDismissals,
     testPersonalDiscoveryDiversifiesAuthorsAndSeries,
+    testChildProcessExitUnblocksLeakedStdioHandles,
 ];
 
 (async() => {
