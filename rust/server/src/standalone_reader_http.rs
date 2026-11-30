@@ -129,10 +129,9 @@ fn book_info_failure(error: &(dyn std::error::Error + 'static)) -> (StatusCode, 
     if let Some(conversion) = error.downcast_ref::<ConversionError>() {
         return match conversion {
             ConversionError::Busy => err(StatusCode::SERVICE_UNAVAILABLE, "server_busy"),
-            ConversionError::TimedOut => err(
-                StatusCode::GATEWAY_TIMEOUT,
-                "Не удалось подготовить книгу",
-            ),
+            ConversionError::TimedOut => {
+                err(StatusCode::GATEWAY_TIMEOUT, "Не удалось подготовить книгу")
+            }
         };
     }
     match book_delivery::classify(error) {

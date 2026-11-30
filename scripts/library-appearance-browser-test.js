@@ -806,6 +806,7 @@ if (require.main === module) (async() => {
         const history = page.locator('.books-results');
         await page.setViewportSize({width:1100,height:730});
         testDelivery = true;
+        await historyTabs.waitFor();
         await page.reload();
         const tile = history.locator('.book-tile').filter({has:page.getByRole('button',{name:'Открыть карточку: '+hiddenTitle,exact:true})});
         const quick = page.getByRole('menu',{name:'Быстрые действия',exact:true});
