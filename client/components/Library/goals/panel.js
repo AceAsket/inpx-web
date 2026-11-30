@@ -3,9 +3,12 @@ function mountReadingGoals(root, catalog, host) {
     'use strict';
     let view, busy=false, version=0, closed=false;
     const byKind=new Map(catalog.goals.map(g=>[g[0],g]));
-    const date=new Date();
-    const zone=-date.getTimezoneOffset();
-    const today=new Date(date.getTime()+zone*60000).toISOString().slice(0,10);
+    function currentClock() {
+        const date=new Date();
+        const zone=-date.getTimezoneOffset();
+        const today=new Date(date.getTime()+zone*60000).toISOString().slice(0,10);
+        return {date,zone,today};
+    }
     function element(tag,text,parent) {
         const node=root.ownerDocument.createElement(tag);
         if(text!=null) node.textContent=text;
@@ -33,6 +36,7 @@ function mountReadingGoals(root, catalog, host) {
         if(busy || closed) return;
         busy=true;msg.textContent='Синхронизация…';
         try {
+            const {zone}=currentClock();
             const result=await host.request({operation,zone,...params}); if(closed)return;
             if(result.goals) view=result;else view=await host.request({operation:'get',zone});
             if(!closed) display();
@@ -40,7 +44,7 @@ function mountReadingGoals(root, catalog, host) {
     }
     function detail(g) {
         page();btn(main,'‹ Мои цели',display);
-        element('h3',byKind.get(g.kind)[1],main);
+        element('h3',byKind.get(g.kind)?.[1] || g.kind,main);
         element('p',g.count+' из '+g.target+(g.deadline?' · до '+g.deadline:''),main);
         if(g.detail && g.kind!=='tasting') element('p',g.detail,main);
         for(const uid of g.evidence) {
@@ -60,6 +64,7 @@ function mountReadingGoals(root, catalog, host) {
     }
     function readingCalendar() {
         element('h3','Календарь чтения',main);
+        const {date,today}=currentClock();
         const currentMonth=date.getFullYear()*12+date.getMonth();
         const todayKey=Date.parse(today)/86400000;
         const through=view.calendarThroughDay ?? todayKey;
@@ -125,7 +130,7 @@ function mountReadingGoals(root, catalog, host) {
         if(!view.goals.length) element('p','Какую книгу или привычку хочется выбрать?',main);
         for(const g of view.goals) {
             const b=btn(main,'',()=>detail(g));b.className='rg-card';
-            element('strong',byKind.get(g.kind)[1]+(g.value?' · '+g.value:''),b);
+            element('strong',(byKind.get(g.kind)?.[1] || g.kind)+(g.value?' · '+g.value:''),b);
             element('small',(g.complete?'Выполнено · ':g.expired?'Срок прошёл · ':'')+g.count+' из '+g.target,b);
             const bar=element('progress',null,b);bar.max=g.target;bar.value=g.count;
         }
@@ -164,7 +169,7 @@ function mountReadingGoals(root, catalog, host) {
         if(has('target')) values.target=field(main,kind==='annual'||kind==='author'?'Книг':kind==='quotes'?'Книг с цитатами':'Дней','number',initial);
         if(has('minutes')) values.minutes=field(main,'Минут в день','number',15);
         if(has('weekday')){values.weekday=select(main,'День недели',['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map((v,i)=>[i,v]));values.weekday.value='6';}
-        if(has('deadline')) {values.deadline=field(main,'Дата окончания','date','');values.deadline.min=today;}
+        if(has('deadline')) {values.deadline=field(main,'Дата окончания','date','');values.deadline.min=currentClock().today;}
         if(has('birthYear')) values.birthYear=field(main,'Год рождения','number','');
         if(has('decades')) values.decades=field(main,'Три десятилетия через запятую','text','1960, 1990, 2020');
         const selected=new Map();
@@ -208,10 +213,11 @@ function mountReadingGoals(root, catalog, host) {
                 }};
             shelf.onchange=changed;changed();
         }
-        const id=kind==='annual'?'year-'+today.slice(0,4):'g-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10);
+        const customId='g-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10);
         btn(main,'Сохранить цель',()=>{
+            const id=kind==='annual'?'year-'+currentClock().today.slice(0,4):customId;
             for(const [f,i] of Object.entries(values)) g[f]=['target','minutes','weekday','birthYear'].includes(f)?Number(i.value):
-                f==='decades'?i.value.split(',').map(Number):i.value;
+                f==='decades'?i.value.split(',').map(s=>s.trim()).filter(Boolean).map(Number):i.value;
             return send('save',{id,replace:kind==='annual',goal:g});
         });
     }

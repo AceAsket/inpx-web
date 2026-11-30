@@ -1705,6 +1705,7 @@ class Reader {
     coverIntrinsicLoadId = 0;
     readerHtml = '';
     readerImageSources = [];
+    readerImageProbeCancels = new Set();
     readerLanguage = 'ru';
     useBrowserSpeech = false;
     readerAnnotationHtml = '';
@@ -7866,22 +7867,71 @@ class Reader {
         return result;
     }
 
-    async prepareReaderImages(imageMap) {
-        await Promise.all(Array.from(imageMap.values(), image => new Promise(resolve => {
+    async prepareReaderImages(imageMap, loadJobId = this.readerLoadJobId) {
+        const images = Array.from(imageMap.values());
+        if (!images.length || loadJobId !== this.readerLoadJobId)
+            return;
+
+        const useHeaderParser = readerTextUtils.canUseReaderImageHeaderParser();
+        const fallback = [];
+        for (const image of images) {
+            if (useHeaderParser) {
+                const parsed = readerTextUtils.parseDataUrlImageDimensions(image.src);
+                if (parsed && parsed.width > 0 && parsed.height > 0) {
+                    image.width = parsed.width;
+                    image.height = parsed.height;
+                    image.pending = false;
+                    continue;
+                }
+            }
+            fallback.push(image);
+        }
+
+        if (!fallback.length || typeof Image === 'undefined' || loadJobId !== this.readerLoadJobId)
+            return;
+
+        if (!this.readerImageProbeCancels)
+            this.readerImageProbeCancels = new Set();
+        const cancels = this.readerImageProbeCancels;
+        let cursor = 0;
+        const workerCount = Math.min(6, fallback.length);
+        const probeImage = (image) => new Promise((resolve) => {
+            if (loadJobId !== this.readerLoadJobId) {
+                resolve();
+                return;
+            }
             const probe = new Image();
-            const timer = setTimeout(() => finish(true), 3000);
-            function finish(timedOut = false) {
+            let settled = false;
+            let timer = null;
+            const finish = (timedOut = false, cancelled = false) => {
+                if (settled)
+                    return;
+                settled = true;
                 clearTimeout(timer);
                 probe.onload = probe.onerror = null;
-                image.width = probe.naturalWidth;
-                image.height = probe.naturalHeight;
-                image.pending = timedOut && (!image.width || !image.height);
+                cancels.delete(cancel);
+                if (!cancelled && loadJobId === this.readerLoadJobId) {
+                    image.width = probe.naturalWidth;
+                    image.height = probe.naturalHeight;
+                    image.pending = timedOut && (!image.width || !image.height);
+                }
                 resolve();
-            }
+            };
+            const cancel = () => finish(false, true);
+            cancels.add(cancel);
+            timer = setTimeout(() => finish(true), 3000);
             probe.onload = probe.onerror = () => finish();
             probe.src = image.src;
-            if (probe.complete) finish();
-        })));
+            if (probe.complete)
+                finish();
+        });
+
+        await Promise.all(Array.from({length: workerCount}, async() => {
+            while (cursor < fallback.length && loadJobId === this.readerLoadJobId) {
+                const image = fallback[cursor++];
+                await probeImage(image);
+            }
+        }));
     }
 
     createReaderImageHtml(image) {
@@ -8210,7 +8260,7 @@ class Reader {
         this.coverSrc = cover || '';
         const coverSizePromise = this.loadCoverIntrinsicSize(this.coverSrc);
         const imageMap = this.extractImageMap(parser);
-        await Promise.all([this.prepareReaderImages(imageMap), this.isPagedMode ? coverSizePromise : null]);
+        await Promise.all([this.prepareReaderImages(imageMap, loadJobId), this.isPagedMode ? coverSizePromise : null]);
         if (loadJobId !== this.readerLoadJobId) return;
         this.readerImageSources = Array.from(imageMap.values(), image => image.src);
         this.readerAnnotationHtml = this.hydrateReaderImages(this.buildReaderAnnotationHtml(
@@ -8280,6 +8330,11 @@ class Reader {
     cancelReaderLoad() {
         this.clearPagedOrientation();
         this.readerLoadJobId++;
+        if (this.readerImageProbeCancels) {
+            for (const cancel of Array.from(this.readerImageProbeCancels))
+                cancel();
+            this.readerImageProbeCancels.clear();
+        }
         this.pagedBuildJobId++;
         this.pagedBuildNeedsRefresh = false;
         this.loading = false;
@@ -8291,6 +8346,11 @@ class Reader {
         if (!this.readerSourceKey) return;
         this.clearPagedOrientation();
         const loadJobId = ++this.readerLoadJobId;
+        if (this.readerImageProbeCancels) {
+            for (const cancel of Array.from(this.readerImageProbeCancels))
+                cancel();
+            this.readerImageProbeCancels.clear();
+        }
         const bookUid = this.bookUid;
         // Invalidate queued/in-flight pagination from the previous source before
         // replacing readerHtml and the shared measurement DOM.

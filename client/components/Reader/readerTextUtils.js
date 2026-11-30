@@ -579,3 +579,259 @@ export function trimPagedPageHtmlBeforeSnippet(html = '', textSnippet = '') {
     removeReaderContentBeforeNode(host, trimNode);
     return host.innerHTML || '';
 }
+
+function decodeBase64Prefix(base64, maxBytes) {
+    if (typeof base64 !== 'string' || !base64)
+        return null;
+
+    const maxChars = Math.ceil(maxBytes / 3) * 4;
+    let slice = base64.slice(0, maxChars);
+    if (/\s/.test(slice)) {
+        let collected = '';
+        let pos = 0;
+        while (collected.length < maxChars && pos < base64.length) {
+            const next = Math.min(base64.length, pos + Math.max(maxChars - collected.length, 64) * 2);
+            collected += base64.slice(pos, next).replace(/\s+/g, '');
+            pos = next;
+        }
+        slice = collected;
+    }
+
+    let chunk;
+    if (slice.length > maxChars) {
+        chunk = slice.slice(0, maxChars);
+    } else {
+        const rem = slice.length % 4;
+        if (rem === 1)
+            return null;
+        chunk = rem ? `${slice}${'='.repeat(4 - rem)}` : slice;
+    }
+    if (!chunk)
+        return null;
+
+    try {
+        if (typeof atob === 'function') {
+            const binary = atob(chunk);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++)
+                bytes[i] = binary.charCodeAt(i);
+            return bytes;
+        }
+        if (typeof Buffer !== 'undefined')
+            return new Uint8Array(Buffer.from(chunk, 'base64'));
+    } catch {
+        return null;
+    }
+    return null;
+}
+
+function isValidImageDimensions(width, height) {
+    return Number.isInteger(width) && Number.isInteger(height)
+        && width > 0 && height > 0
+        && width <= 100000 && height <= 100000;
+}
+
+function parsePngDimensions(bytes) {
+    if (!bytes || bytes.length < 24)
+        return null;
+    if (
+        bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4E || bytes[3] !== 0x47
+        || bytes[4] !== 0x0D || bytes[5] !== 0x0A || bytes[6] !== 0x1A || bytes[7] !== 0x0A
+    )
+        return null;
+    if (bytes[12] !== 0x49 || bytes[13] !== 0x48 || bytes[14] !== 0x44 || bytes[15] !== 0x52)
+        return null;
+
+    const width = ((bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19]) >>> 0;
+    const height = ((bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23]) >>> 0;
+    return isValidImageDimensions(width, height) ? {width, height} : null;
+}
+
+function parseGifDimensions(bytes) {
+    if (!bytes || bytes.length < 10)
+        return null;
+    if (
+        bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x38
+        || (bytes[4] !== 0x37 && bytes[4] !== 0x39) || bytes[5] !== 0x61
+    )
+        return null;
+
+    const width = bytes[6] | (bytes[7] << 8);
+    const height = bytes[8] | (bytes[9] << 8);
+    return isValidImageDimensions(width, height) ? {width, height} : null;
+}
+
+function parseWebpDimensions(bytes) {
+    if (!bytes || bytes.length < 25)
+        return null;
+    if (
+        bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46
+        || bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50
+    )
+        return null;
+
+    // VP8X (extended WebP)
+    if (bytes[12] === 0x56 && bytes[13] === 0x50 && bytes[14] === 0x38 && bytes[15] === 0x58) {
+        if (bytes.length < 30)
+            return null;
+        const width = (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)) + 1;
+        const height = (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16)) + 1;
+        return isValidImageDimensions(width, height) ? {width, height} : null;
+    }
+
+    // VP8L (lossless WebP)
+    if (bytes[12] === 0x56 && bytes[13] === 0x50 && bytes[14] === 0x38 && bytes[15] === 0x4C) {
+        if (bytes[20] !== 0x2F)
+            return null;
+        const b0 = bytes[21];
+        const b1 = bytes[22];
+        const b2 = bytes[23];
+        const b3 = bytes[24];
+        const width = (b0 | ((b1 & 0x3F) << 8)) + 1;
+        const height = (((b1 & 0xC0) >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10)) + 1;
+        return isValidImageDimensions(width, height) ? {width, height} : null;
+    }
+
+    // VP8  (lossy WebP)
+    if (bytes[12] === 0x56 && bytes[13] === 0x50 && bytes[14] === 0x38 && bytes[15] === 0x20) {
+        if (bytes.length < 30 || (bytes[20] & 0x01) !== 0)
+            return null;
+        if (bytes[23] !== 0x9D || bytes[24] !== 0x01 || bytes[25] !== 0x2A)
+            return null;
+        const width = (bytes[26] | (bytes[27] << 8)) & 0x3FFF;
+        const height = (bytes[28] | (bytes[29] << 8)) & 0x3FFF;
+        return isValidImageDimensions(width, height) ? {width, height} : null;
+    }
+
+    return null;
+}
+
+function readExifOrientation(bytes, start, end) {
+    if (end - start < 14)
+        return 0;
+    if (
+        bytes[start] !== 0x45 || bytes[start + 1] !== 0x78 || bytes[start + 2] !== 0x69
+        || bytes[start + 3] !== 0x66 || bytes[start + 4] !== 0x00 || bytes[start + 5] !== 0x00
+    )
+        return 0;
+
+    const tiff = start + 6;
+    let littleEndian;
+    if (bytes[tiff] === 0x49 && bytes[tiff + 1] === 0x49)
+        littleEndian = true;
+    else if (bytes[tiff] === 0x4D && bytes[tiff + 1] === 0x4D)
+        littleEndian = false;
+    else
+        return 0;
+
+    const u16 = (off) => (littleEndian
+        ? (bytes[off] | (bytes[off + 1] << 8))
+        : ((bytes[off] << 8) | bytes[off + 1]));
+    const u32 = (off) => (littleEndian
+        ? ((bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0)
+        : (((bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0));
+
+    if (u16(tiff + 2) !== 42)
+        return 0;
+    const ifd0 = tiff + u32(tiff + 4);
+    if (ifd0 < tiff || ifd0 + 2 > end)
+        return 0;
+    const entryCount = Math.min(u16(ifd0), 128);
+    for (let i = 0; i < entryCount; i++) {
+        const entry = ifd0 + 2 + i * 12;
+        if (entry + 12 > end)
+            break;
+        if (u16(entry) === 0x0112)
+            return u16(entry + 8);
+    }
+    return 0;
+}
+
+function parseJpegDimensions(bytes) {
+    if (!bytes || bytes.length < 4 || bytes[0] !== 0xFF || bytes[1] !== 0xD8)
+        return null;
+
+    let offset = 2;
+    let exifOrientation = 0;
+    while (offset < bytes.length) {
+        if (bytes[offset] !== 0xFF)
+            return null;
+        while (offset < bytes.length && bytes[offset] === 0xFF)
+            offset++;
+        if (offset >= bytes.length)
+            return null;
+
+        const marker = bytes[offset++];
+        if (marker === 0x00 || marker === 0x01 || marker === 0xD8 || (marker >= 0xD0 && marker <= 0xD7))
+            continue;
+        if (marker === 0xD9 || marker === 0xDA)
+            return null;
+        if (offset + 2 > bytes.length)
+            return null;
+
+        const segLen = (bytes[offset] << 8) | bytes[offset + 1];
+        if (segLen < 2)
+            return null;
+
+        if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
+            if (segLen < 7 || offset + 7 > bytes.length)
+                return null;
+            const height = (bytes[offset + 3] << 8) | bytes[offset + 4];
+            const width = (bytes[offset + 5] << 8) | bytes[offset + 6];
+            if (!isValidImageDimensions(width, height))
+                return null;
+            return exifOrientation >= 5 && exifOrientation <= 8
+                ? {width: height, height: width}
+                : {width, height};
+        }
+
+        if (marker === 0xE1 && !exifOrientation && offset + segLen <= bytes.length)
+            exifOrientation = readExifOrientation(bytes, offset + 2, offset + segLen);
+
+        offset += segLen;
+    }
+
+    return null;
+}
+
+export function canUseReaderImageHeaderParser() {
+    if (typeof Image === 'undefined')
+        return true;
+    try {
+        return /\[native code\]/.test(Function.prototype.toString.call(Image));
+    } catch {
+        return false;
+    }
+}
+
+export function parseDataUrlImageDimensions(src = '') {
+    if (typeof src !== 'string')
+        return null;
+    const match = /^data:image\/(png|jpe?g|gif|webp)(?:;[^,]*)?;base64,/i.exec(src);
+    if (!match)
+        return null;
+
+    const base64 = src.slice(match[0].length);
+    if (!base64)
+        return null;
+
+    const head = decodeBase64Prefix(base64, 64);
+    if (!head || head.length < 4)
+        return null;
+
+    if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4E && head[3] === 0x47)
+        return parsePngDimensions(head);
+    if (head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x38)
+        return parseGifDimensions(head);
+    if (head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46)
+        return parseWebpDimensions(head);
+    if (head[0] === 0xFF && head[1] === 0xD8) {
+        const first = decodeBase64Prefix(base64, 4096);
+        const parsed = parseJpegDimensions(first);
+        if (parsed)
+            return parsed;
+        if (base64.length > Math.ceil(4096 / 3) * 4)
+            return parseJpegDimensions(decodeBase64Prefix(base64, 65536));
+    }
+    return null;
+}

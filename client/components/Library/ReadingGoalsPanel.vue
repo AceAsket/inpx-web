@@ -2,13 +2,14 @@
     <div ref="panel" class="reading-goals"></div>
 </template>
 <script setup>
-import {ref,watch,onBeforeUnmount,inject} from 'vue';
+import {ref,watch,onBeforeUnmount,inject,getCurrentInstance} from 'vue';
 import {libraryContextKey} from './libraryContext';
 import mountGoals from './goals/panel';
 import catalog from '../../../shared/reading-goals.json';
 import './goals/panel.css';
 
 const lib=inject(libraryContextKey);
+const root=getCurrentInstance()?.proxy?.$root;
 const panel=ref(null);
 const profile=()=>lib.settings.value.currentUserId || lib.config.value.currentUserId;
 const artwork=require.context('./goals/art',false,/\.jpg$/);
@@ -26,7 +27,22 @@ watch([panel,profile],([node,owner])=>{
             check();
             return (data.found || []).flatMap(group=>group.books || []).map(book=>({...book,uid:book._uid}));
         },
-        share:async text=>{if(navigator.share)await navigator.share({text});else if(navigator.clipboard){await navigator.clipboard.writeText(text);window.alert('Скопировано');}else window.prompt('Скопируйте текст',text);}
+        share:async text=>{
+            if(navigator.share){
+                try{await navigator.share({text});return;}
+                catch(e){if(e?.name==='AbortError')return;throw e;}
+            }
+            if(navigator.clipboard?.writeText){
+                await navigator.clipboard.writeText(text);
+                if(root?.notify?.success)root.notify.success('Скопировано');
+                else if(root?.stdDialog?.alert)await root.stdDialog.alert('Скопировано','Цели чтения');
+                else window.alert('Скопировано');
+                return;
+            }
+            if(root?.stdDialog?.prompt && !text.includes('\n'))await root.stdDialog.prompt('Скопируйте текст','Поделиться',{inputValue:text});
+            else if(root?.stdDialog?.alert && text.includes('\n'))await root.stdDialog.alert(text,'Скопируйте текст');
+            else window.prompt('Скопируйте текст',text);
+        },
     });
 },{flush:'post'});
 onBeforeUnmount(()=>release?.());
