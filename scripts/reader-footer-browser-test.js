@@ -46,10 +46,29 @@ async function stubReaderState(page, preferences, progress = {}) {
     });
 }
 
-async function checkPagedIllustrations(browser, url, theme, viewport) {
+async function checkPagedIllustrations(browser, url, theme, viewport, slowImage = '') {
     const context = await browser.newContext({viewport, serviceWorkers: 'block'});
     try {
         const page = await context.newPage();
+        if (slowImage) await page.addInitScript(source => {
+            // Delay metadata lookup without delaying the actual image in the visible page.
+            const NativeImage = window.Image;
+            const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+            const complete = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'complete');
+            window.Image = function(...args) {
+                const image = new NativeImage(...args);
+                let pending = false;
+                Object.defineProperty(image, 'src', {
+                    get: () => src.get.call(image),
+                    set(value) {
+                        if (value.endsWith(source)) pending = true;
+                        else src.set.call(image, value);
+                    },
+                });
+                Object.defineProperty(image, 'complete', {get: () => !pending && complete.get.call(image)});
+                return image;
+            };
+        }, slowImage);
         const settings = {readMode: 'paged', pageAnimation: 'none'};
         await stubReaderState(page, {theme, ...settings, einkProfile: settings});
         await page.goto(url);
@@ -69,16 +88,40 @@ async function checkPagedIllustrations(browser, url, theme, viewport) {
                 await Promise.all(figures.map(image => image.decode()));
                 return figures.map(image => {
                     const rect = image.getBoundingClientRect();
-                    return {page:index+1, height:rect.height, offset:rect.top-clip.top, available:clip.height,
+                    return {page:index+1, height:rect.height, pending:image.hasAttribute('data-reader-image-pending'),
+                        offset:rect.top-clip.top, available:clip.height,
                         text:element.innerText.trim().slice(0, 100),
                         hidden: Math.max(0, Math.max(clip.top, scroll.top) - rect.top, rect.bottom - Math.min(clip.bottom, scroll.bottom))};
                 });
             }, index));
+            if (slowImage) assert((await readRenderedPage(page)).freeBottom >= -1,
+                `Text alongside an illustration with late dimensions is clipped on page ${index + 1}`);
             if (index < total - 1) await page.keyboard.press('PageDown');
         }
         assert.equal(images.length, 2, `${theme} ${viewport.width}px shows both illustrations`);
         assert(images.every(image => image.height > 0 && image.hidden <= 1),
             `${theme} ${viewport.width}px clips illustrations: ${JSON.stringify(images)}`);
+        if (slowImage) assert(images.every(image => image.pending), 'The viewport test must use the reserved image size');
+        if (theme === 'eink' && viewport.width === 980) {
+            const cachedImages = await page.evaluate(() => new Promise((resolve, reject) => {
+                const open = indexedDB.open('inpx.reader.pages');
+                open.onerror = () => reject(open.error);
+                open.onsuccess = () => {
+                    const db = open.result;
+                    const request = db.transaction('layouts').objectStore('layouts').getAll();
+                    request.onerror = () => {db.close(); reject(request.error);};
+                    request.onsuccess = () => {
+                        db.close();
+                        resolve(request.result.map(layout => layout.pages.flatMap(page =>
+                            Array.from(page.html.matchAll(/<img\b[^>]+>/g), match => match[0])
+                                .filter(tag => tag.includes('class="reader-inline-image"')))));
+                    };
+                };
+            }));
+            assert(cachedImages.some(images => images.length === 2 && images.every(tag =>
+                /data-reader-image="\d+"/.test(tag) && !/\ssrc=/.test(tag))),
+            'The cached layout keeps both illustration references without embedding the image binaries');
+        }
     } finally {await context.close();}
 }
 
@@ -363,6 +406,7 @@ async function checkScrollOpening(browser, url) {
         await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 980, height: 740});
         await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 390, height: 620});
         await checkPagedIllustrations(browser, illustratedUrl, 'dark', {width: 980, height: 740});
+        await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 980, height: 740}, image);
         const context = await browser.newContext({viewport: {width: 1440, height: 900}, serviceWorkers: 'block'});
         page = await context.newPage();
         page.setDefaultTimeout(30000);

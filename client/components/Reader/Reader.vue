@@ -867,7 +867,7 @@
                                 <div class="reader-progress-bar-fill" :style="{width: `${displayProgressPercent}%`}"></div>
                             </div>
 
-                            <div ref="readerHtml" class="reader-html" v-html="readerHtml"></div>
+                            <div ref="readerHtml" class="reader-html" v-html="readerRenderedHtml"></div>
                         </template>
 
                         <template v-else>
@@ -1704,6 +1704,7 @@ class Reader {
     coverIntrinsicHeight = 0;
     coverIntrinsicLoadId = 0;
     readerHtml = '';
+    readerImageSources = [];
     readerLanguage = 'ru';
     useBrowserSpeech = false;
     readerAnnotationHtml = '';
@@ -3270,6 +3271,10 @@ class Reader {
         return this.renderPagedPageHtml(page, this.currentPageIndex);
     }
 
+    get readerRenderedHtml() {
+        return this.hydrateReaderImages(this.readerHtml);
+    }
+
     renderPagedPageHtml(page = null, pageIndex = 0) {
         if (!page)
             return '';
@@ -3279,7 +3284,7 @@ class Reader {
         if (this.searchQuery.trim() && activeResult?.pageIndex === pageIndex)
             html = this.highlightHtmlMatches(html, this.searchQuery);
 
-        return this.wrapPagedFootnotes(html, page.footnotesHtml);
+        return this.hydrateReaderImages(this.wrapPagedFootnotes(html, page.footnotesHtml));
     }
 
     renderReflowPageStartOverride(page = null, pageIndex = 0) {
@@ -3923,6 +3928,7 @@ class Reader {
         this.loading = false;
         this.bookPreparing = false;
         this.readerHtml = '';
+        this.readerImageSources = [];
         this.readerAnnotationHtml = '';
         this.readerNotesAnchorId = '';
         this.readerPageFootnotes.clear();
@@ -5638,7 +5644,8 @@ class Reader {
                 continue;
 
             this.boundReaderImages.add(img);
-            if (img.complete)
+            if (img.complete || img.hasAttribute('data-reader-image-sized')
+                || (this.isPagedMode && img.hasAttribute('data-reader-image-pending')))
                 continue;
 
             const handleImageReady = () => {
@@ -5966,7 +5973,7 @@ class Reader {
         if (!image)
             return '';
 
-        return this.normalizeReaderImageAnchor(image.getAttribute('src') || image.currentSrc || image.src || '');
+        return this.getReaderNodeImageAnchor(image);
     }
 
     restorePendingReflowAnchor() {
@@ -7853,9 +7860,48 @@ class Reader {
             if (!id || !src)
                 continue;
 
-            result.set(String(id), src);
+            const index = result.get(String(id))?.index ?? result.size;
+            result.set(String(id), {index, src, width: 0, height: 0});
         }
         return result;
+    }
+
+    async prepareReaderImages(imageMap) {
+        await Promise.all(Array.from(imageMap.values(), image => new Promise(resolve => {
+            const probe = new Image();
+            const timer = setTimeout(() => finish(true), 3000);
+            function finish(timedOut = false) {
+                clearTimeout(timer);
+                probe.onload = probe.onerror = null;
+                image.width = probe.naturalWidth;
+                image.height = probe.naturalHeight;
+                image.pending = timedOut && (!image.width || !image.height);
+                resolve();
+            }
+            probe.onload = probe.onerror = () => finish();
+            probe.src = image.src;
+            if (probe.complete) finish();
+        })));
+    }
+
+    createReaderImageHtml(image) {
+        if (!image) return '';
+        const {index, src, width, height, pending} = image;
+        const anchor = this.normalizeReaderImageAnchor(src.slice(0, 225));
+        // Page layouts store the size and image reference. The visible page supplies the source.
+        const dimensions = width && height
+            ? ` data-reader-image-sized style="--reader-image-width:${width}px;--reader-image-ratio:${width / height}"`
+            : (pending ? ' data-reader-image-pending' : '');
+        return `<img data-reader-image="${index}" data-reader-image-anchor="${this.escapeHtml(anchor)}"${dimensions} class="reader-inline-image" alt="fb2-image">`;
+    }
+
+    hydrateReaderImages(html) {
+        if (!this.readerImageSources.length) return html;
+        return html.replace(/<img data-reader-image="(\d+)"/g, (tag, index) => {
+            // The image source was validated while reading the FB2 binary.
+            const src = this.readerImageSources[index];
+            return src ? `${tag} src="${src}"` : tag;
+        });
     }
 
     decodeReaderText(value = '') {
@@ -7875,13 +7921,13 @@ class Reader {
             .replace(/'/g, '&#39;');
     }
 
-    resolveImageSrc(attrs = {}, imageMap) {
+    resolveReaderImage(attrs = {}, imageMap) {
         const href = attrs.href || attrs['l:href'] || attrs['xlink:href'] || '';
         const id = String(href || '').replace(/^#/, '').trim();
         if (!id)
-            return '';
+            return null;
 
-        return imageMap.get(id) || '';
+        return imageMap.get(id) || null;
     }
 
     resolveInternalReaderTarget(attrs = {}) {
@@ -7936,9 +7982,8 @@ class Reader {
                     parts.push(`<span${idAttr} class="reader-inline-link">${html}</span>`);
                 }
             } else if (name === 'image') {
-                const src = this.resolveImageSrc(attrs, imageMap);
-                if (src)
-                    parts.push(`<img src="${this.escapeHtml(src)}" class="reader-inline-image" alt="fb2-image">`);
+                const image = this.createReaderImageHtml(this.resolveReaderImage(attrs, imageMap));
+                if (image) parts.push(image);
             } else if (name === 'empty-line') {
                 parts.push('<br>');
             } else {
@@ -8040,9 +8085,8 @@ class Reader {
             } else if (name === 'cite') {
                 parts.push(`<blockquote${this.readerNodeIdAttribute(attrs)} class="reader-cite">${this.renderBlockNodes(children, imageMap, context)}</blockquote>`);
             } else if (name === 'image') {
-                const src = this.resolveImageSrc(attrs, imageMap);
-                if (src)
-                    parts.push(`<div class="reader-image-block"><img src="${this.escapeHtml(src)}" class="reader-inline-image" alt="fb2-image"></div>`);
+                const image = this.createReaderImageHtml(this.resolveReaderImage(attrs, imageMap));
+                if (image) parts.push(`<div class="reader-image-block">${image}</div>`);
             } else if (name === 'empty-line') {
                 parts.push('<div class="reader-empty-line"></div>');
             } else {
@@ -8055,11 +8099,11 @@ class Reader {
         return parts.join('');
     }
 
-    buildReaderAnnotationHtml(parser, annotationNodes = []) {
+    buildReaderAnnotationHtml(imageMap, annotationNodes = []) {
         if (!Array.isArray(annotationNodes) || !annotationNodes.length)
             return '';
 
-        return this.renderBlockNodes(annotationNodes, this.extractImageMap(parser), {
+        return this.renderBlockNodes(annotationNodes, imageMap, {
             state: {sectionIndex: 0},
             depth: 0,
             inSection: false,
@@ -8089,9 +8133,8 @@ class Reader {
         return anchorId;
     }
 
-    buildReaderHtml(parser) {
+    buildReaderHtml(parser, imageMap = this.extractImageMap(parser)) {
         const parts = [];
-        const imageMap = this.extractImageMap(parser);
         const state = {sectionIndex: 0};
         const notesAnchorId = this.createReaderNotesAnchorId(parser);
         let notesAnchorAdded = false;
@@ -8153,6 +8196,7 @@ class Reader {
         cover = '',
         stateResponse = {},
     } = {}) {
+        const loadJobId = this.readerLoadJobId;
         const parser = this.createFb2Parser(fb2);
         const fb2Info = parser.bookInfo();
         this.readerLanguage = String(book.lang || fb2Info.titleInfo?.lang || 'ru');
@@ -8165,14 +8209,16 @@ class Reader {
             this.applyReaderPreferences(stateResponse.preferences || {}, {persistLocal: true});
         this.coverSrc = cover || '';
         const coverSizePromise = this.loadCoverIntrinsicSize(this.coverSrc);
-        if (this.isPagedMode)
-            await coverSizePromise;
-        this.readerAnnotationHtml = this.buildReaderAnnotationHtml(
-            parser,
+        const imageMap = this.extractImageMap(parser);
+        await Promise.all([this.prepareReaderImages(imageMap), this.isPagedMode ? coverSizePromise : null]);
+        if (loadJobId !== this.readerLoadJobId) return;
+        this.readerImageSources = Array.from(imageMap.values(), image => image.src);
+        this.readerAnnotationHtml = this.hydrateReaderImages(this.buildReaderAnnotationHtml(
+            imageMap,
             (fb2Info.titleInfo && fb2Info.titleInfo.annotation) || []
-        );
+        ));
         this.contents = this.sanitizeContents(this.extractReaderContents(parser));
-        this.readerHtml = this.buildReaderHtml(parser);
+        this.readerHtml = this.buildReaderHtml(parser, imageMap);
         this.pagedDocumentDigest = null;
         this.readerSearchText = this.normalizeReaderSearchText(this.stripHtml(this.readerHtml || '')).toLowerCase();
 
@@ -8304,6 +8350,7 @@ class Reader {
         this.bookPreparing = false;
         this.error = '';
         this.readerHtml = '';
+        this.readerImageSources = [];
         this.readerAnnotationHtml = '';
         this.readerNotesAnchorId = '';
         this.readerPageFootnotes.clear();
@@ -11797,6 +11844,21 @@ export default vueComponent(Reader);
     max-width: 100%;
     max-height: var(--reader-page-media-max-height);
     object-fit: contain;
+}
+
+.reader-html :deep(img[data-reader-image-sized]) {
+    width: min(var(--reader-image-width), 100%, 680px);
+    aspect-ratio: var(--reader-image-ratio);
+}
+
+.reader-body--paged .reader-html :deep(img[data-reader-image-sized]) {
+    width: min(var(--reader-image-width), 100%, calc(var(--reader-page-media-max-height) * var(--reader-image-ratio)));
+}
+
+.reader-body--paged .reader-html :deep(img[data-reader-image-pending]) {
+    /* Keep the same box before and after a late decode. */
+    width: 100%;
+    height: var(--reader-page-media-max-height);
 }
 
 .reader-notes {

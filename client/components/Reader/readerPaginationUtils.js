@@ -1,5 +1,5 @@
 import he from 'he';
-import {escapeHtmlText, normalizeReaderImageAnchor, stripHtml} from './readerTextUtils';
+import {escapeHtmlText, getReaderNodeImageAnchor, stripHtml} from './readerTextUtils';
 
 export function normalizeBinaryType(type = '') {
     let result = String(type || '').trim().toLowerCase();
@@ -65,7 +65,7 @@ export function collectPagedAnchorIdsFromUnits(units = [], sectionId = '') {
         addId(node.getAttribute('name'));
     }
     for (const image of Array.from(host.querySelectorAll('img')))
-        addId(normalizeReaderImageAnchor(image.getAttribute('src') || ''));
+        addId(getReaderNodeImageAnchor(image));
 
     return Array.from(ids);
 }

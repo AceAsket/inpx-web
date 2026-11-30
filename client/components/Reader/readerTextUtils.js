@@ -80,7 +80,8 @@ export function getReaderNodeImageAnchor(node = null) {
     if (!image)
         return '';
 
-    return normalizeReaderImageAnchor(image.getAttribute('src') || image.currentSrc || image.src || '');
+    return image.getAttribute('data-reader-image-anchor')
+        || normalizeReaderImageAnchor(image.getAttribute('src') || image.currentSrc || image.src || '');
 }
 
 export function findReaderNodeByImageAnchor(root = null, imageAnchor = '') {
@@ -92,7 +93,7 @@ export function findReaderNodeByImageAnchor(root = null, imageAnchor = '') {
         return null;
 
     const images = Array.from(root.querySelectorAll('img'));
-    const image = images.find((node) => normalizeReaderImageAnchor(node.getAttribute('src') || node.currentSrc || node.src || '') === safeAnchor);
+    const image = images.find((node) => getReaderNodeImageAnchor(node) === safeAnchor);
     if (!image)
         return null;
 

@@ -382,8 +382,8 @@ async function testFb2ContentsExcludeNotesBodies() {
 
 async function testReaderAnnotationStaysOutsideReadingFlow() {
     const readerSource = await fs.readFile(path.resolve(__dirname, '../client/components/Reader/Reader.vue'), 'utf8');
-    const annotationBuilderStart = readerSource.indexOf('    buildReaderAnnotationHtml(parser, annotationNodes = []) {');
-    const readerBuilderStart = readerSource.indexOf('    buildReaderHtml(parser) {', annotationBuilderStart);
+    const annotationBuilderStart = readerSource.indexOf('    buildReaderAnnotationHtml(imageMap, annotationNodes = []) {');
+    const readerBuilderStart = readerSource.indexOf('    buildReaderHtml(', annotationBuilderStart);
     const readerBuilderEnd = readerSource.indexOf('    createFb2Parser(source = \'\') {', readerBuilderStart);
 
     assert.ok(annotationBuilderStart >= 0 && readerBuilderStart > annotationBuilderStart);
@@ -393,7 +393,7 @@ async function testReaderAnnotationStaysOutsideReadingFlow() {
     assert.match(annotationBuilder, /this\.renderBlockNodes\(annotationNodes/);
     assert.doesNotMatch(annotationBuilder, /annotationHtml|v-html|innerHTML/);
     assert.doesNotMatch(readerBuilder, /annotation/i);
-    assert.match(readerSource, /this\.readerAnnotationHtml = this\.buildReaderAnnotationHtml\(/);
+    assert.match(readerSource, /this\.readerAnnotationHtml = this\.hydrateReaderImages\(this\.buildReaderAnnotationHtml\(/);
     assert.match(readerSource, /this\.readerSearchText = this\.normalizeReaderSearchText\(this\.stripHtml\(this\.readerHtml \|\| ''\)\)\.toLowerCase\(\);/);
     assert.match(readerSource, /get hasContentsMenu\(\)[\s\S]{0,160}this\.hasContents \|\| this\.hasAnnotation/);
     assert.match(readerSource, /v-if="hasContentsMenu"/);
@@ -402,7 +402,7 @@ async function testReaderAnnotationStaysOutsideReadingFlow() {
     assert.match(readerSource, /this\.readerHtmlHasAnchor\(targetId\)/);
     assert.match(readerSource, /bindReaderImageListeners\(\) \{[\s\S]{0,450}img\.closest\('\.reader-annotation-html'\)/);
     assert.match(readerSource, /bindReaderLinkDelegation\(\) \{[\s\S]{0,600}target\.closest\('\.reader-annotation-html'\)/);
-    assert.strictEqual((readerSource.match(/src="\$\{this\.escapeHtml\(src\)\}"/g) || []).length, 2);
+    assert.strictEqual((readerSource.match(/this\.createReaderImageHtml\(this\.resolveReaderImage\(attrs, imageMap\)\)/g) || []).length, 2);
 
     const handlerStart = readerSource.indexOf('    handleReaderAnnotationClick(event) {');
     const handlerEnd = readerSource.indexOf('    captureReaderNoteReturnPoint() {', handlerStart);
@@ -468,7 +468,7 @@ async function testReaderBookNotesMenuAndReturnLayout() {
     assert.ok(firstFeatureSeparator > firstNotesLink);
 
     const anchorMethodStart = readerSource.indexOf('    createReaderNotesAnchorId(parser) {');
-    const anchorMethodEnd = readerSource.indexOf('    buildReaderHtml(parser) {', anchorMethodStart);
+    const anchorMethodEnd = readerSource.indexOf('    buildReaderHtml(', anchorMethodStart);
     assert.ok(anchorMethodStart >= 0 && anchorMethodEnd > anchorMethodStart);
     const anchorMethod = readerSource.slice(anchorMethodStart, anchorMethodEnd).trim();
     const NotesAnchor = new Function(`return class NotesAnchor {${anchorMethod}}`)();
@@ -481,7 +481,7 @@ async function testReaderBookNotesMenuAndReturnLayout() {
     });
     assert.strictEqual(anchorId, 'reader-book-notes-3');
 
-    const builderMethodStart = readerSource.indexOf('    buildReaderHtml(parser) {');
+    const builderMethodStart = readerSource.indexOf('    buildReaderHtml(');
     const builderMethodEnd = readerSource.indexOf('    createFb2Parser(source = \'\') {', builderMethodStart);
     assert.ok(builderMethodStart >= 0 && builderMethodEnd > builderMethodStart);
     const builderMethod = readerSource.slice(builderMethodStart, builderMethodEnd).trim();
