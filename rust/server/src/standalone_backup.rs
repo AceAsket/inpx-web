@@ -338,6 +338,10 @@ impl Backups {
             .upload_slot
             .try_acquire()
             .map_err(|_| StatusCode::CONFLICT)?;
+        let busy = self.operation.try_lock().is_err();
+        if busy {
+            return Err(StatusCode::CONFLICT);
+        }
         let backup = self.backup.clone();
         let file = tokio::task::spawn_blocking(move || backup.open_upload())
             .await

@@ -656,6 +656,70 @@ class Api {
         return this.request({action: 'preview-admin-backup', data}, 300);
     }
 
+    canUploadAdminBackupHttp() {
+        const config = this.$store.state.config || {};
+        return !!(config.clientApi?.features?.includes('adminBackupHttpUpload')
+            && typeof FormData !== 'undefined'
+            && typeof fetch === 'function');
+    }
+
+    async uploadAdminBackup(kind, {file, password = '', fingerprint = ''} = {}) {
+        if (kind !== 'preview' && kind !== 'restore')
+            throw new Error('Неизвестная операция резервной копии');
+        if (!file)
+            throw new Error('Выберите файл резервной копии');
+        const config = this.$store.state.config || {};
+        const settings = this.settings || {};
+        const base = String(config.rootPathStatic || '').replace(/\/+$/, '');
+        const headers = {};
+        if (config.csrfToken)
+            headers['x-inpx-csrf-token'] = config.csrfToken;
+        const profileAccessToken = settings.profileAccessToken || this.profileAccessToken;
+        if (profileAccessToken)
+            headers['x-inpx-profile-token'] = profileAccessToken;
+        const accessToken = settings.accessToken || this.accessToken;
+        if (accessToken)
+            headers['x-inpx-access-token'] = accessToken;
+
+        const form = new FormData();
+        if (password)
+            form.append('password', String(password));
+        if (kind === 'restore' && fingerprint)
+            form.append('fingerprint', String(fingerprint));
+        form.append('file', file, file.name || 'backup.zip');
+
+        const response = await fetch(`${base}/admin-backups/${kind}`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            redirect: 'error',
+            headers,
+            body: form,
+        });
+        const result = await response.json().catch(() => null);
+        if (response.ok) {
+            if (result && typeof result === 'object') {
+                if (result.error)
+                    throw new Error(result.error);
+                return result;
+            }
+            throw new Error('Некорректный ответ сервера при обработке резервной копии');
+        }
+        const fallbackByStatus = {
+            400: 'Некорректные данные резервной копии',
+            401: 'Войдите в профиль администратора',
+            403: 'Требуются права администратора и действующий токен CSRF',
+            408: 'Истекло время загрузки бэкапа',
+            409: 'Выполняется другая операция с резервными копиями',
+            413: 'Превышен размер бэкапа',
+            415: 'Ожидается multipart/form-data',
+        };
+        throw Object.assign(
+            new Error(result?.error || fallbackByStatus[response.status] || `Не удалось обработать резервную копию (HTTP ${response.status})`),
+            {status: response.status},
+        );
+    }
+
     async adminBackupVault(operation, options = {}) {
         return this.request({action: 'admin-backup-vault', operation, options}, 300);
     }

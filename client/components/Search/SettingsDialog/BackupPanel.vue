@@ -44,7 +44,7 @@
                 </p>
             </section>
             <section class="backup-panel__section">
-                <h3>Восстановление</h3><q-file v-model="file" outlined dense clearable accept=".zip,.enc" label="Выберите ZIP или зашифрованную копию" :max-file-size="status.uploadLimit" :disable="!!busy" @rejected="error = 'Файл превышает допустимый размер'" @update:model-value="stored = null; preview = null" />
+                <h3>Восстановление</h3><q-file v-model="file" outlined dense clearable accept=".zip,.enc" label="Выберите ZIP или зашифрованную копию" :max-file-size="status.uploadLimit" :disable="!!busy" @rejected="error = 'Файл превышает допустимый размер'" @update:model-value="onFileSelected" />
                 <p v-if="stored">
                     Выбрана сохранённая копия: {{ date(stored.createdAt) }}
                 </p>
@@ -97,29 +97,54 @@ async function remove(backup) {
     if (!await root.stdDialog.confirm(`Удалить резервную копию от ${date(backup.createdAt)}?`, 'Удаление копии')) return;
     return run('delete', async() => {await root.api.adminBackupVault('delete', {name: backup.name}); await load();});
 }
+function onFileSelected() {stored.value = null; preview.value = null; payload = null;}
+function usesHttpUpload() {
+    const config = root.$store?.state?.config || {};
+    return !!(config.clientApi?.features?.includes('adminBackupHttpUpload')
+        && typeof FormData !== 'undefined'
+        && typeof fetch === 'function'
+        && typeof root.api?.uploadAdminBackup === 'function');
+}
 function selectStored(backup) {stored.value = backup; file.value = null; preview.value = null; payload = null; restorePassword.value = '';}
 async function inspect() {return run('preview', async() => {
     preview.value = null;
-    if (stored.value) preview.value = await root.api.adminBackupVault('preview', {name: stored.value.name, password: restorePassword.value});
-    else {
+    if (stored.value) {
+        const result = await root.api.adminBackupVault('preview', {name: stored.value.name, password: restorePassword.value});
+        if (alive) preview.value = result;
+    } else {
         if (!file.value || file.value.size > status.value.uploadLimit) throw new Error('Выберите файл допустимого размера');
-        const data = new Uint8Array(await file.value.arrayBuffer()); let binary = '';
-        for (let i = 0; i < data.length; i += 16384) binary += String.fromCharCode(...data.subarray(i, i + 16384));
-        payload = {contentBase64: btoa(binary), password: restorePassword.value};
-        const result = await root.api.previewAdminBackup(payload); if (alive) preview.value = result;
+        if (usesHttpUpload()) {
+            payload = null;
+            const result = await root.api.uploadAdminBackup('preview', {file: file.value, password: restorePassword.value});
+            if (alive) preview.value = result;
+        } else {
+            const data = new Uint8Array(await file.value.arrayBuffer()); let binary = '';
+            for (let i = 0; i < data.length; i += 16384) binary += String.fromCharCode(...data.subarray(i, i + 16384));
+            payload = {contentBase64: btoa(binary), password: restorePassword.value};
+            const result = await root.api.previewAdminBackup(payload);
+            if (alive) preview.value = result;
+        }
     }
 });}
 async function restore() {
     if (!preview.value || !await root.stdDialog.confirm('Заменить текущие профили, личные данные и настройки содержимым проверенной копии?', 'Восстановление резервной копии')) return;
     return run('restore', async() => {
-        if (stored.value) await root.api.adminBackupVault('restore', {name: stored.value.name, password: restorePassword.value, fingerprint: preview.value.fingerprint});
-        else await root.api.importAdminBackup({...payload, fingerprint: preview.value.fingerprint});
+        if (stored.value) {
+            await root.api.adminBackupVault('restore', {name: stored.value.name, password: restorePassword.value, fingerprint: preview.value.fingerprint});
+        } else if (usesHttpUpload() && !payload) {
+            if (!file.value || file.value.size > status.value.uploadLimit) throw new Error('Выберите файл допустимого размера');
+            await root.api.uploadAdminBackup('restore', {file: file.value, password: restorePassword.value, fingerprint: preview.value.fingerprint});
+        } else {
+            if (!payload) throw new Error('Сначала проверьте резервную копию');
+            await root.api.importAdminBackup({...payload, fingerprint: preview.value.fingerprint});
+        }
+        if (!alive) return;
         preview.value = null; payload = null; restorePassword.value = ''; file.value = null; stored.value = null;
         root.stdDialog.alert('Резервная копия восстановлена. Перезапустите приложение и войдите в профиль заново.', 'Восстановление завершено');
     });
 }
 onMounted(() => run('load', load));
-onBeforeUnmount(() => {alive = false; payload = null; password.value = ''; confirmation.value = ''; restorePassword.value = '';});
+onBeforeUnmount(() => {alive = false; payload = null; file.value = null; stored.value = null; preview.value = null; password.value = ''; confirmation.value = ''; restorePassword.value = '';});
 </script>
 <style scoped>
 .backup-panel {color: inherit; min-width: 0;}
