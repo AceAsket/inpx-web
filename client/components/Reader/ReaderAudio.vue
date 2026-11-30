@@ -130,7 +130,7 @@
 </template>
 
 <script>
-import {goalClock} from './readingGoalClock';
+const {goalClock} = require('./readingGoalClock');
 const {defaultSpeechOptions, normalizeSpeechOptions, hasSpeechOptions} = require('../../../shared/speechOptions');
 const sleep = require('../../../shared/AudioSleepTimer');
 const speechFollow = require('./readerSpeechFollow');

@@ -1,6 +1,6 @@
 // Each interval has its own storage key. Tabs can replay and acknowledge the same
 // interval without dropping a concurrent write from another book or device.
-export function goalClock(source, api, mode) {
+function goalClock(source, api, mode) {
     let active, busy=false, disposed=false, lastInput=Date.now(), firstChapter=false;
     const keyPrefix=owner=>'inpx.goals.'+encodeURIComponent(owner)+'.'+mode+'.';
     async function flush(owner) {
@@ -59,3 +59,5 @@ export function goalClock(source, api, mode) {
         window.removeEventListener('blur',stop);
     }};
 }
+
+module.exports = {goalClock};
