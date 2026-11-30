@@ -482,8 +482,9 @@ if (require.main === module) (async() => {
         assert.equal(await page.getByRole('menuitem', {name: 'Снять отметку', exact: true}).count(), 0);
         await page.keyboard.press('Escape');
         await page.getByRole('button', {name: 'Полное описание', exact: true}).click();
-        await page.getByText('Книга для проверки интерфейса INPX Reader.', {exact: true}).waitFor();
-        await page.getByRole('button', {name: 'Назад к книге', exact: true}).click();
+        const fullDialog = page.locator('.library-dialog-card[data-dialog-kind="book-info"]');
+        await fullDialog.getByText('Книга для проверки интерфейса INPX Reader.', {exact: true}).waitFor();
+        await fullDialog.getByRole('button', {name: 'Назад к книге', exact: true}).click();
         await dialog.waitFor();
         await dialog.getByRole('button', {name: 'Закрыть окно', exact: true}).click();
         assert.equal(await page.locator('body').getAttribute('data-catalog-appearance'), 'shelves');
