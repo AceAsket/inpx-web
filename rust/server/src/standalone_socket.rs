@@ -868,23 +868,57 @@ impl Socket {
                     store.bookmark_request(owner, stamp, &action, &request)
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
-            "reading-goals" => state
-                .access
-                .with_personal_profile(profile_request, |store, owner, stamp| {
-                    let catalogue = state.index.catalogue.read().expect("open catalogue");
-                    let permit = (request["operation"].as_str().unwrap_or("get") == "get")
-                        .then(|| self.previews.try_take())
-                        .flatten();
-                    let sources = permit.as_ref().map(|_| state.index.sources());
-                    store.reading_goals(
-                        owner,
-                        stamp,
-                        &request,
-                        catalogue.as_ref(),
-                        sources.as_ref().map(|list| list.as_slice()),
-                    )
-                })
-                .unwrap_or_else(|failure| fault(&failure.to_string())),
+            "reading-goals" => {
+                let op = request["operation"].as_str().unwrap_or("get");
+                let fetched_years = if op == "get"
+                    && let Some(_permit) = self.previews.try_take()
+                {
+                    let mut candidates = Vec::new();
+                    let lookup = state.access.with_personal_profile(
+                        profile_request,
+                        |store, owner, stamp| {
+                            let catalogue = state.index.catalogue.read().expect("open catalogue");
+                            if let Some(catalogue) = catalogue.as_ref() {
+                                candidates =
+                                    store.reading_goals_year_candidates(owner, stamp, catalogue)?;
+                            }
+                            Ok(Value::Null)
+                        },
+                    );
+                    if let Err(failure) = lookup {
+                        return fault(&failure.to_string());
+                    }
+                    if candidates.is_empty() {
+                        Vec::new()
+                    } else {
+                        let sources = state.index.sources();
+                        candidates
+                            .into_iter()
+                            .map(|(uid, book)| {
+                                let preview = book_preview::read(&uid, Some(&book), &sources);
+                                let year = preview["bookPreview"]["publishedYear"].clone();
+                                (uid, year)
+                            })
+                            .collect()
+                    }
+                } else {
+                    Vec::new()
+                };
+                state
+                    .access
+                    .with_personal_profile(profile_request, |store, owner, stamp| {
+                        let catalogue = (!matches!(op, "activity" | "visit"))
+                            .then(|| state.index.catalogue.read().expect("open catalogue"));
+                        store.reading_goals(
+                            owner,
+                            stamp,
+                            &request,
+                            catalogue.as_deref().and_then(Option::as_ref),
+                            &fetched_years,
+                        )
+                    })
+                    .unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
             "get-library-follows" | "change-library-follow" => state
                 .access
                 .with_personal_profile(profile_request, |store, owner, stamp| {

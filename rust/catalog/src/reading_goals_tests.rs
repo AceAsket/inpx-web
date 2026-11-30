@@ -1,5 +1,5 @@
-use super::{engine, transition};
-use serde_json::{Value, json};
+use super::{apply_activity, apply_visit, engine, merge_import, transition};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 const NOW: i64 = 1744632000; // 2025-04-14 12:00 UTC
@@ -172,4 +172,170 @@ fn reading_goals_missing_history_and_duplicates_do_not_award_badges() {
     let visit =
         run(json!({"op":"visit","now":NOW,"marks":marks,"request":{"bookUid":"a","markId":"1"}}));
     assert!(visit["state"]["earned"]["letter"].is_null());
+}
+
+#[test]
+fn pure_rust_activity_merges_intervals_tracks_chapter_and_rejects_invalid() {
+    let mut rust_state = Value::Null;
+    let request = json!({
+        "events": [
+            {"uid": "book-1", "mode": "text", "start": NOW - 500, "end": NOW - 400},
+            {"uid": "book-1", "mode": "text", "start": NOW - 420, "end": NOW - 300, "chapter": true},
+            {"uid": "book-1", "mode": "text", "start": NOW - 300, "end": NOW - 250},
+            {"uid": "book-1", "mode": "text", "start": NOW - 800, "end": NOW - 700, "chapter": true},
+            {"uid": "book-1", "mode": "audio", "start": NOW - 200, "end": NOW - 100, "chapter": true},
+            {"uid": "book-2", "mode": "text", "start": NOW - 60, "end": NOW - 10}
+        ]
+    });
+    apply_activity(&mut rust_state, &request, NOW).expect("valid activity batch");
+    let js_state = run(json!({"op": "activity", "now": NOW, "request": request}))["state"].clone();
+    assert_eq!(rust_state, js_state);
+    assert_eq!(
+        rust_state["activity"]["book-1"]["text"],
+        json!([[NOW - 800, NOW - 700], [NOW - 500, NOW - 250]])
+    );
+    assert_eq!(
+        rust_state["activity"]["book-1"]["audio"],
+        json!([[NOW - 200, NOW - 100]])
+    );
+    assert_eq!(rust_state["history"]["book-1"]["chapter"], NOW - 300);
+    assert!(rust_state["history"]["book-2"].is_null());
+
+    // Idempotent duplicate replay leaves state unchanged.
+    let before = rust_state.clone();
+    apply_activity(&mut rust_state, &request, NOW).expect("duplicate replay");
+    assert_eq!(rust_state, before);
+
+    // Invalid events are rejected cleanly.
+    let too_many: Vec<Value> = (0..129)
+        .map(|i| {
+            json!({
+                "uid": "b",
+                "mode": "text",
+                "start": NOW - 1000 + i * 2,
+                "end": NOW - 999 + i * 2
+            })
+        })
+        .collect();
+    let long_uid = "x".repeat(513);
+    for invalid in [
+        json!({"events": "not-an-array"}),
+        json!({"events": too_many}),
+        json!({"events": [{"uid": "", "mode": "text", "start": NOW - 10, "end": NOW}]}),
+        json!({"events": [{"uid": "   ", "mode": "text", "start": NOW - 10, "end": NOW}]}),
+        json!({"events": [{"uid": "__proto__", "mode": "text", "start": NOW - 10, "end": NOW}]}),
+        json!({"events": [{"uid": "prototype", "mode": "text", "start": NOW - 10, "end": NOW}]}),
+        json!({"events": [{"uid": "constructor", "mode": "text", "start": NOW - 10, "end": NOW}]}),
+        json!({"events": [{"uid": long_uid, "mode": "text", "start": NOW - 10, "end": NOW}]}),
+        json!({"events": [{"uid": "b", "mode": "video", "start": NOW - 10, "end": NOW}]}),
+        json!({"events": [{"uid": "b", "mode": "text", "start": 0, "end": 10}]}),
+        json!({"events": [{"uid": "b", "mode": "text", "start": NOW - 10, "end": NOW + 301}]}),
+        json!({"events": [{"uid": "b", "mode": "text", "start": NOW, "end": NOW}]}),
+        json!({"events": [{"uid": "b", "mode": "text", "start": NOW - 6 * 3600 - 1, "end": NOW}]}),
+        json!({"events": [{"uid": "b", "mode": "text", "start": 100.5, "end": 200}]}),
+        json!({"events": [{"uid": "b", "mode": "text", "start": "100", "end": 200}]}),
+    ] {
+        let mut candidate = Value::Null;
+        assert!(
+            apply_activity(&mut candidate, &invalid, NOW).is_err(),
+            "expected rejection for {invalid}"
+        );
+    }
+}
+
+#[test]
+fn pure_rust_visit_awards_letter_badge_and_matches_js_rules() {
+    let long_note = "ж".repeat(1200);
+    let marks = json!({
+        "book-a": [
+            {"id": "fresh", "note": "recent", "excerpt": "recent excerpt", "createdAt": "2025-04-10T00:00:00Z"},
+            {"id": "empty", "note": "", "excerpt": "ignored", "createdAt": "2024-11-01T00:00:00Z"},
+            {"id": "old", "note": long_note, "createdAt": "2024-11-01T00:00:00Z"},
+            {"id": "old-excerpt", "note": "fallback", "excerpt": "old quote", "createdAt": "2024-11-01T00:00:00Z"}
+        ]
+    });
+
+    // Invalid UID rejected.
+    let mut bad = Value::Null;
+    let bad_req = json!({"bookUid": "__proto__", "markId": "old"});
+    assert!(apply_visit(&mut bad, &marks, &bad_req, NOW).is_err());
+
+    // Too recent or empty note does not award badge.
+    let mut state = Value::Null;
+    for mark_id in ["fresh", "empty", "missing"] {
+        let req = json!({"bookUid": "book-a", "markId": mark_id});
+        apply_visit(&mut state, &marks, &req, NOW).unwrap();
+    }
+    assert!(state["earned"]["letter"].is_null());
+
+    // Old note awards truncated detail and matches JS engine output.
+    let req = json!({"bookUid": "book-a", "markId": "old"});
+    let mut rust_state = Value::Null;
+    apply_visit(&mut rust_state, &marks, &req, NOW).unwrap();
+    let js_out = run(json!({"op": "visit", "now": NOW, "marks": marks, "request": req}));
+    assert_eq!(rust_state, js_out["state"]);
+    assert_eq!(
+        rust_state["earned"]["letter"]["detail"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        1024
+    );
+
+    // Already earned letter badge is preserved.
+    let expected = rust_state["earned"]["letter"].clone();
+    apply_visit(
+        &mut rust_state,
+        &marks,
+        &json!({"bookUid": "book-a", "markId": "old-excerpt"}),
+        NOW + 100,
+    )
+    .unwrap();
+    assert_eq!(rust_state["earned"]["letter"], expected);
+}
+
+#[test]
+fn merge_import_validates_waiting_and_rejects_oversized_state() {
+    // waiting value must be a string <= 64 chars.
+    assert!(
+        engine(json!({
+            "op": "import",
+            "now": NOW,
+            "incoming": {"waiting": {"book-1": 12345}}
+        }))
+        .is_err()
+    );
+    assert!(
+        engine(json!({
+            "op": "import",
+            "now": NOW,
+            "incoming": {"waiting": {"book-1": "x".repeat(65)}}
+        }))
+        .is_err()
+    );
+
+    // Oversized combined readingGoals (> 12 MiB) is rejected by merge_import.
+    let known: Vec<String> = (0..300)
+        .map(|i| format!("{i:04}{}", "a".repeat(496)))
+        .collect();
+    let mut goals = Map::new();
+    for i in 0..90 {
+        goals.insert(
+            format!("bingo-{i}"),
+            json!({
+                "kind": "bingo",
+                "books": [],
+                "deadline": "2026-01-01",
+                "created": NOW,
+                "zone": 0,
+                "known": known,
+            }),
+        );
+    }
+    let mut user = json!({"readingGoals": {}});
+    let err = merge_import(&mut user, &json!({"goals": goals}))
+        .expect_err("oversized readingGoals import must fail");
+    assert_eq!(err.to_string(), "Превышен размер истории целей");
+    assert_eq!(user["readingGoals"], json!({}));
 }

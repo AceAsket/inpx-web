@@ -91,6 +91,7 @@
                 if (h[field]) row[field]=Math.min(timestamp(h[field]),row[field] || Infinity);
             }
         }
+        assert(Object.keys(state.history).length<=50000,'Слишком большая история книг');
         for (const [uid,a] of Object.entries(data.activity || {})) {
             const book=record(state.activity,uid);
             for (const mode of ['text','audio']) {
@@ -105,8 +106,11 @@
         }
         assert(JSON.stringify(state.activity).length<=12*1024*1024,'Слишком большая история чтения');
         for (const [uid,v] of Object.entries(data.waiting || {})) {
-            key(uid); if (stamp(v)>0 && (!state.waiting[uid] || stamp(v)<stamp(state.waiting[uid]))) state.waiting[uid]=v;
+            key(uid);
+            assert(typeof v==='string' && v.length<=64,'Некорректная дата ожидания');
+            if (stamp(v)>0 && (!state.waiting[uid] || stamp(v)<stamp(state.waiting[uid]))) state.waiting[uid]=v;
         }
+        assert(Object.keys(state.waiting).length<=50000,'Слишком большой список ожидания');
         for (const [id,v] of Object.entries(data.earned || {})) {
             if (!badgeIds.includes(id) || state.earned[id]) continue;
             state.earned[id]={at:timestamp(v.at),books:arrayOfKeys(v.books || [],2000),detail:String(v.detail || '').slice(0,1024)};
