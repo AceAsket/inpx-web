@@ -46,6 +46,42 @@ async function stubReaderState(page, preferences, progress = {}) {
     });
 }
 
+async function checkPagedIllustrations(browser, url, theme, viewport) {
+    const context = await browser.newContext({viewport, serviceWorkers: 'block'});
+    try {
+        const page = await context.newPage();
+        const settings = {readMode: 'paged', pageAnimation: 'none'};
+        await stubReaderState(page, {theme, ...settings, einkProfile: settings});
+        await page.goto(url);
+        await page.locator(`.reader-theme-${theme} .reader-page-sheet--live`).first().waitFor();
+        await page.waitForFunction(() => /pagination: (done|cached)/.test(document.querySelector('.reader-debug-panel')?.textContent)
+            && !document.querySelector('.reader-reflow-indicator--strong'));
+        const sheet = page.locator('.reader-page-sheet--live');
+        const total = await page.locator('.reader-debug-panel').evaluate(node => Number(/page:\s*\d+\/(\d+)/.exec(node.textContent)?.[1]));
+        assert(Number.isInteger(total) && total > 1);
+        const images = [];
+        for (let index = 0; index < total; index++) {
+            await page.waitForFunction(target => document.querySelector('.reader-page-sheet--live')?.dataset.pageIndex === String(target), index);
+            images.push(...await sheet.evaluate(async (element, index) => {
+                const clip = element.querySelector('.reader-html').getBoundingClientRect();
+                const scroll = element.closest('.reader-scroll').getBoundingClientRect();
+                const figures = Array.from(element.querySelectorAll('.reader-image-block img'));
+                await Promise.all(figures.map(image => image.decode()));
+                return figures.map(image => {
+                    const rect = image.getBoundingClientRect();
+                    return {page:index+1, height:rect.height, offset:rect.top-clip.top, available:clip.height,
+                        text:element.innerText.trim().slice(0, 100),
+                        hidden: Math.max(0, Math.max(clip.top, scroll.top) - rect.top, rect.bottom - Math.min(clip.bottom, scroll.bottom))};
+                });
+            }, index));
+            if (index < total - 1) await page.keyboard.press('PageDown');
+        }
+        assert.equal(images.length, 2, `${theme} ${viewport.width}px shows both illustrations`);
+        assert(images.every(image => image.height > 0 && image.hidden <= 1),
+            `${theme} ${viewport.width}px clips illustrations: ${JSON.stringify(images)}`);
+    } finally {await context.close();}
+}
+
 async function checkDesktopOpening(browser, url, progress) {
     const context = await browser.newContext({viewport: {width: 1440, height: 900}, serviceWorkers: 'block'});
     try {
@@ -323,6 +359,10 @@ async function checkScrollOpening(browser, url) {
         const encoded = catalog.match(/[?&](?:amp;)?uid=([^"&]+)/)?.[1];
         assert(encoded, 'Fixture book found in the catalog');
         browser = await chromium.launch({headless: true, executablePath: process.env.INPX_CHROMIUM_PATH || undefined});
+        const illustratedUrl = `${base}/#/reader?bookUid=${encoded}&debugReader=1`;
+        await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 980, height: 740});
+        await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 390, height: 620});
+        await checkPagedIllustrations(browser, illustratedUrl, 'dark', {width: 980, height: 740});
         const context = await browser.newContext({viewport: {width: 1440, height: 900}, serviceWorkers: 'block'});
         page = await context.newPage();
         page.setDefaultTimeout(30000);

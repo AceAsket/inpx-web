@@ -3505,6 +3505,12 @@ class Reader {
         const fallbackHeight = Math.max((this.isCompactLayout ? 120 : 180), scrollerHeight - (this.isCompactLayout ? 16 : 44));
         const pageHeight = Math.max((this.isCompactLayout ? 120 : 180), this.pageMinHeight || fallbackHeight);
         const pageColumnWidth = Math.max(180, this.pageMeasureFrameWidth - pagePaddingX - 2);
+        const imageMargins = 2 * Math.max(18, this.activePreferences.fontSize * 1.1);
+        // Reserve both page borders and the same 12px inset used when checking page overflow.
+        const mediaHeight = Math.min(
+            pageHeight - (this.isCompactLayout ? 48 : 84),
+            pageHeight - this.pagePaddingTop - this.pagePaddingBottom - imageMargins - 14,
+        );
         return {
             '--reader-font-size': `${this.activePreferences.fontSize}px`,
             '--reader-font-family': this.readerFontFamilyCss,
@@ -3521,7 +3527,7 @@ class Reader {
             '--reader-page-padding-right': `${this.pagePaddingRight}px`,
             '--reader-page-padding-bottom': `${this.pagePaddingBottom}px`,
             '--reader-page-padding-left': `${this.pagePaddingLeft}px`,
-            '--reader-page-media-max-height': `${Math.max(120, pageHeight - (this.isCompactLayout ? 48 : 84))}px`,
+            '--reader-page-media-max-height': `${Math.max(1, Math.floor(mediaHeight))}px`,
             '--reader-page-transition-duration': `${this.pageAnimationDurationMs}ms`,
             '--reader-page-shift-x': `${this.pageAnimationShiftPx}px`,
             '--reader-page-shift-y': `${Math.max(0, Math.round(this.pageAnimationShiftPx * 0.72))}px`,
