@@ -63,6 +63,8 @@ pub(crate) mod metrics;
 pub(crate) mod net;
 #[path = "standalone_profile_http.rs"]
 mod profile_http;
+#[path = "standalone_reader_http.rs"]
+mod reader_http;
 #[path = "standalone_remote.rs"]
 pub(crate) mod remote;
 #[path = "standalone_resources.rs"]
@@ -1068,6 +1070,9 @@ impl State {
         if request.method() == Method::POST && self.socket.profile_login_route(request.uri().path())
         {
             return Ok(profile_http::login(self, request, &admission).await);
+        }
+        if request.method() == Method::GET && self.socket.reader_book_route(request.uri().path()) {
+            return Ok(reader_http::serve(self, request, admission).await);
         }
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             return Ok(error(StatusCode::NOT_FOUND));

@@ -155,6 +155,15 @@ pub(crate) enum Rejection {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReaderAuthError {
+    NeedAccessToken,
+    NeedProfileLogin,
+    ProxyScope,
+    Blocked,
+    Unavailable,
+}
+
 pub(crate) const PROXY_SCOPE: &str = "Профиль закреплён за пользователем proxy";
 pub(crate) const BLOCKED_PROFILE: &str = "Профиль недоступен";
 
@@ -576,6 +585,70 @@ impl Access {
             .background(owner, &stamp, name)
             .map_err(report)?
             .ok_or(Rejection::Missing)
+    }
+
+    pub(crate) fn authorize_http_reader(
+        &self,
+        headers: &HeaderMap,
+        admission: &Admission,
+    ) -> Result<(), ReaderAuthError> {
+        if !self.http_library_allowed(headers, admission.cookie_port) {
+            return Err(ReaderAuthError::NeedAccessToken);
+        }
+        let profiles = self
+            .profiles
+            .lock()
+            .map_err(|_| ReaderAuthError::Unavailable)?
+            .browser_profiles(&self.file)
+            .map_err(|error| {
+                let _ = report(error);
+                ReaderAuthError::Unavailable
+            })?;
+        let policy = self.request_access.current();
+        let transport = policy.profile_transport(admission.peer, admission.admin_client);
+        let requested = headers
+            .get("x-inpx-user-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .trim();
+        let bound = match bound_profile(&profiles, admission.proxy_login.as_deref()) {
+            Ok(profile) => profile.filter(|p| transport.permits(p.is_admin)),
+            Err(Rejection::Blocked) => return Err(ReaderAuthError::Blocked),
+            Err(_) => return Err(ReaderAuthError::Unavailable),
+        };
+        if let Some(profile) = bound {
+            if !profile_scope(profile, requested) {
+                return Err(ReaderAuthError::ProxyScope);
+            }
+            return Ok(());
+        }
+        let required = transport == ProfileTransport::AdminOnly
+            || policy.local_login_required()
+            || profiles.require_otp;
+        if !required {
+            return Ok(());
+        }
+        let token = headers
+            .get("x-inpx-profile-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let identity = self
+            .sessions
+            .http_profile(headers, admission.cookie_port, token);
+        let Some((session_token, identity)) = identity else {
+            return Err(ReaderAuthError::NeedProfileLogin);
+        };
+        let Some(profile) = profiles.users.iter().find(|profile| {
+            profile.id == identity.owner
+                && profile.credential_version == identity.credential_version
+        }) else {
+            self.sessions.revoke(&session_token);
+            return Err(ReaderAuthError::NeedProfileLogin);
+        };
+        if !transport.permits(profile.is_admin) || !profile_scope(profile, requested) {
+            return Err(ReaderAuthError::NeedProfileLogin);
+        }
+        Ok(())
     }
 
     pub(crate) fn catalogue_reading(

@@ -89,6 +89,7 @@ class Api {
     profileAccessToken = '';
     profileSigningOut = false;
     profileLoginPromise = null;
+    _configFetchPromise = null;
     indexWaitMessage = '';
     ratingIndexWait = null;
 
@@ -215,6 +216,21 @@ class Api {
 
     async updateConfig(options = {}) {
         if (this.profileSigningOut) return;
+        let resolveConfigFetch = null;
+        let ownConfigFetchPromise = null;
+        if (!this._configFetchPromise) {
+            ownConfigFetchPromise = new Promise(resolve => {
+                resolveConfigFetch = resolve;
+            });
+            this._configFetchPromise = ownConfigFetchPromise;
+        }
+        const finishConfigFetch = () => {
+            if (resolveConfigFetch) {
+                const done = resolveConfigFetch;
+                resolveConfigFetch = null;
+                done();
+            }
+        };
         try {
             this.loadSettings();
             let config = await this.getConfig();
@@ -231,6 +247,7 @@ class Api {
             config.webAppVersion = webAppVersion;
             const loginWasRequired = this.$store.state.config.profileLoginRequired;
             this.commit('setConfig', config);
+            finishConfigFetch();
             if (this.profileLoginPromise && loginWasRequired && !config.profileLoginRequired)
                 this.$root.stdDialog.dismissRequiredProfileLogin();
             if (config.profileLoginRequired && !config.profileAuthorized) {
@@ -262,6 +279,10 @@ class Api {
         } catch (e) {
             if (this.profileSigningOut) return;
             this.$root.stdDialog.alert(e.message, 'Ошибка');
+        } finally {
+            finishConfigFetch();
+            if (ownConfigFetchPromise && this._configFetchPromise === ownConfigFetchPromise && !this.$store.state.config?.clientApi)
+                this._configFetchPromise = null;
         }
     }
 
@@ -759,8 +780,99 @@ class Api {
         return await this.request({action: 'get-book-gallery', bookUid}, 300);
     }
 
-    async getReaderBook(bookUid) {
-        return await this.request({action: 'get-book-info', bookUid, readerOnly: true}, 300);
+    usesReaderBookHttp() {
+        const config = this.$store.state.config || {};
+        return !!(config.clientApi?.features?.includes('readerBookHttp')
+            && typeof fetch === 'function');
+    }
+
+    async getReaderBook(bookUid, options = {}) {
+        if (options.signal?.aborted)
+            throw options.signal.reason || new Error('Запрос отменён');
+        if (!this.$store.state.config?.clientApi && this._configFetchPromise)
+            await this._configFetchPromise;
+        if (options.signal?.aborted)
+            throw options.signal.reason || new Error('Запрос отменён');
+        if (!this.usesReaderBookHttp())
+            return await this.request({action: 'get-book-info', bookUid, readerOnly: true}, 300, options);
+
+        let retryCount = 0;
+        const maxRetries = 5;
+        for (;;) {
+            if (options.signal?.aborted)
+                throw options.signal.reason || new Error('Запрос отменён');
+            if (this.profileSigningOut)
+                throw new Error('Выполняется выход из профиля');
+
+            const config = this.$store.state.config || {};
+            const settings = this.settings || {};
+            const headers = {};
+            const accessToken = settings.accessToken || this.accessToken;
+            if (accessToken)
+                headers['x-inpx-access-token'] = accessToken;
+            const profileAccessToken = settings.profileAccessToken || this.profileAccessToken;
+            if (profileAccessToken)
+                headers['x-inpx-profile-token'] = profileAccessToken;
+            const currentUserId = String(options.userId ?? (settings.currentUserId || this.currentUserId) ?? '').trim();
+            if (currentUserId && /^[ -~]+$/.test(currentUserId))
+                headers['x-inpx-user-id'] = currentUserId;
+
+            const base = String(config.rootPathStatic || '').replace(/\/+$/, '');
+            const response = await fetch(`${base}/reader-book?uid=${encodeURIComponent(String(bookUid ?? ''))}`, {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                redirect: 'error',
+                headers,
+                signal: options.signal,
+            });
+            if (options.signal?.aborted)
+                throw options.signal.reason || new Error('Запрос отменён');
+            if (this.profileSigningOut)
+                throw new Error('Выполняется выход из профиля');
+
+            const result = await response.json().catch(() => null);
+            if (options.signal?.aborted)
+                throw options.signal.reason || new Error('Запрос отменён');
+            if (this.profileSigningOut)
+                throw new Error('Выполняется выход из профиля');
+            if (result?.error === 'need_access_token') {
+                if (options.suppressAccessLogin)
+                    throw new Error('need_access_token');
+                this.accessGranted = false;
+                await this.showPasswordDialog();
+                await this.updateConfig();
+                continue;
+            }
+            if (result?.error === 'need_profile_login') {
+                if (this.$store.state.config.profileLoginRequired)
+                    this.accessGranted = false;
+                if (options.suppressProfileLogin)
+                    throw new Error('need_profile_login');
+                await this.showProfileLoginDialog('', {required: !!this.$store.state.config.profileLoginRequired});
+                continue;
+            }
+            if (result?.error === 'server_busy') {
+                if (++retryCount > maxRetries)
+                    throw new Error('Сервер занят. Повторите запрос позже.');
+                await this.showBusyDialog();
+                continue;
+            }
+            if (response.status === 404 && !result?.error)
+                return await this.request({action: 'get-book-info', bookUid, readerOnly: true}, 300, options);
+            if (response.ok) {
+                if (result && typeof result === 'object') {
+                    if (result.error)
+                        throw Object.assign(new Error(result.error), {code: result.errorCode});
+                    return result;
+                }
+                throw new Error('Некорректный ответ сервера при загрузке книги.');
+            }
+            throw Object.assign(
+                new Error(result?.error || `Не удалось загрузить книгу (HTTP ${response.status})`),
+                {code: result?.errorCode, status: response.status},
+            );
+        }
     }
 
     async getReaderState(bookUid, options = {}) {

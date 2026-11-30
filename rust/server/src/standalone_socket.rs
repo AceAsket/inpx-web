@@ -1,19 +1,24 @@
+use std::io::{self, IoSlice};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use hyper::{Request, Response, StatusCode, body::Incoming, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{
     Semaphore,
     broadcast::{Receiver, error::RecvError},
     mpsc,
 };
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Sleep, timeout};
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::{
     CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode,
 };
@@ -34,6 +39,8 @@ use inpx_catalog::reader_state::shared_discovery;
 use inpx_catalog::reader_state::{apply_metadata_override, apply_search_metadata};
 
 const IDLE: Duration = Duration::from_secs(5 * 60);
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SEND_DURATION: Duration = Duration::from_secs(600);
 const CONNECTION_REQUESTS: usize = 8;
 const MIB: usize = 1024 * 1024;
 
@@ -151,7 +158,7 @@ impl Socket {
         web_config.extend(json!({
             "name":NAME,"version":VERSION,"branch":"production","dbVersion":"15",
             "rootPathStatic":root,"freeAccess":free_access,
-            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","adminDashboard","adminBackupHttpUpload"]},
+            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","adminDashboard","adminBackupHttpUpload","readerBookHttp"]},
             "libraryProtocol":{"version":1,"features":["metadata","ratings"]},
             "opdsRoot":config["opds"]["root"].as_str().unwrap_or("/opds"),
             "extendedSearch":config["extendedSearch"]!=false,
@@ -203,6 +210,10 @@ impl Socket {
 
     pub(super) fn profile_login_route(&self, path: &str) -> bool {
         path.strip_prefix(&self.root) == Some("/api/profile/login")
+    }
+
+    pub(super) fn reader_book_route(&self, path: &str) -> bool {
+        path.strip_prefix(&self.root) == Some("/reader-book")
     }
 
     pub(super) fn root(&self) -> &str {
@@ -1480,8 +1491,98 @@ struct DispatchContext<'a> {
     limits: TransportLimits,
 }
 
+struct StalledWriteGuard<S> {
+    inner: S,
+    stall_timeout: Duration,
+    deadline: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> StalledWriteGuard<S> {
+    fn new(inner: S, stall_timeout: Duration) -> Self {
+        Self {
+            inner,
+            stall_timeout,
+            deadline: None,
+        }
+    }
+
+    fn poll_progress<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match result {
+            Poll::Ready(ready) => {
+                self.deadline = None;
+                Poll::Ready(ready)
+            }
+            Poll::Pending => {
+                let deadline = self
+                    .deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.stall_timeout)));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    self.deadline = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "websocket write stalled",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for StalledWriteGuard<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for StalledWriteGuard<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.poll_progress(cx, result)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.poll_progress(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_flush(cx);
+        this.poll_progress(cx, result)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_shutdown(cx);
+        this.poll_progress(cx, result)
+    }
+}
+
 async fn run(
-    client: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    client: impl AsyncRead + AsyncWrite + Unpin,
     state: Arc<State>,
     browser: String,
     connection_access: Arc<BrowserConnection>,
@@ -1492,7 +1593,12 @@ async fn run(
         .max_frame_size(Some(connection_limits.frame_size()))
         .read_buffer_size(16 * 1024)
         .write_buffer_size(0);
-    let mut socket = WebSocketStream::from_raw_socket(client, Role::Server, Some(settings)).await;
+    let mut socket = WebSocketStream::from_raw_socket(
+        StalledWriteGuard::new(client, WRITE_STALL_TIMEOUT),
+        Role::Server,
+        Some(settings),
+    )
+    .await;
     let mut policy = state.request_access.subscribe();
     let mut lease_lost = state.lease_lost.subscribe();
     if lease_lost.borrow_and_update().is_some()
@@ -1536,7 +1642,25 @@ async fn run(
                 if send(&mut socket, json!({"type":"client-event","kind":"access-policy"}), None).await.is_err() { return; }
             }
             _ = keepalive.tick(), if !running.is_empty() => {
-                if !matches!(timeout(Duration::from_secs(5), socket.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) { return; }
+                match timeout(Duration::from_secs(5), socket.send(Message::Ping(Default::default()))).await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(error)) => {
+                        super::logging::warn_limited(
+                            "inpx::ws",
+                            "websocket-keepalive-failed",
+                            format_args!("error={error}"),
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        super::logging::warn_limited(
+                            "inpx::ws",
+                            "websocket-keepalive-failed",
+                            format_args!("error=timeout"),
+                        );
+                        return;
+                    }
+                }
             }
             message = timeout(IDLE, socket.next()) => {
                 let frame = match message {
@@ -1550,7 +1674,20 @@ async fn run(
                     Ok(Some(Ok(_))) => continue,
                     Ok(Some(Err(Error::Capacity(_)))) => { close(&mut socket, CloseCode::Size, "").await; return; }
                     Ok(Some(Err(Error::Utf8(_)))) => { close(&mut socket, CloseCode::Invalid, "").await; return; }
-                    _ => return,
+                    Ok(Some(Err(
+                        Error::ConnectionClosed
+                        | Error::AlreadyClosed
+                        | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                    ))) => return,
+                    Ok(Some(Err(error))) => {
+                        super::logging::warn_limited(
+                            "inpx::ws",
+                            "websocket-read-failed",
+                            format_args!("error={error}"),
+                        );
+                        return;
+                    }
+                    Ok(None) | Err(_) => return,
                 };
                 let limits = state.socket.limits().clamp_to(connection_limits);
                 let frame_len = frame.len();
@@ -1676,7 +1813,18 @@ async fn run(
                             close(&mut socket, CloseCode::Policy, "Session expired").await;
                             return;
                         }
-                        if !matches!(timeout(Duration::from_secs(5), send(&mut socket,event.message(),None)).await, Ok(Ok(()))) { return; }
+                        match timeout(Duration::from_secs(5), send(&mut socket, event.message(), None)).await {
+                            Ok(Ok(())) => (),
+                            Ok(Err(_)) => return,
+                            Err(_) => {
+                                super::logging::warn_limited(
+                                    "inpx::ws",
+                                    "websocket-event-write-failed",
+                                    format_args!("error=timeout"),
+                                );
+                                return;
+                            }
+                        }
                     }
                     Err(RecvError::Lagged(_)) => {
                         close(&mut socket, CloseCode::Again, "Resubscribe and refresh").await;
@@ -1689,7 +1837,7 @@ async fn run(
     }
 }
 
-async fn close<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+async fn close<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     code: CloseCode,
     reason: &'static str,
@@ -1711,25 +1859,33 @@ fn encode_reply(mut result: Value, id: Option<Value>) -> String {
     result.to_string()
 }
 
-async fn send_text<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+async fn send_text<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     text: String,
 ) -> std::result::Result<(), Error> {
-    match timeout(
-        Duration::from_secs(15),
-        socket.send(Message::Text(text.into())),
-    )
-    .await
-    {
+    let bytes = text.len();
+    let started = Instant::now();
+    let result = match timeout(MAX_SEND_DURATION, socket.send(Message::Text(text.into()))).await {
         Ok(result) => result,
-        Err(_) => Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
+        Err(_) => Err(Error::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
             "websocket write timed out",
         ))),
+    };
+    if let Err(error) = &result {
+        super::logging::warn_limited(
+            "inpx::ws",
+            "websocket-write-failed",
+            format_args!(
+                "bytes={bytes} elapsed_ms={} error={error}",
+                started.elapsed().as_millis()
+            ),
+        );
     }
+    result
 }
 
-async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     result: Value,
     id: Option<Value>,
@@ -2096,6 +2252,8 @@ fn extract_request_id_suffix(suffix: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
 
     #[test]
@@ -2122,5 +2280,89 @@ mod tests {
         assert_eq!(extract_request_id(&empty_frame), None);
 
         assert_eq!(extract_request_id("not json"), None);
+    }
+
+    struct SlowWriter {
+        chunk_size: usize,
+        delay: Duration,
+        sleep: Option<Pin<Box<Sleep>>>,
+        written: Vec<u8>,
+    }
+
+    impl AsyncWrite for SlowWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let sleep = this
+                .sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(this.delay)));
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.sleep = None;
+            let count = buf.len().min(this.chunk_size);
+            this.written.extend_from_slice(&buf[..count]);
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct HungWriter;
+
+    impl AsyncWrite for HungWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_write_guard_allows_slow_progress_past_stall_timeout() {
+        let writer = SlowWriter {
+            chunk_size: 16,
+            delay: Duration::from_millis(25),
+            sleep: None,
+            written: Vec::new(),
+        };
+        let mut guard = StalledWriteGuard::new(writer, Duration::from_millis(180));
+        let payload = vec![b'a'; 16 * 10];
+        guard
+            .write_all(&payload)
+            .await
+            .expect("slow progressing writes succeed past stall timeout");
+        guard.flush().await.expect("flush succeeds");
+        assert_eq!(guard.inner.written, payload);
+    }
+
+    #[tokio::test]
+    async fn stalled_write_guard_aborts_when_zero_progress() {
+        let mut guard = StalledWriteGuard::new(HungWriter, Duration::from_millis(60));
+        let error = guard
+            .write_all(b"stalled payload")
+            .await
+            .expect_err("stalled write must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("stalled"));
     }
 }

@@ -9,6 +9,7 @@ const {once} = require('node:events');
 const {tmpdir} = require('node:os');
 const {dirname,join,resolve} = require('node:path');
 const {setTimeout:sleep} = require('node:timers/promises');
+const {gunzipSync} = require('node:zlib');
 const {ZipFile} = require('yazl');
 const WebSocket = require('ws');
 const {createFixture,unusedPort} = require('./binary-smoke-test');
@@ -3860,11 +3861,153 @@ async function verifyAdminBackupHttpUpload(binary, root) {
     }
 }
 
+async function verifyReaderBookHttp(binary, root) {
+    const {connect} = require('./rust-events-tests');
+    const library = join(root, 'library'), data = join(root, 'data'), web = join(root, 'web.json');
+    const config = join(root, 'config.json');
+    const adminPassword = 'reader-http-admin-fixture';
+    const libPassword = 'reader-http-library-secret';
+    await createFixture(library);
+    await bundle(web);
+
+    const rawGet = (url, headers = {}) => new Promise((resolve, reject) => {
+        const req = httpRequest(url, {
+            method: 'GET',
+            headers,
+            signal: AbortSignal.timeout(10000),
+        }, res => {
+            const chunks = [];
+            res.on('data', chunk => chunks.push(chunk));
+            res.on('end', () => resolve({
+                status: res.statusCode,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+            }));
+            res.on('error', reject);
+        });
+        req.on('error', reject);
+        req.end();
+    });
+
+    await fs.writeFile(config, JSON.stringify({server: {host: '127.0.0.1', root: '/reader'}}));
+    const args = [
+        '--standalone', '--config=' + config, '--data-dir=' + data,
+        '--lib-dir=' + library, '--web-bundle=' + web, '--admin-password=' + adminPassword,
+    ];
+
+    let uid = '';
+    const server = await start(binary, args);
+    let client;
+    try {
+        client = await connect(server.url, '/reader');
+        assert(client.config.clientApi.features.includes('readerBookHttp'));
+        const found = await client.send('bookSearch', {query: {title: '=Packaged smoke book', del: '0'}});
+        assert.equal(found.found.length, 1, found.error);
+        uid = found.found[0]._uid;
+
+        const wsBook = await client.send('get-book-info', {bookUid: uid, readerOnly: true});
+        assert(!wsBook.error, wsBook.error);
+        assert.equal(wsBook.bookInfo.book._uid, uid);
+
+        const endpoint = `${server.url}/reader/reader-book?uid=${encodeURIComponent(uid)}`;
+        const gz = await rawGet(endpoint, {cookie: client.cookie, 'accept-encoding': 'gzip'});
+        assert.equal(gz.status, 200, gz.body.toString('utf8'));
+        assert.equal(gz.headers['content-encoding'], 'gzip');
+        assert.match(String(gz.headers['content-type'] || ''), /application\/json/i);
+        assert.match(String(gz.headers['cache-control'] || ''), /private, no-store/);
+        assert.match(String(gz.headers['vary'] || ''), /accept-encoding/i);
+        const gzBook = JSON.parse(gunzipSync(gz.body).toString('utf8'));
+        assert.equal(gzBook.bookInfo.book._uid, uid);
+        assert.equal(gzBook.bookInfo.book.title, wsBook.bookInfo.book.title);
+        assert.deepEqual(gzBook.bookInfo.fb2, wsBook.bookInfo.fb2);
+
+        const raw = await rawGet(endpoint, {cookie: client.cookie, 'accept-encoding': 'identity'});
+        assert.equal(raw.status, 200, raw.body.toString('utf8'));
+        assert.equal(raw.headers['content-encoding'], undefined);
+        assert.match(String(raw.headers['cache-control'] || ''), /private, no-store/);
+        assert.match(String(raw.headers['vary'] || ''), /accept-encoding/i);
+        const rawBook = JSON.parse(raw.body.toString('utf8'));
+        assert.equal(rawBook.bookInfo.book._uid, uid);
+        assert.equal(rawBook.bookInfo.book.title, wsBook.bookInfo.book.title);
+        assert.deepEqual(rawBook.bookInfo.fb2, wsBook.bookInfo.fb2);
+
+        const missing = await rawGet(`${server.url}/reader/reader-book`, {
+            cookie: client.cookie, 'accept-encoding': 'identity',
+        });
+        assert.equal(missing.status, 400);
+        assert.ok(JSON.parse(missing.body.toString('utf8')).error);
+
+        const unknown = await rawGet(`${server.url}/reader/reader-book?uid=nonexistent-reader-book-uid`, {
+            cookie: client.cookie, 'accept-encoding': 'identity',
+        });
+        assert.equal(unknown.status, 404);
+        assert.ok(JSON.parse(unknown.body.toString('utf8')).error);
+    } finally {
+        client?.close();
+        await server.stop();
+    }
+
+    await fs.writeFile(config, JSON.stringify({
+        server: {host: '127.0.0.1', root: '/reader'},
+        requireAuth: true,
+        authMode: 'local',
+        allowAnonymousAccess: false,
+        accessPassword: libPassword,
+    }));
+    const protectedServer = await start(binary, args);
+    let ws;
+    try {
+        const endpoint = `${protectedServer.url}/reader/reader-book?uid=${encodeURIComponent(uid)}`;
+        const noAccess = await rawGet(endpoint, {'accept-encoding': 'identity'});
+        assert.equal(noAccess.status, 401);
+        assert.equal(JSON.parse(noAccess.body.toString('utf8')).error, 'need_access_token');
+
+        const cookie = await browserCookie(protectedServer.url);
+        ws = await wsClient(protectedServer.url, cookie);
+        const probe = await ws.request({});
+        assert.equal(probe.error, 'need_access_token');
+        const accessToken = createHash('sha256').update(libPassword + probe.salt).digest('hex');
+        const cfg = await ws.request({action: 'get-config', accessToken});
+        assert.equal(cfg.profileLoginRequired, true);
+
+        const noProfile = await rawGet(endpoint, {
+            cookie, 'x-inpx-access-token': accessToken, 'accept-encoding': 'identity',
+        });
+        assert.equal(noProfile.status, 401);
+        assert.equal(JSON.parse(noProfile.body.toString('utf8')).error, 'need_profile_login');
+
+        const login = await ws.request({
+            action: 'login-user-profile',
+            csrfToken: cfg.csrfToken,
+            accessToken,
+            login: 'admin',
+            password: adminPassword,
+        });
+        assert.equal(login.userId, 'admin', login.error);
+
+        const authorized = await rawGet(endpoint, {
+            cookie,
+            'x-inpx-access-token': accessToken,
+            'x-inpx-profile-token': login.profileAccessToken,
+            'accept-encoding': 'gzip',
+        });
+        assert.equal(authorized.status, 200, authorized.body.toString('utf8'));
+        assert.equal(authorized.headers['content-encoding'], 'gzip');
+        const authorizedBook = JSON.parse(gunzipSync(authorized.body).toString('utf8'));
+        assert.equal(authorizedBook.bookInfo.book._uid, uid);
+    } finally {
+        ws?.close();
+        await protectedServer.stop();
+    }
+    console.log('ok streaming gzip/identity /reader-book HTTP endpoint, error codes, library password and profile auth');
+}
+
 (async()=>{
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
         await verifyAdminBackupHttpUpload(binary,join(root,'backup-upload'));
+        await verifyReaderBookHttp(binary,join(root,'reader-book-http'));
         await verifyStandaloneIpv6(binary,join(root,'ipv6'));
         await verifyDirectAdmin(binary,join(root,'direct-admin'));
         await verify(binary,root);
