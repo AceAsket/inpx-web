@@ -39,11 +39,13 @@ class LibraryIsbnIndex {
     async close() {
         this.cancel(); await this.pending; await this.release();
     }
-    async signature() {
+    bookLimit() {return this.worker.config.isbnMaxBookBytes || 64 * 1024 * 1024;}
+    async signature(limit = this.bookLimit()) {
         const db = this.worker.db;
         const rows = db.nativeCatalogue ? ['inpxHash','indexUpdate'].map(id=>({id,value:db.nativeCatalogue[id]}))
             : await db.select({table:'config',where:"@@id(['inpxHash','indexUpdate'])"});
-        return crypto.createHash('sha256').update(JSON.stringify(rows.map(row => [row.id,row.value]).sort((a,b) => a[0].localeCompare(b[0])))).digest('hex');
+        return crypto.createHash('sha256').update(`isbn-v2:${limit}:`)
+            .update(JSON.stringify(rows.map(row => [row.id,row.value]).sort((a,b) => a[0].localeCompare(b[0])))).digest('hex');
     }
     async load() {
         if (!this.loading) this.loading = (async() => {
@@ -108,7 +110,8 @@ class LibraryIsbnIndex {
         if (this.job && !this.job.finishedAt) throw new Error('Подготовка ISBN уже выполняется');
         if (this.worker.remoteLib) throw new Error('Индекс ISBN подготавливается на сервере с исходными книгами');
         await this.load();
-        const signature = await this.signature();
+        const max = this.bookLimit();
+        const signature = await this.signature(max);
         if (this.loadError && !options.force) throw new Error(this.loadError);
         if (options.force || this.state?.signature !== signature) {
             const previous = this.state;
@@ -122,7 +125,7 @@ class LibraryIsbnIndex {
         }
         if (this.state.complete) return this.status();
         const job = this.job = {id:tasks.start('isbn','Индекс ISBN'),controller:new AbortController()};
-        this.pending = runtime.withSignal(job.controller.signal,() => runtime.withTask(job.id,() => this.run(job)))
+        this.pending = runtime.withSignal(job.controller.signal,() => runtime.withTask(job.id,() => this.run(job,max)))
             .then(() => tasks.finish(job.id)).catch(error => {
                 job.error = job.controller.signal.aborted ? 'Подготовка ISBN отменена' : error.message;
                 tasks.finish(job.id,job.controller.signal.aborted ? null : error);
@@ -134,7 +137,7 @@ class LibraryIsbnIndex {
         return this.status();
     }
     cancel() {this.job?.controller.abort();}
-    async run(job) {
+    async run(job,max) {
         const worker = this.worker, db = worker.db, generation = worker.libraryAssetGeneration;
         const signal = job.controller.signal, cache = new Map();
         let checkpointAt = Date.now();
@@ -152,7 +155,6 @@ class LibraryIsbnIndex {
                 const next = ids.slice(offset,offset + 250).filter(id => id > this.state.lastId);
                 if (!next.length) continue;
                 const books = (await byIds(db,next)).sort((a,b) => a.id - b.id);
-                const max = worker.config.isbnMaxBookBytes || 64 * 1024 * 1024;
                 const bookData = require('./LibraryBookData');
                 const resolved = new Map();
                 const cachedHits = new Map();
@@ -195,7 +197,7 @@ class LibraryIsbnIndex {
                                     const dedupeKey = info.sourceKey + '\0' + info.member;
                                     if (!batchCached.has(dedupeKey)) {
                                         const after = await fs.stat(info.sourceKey, {bigint:true}).catch(() => null);
-                                        if (after && Number(after.size) === info.len && String(after.mtimeNs) === info.modifiedNs) {
+                                        if (after && String(after.ino) === info.inode && Number(after.size) === info.len && String(after.mtimeNs) === info.modifiedNs) {
                                             batchCached.add(dedupeKey);
                                             this.pendingCache.push({...info, limit:max, numbers});
                                         }

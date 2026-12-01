@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ const INVALID: &str = "Не удалось прочитать индекс ISBN.
 
 pub struct IsbnIndex {
     file: PathBuf,
+    book_limit: AtomicU64,
     shared: Mutex<Shared>,
     store: Mutex<Store>,
 }
@@ -45,6 +46,8 @@ struct Active {
 
 pub struct IsbnBuild {
     progress: Progress,
+    catalogue_signature: String,
+    book_limit: u64,
     pending: Vec<Row>,
     pending_cache: Vec<SourceCacheWrite>,
     cancel: Arc<AtomicBool>,
@@ -52,12 +55,17 @@ pub struct IsbnBuild {
 }
 
 impl IsbnIndex {
-    pub fn new(file: PathBuf) -> Self {
+    pub fn new(file: PathBuf, book_limit: u64) -> Self {
         Self {
             file,
+            book_limit: AtomicU64::new(book_limit),
             shared: Mutex::default(),
             store: Mutex::default(),
         }
+    }
+
+    pub fn set_book_limit(&self, bytes: u64) {
+        self.book_limit.store(bytes, Ordering::Relaxed);
     }
 
     pub fn has_saved(&self) -> bool {
@@ -69,6 +77,7 @@ impl IsbnIndex {
     }
 
     pub fn status(&self, signature: &str) -> Value {
+        let signature = index_signature(signature, self.book_limit.load(Ordering::Relaxed));
         let shared = self.shared.lock().expect("ISBN job");
         if let Some(job) = &shared.build {
             let mut current = status(
@@ -109,6 +118,9 @@ impl IsbnIndex {
         if shared.build.is_some() {
             return Err("Подготовка ISBN уже выполняется".into());
         }
+        let catalogue_signature = signature;
+        let book_limit = self.book_limit.load(Ordering::Relaxed);
+        let signature = index_signature(&catalogue_signature, book_limit);
         let mut store = self.store.lock().expect("ISBN store");
         let saved = if force {
             None
@@ -163,6 +175,8 @@ impl IsbnIndex {
         shared.error.clear();
         Ok(Some(IsbnBuild {
             progress,
+            catalogue_signature,
+            book_limit,
             pending: Vec::new(),
             pending_cache: Vec::new(),
             cancel,
@@ -238,12 +252,13 @@ impl IsbnIndex {
     }
 
     fn select(&self, signature: &str, value: &str) -> Result<HashSet<u32>> {
+        let signature = index_signature(signature, self.book_limit.load(Ordering::Relaxed));
         let mut store = self.store.lock().expect("ISBN store");
         let progress = store
             .load(&self.file)?
             .filter(|progress| progress.complete && progress.signature == signature)
             .ok_or(READY)?;
-        let response = store.select(&self.file, signature, &progress.revision, value)?;
+        let response = store.select(&self.file, &signature, &progress.revision, value)?;
         let ids = response["ids"]
             .as_array()
             .into_iter()
@@ -254,9 +269,13 @@ impl IsbnIndex {
     }
 }
 
+fn index_signature(catalogue: &str, book_limit: u64) -> String {
+    format!("isbn-v2:{book_limit}:{catalogue}")
+}
+
 impl IsbnBuild {
     pub fn signature(&self) -> &str {
-        &self.progress.signature
+        &self.catalogue_signature
     }
     pub fn last_id(&self) -> u32 {
         self.progress.last_id
@@ -277,10 +296,10 @@ impl IsbnBuild {
         self.cancel.load(Ordering::Acquire)
     }
 
-    pub fn reader(&self, limit: u64) -> BookIsbnReader {
+    pub fn reader(&self) -> BookIsbnReader {
         BookIsbnReader {
             archive: IsbnReader::default(),
-            limit,
+            limit: self.book_limit,
         }
     }
 
@@ -610,6 +629,7 @@ fn path_source_stamp(path: &Path) -> Option<SourceStamp> {
     crate::file_stamp::path_stamp(path)
         .ok()
         .map(|stamp| SourceStamp {
+            inode: stamp.inode,
             len: stamp.len,
             modified_ns: stamp.modified_ns,
         })
@@ -685,11 +705,11 @@ mod tests {
             enabled: true,
             remote: false,
         }];
-        let index = IsbnIndex::new(dir.path().join("isbn-index.json"));
+        let index = IsbnIndex::new(dir.path().join("isbn-index.json"), 1024 * 1024);
 
         // Initial scan reads both a.zip and b.zip.
         let mut build = index.start("sig-1".into(), 3, false).unwrap().unwrap();
-        let mut reader = build.reader(1024 * 1024);
+        let mut reader = build.reader();
         let mut opened = HashSet::new();
         build
             .record_batch(
@@ -720,7 +740,7 @@ mod tests {
         // Add archive c.zip and simulate a catalogue update (new signature & new book IDs).
         write_zip(&lib.join("c.zip"), &[("3.fb2", &fb2("9780131103627"))]);
         let mut build = index.start("sig-2".into(), 4, false).unwrap().unwrap();
-        let mut reader = build.reader(1024 * 1024);
+        let mut reader = build.reader();
         let mut reopened = HashSet::new();
         build
             .record_batch(
@@ -754,9 +774,16 @@ mod tests {
             HashSet::from([13])
         );
 
+        index.set_book_limit(2 * 1024 * 1024);
+        assert_eq!(index.status("sig-2")["state"], "empty");
+        assert!(index.select("sig-2", "9780306406157").is_err());
+        let build = index.start("sig-2".into(), 4, false).unwrap().unwrap();
+        assert_eq!(build.reader().limit, 2 * 1024 * 1024);
+        assert_eq!(index.finish(build, Ok(false)), "cancelled");
+
         // Full rebuild (force = true) clears cache and reads all three archives again.
         let mut build = index.start("sig-2".into(), 4, true).unwrap().unwrap();
-        let mut reader = build.reader(1024 * 1024);
+        let mut reader = build.reader();
         let mut forced = HashSet::new();
         build
             .record_batch(

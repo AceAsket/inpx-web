@@ -675,6 +675,9 @@ impl Settings {
                     .store(current["extendedSearch"] != false, Ordering::Relaxed);
                 self.online_reader
                     .store(current["onlineReaderEnabled"] != false, Ordering::Relaxed);
+                if fields.contains_key("isbnMaxBookBytes") {
+                    state.index.isbn.set_book_limit(super::isbn_limit(&current));
+                }
                 if let Some((fb2, conversion)) = media {
                     state.downloads.configure_media(fb2, conversion);
                 }

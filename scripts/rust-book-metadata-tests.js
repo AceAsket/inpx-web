@@ -106,10 +106,11 @@ async function checkIsbnSourceCache(root) {
     const xml = value => `<FictionBook><description><title-info><author><last-name>Тестов</last-name></author><book-title>Книга</book-title><lang>ru</lang></title-info>` +
         `<publish-info><isbn>${value}</isbn></publish-info></description><body><section><p>Text</p></section></body></FictionBook>`;
     await fs.writeFile(join(libDir,'one.fb2'),xml('0-306-40615-2'));
+    await fs.utimes(join(libDir,'one.fb2'),1700000000,1700000000);
     await fs.writeFile(join(libDir,'two.fb2'),xml('0-8044-2957-X'));
     await fs.writeFile(join(libDir,'empty.fb2'),xml(''));
     const config = {dataDir,libDir,tempDir:join(dir,'tmp'),inpxFilterFile:join(dir,'none'),dbVersion:14,dbCacheSize:5,
-        fullOptimization:false,queryCacheEnabled:true,queryCacheMemSize:30,queryCacheDiskSize:0,
+        fullOptimization:false,queryCacheEnabled:true,queryCacheMemSize:30,queryCacheDiskSize:0,isbnMaxBookBytes:1024**2,
         librarySources:[{id:'own',name:'Own',type:'folder',libDir}]};
     const db = new (require('jembadb').JembaDb)(); await db.lock({dbPath:join(dataDir,'db'),create:true});
     const bookData = require('../server/core/LibraryBookData');
@@ -138,6 +139,23 @@ async function checkIsbnSourceCache(root) {
         assert.equal((await index.status()).found,3);
         assert.equal(Array.from((await index.select('0306406152')).ids).length,1);
         assert.deepEqual(Array.from((await index.select('9780131103627')).ids),[99]);
+
+        const one = join(libDir,'one.fb2'), replacement = join(libDir,'replacement');
+        const previous = await fs.stat(one,{bigint:true});
+        await fs.writeFile(replacement,xml('0-13-110362-8'));
+        await fs.utimes(replacement,1700000000,1700000000);
+        await fs.rename(replacement,one);
+        const current = await fs.stat(one,{bigint:true});
+        assert.notEqual(current.ino,previous.ino);
+        assert.equal(current.size,previous.size);
+        assert.equal(current.mtimeNs,previous.mtimeNs);
+        worker.config.isbnMaxBookBytes *= 2;
+        assert.equal((await index.status()).state,'empty');
+        reads.length = 0;
+        await index.start(); await index.pending;
+        assert.deepEqual(reads.sort(),['empty','one']);
+        assert.deepEqual(Array.from((await index.select('0306406152')).ids),[]);
+        assert.equal((await index.select('9780131103627')).ids.length,2);
 
         // Full rebuild (force: true) clears the source cache and re-reads all files.
         const forcedReads = [];

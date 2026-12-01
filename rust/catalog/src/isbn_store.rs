@@ -20,7 +20,7 @@ const MATCHES: TableDefinition<(&str, u32), bool> = TableDefinition::new("isbn_b
 const SOURCE_STAMPS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("isbn_source_stamps");
 const SOURCE_ENTRIES: TableDefinition<(&[u8], &str), &[u8]> =
     TableDefinition::new("isbn_source_entries");
-const SOURCE_STAMP_VERSION: u8 = 1;
+const SOURCE_STAMP_VERSION: u8 = 2;
 const SOURCE_ENTRY_VERSION: u8 = 1;
 pub(crate) const FORMAT_FB2: u8 = 1;
 pub(crate) const FORMAT_EPUB: u8 = 2;
@@ -29,6 +29,7 @@ const LEGACY_LIMIT: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SourceStamp {
+    pub(crate) inode: u64,
     pub(crate) len: u64,
     pub(crate) modified_ns: i128,
 }
@@ -87,8 +88,8 @@ struct Checkpoint {
 #[serde(rename_all = "camelCase")]
 struct JsonCacheEntry {
     source_key: String,
-    len: u64,
-    modified_ns: String,
+    #[serde(flatten)]
+    stamp: JsonSourceStamp,
     #[serde(default)]
     member: String,
     format: String,
@@ -111,28 +112,47 @@ struct JsonCheckpoint {
 #[serde(rename_all = "camelCase")]
 struct JsonCacheQuery {
     source_key: String,
-    len: u64,
-    modified_ns: String,
+    #[serde(flatten)]
+    stamp: JsonSourceStamp,
     #[serde(default)]
     member: String,
     format: String,
     limit: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonSourceStamp {
+    inode: String,
+    len: u64,
+    modified_ns: String,
+}
+
+impl TryFrom<JsonSourceStamp> for SourceStamp {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(stamp: JsonSourceStamp) -> Result<Self> {
+        Ok(Self {
+            inode: stamp
+                .inode
+                .parse()
+                .map_err(|_| "Некорректный идентификатор файла для кэша ISBN")?,
+            len: stamp.len,
+            modified_ns: stamp
+                .modified_ns
+                .parse()
+                .map_err(|_| "Некорректная метка времени кэша ISBN")?,
+        })
+    }
+}
+
 impl JsonCheckpoint {
     fn into_checkpoint(self) -> Result<Checkpoint> {
         let mut cache_entries = Vec::with_capacity(self.cache_entries.len());
         for entry in self.cache_entries {
-            let modified_ns = entry
-                .modified_ns
-                .parse::<i128>()
-                .map_err(|_| "Некорректная метка времени кэша ISBN")?;
             cache_entries.push(SourceCacheWrite {
                 source_key: entry.source_key.into_bytes(),
-                stamp: SourceStamp {
-                    len: entry.len,
-                    modified_ns,
-                },
+                stamp: entry.stamp.try_into()?,
                 member: entry.member,
                 format: parse_format_tag(&entry.format)?,
                 limit: entry.limit,
@@ -318,7 +338,11 @@ impl Store {
             let hit = entries
                 .get((query.source_key, query.member))?
                 .and_then(|value| decode_entry(value.value()))
-                .filter(|(format, limit, _)| *format == query.format && *limit <= query.limit)
+                .filter(|(format, limit, numbers)| {
+                    // A shorter FB2 scan can finish before the ISBN is reached.
+                    *format == query.format
+                        && (*limit == query.limit || *limit < query.limit && !numbers.is_empty())
+                })
                 .map(|(_, _, numbers)| numbers);
             results.push(hit);
         }
@@ -375,21 +399,27 @@ fn parse_format_tag(value: &str) -> Result<u8> {
     }
 }
 
-fn encode_stamp(stamp: SourceStamp) -> [u8; 25] {
-    let mut out = [0u8; 25];
+fn encode_stamp(stamp: SourceStamp) -> [u8; 33] {
+    let mut out = [0u8; 33];
     out[0] = SOURCE_STAMP_VERSION;
     out[1..9].copy_from_slice(&stamp.len.to_le_bytes());
     out[9..25].copy_from_slice(&stamp.modified_ns.to_le_bytes());
+    out[25..33].copy_from_slice(&stamp.inode.to_le_bytes());
     out
 }
 
 fn decode_stamp(bytes: &[u8]) -> Option<SourceStamp> {
-    if bytes.len() != 25 || bytes[0] != SOURCE_STAMP_VERSION {
+    if bytes.len() != 33 || bytes[0] != SOURCE_STAMP_VERSION {
         return None;
     }
     let len = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
     let modified_ns = i128::from_le_bytes(bytes[9..25].try_into().ok()?);
-    Some(SourceStamp { len, modified_ns })
+    let inode = u64::from_le_bytes(bytes[25..33].try_into().ok()?);
+    Some(SourceStamp {
+        inode,
+        len,
+        modified_ns,
+    })
 }
 
 fn encode_entry(format: u8, limit: u64, numbers: &[String]) -> Result<Vec<u8>> {
@@ -524,16 +554,9 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
                 let raw: Vec<JsonCacheQuery> = serde_json::from_reader(reader)?;
                 let mut owned = Vec::with_capacity(raw.len());
                 for item in raw {
-                    let modified_ns = item
-                        .modified_ns
-                        .parse::<i128>()
-                        .map_err(|_| "Некорректная метка времени кэша ISBN")?;
                     owned.push((
                         item.source_key.into_bytes(),
-                        SourceStamp {
-                            len: item.len,
-                            modified_ns,
-                        },
+                        item.stamp.try_into()?,
                         item.member,
                         parse_format_tag(&item.format)?,
                         item.limit,
@@ -608,10 +631,12 @@ mod tests {
         let file = dir.path().join("isbn-index.json");
         let mut store = Store::default();
         let stamp_a = SourceStamp {
+            inode: 10,
             len: 4096,
             modified_ns: 1_700_000_000_123_456_789,
         };
         let stamp_b = SourceStamp {
+            inode: 20,
             len: 8192,
             modified_ns: 1_700_000_001_000_000_000,
         };
@@ -689,6 +714,13 @@ mod tests {
                         stamp: stamp_a,
                         member: "1.fb2",
                         format: FORMAT_FB2,
+                        limit: 2048,
+                    },
+                    SourceCacheQuery {
+                        source_key: b"/lib/a.7z",
+                        stamp: stamp_a,
+                        member: "empty.fb2",
+                        format: FORMAT_FB2,
                         limit: 1024,
                     },
                     SourceCacheQuery {
@@ -729,15 +761,31 @@ mod tests {
                 Some(Vec::new()),
                 None,
                 None,
+                None,
                 Some(vec!["9783161484100".into()]),
             ]
         );
 
         // Replacing archive A invalidates stale members of A while preserving archive B.
         let stamp_a2 = SourceStamp {
-            len: 4100,
-            modified_ns: 1_700_000_005_000_000_000,
+            inode: 11,
+            ..stamp_a
         };
+        assert_eq!(
+            store
+                .lookup_cache(
+                    &file,
+                    &[SourceCacheQuery {
+                        source_key: b"/lib/a.7z",
+                        stamp: stamp_a2,
+                        member: "1.fb2",
+                        format: FORMAT_FB2,
+                        limit: 1024,
+                    }],
+                )
+                .unwrap(),
+            vec![None]
+        );
         store
             .save(
                 &file,

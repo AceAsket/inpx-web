@@ -50,12 +50,16 @@ impl Index {
         files: CatalogueFiles,
         sources: Arc<Vec<Source>>,
         cache_bytes: usize,
+        isbn_book_limit: u64,
         lease_lost: Arc<AtomicBool>,
         on_lease_lost: OnLost,
     ) -> Self {
         Self {
             starting: AtomicBool::new(true),
-            isbn: Arc::new(IsbnIndex::new(files.data.join("isbn-index.json"))),
+            isbn: Arc::new(IsbnIndex::new(
+                files.data.join("isbn-index.json"),
+                isbn_book_limit,
+            )),
             files: RwLock::new(files),
             cache_bytes: AtomicUsize::new(cache_bytes),
             status: Mutex::new(

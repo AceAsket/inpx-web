@@ -153,7 +153,7 @@ fn run(
 ) -> Result<bool> {
     let sources = state.index.sources();
     let mut after = Some(build.last_id());
-    let mut reader = build.reader(super::isbn_limit(&state.settings.snapshot()));
+    let mut reader = build.reader();
     while !build.cancelled() {
         let enter = |stage, source: &str, archive: &str| {
             progress

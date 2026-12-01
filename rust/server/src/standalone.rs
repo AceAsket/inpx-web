@@ -337,6 +337,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         index_files,
         sources,
         read_cache,
+        isbn_limit(&config),
         lease_lost_flag,
         on_lease_lost,
     );
