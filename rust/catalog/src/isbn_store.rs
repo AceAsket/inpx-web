@@ -541,13 +541,15 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
                 }
                 let queries: Vec<_> = owned
                     .iter()
-                    .map(|(source_key, stamp, member, format, limit)| SourceCacheQuery {
-                        source_key: source_key.as_slice(),
-                        stamp: *stamp,
-                        member: member.as_str(),
-                        format: *format,
-                        limit: *limit,
-                    })
+                    .map(
+                        |(source_key, stamp, member, format, limit)| SourceCacheQuery {
+                            source_key: source_key.as_slice(),
+                            stamp: *stamp,
+                            member: member.as_str(),
+                            format: *format,
+                            limit: *limit,
+                        },
+                    )
                     .collect();
                 let hits = store.lookup_cache(&file, &queries)?;
                 Ok(serde_json::to_value(hits)?)

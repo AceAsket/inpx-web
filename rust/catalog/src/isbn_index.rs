@@ -669,7 +669,10 @@ mod tests {
         std::fs::create_dir(&lib).unwrap();
         let one = fb2("0-306-40615-2");
         let empty = fb2("");
-        write_zip(&lib.join("a.zip"), &[("1.fb2", &one), ("empty.fb2", &empty)]);
+        write_zip(
+            &lib.join("a.zip"),
+            &[("1.fb2", &one), ("empty.fb2", &empty)],
+        );
         write_zip(&lib.join("b.zip"), &[("2.fb2", &fb2("0-8044-2957-X"))]);
 
         let sources = vec![Source {
@@ -705,8 +708,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index.finish(build, Ok(true)), "ready");
-        assert_eq!(opened, HashSet::from(["a.zip".to_owned(), "b.zip".to_owned()]));
-        assert_eq!(index.select("sig-1", "9780306406157").unwrap(), HashSet::from([1]));
+        assert_eq!(
+            opened,
+            HashSet::from(["a.zip".to_owned(), "b.zip".to_owned()])
+        );
+        assert_eq!(
+            index.select("sig-1", "9780306406157").unwrap(),
+            HashSet::from([1])
+        );
 
         // Add archive c.zip and simulate a catalogue update (new signature & new book IDs).
         write_zip(&lib.join("c.zip"), &[("3.fb2", &fb2("9780131103627"))]);
@@ -732,9 +741,18 @@ mod tests {
             .unwrap();
         assert_eq!(index.finish(build, Ok(true)), "ready");
         assert_eq!(reopened, HashSet::from(["c.zip".to_owned()]));
-        assert_eq!(index.select("sig-2", "9780306406157").unwrap(), HashSet::from([10]));
-        assert_eq!(index.select("sig-2", "9780804429573").unwrap(), HashSet::from([12]));
-        assert_eq!(index.select("sig-2", "9780131103627").unwrap(), HashSet::from([13]));
+        assert_eq!(
+            index.select("sig-2", "9780306406157").unwrap(),
+            HashSet::from([10])
+        );
+        assert_eq!(
+            index.select("sig-2", "9780804429573").unwrap(),
+            HashSet::from([12])
+        );
+        assert_eq!(
+            index.select("sig-2", "9780131103627").unwrap(),
+            HashSet::from([13])
+        );
 
         // Full rebuild (force = true) clears cache and reads all three archives again.
         let mut build = index.start("sig-2".into(), 4, true).unwrap().unwrap();
