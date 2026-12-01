@@ -139,7 +139,7 @@ const groups = [
         {key: 'inpxFilterFile', label: 'JSON-файл фильтра INPX', hint: 'Пусто — filter.json рядом с конфигурацией'},
         toggle('lowMemoryMode', 'Экономить память при переиндексации'),
         number('inpxCheckInterval', 'Проверять изменения INPX каждые, мин', 0, 10080, '0 отключает проверку'),
-        number('isbnMaxBookMb', 'Максимальный размер книги для ISBN, МиБ', 1, 16384, 'Со следующей подготовки'),
+        number('isbnMaxBookMb', 'Максимальный размер книги для ISBN, МиБ', 1, 16384, 'Применится при следующей подготовке в разделе «Задачи → Индекс ISBN»'),
     ]},
     {id: 'conversion', title: 'Чтение и конвертация', icon: 'la la-exchange-alt', fields: [
         toggle('onlineReaderEnabled', 'Онлайн-читалка'),

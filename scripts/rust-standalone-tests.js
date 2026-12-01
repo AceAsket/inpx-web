@@ -2889,6 +2889,7 @@ async function verifyResourceProfiles(binary, root) {
                     const status = await threadStatus(client,identity);
                     assert.equal(status.workers,workers);
                     assert(status.workerLimit >= 1 && status.workerLimit <= Math.min(workers ?? 8,2));
+                    assert(status.workerCapacity >= status.workerLimit && status.workerCapacity <= 2);
                 }
                 assert((await set(33)).error);
                 assert.equal((await threadStatus(client,identity)).workers,16);

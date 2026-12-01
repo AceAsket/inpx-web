@@ -74,7 +74,7 @@
                             </div>
                             <span v-if="!isbnIndex.remote && isbnStateLabel" class="task-status" :data-state="isbnIndex.state" role="status">{{ isbnStateLabel }}</span>
                             <p class="task-description">
-                                Поиск по ISBN использует номера из каталога и файлов FB2 и EPUB. Пока индекс готовится, обычный поиск доступен.
+                                Поиск по ISBN использует номера из каталога и файлов FB2 и EPUB. Уже проверенные неизменённые архивы переиспользуются при обновлении каталога; пока индекс готовится, обычный поиск доступен.
                             </p>
                             <p v-if="isbnIndex.remote" class="task-description">
                                 Индекс готовится на сервере с исходными книгами.
@@ -86,7 +86,7 @@
                                         <option value="auto">Автоматически</option>
                                         <option v-for="n in [1, 2, 4, 8, 16, 32]" :key="n" :value="n">{{ n }}</option>
                                     </select>
-                                    <small>Доступно до {{ isbnIndex.workerLimit }}</small>
+                                    <small>Доступно до {{ isbnIndex.workerCapacity || isbnIndex.workerLimit }}</small>
                                 </label>
                                 <dl v-if="isbnIndex.total || isbnIndex.checked || isbnIndex.state !== 'empty'" class="task-metrics">
                                     <div><dt>Обработано</dt><dd>{{ count(isbnIndex.checked) }} / {{ count(isbnIndex.total) }}</dd></div>

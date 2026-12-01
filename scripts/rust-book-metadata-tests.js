@@ -99,6 +99,58 @@ async function checkLegacyIndex(directory) {
     } finally {await index.close();}
 }
 
+async function checkIsbnSourceCache(root) {
+    const dir = join(root,'isbn-source-cache');
+    const libDir = join(dir,'books'), dataDir = join(dir,'data');
+    await fs.ensureDir(libDir); await fs.ensureDir(dataDir);
+    const xml = value => `<FictionBook><description><title-info><author><last-name>Тестов</last-name></author><book-title>Книга</book-title><lang>ru</lang></title-info>` +
+        `<publish-info><isbn>${value}</isbn></publish-info></description><body><section><p>Text</p></section></body></FictionBook>`;
+    await fs.writeFile(join(libDir,'one.fb2'),xml('0-306-40615-2'));
+    await fs.writeFile(join(libDir,'two.fb2'),xml('0-8044-2957-X'));
+    await fs.writeFile(join(libDir,'empty.fb2'),xml(''));
+    const config = {dataDir,libDir,tempDir:join(dir,'tmp'),inpxFilterFile:join(dir,'none'),dbVersion:14,dbCacheSize:5,
+        fullOptimization:false,queryCacheEnabled:true,queryCacheMemSize:30,queryCacheDiskSize:0,
+        librarySources:[{id:'own',name:'Own',type:'folder',libDir}]};
+    const db = new (require('jembadb').JembaDb)(); await db.lock({dbPath:join(dataDir,'db'),create:true});
+    const bookData = require('../server/core/LibraryBookData');
+    const originalRead = bookData.read;
+    let index;
+    try {
+        await new (require('../server/core/DbCreator'))(config).run(db,() => {}); await db.openAll();
+        const worker = {config,db,libraryAssetGeneration:1,resolveLibraryArchivePath:async folder => folder};
+        index = new IsbnIndex(worker);
+        assert(index.native,'Expected Rust isbn-store backend');
+        await index.start(); await index.pending;
+        assert.equal((await index.status()).state,'ready');
+        assert.equal((await index.status()).found,2);
+
+        // Simulate a catalogue update adding one new book while existing files stay untouched.
+        await fs.writeFile(join(libDir,'four.fb2'),xml('9780131103627'));
+        await db.insert({table:'book',rows:[{id:99,_uid:'four-uid',folder:'.',file:'four',ext:'fb2',sourceId:'own',sourceLibDir:libDir,isbn:'',del:0}]});
+        await db.insert({table:'config',rows:[{id:'indexUpdate',value:{updatedAt:'incremental-update'}}],replace:true});
+        assert.equal((await index.status()).state,'empty');
+
+        const reads = [];
+        bookData.read = async(...args) => {reads.push(args[1].file); return originalRead(...args);};
+        await index.start(); await index.pending;
+        assert.deepEqual(reads,['four'],'Incremental ISBN preparation must reuse unchanged files from cache');
+        assert.equal((await index.status()).state,'ready');
+        assert.equal((await index.status()).found,3);
+        assert.equal(Array.from((await index.select('0306406152')).ids).length,1);
+        assert.deepEqual(Array.from((await index.select('9780131103627')).ids),[99]);
+
+        // Full rebuild (force: true) clears the source cache and re-reads all files.
+        const forcedReads = [];
+        bookData.read = async(...args) => {forcedReads.push(args[1].file); return originalRead(...args);};
+        await index.start({force:true}); await index.pending;
+        assert.deepEqual(forcedReads.sort(),['empty','four','one','two']);
+    } finally {
+        bookData.read = originalRead;
+        await index?.close();
+        await db.unlock();
+    }
+}
+
 async function checkFolderMetadata(directory) {
     const {metadata} = require('../server/core/FolderIndexer');
     const fields = '<description><TITLE-INFO><genre> sf </genre><genre/>'
@@ -136,6 +188,7 @@ async function main() {
         await checkMetadata(directory);
         await checkFolderMetadata(directory);
         await checkLegacyIndex(directory);
+        await checkIsbnSourceCache(directory);
         for (const test of require('./isbn-tests')) await test();
         console.log('Rust book metadata and ISBN storage tests passed');
     } finally {

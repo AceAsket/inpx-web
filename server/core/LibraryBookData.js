@@ -69,4 +69,41 @@ async function read(worker, book, cache, signal, maxBytes, content = true) {
     return data;
 }
 
-module.exports = {read};
+async function resolveSource(worker, book, cache) {
+    try {
+        const source = path.resolve(book.sourceLibDir || worker.config.libDir);
+        const folder = path.resolve(source, book.folder || '.');
+        if (!contained(source, folder)) return null;
+        const name = `${book.file}.${book.ext}`;
+        if (path.isAbsolute(name) || name.replace(/\\/g,'/').split('/').includes('..')) return null;
+        const key = source + '\0' + folder;
+        let state = cache?.get(key);
+        if (!state) {
+            const resolved = await worker.resolveLibraryArchivePath(folder, source);
+            const sourceReal = await fs.realpath(source);
+            const resolvedReal = await fs.realpath(resolved);
+            if (!contained(sourceReal, resolvedReal)) return null;
+            const stat = await fs.stat(resolvedReal, {bigint:true});
+            state = {resolved:resolvedReal,sourceReal,directory:stat.isDirectory(),size:Number(stat.size),modifiedNs:String(stat.mtimeNs)};
+            if (cache) {
+                if (cache.size >= 4) {const [oldKey, old] = cache.entries().next().value; await old.reader?.close(); cache.delete(oldKey);}
+                cache.set(key, state);
+            }
+        }
+        if (state.error) return null;
+        if (state.directory) {
+            const file = path.resolve(state.resolved, name);
+            const fileReal = await fs.realpath(file);
+            if (!contained(state.sourceReal, fileReal)) return null;
+            const stat = await fs.stat(fileReal, {bigint:true});
+            if (!stat.isFile()) return null;
+            return {sourceKey:fileReal,member:'',len:Number(stat.size),modifiedNs:String(stat.mtimeNs)};
+        }
+        const stat = await fs.stat(state.resolved, {bigint:true});
+        return {sourceKey:state.resolved,member:name,len:Number(stat.size),modifiedNs:String(stat.mtimeNs)};
+    } catch (_) {
+        return null;
+    }
+}
+
+module.exports = {read, resolveSource};
