@@ -83,22 +83,18 @@ pub(crate) struct Identity {
 fn text(field: &Option<Value>) -> Option<&str> {
     match field {
         None | Some(Value::Null) => Some(""),
-        Some(Value::String(value)) if !value.chars().any(char::is_control) => Some(value),
+        Some(Value::String(value)) => Some(value),
         _ => None,
     }
 }
 
 impl Identity {
     pub(crate) fn physical_identity(&self) -> Option<String> {
-        let ext = text(&self.ext)?;
-        if !ext.is_ascii() {
-            return None;
-        }
         physical_identity(
             text(&self.source_id)?,
             text(&self.folder)?,
             text(&self.file)?,
-            ext,
+            text(&self.ext)?,
             match &self.insno {
                 None | Some(Value::Null) => 0,
                 Some(value) => value.as_i64().filter(|i| i.unsigned_abs() < (1 << 53))?,
@@ -110,21 +106,29 @@ impl Identity {
     }
 
     fn project(&self, mut output: impl Write) -> Result<()> {
-        if let Some(identity) = self.physical_identity() {
+        let fields = [
+            &self.source_id,
+            &self.folder,
+            &self.file,
+            &self.ext,
+            &self.insno,
+            &self.libid,
+            &self.sourcelib,
+        ];
+        // The Node.js reader can compute the identity from the original values
+        // when they are outside the projection's compatibility fast path.
+        if text(&self.ext).is_some_and(str::is_ascii)
+            && fields
+                .iter()
+                .filter_map(|field| field.as_ref().and_then(Value::as_str))
+                .all(|value| !value.chars().any(char::is_control))
+            && let Some(identity) = self.physical_identity()
+        {
             serde_json::to_writer(
                 &mut output,
                 &(self.id, &self.uid, &self.legacy_uid, &self.hash, identity),
             )?;
         } else {
-            let fields = [
-                &self.source_id,
-                &self.folder,
-                &self.file,
-                &self.ext,
-                &self.insno,
-                &self.libid,
-                &self.sourcelib,
-            ];
             serde_json::to_writer(
                 &mut output,
                 &(self.id, &self.uid, &self.legacy_uid, &self.hash, fields),
