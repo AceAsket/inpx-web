@@ -35,6 +35,12 @@ async function main(rust, rc15, input, artifacts) {
         await docker('run','--rm',...data,'--entrypoint','sh',rc15,'-ec','test -d /data/db/book');
         browser = await chromium.launch({headless:true,executablePath:process.env.INPX_CHROMIUM_PATH || undefined});
         const page = await browser.newPage({viewport:{width:850,height:620}});
+        await page.addInitScript(() => {
+            const schedule = window.setTimeout.bind(window);
+            // A fast CI runner can finish a source between startup-page polls.
+            window.setTimeout = (callback, delay, ...args) =>
+                schedule(callback, delay === 1500 && document.getElementById('progress') ? 50 : delay, ...args);
+        });
         const base = await start(prefix+'-new',rust);
         const url = base+'/library/#/books';
         await until(()=>fetch(base+'/health').then(r=>r.ok).catch(()=>false),Boolean,'Rust health');
@@ -42,9 +48,15 @@ async function main(rust, rc15, input, artifacts) {
         await page.goto(url);
         const seen = [];
         for (const [i,source] of sources.entries()) {
-            await page.waitForFunction(name=>document.getElementById('source')?.textContent===name &&
-                Number(document.getElementById('progress').value)>0 && document.getElementById('records').textContent,
-                source.name,{timeout:240000});
+            try {
+                await page.waitForFunction(name=>document.getElementById('source')?.textContent===name &&
+                    Number(document.getElementById('progress').value)>0 && document.getElementById('records').textContent,
+                    source.name,{timeout:240000});
+            } catch (error) {
+                const status = await fetch(base+'/api/index-status',{signal:AbortSignal.timeout(2000)})
+                    .then(response => response.json()).catch(() => null);
+                throw new Error(`Migration UI did not show progress for ${source.name}: ${JSON.stringify(status)}`, {cause:error});
+            }
             assert.equal(await page.locator('h1').textContent(),'Перенос каталога на Rust');
             seen.push({source:source.name, records:await page.locator('#records').textContent(),
                 parts:await page.locator('#parts').textContent(),elapsed:await page.locator('#elapsed').textContent()});
