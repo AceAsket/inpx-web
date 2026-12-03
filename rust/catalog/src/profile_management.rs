@@ -145,9 +145,7 @@ impl ReaderState {
                 apply_settings(&mut user, patch);
                 if let Some(raw_filter) = patch.get("genreFilter") {
                     if !admin {
-                        return Err(
-                            "Только администратор может изменять ограничение жанров".into(),
-                        );
+                        return Err("Только администратор может изменять ограничение жанров".into());
                     }
                     let filter = GenreFilter::from_input(raw_filter, is_admin(&user))?;
                     user["genreFilter"] = filter.to_value();
@@ -587,9 +585,7 @@ mod tests {
             .expect("preset id")
             .to_string();
         assert_eq!(
-            saved.reply["genreFilterPresets"]
-                .as_array()
-                .map(Vec::len),
+            saved.reply["genreFilterPresets"].as_array().map(Vec::len),
             Some(1)
         );
 
@@ -617,9 +613,7 @@ mod tests {
             "",
         )?;
         assert_eq!(
-            deleted.reply["genreFilterPresets"]
-                .as_array()
-                .map(Vec::len),
+            deleted.reply["genreFilterPresets"].as_array().map(Vec::len),
             Some(0)
         );
         Ok(())

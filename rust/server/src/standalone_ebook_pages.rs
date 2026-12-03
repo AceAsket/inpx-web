@@ -117,10 +117,8 @@ impl Page<'_> {
         }
         let restriction = self.restriction();
         let mut result = self.catalogue(|catalogue| {
-            Ok(catalogue.browser_books_restricted(
-                query.as_object().expect("search"),
-                &restriction,
-            )?)
+            Ok(catalogue
+                .browser_books_restricted(query.as_object().expect("search"), &restriction)?)
         })?;
         apply_search_metadata(
             &mut result,

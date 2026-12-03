@@ -651,11 +651,7 @@ impl Socket {
                     let catalogue = catalogue
                         .as_ref()
                         .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-                    catalogue.browser_entity_restricted(
-                        &request["options"],
-                        &reading,
-                        &restriction,
-                    )
+                    catalogue.browser_entity_restricted(&request["options"], &reading, &restriction)
                 };
                 read().unwrap_or_else(|failure| fault(&failure.to_string()))
             }
@@ -797,7 +793,10 @@ impl Socket {
                     Err(error) => return fault(&error.to_string()),
                 };
                 if restriction.is_active()
-                    && matches!(action.as_str(), "prepare-reader-audio" | "get-reader-audio-plan")
+                    && matches!(
+                        action.as_str(),
+                        "prepare-reader-audio" | "get-reader-audio-plan"
+                    )
                 {
                     let uid = text(&request, "bookUid");
                     if !uid.is_empty() {

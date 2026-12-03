@@ -701,18 +701,16 @@ impl Access {
             .http_profile(request.headers(), admission.cookie_port, token);
         if let Some((_, owner)) = identity
             && let Some(profile) = profiles.users.iter().find(|profile| {
-                profile.id == owner.owner
-                    && profile.credential_version == owner.credential_version
+                profile.id == owner.owner && profile.credential_version == owner.credential_version
             })
         {
             return profile.genre_filter.clone();
         }
-        let requested_scope = url::form_urlencoded::parse(
-            request.uri().query().unwrap_or_default().as_bytes(),
-        )
-        .find(|(key, _)| key == "user")
-        .map(|(_, value)| value.trim().to_owned())
-        .unwrap_or_default();
+        let requested_scope =
+            url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+                .find(|(key, _)| key == "user")
+                .map(|(_, value)| value.trim().to_owned())
+                .unwrap_or_default();
         if !requested_scope.is_empty()
             && let Some(profile) = profiles
                 .users

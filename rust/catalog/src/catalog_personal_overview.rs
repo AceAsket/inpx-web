@@ -325,8 +325,7 @@ impl Catalogue {
         let query = Map::from_iter([("del".into(), "0".into())]);
         let mut result = Vec::new();
         for (name, volume, _, title) in ranked {
-            let mut response =
-                self.browser_series_restricted(name, &query, reading.restriction)?;
+            let mut response = self.browser_series_restricted(name, &query, reading.restriction)?;
             let mut books = response["books"].take();
             let Some(next) = books
                 .as_array_mut()

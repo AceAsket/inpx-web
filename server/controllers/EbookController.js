@@ -164,9 +164,6 @@ class EbookController {
         const profileGenreFilter = require('../../shared/ProfileGenreFilter');
         const restriction = await this.restrictionFor(identity);
         if (!profileGenreFilter.allowsBook(restriction, book)) throw bad(profileGenreFilter.RESTRICTED_BOOK_ERROR, 403);
-        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
-        const restriction = await this.restrictionFor(identity);
-        if (!profileGenreFilter.allowsBook(restriction, book)) throw bad(profileGenreFilter.RESTRICTED_BOOK_ERROR, 403);
         const wanted=identity?formats.preference(identity.user):this.guestFormat(req);
         const {selected,label,suffix}=this.downloadSelection(book,wanted);
         if(!selected)throw bad(`Скачивание ${label} для этой книги недоступно. Выберите другой формат в профиле.`,415);

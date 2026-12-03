@@ -196,7 +196,10 @@ impl GenreFilter {
         if !self.is_active() {
             return true;
         }
-        let genre = book.get("genre").and_then(Value::as_str).unwrap_or_default();
+        let genre = book
+            .get("genre")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         self.allows_book_genres(genre)
     }
 
@@ -246,11 +249,7 @@ impl GenreFilterPreset {
         Self::parse(value, true, Some(existing_ids))
     }
 
-    fn parse(
-        value: &Value,
-        strict: bool,
-        existing_ids: Option<&HashSet<String>>,
-    ) -> Result<Self> {
+    fn parse(value: &Value, strict: bool, existing_ids: Option<&HashSet<String>>) -> Result<Self> {
         let object = value.as_object().ok_or("Некорректные данные пресета")?;
         let name = normalize_preset_name(object.get("name"), strict)?;
         let filter = if strict {
@@ -329,10 +328,9 @@ fn normalize_preset_name(raw: Option<&Value>, strict: bool) -> Result<String> {
     }
     if name.encode_utf16().count() > MAX_PRESET_NAME {
         if strict {
-            return Err(format!(
-                "Название пресета не должно превышать {MAX_PRESET_NAME} символов"
-            )
-            .into());
+            return Err(
+                format!("Название пресета не должно превышать {MAX_PRESET_NAME} символов").into(),
+            );
         }
         return Ok(name.chars().take(MAX_PRESET_NAME).collect());
     }

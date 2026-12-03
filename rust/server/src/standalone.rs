@@ -1158,10 +1158,9 @@ impl State {
                 {
                     return Err(Rejection::Unauthorized);
                 }
-                let restriction =
-                    state
-                        .access
-                        .download_genre_filter(&request, &admission, &grant);
+                let restriction = state
+                    .access
+                    .download_genre_filter(&request, &admission, &grant);
                 let prepared = if let Some(uid) = cover {
                     state.downloads.cover(
                         &uid,
