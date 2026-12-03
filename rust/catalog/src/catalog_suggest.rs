@@ -9,6 +9,7 @@ use super::Search;
 use crate::Result;
 use crate::catalog_entity::normalize_entity_text;
 use crate::catalog_text::{field, words};
+use crate::genre_filter::GenreFilter;
 use crate::lookup::{Sample, SuggestionSamples, Table};
 use crate::standalone_catalogue::Catalogue;
 
@@ -47,6 +48,14 @@ const PREVIEW_FIELDS: &[&str] = &[
 
 impl Catalogue {
     pub fn browser_suggest(&self, options: &Value) -> Result<Value> {
+        self.browser_suggest_restricted(options, &GenreFilter::none())
+    }
+
+    pub fn browser_suggest_restricted(
+        &self,
+        options: &Value,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
         self.check_lease()?;
         let original = options
             .get("query")
@@ -92,8 +101,8 @@ impl Catalogue {
         {
             return Ok(json!({"query":query,"groups":[],"corrections":[]}));
         }
-        let scoped = filters.len() > 1;
-        let filters = Search::new(&filters, "")?;
+        let scoped = filters.len() > 1 || restriction.is_active();
+        let filters = Search::with_restriction(&filters, "", restriction)?;
         let collation =
             Collator::try_new(icu_locale_core::locale!("ru").into(), Default::default())?;
         let fields: Vec<_> = KINDS

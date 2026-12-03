@@ -22,11 +22,12 @@ class GenrePage extends BasePage {
         if (query.from == 'search')
             searchQuery = `&type=title&term=${encodeURIComponent(query.term)}`;
 
+        const restriction = await this.getRestriction(req);
         const entry = [];
         if (query.from) {
             if (query.section) {
                 //выбираем подразделы
-                const {genreSection} = await this.getGenres();
+                const {genreSection} = await this.getGenres(restriction);
                 const section = genreSection.get(query.section);
 
                 if (section) {
@@ -53,7 +54,7 @@ class GenrePage extends BasePage {
                 }
             } else {
                 //выбираем разделы
-                const {genreTree} = await this.getGenres();
+                const {genreTree} = await this.getGenres(restriction);
                 let id = 0;
                 for (const section of genreTree) {
                     entry.push(

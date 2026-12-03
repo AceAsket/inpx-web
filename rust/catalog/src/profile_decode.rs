@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
 use crate::fb2_prepare::js_space;
+use crate::genre_filter::{GenreFilter, GenreFilterPreset};
 use crate::profile_store::{Account, Document, Policy};
 use crate::{Result, profile_totp, trusted_devices};
 
@@ -15,6 +16,8 @@ struct Snapshot<'a> {
     users: Vec<&'a RawValue>,
     #[serde(default)]
     profile_auth_policy: Value,
+    #[serde(default)]
+    genre_filter_presets: Value,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +53,8 @@ struct User {
     reader_progress_generation: Value,
     #[serde(default)]
     personal_recommendations_enabled: Value,
+    #[serde(default)]
+    genre_filter: Value,
 }
 
 pub(crate) fn default_enabled() -> bool {
@@ -151,6 +156,7 @@ impl User {
                 &self.reader_progress_generation,
             )
             .max(0.0) as u64,
+            genre_filter: GenreFilter::from_stored(&self.genre_filter, is_admin),
         }))
     }
 }
@@ -192,6 +198,7 @@ pub(crate) fn decode(input: &str) -> Option<Document> {
     Some(Document {
         users,
         policy: auth_policy(&snapshot.profile_auth_policy),
+        genre_filter_presets: GenreFilterPreset::from_stored_list(&snapshot.genre_filter_presets),
     })
 }
 

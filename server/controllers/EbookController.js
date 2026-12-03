@@ -150,9 +150,23 @@ class EbookController {
         if(!selected)return `<p class="hint">Скачивание ${escape(label)} для этой книги недоступно. Выберите другой формат в профиле.</p>`;
         return `<p class="quick-download download-form"><a class="button" href="${escape(this.url('/download'+suffix,{uid:book._uid||book.bookUid,...(anonymous?{format}:{})}))}" aria-label="${escape('Скачать «'+book.title+'» в формате '+label)}">Скачать ${escape(label)}</a></p>`;
     }
+    async restrictionFor(identity) {
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        let user = identity?.user || null;
+        if (!user && this.worker?.readingListStore) {
+            try { user = await this.worker.readingListStore.getUser('default'); } catch { user = null; }
+        }
+        return profileGenreFilter.normalizeFilter(user?.genreFilter, {isAdmin: !!user?.isAdmin});
+    }
     async download(req,identity){
         const uid=scalar(req.query,'uid',1024);if(!uid)throw bad('Не указана книга.');
         const book=await this.worker.getBookRecordByUid(uid);if(!book)throw bad('Книга не найдена.',404);
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        const restriction = await this.restrictionFor(identity);
+        if (!profileGenreFilter.allowsBook(restriction, book)) throw bad(profileGenreFilter.RESTRICTED_BOOK_ERROR, 403);
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        const restriction = await this.restrictionFor(identity);
+        if (!profileGenreFilter.allowsBook(restriction, book)) throw bad(profileGenreFilter.RESTRICTED_BOOK_ERROR, 403);
         const wanted=identity?formats.preference(identity.user):this.guestFormat(req);
         const {selected,label,suffix}=this.downloadSelection(book,wanted);
         if(!selected)throw bad(`Скачивание ${label} для этой книги недоступно. Выберите другой формат в профиле.`,415);
@@ -175,7 +189,8 @@ class EbookController {
         if(advanced)return {title:'Параметры поиска',body};
         if(!p.q&&!p.author)return {title:'Поиск книг',body};
         const term=(value,mode)=>mode==='exact'?'='+value:mode==='contains'||/^[~?#*=]/.test(value)?'*'+value:value;
-        const result=await this.worker.bookSearch({...(p.q?{[p.field]:term(p.q,p.mode)}:{}),...(p.author?{author:term(p.author,'words')}:{}),lang:p.lang,ext:p.ext,sourceId:p.sourceId,del:'0',limit:p.size,offset:(p.page-1)*p.size});
+        const restriction = await this.restrictionFor(identity);
+        const result=await this.worker.bookSearch({...(p.q?{[p.field]:term(p.q,p.mode)}:{}),...(p.author?{author:term(p.author,'words')}:{}),lang:p.lang,ext:p.ext,sourceId:p.sourceId,del:'0',limit:p.size,offset:(p.page-1)*p.size}, restriction);
         const total=Math.max(1,Math.ceil(result.totalFound/p.size));
         body+=`<div class="result-header"><h2>Найдено: ${Number(result.totalFound)||0}</h2></div>`;
         if(p.page>total)body+='<p>На этой странице результатов нет.</p>'+this.link('',{...p,page:1},'К первой странице');
@@ -186,6 +201,9 @@ class EbookController {
         const uid=scalar(req.query,'uid',1024),p=parameters(req.query,this.config);
         if(!uid)throw bad('Не указана книга.');
         const book=await this.worker.getBookRecordByUid(uid);if(!book)throw bad('Книга не найдена.',404);
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        const restriction = await this.restrictionFor(identity);
+        if (!profileGenreFilter.allowsBook(restriction, book)) throw bad(profileGenreFilter.RESTRICTED_BOOK_ERROR, 403);
         const names=String(book.author||'').split(','),authors=names.slice(0,20).map(name=>this.link('',{...p,author:'',back:'',field:'author',mode:'words',q:short(name.trim(),160),page:1},short(name,200))).join(', ');
         let body=(p.back?`<p><a href="${escape(this.destination(p.back))}">К полке</a></p>`:p.q||p.author?this.link('',p,'К результатам поиска'):'')+`<p>${authors}</p>`+(names.length>20?'<p class="hint">Показаны первые 20 авторов. Полный список — в полной карточке.</p>':'')+
             (book.series?`<p>Серия: ${this.link('',{...p,field:'series',mode:'exact',q:short(book.series,160),page:1},short(book.series,400))}${book.serno?' · '+escape(book.serno):''}</p>`:'');
@@ -233,6 +251,13 @@ class EbookController {
 
         const scope = parameters(req.query, this.config);
         const bookPage = number(req.query, 'bookPage', 1, 100000);
+        const restriction = await this.restrictionFor(identity);
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        if (profileGenreFilter.isActive(restriction)) {
+            const record = await this.worker.getBookRecordByUid(uid);
+            if (record && !profileGenreFilter.allowsBook(restriction, record))
+                throw bad(profileGenreFilter.RESTRICTED_BOOK_ERROR, 403);
+        }
         if (!this.worker.ebookReader) this.worker.ebookReader = new EbookReader(this.worker);
         const {book, text, offsets} = await this.worker.ebookReader.read(uid);
         const boundaries = offsets[length];

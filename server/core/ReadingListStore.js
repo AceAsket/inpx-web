@@ -6,6 +6,7 @@ const profileOpdsPassword = require('./ProfileOpdsPassword');
 const profileTotp = require('./ProfileTotp');
 const trustedDevices = require('./ProfileTrustedDevices');
 const profileAuthPolicy = require('./ProfileAuthPolicy');
+const profileGenreFilter = require('../../shared/ProfileGenreFilter');
 const overviewShelves = require('../../shared/OverviewShelves');
 const bookFormats = require('../../shared/BookFormats');
 const {withFileTransaction} = require('./FilePersistence');
@@ -748,6 +749,7 @@ class ReadingListStore {
         normalized.discoveryPreferences = this.normalizeDiscoveryPreferences(normalized.discoveryPreferences);
         normalized.libraryFollows = require('../../shared/LibraryFollows').normalize(normalized.libraryFollows);
         normalized.isAdmin = !!normalized.isAdmin;
+        normalized.genreFilter = profileGenreFilter.normalizeFilter(normalized.genreFilter, {isAdmin: normalized.isAdmin});
         normalized.createdAt = normalized.createdAt || now;
         normalized.updatedAt = normalized.updatedAt || now;
         return normalized;
@@ -818,6 +820,7 @@ class ReadingListStore {
             users,
             lists,
             profileAuthPolicy: profileAuthPolicy.normalize(source.profileAuthPolicy),
+            genreFilterPresets: profileGenreFilter.normalizePresets(source.genreFilterPresets),
             sharedDiscoveryConfig: this.normalizeSharedDiscoveryConfig(source.sharedDiscoveryConfig),
             metadataOverrides: this.normalizeMetadataOverrides(source.metadataOverrides),
         };
@@ -889,6 +892,7 @@ class ReadingListStore {
                 users,
                 lists: source.lists,
                 profileAuthPolicy: source.profileAuthPolicy,
+                genreFilterPresets: source.genreFilterPresets,
                 sharedDiscoveryConfig: source.sharedDiscoveryConfig,
                 metadataOverrides: source.metadataOverrides,
             },
@@ -1340,6 +1344,70 @@ class ReadingListStore {
         return {userId:target.id, blocked, changed};
     }
 
+    async setUserGenreFilter(adminId, targetUserId, genreFilter) {
+        const data = await this.load();
+        if (!data.users.some(user => user.id === adminId && user.isAdmin && !user.blocked))
+            throw new Error('Только администратор может управлять профилями');
+        const target = data.users.find(user => user.id === targetUserId);
+        if (!target)
+            throw new Error('Пользователь не найден');
+        target.genreFilter = profileGenreFilter.normalizeFilter(genreFilter, {strict: true, isAdmin: !!target.isAdmin});
+        target.updatedAt = this.nowIso();
+        await this.save(data);
+        return target;
+    }
+
+    async getGenreFilterPresets() {
+        const data = await this.loadSnapshot();
+        return structuredClone(Array.isArray(data.genreFilterPresets) ? data.genreFilterPresets : []);
+    }
+
+    async saveGenreFilterPreset(adminId, presetInput) {
+        const data = await this.load();
+        if (!data.users.some(user => user.id === adminId && user.isAdmin && !user.blocked))
+            throw new Error('Только администратор может управлять профилями');
+        const presets = profileGenreFilter.normalizePresets(data.genreFilterPresets);
+        const existingIds = new Set(presets.map(item => item.id));
+        const generateId = () => {
+            let candidate = '';
+            do {
+                candidate = `preset-${crypto.randomBytes(8).toString('hex')}`;
+            } while (existingIds.has(candidate));
+            return candidate;
+        };
+        const preset = profileGenreFilter.normalizePreset(presetInput, {strict: true, generateId});
+        const lowerName = preset.name.toLowerCase();
+        if (presets.some(item => item.id !== preset.id && item.name.toLowerCase() === lowerName))
+            throw new Error('Пресет с таким названием уже существует');
+        const index = presets.findIndex(item => item.id === preset.id);
+        if (index >= 0) {
+            presets[index] = preset;
+        } else {
+            if (presets.length >= profileGenreFilter.MAX_PRESETS)
+                throw new Error('Достигнуто максимальное количество пресетов');
+            presets.push(preset);
+        }
+        data.genreFilterPresets = presets;
+        await this.save(data);
+        return {preset, genreFilterPresets: presets};
+    }
+
+    async deleteGenreFilterPreset(adminId, presetId) {
+        const id = String(presetId || '').trim();
+        if (!id)
+            throw new Error('presetId is empty');
+        const data = await this.load();
+        if (!data.users.some(user => user.id === adminId && user.isAdmin && !user.blocked))
+            throw new Error('Только администратор может управлять профилями');
+        const presets = profileGenreFilter.normalizePresets(data.genreFilterPresets);
+        const next = presets.filter(item => item.id !== id);
+        if (next.length === presets.length)
+            throw new Error('Пресет не найден');
+        data.genreFilterPresets = next;
+        await this.save(data);
+        return {success: true, genreFilterPresets: next};
+    }
+
     async findTelegramUser(botId, chatId) {
         botId=String(botId);chatId=String(chatId);
         if(!/^[1-9]\d{0,19}$/.test(botId)||!/^[1-9]\d{0,19}$/.test(chatId)||!Number.isSafeInteger(Number(chatId)))return null;
@@ -1527,6 +1595,9 @@ class ReadingListStore {
         const normalizedLogin = this.validateLogin(profile.login);
         this.ensureUniqueUserLogin(data.users, normalizedLogin);
 
+        const genreFilter = utilsHasProp(profile, 'genreFilter')
+            ? profileGenreFilter.normalizeFilter(profile.genreFilter, {strict: true, isAdmin: false})
+            : profileGenreFilter.emptyFilter();
         const user = this.normalizeUser({
             name: normalizedName,
             login: normalizedLogin,
@@ -1543,6 +1614,7 @@ class ReadingListStore {
             overviewShelfLayout: overviewShelves.normalize(profile.overviewShelfLayout),
             personalRecommendationsEnabled: profile.personalRecommendationsEnabled,
             opdsAuthEnabled: profile.opdsAuthEnabled,
+            genreFilter,
             isAdmin: false,
         });
         if (data.profileAuthPolicy.otpRequired && (!user.login || !user.passwordHash))
@@ -1556,7 +1628,7 @@ class ReadingListStore {
         return user;
     }
 
-    async updateUser(userId, patch = {}) {
+    async updateUser(userId, patch = {}, {isAdminActor = false} = {}) {
         const {data, user} = await this.resolveUser(userId);
         const target = data.users.find((item) => item.id === user.id);
         if (!target)
@@ -1607,6 +1679,13 @@ class ReadingListStore {
             delete target.opdsAppPasswordHash;
         if (utilsHasProp(patch, 'readerPreferences'))
             target.readerPreferences = this.normalizeReaderPreferences(patch.readerPreferences);
+        if (utilsHasProp(patch, 'genreFilter')) {
+            if (!isAdminActor)
+                throw new Error('Только администратор может изменять ограничение жанров');
+            target.genreFilter = profileGenreFilter.normalizeFilter(patch.genreFilter, {strict: true, isAdmin: !!target.isAdmin});
+        } else if (target.isAdmin) {
+            target.genreFilter = profileGenreFilter.emptyFilter();
+        }
         if (target.opdsAuthEnabled && (!target.login || !target.passwordHash))
             throw new Error('Для OPDS-авторизации у профиля должен быть логин и пароль');
         if ((data.profileAuthPolicy.otpRequired || target.otpRequired) && (!target.login || !target.passwordHash))

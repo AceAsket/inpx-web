@@ -422,7 +422,15 @@ impl ReaderState {
         let mut config = request["goal"].clone();
         if op == "save" && config["kind"] == "series" {
             let name = super::bounded(string(&config["value"]), 256)?;
-            config["books"] = json!(catalogue.ok_or("Каталог недоступен")?.batch_series(name)?);
+            let restriction = crate::genre_filter::GenreFilter::from_stored(
+                &user["genreFilter"],
+                super::profiles::is_admin(user),
+            );
+            config["books"] = json!(
+                catalogue
+                    .ok_or("Каталог недоступен")?
+                    .batch_series_restricted(name, &restriction)?
+            );
         }
         let fetched: HashMap<&str, &Value> = fetched_years
             .iter()

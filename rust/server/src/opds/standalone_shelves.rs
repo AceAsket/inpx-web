@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use inpx_catalog::Result;
+use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::opds_shelves::{self, CatalogShelf, Grouping, Selection};
 use inpx_catalog::reader_state::PublishedReading;
 use inpx_catalog::standalone_catalogue::Catalogue;
@@ -46,6 +47,7 @@ struct Cached {
     generation: String,
     query: Map<String, Value>,
     grouping: Grouping,
+    restriction_key: String,
     selection: Arc<Selection>,
     loaded: Instant,
 }
@@ -99,26 +101,34 @@ impl SharedShelves {
         }
     }
 
-    fn select(&self, catalogue: &Catalogue, shelf: &CatalogShelf) -> Result<Arc<Selection>> {
+    fn select(
+        &self,
+        catalogue: &Catalogue,
+        shelf: &CatalogShelf,
+        restriction: &GenreFilter,
+    ) -> Result<Arc<Selection>> {
         let query = shelf.query();
+        let restriction_key = restriction.cache_key();
         let mut state = self.state.lock().expect("OPDS collections");
         state.selections.retain(|item| {
             item.generation == catalogue.generation
                 && item.loaded.elapsed() < Duration::from_secs(30)
         });
-        if let Some(cached) = state
-            .selections
-            .iter()
-            .find(|item| item.grouping == shelf.grouping && item.query == query)
-        {
+        if let Some(cached) = state.selections.iter().find(|item| {
+            item.grouping == shelf.grouping
+                && item.query == query
+                && item.restriction_key == restriction_key
+        }) {
             return Ok(cached.selection.clone());
         }
-        let selection = Arc::new(Selection::build(catalogue, &query, shelf.grouping).map_err(
-            |_| {
-                log::warn!(target: "inpx::opds", "Ошибка чтения подборки OPDS");
-                Unavailable
-            },
-        )?);
+        let selection = Arc::new(
+            Selection::build_restricted(catalogue, &query, shelf.grouping, restriction).map_err(
+                |_| {
+                    log::warn!(target: "inpx::opds", "Ошибка чтения подборки OPDS");
+                    Unavailable
+                },
+            )?,
+        );
         if state.selections.len() == 2 {
             state.selections.pop_front();
         }
@@ -126,6 +136,7 @@ impl SharedShelves {
             generation: catalogue.generation.clone(),
             query,
             grouping: shelf.grouping,
+            restriction_key,
             selection: selection.clone(),
             loaded: Instant::now(),
         });
@@ -137,7 +148,7 @@ impl SharedShelves {
         let Some(shelf) = shelves.iter().find(|shelf| shelf.id == page.text("id")) else {
             return Ok(None);
         };
-        let selection = self.select(catalogue, shelf)?;
+        let selection = self.select(catalogue, shelf, page.restriction)?;
         let number = shelf_page(page);
         let offset = (number - 1) * MAX_PAGE_ITEMS;
         let group = match shelf.grouping {

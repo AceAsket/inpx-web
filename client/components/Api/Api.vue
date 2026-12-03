@@ -1097,6 +1097,18 @@ class Api {
         return this.request({action: 'set-user-profile-blocked', targetUserId, blocked}, 30, {suppressProfileLogin:true});
     }
 
+    async setUserGenreFilter(targetUserId, genreFilter) {
+        return await this.request({action: 'set-user-genre-filter', targetUserId, genreFilter}, 120);
+    }
+
+    async saveGenreFilterPreset(preset) {
+        return await this.request({action: 'save-genre-filter-preset', preset}, 120);
+    }
+
+    async deleteGenreFilterPreset(presetId) {
+        return await this.request({action: 'delete-genre-filter-preset', presetId}, 120);
+    }
+
     async getReadingList(listId, requestOptions = {}) {
         return await this.request({action: 'get-reading-list', listId}, 120, requestOptions);
     }

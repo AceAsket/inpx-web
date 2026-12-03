@@ -451,6 +451,33 @@ module.exports = (app, config, webWorker = null, security = null) => {
         }
     };
 
+    const profileGenreFilter = require('../shared/ProfileGenreFilter');
+    const resolveHttpGenreFilter = async(req) => {
+        if (!webWorker?.readingListStore)
+            return profileGenreFilter.emptyFilter();
+        let user = req.opdsUser || req.profileAccessIdentity?.user || null;
+        if (!user) {
+            const session = security && security.getSession(req);
+            const token = session && session.profileAccessToken;
+            if (token) {
+                const userId = await webWorker.getProfileSessionUser(token);
+                if (userId)
+                    user = await webWorker.readingListStore.getUser(userId);
+            }
+        }
+        if (!user && req.query && req.query.user) {
+            user = await webWorker.readingListStore.getOpdsUser(String(req.query.user || '').trim());
+        }
+        if (!user) {
+            try {
+                user = await webWorker.readingListStore.getUser('default');
+            } catch (e) {
+                user = null;
+            }
+        }
+        return profileGenreFilter.normalizeFilter(user?.genreFilter, {isAdmin: !!user?.isAdmin});
+    };
+
     app.get(`${config.rootPathStatic || ''}/cover/by-uid`, async(req, res) => {
         const controller = new AbortController();
         const abort = () => controller.abort();
@@ -468,6 +495,11 @@ module.exports = (app, config, webWorker = null, security = null) => {
             checkState();
             if (!book) {
                 res.sendStatus(404);
+                return;
+            }
+            const restriction = await resolveHttpGenreFilter(req);
+            if (!profileGenreFilter.allowsBook(restriction, book)) {
+                res.sendStatus(403);
                 return;
             }
             const cacheDir = config.coverDir || `${config.publicFilesDir}/cover`;
@@ -593,7 +625,8 @@ module.exports = (app, config, webWorker = null, security = null) => {
                 return;
             }
 
-            const {link, downFileName} = await webWorker.getBookLink(bookUid);
+            const restriction = await resolveHttpGenreFilter(req);
+            const {link, downFileName} = await webWorker.getBookLink(bookUid, restriction);
             let href = link;
 
             if (fileType)
@@ -608,10 +641,14 @@ module.exports = (app, config, webWorker = null, security = null) => {
 
             const query = new URLSearchParams({uid: bookUid});
             if (req.query.filename === 'ascii') query.set('filename', 'ascii');
+            if (req.query.user) query.set('user', String(req.query.user));
             res.redirect(302, `${href}?${query}`);
         } catch(e) {
             log(LM_ERR, `book by uid error: ${e.message}`);
-            res.status(e.message && e.message.indexOf('404') >= 0 ? 404 : 500).send(e.message);
+            const status = e.message === profileGenreFilter.RESTRICTED_BOOK_ERROR
+                ? 403
+                : (e.message && e.message.indexOf('404') >= 0 ? 404 : 500);
+            res.status(status).send(e.message);
         }
     });
 
@@ -630,9 +667,14 @@ module.exports = (app, config, webWorker = null, security = null) => {
                 const needsRaw = !req.acceptsEncodings('gzip') || !!fileType;
                 const desc = await require('./core/BookFileCache').inspect(config.bookDir,fileName,{touch:true,probeRaw:needsRaw});
                 if (desc) {
+                    const restriction = await resolveHttpGenreFilter(req);
                     let downFileName = desc.downFileName;
-                    const book = (config.bookFilenameTemplate || bookNaming.titleTemplate(config))
+                    const book = (config.bookFilenameTemplate || bookNaming.titleTemplate(config) || profileGenreFilter.isActive(restriction))
                         ? await bookNaming.cachedBook(webWorker, desc, fileName, String(req.query.uid || '').trim()) : {};
+                    if (profileGenreFilter.isActive(restriction) && (!book || !profileGenreFilter.allowsBook(restriction, book))) {
+                        res.sendStatus(403);
+                        return;
+                    }
                     downFileName = bookNaming.filename(book, downFileName, book.ext || path.extname(downFileName).slice(1), config);
                     let gzipped = true;
 

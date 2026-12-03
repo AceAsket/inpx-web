@@ -7,6 +7,7 @@ use regex::{Regex, RegexBuilder};
 
 use crate::Result;
 use crate::catalog_text;
+use crate::genre_filter::GenreFilter;
 use crate::lookup_discovery::SelectedBooks;
 use crate::standalone_catalogue::Catalogue;
 
@@ -65,21 +66,35 @@ pub struct Name {
 
 impl Catalogue {
     pub fn opds_genres(&self) -> Result<Vec<String>> {
-        self.check_lease()?;
-        if let Some(prepared) = &self.prepared_browse {
-            return Ok(prepared.genres.clone());
-        }
-        self.store.opds_genres()
+        self.opds_genres_restricted(&GenreFilter::none())
     }
 
-    fn opds_selection(&self, genre: &str) -> Result<Cow<'_, SelectedBooks>> {
+    pub fn opds_genres_restricted(&self, restriction: &GenreFilter) -> Result<Vec<String>> {
+        self.check_lease()?;
+        let mut genres = if let Some(prepared) = &self.prepared_browse {
+            prepared.genres.clone()
+        } else {
+            self.store.opds_genres()?
+        };
+        if restriction.is_active() {
+            genres.retain(|code| restriction.allows_genre_code(code));
+        }
+        Ok(genres)
+    }
+
+    fn opds_selection(
+        &self,
+        genre: &str,
+        restriction: &GenreFilter,
+    ) -> Result<Cow<'_, SelectedBooks>> {
         let genre = catalog_text::lower(genre);
         let genres: Vec<_> = genre
             .split(',')
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .collect();
-        self.store.opds_books(&genres)
+        let base = self.store.opds_books(&genres)?;
+        self.store.apply_genre_restriction(base, restriction)
     }
 
     pub fn opds_names(
@@ -89,9 +104,20 @@ impl Catalogue {
         genre: &str,
         group: bool,
     ) -> Result<Vec<Name>> {
+        self.opds_names_restricted(field, query, genre, group, &GenreFilter::none())
+    }
+
+    pub fn opds_names_restricted(
+        &self,
+        field: Field,
+        query: &NameQuery,
+        genre: &str,
+        group: bool,
+        restriction: &GenreFilter,
+    ) -> Result<Vec<Name>> {
         self.check_lease()?;
-        let scope = (!genre.is_empty())
-            .then(|| self.opds_selection(genre))
+        let scope = (!genre.is_empty() || restriction.is_active())
+            .then(|| self.opds_selection(genre, restriction))
             .transpose()?;
         let depth = match query {
             NameQuery::Prefix(prefix) | NameQuery::Others(prefix) => prefix.chars().count() + 1,
@@ -165,19 +191,48 @@ impl Catalogue {
     }
 
     pub fn opds_entity(&self, field: Field, query: &NameQuery, genre: &str) -> Result<Vec<Record>> {
+        self.opds_entity_restricted(field, query, genre, &GenreFilter::none())
+    }
+
+    pub fn opds_entity_restricted(
+        &self,
+        field: Field,
+        query: &NameQuery,
+        genre: &str,
+        restriction: &GenreFilter,
+    ) -> Result<Vec<Record>> {
         self.check_lease()?;
-        let selected = self.opds_selection(genre)?;
+        let selected = self.opds_selection(genre, restriction)?;
         let ids = self.opds_matching_books(field, query, &selected)?;
         self.store.catalogue_rows(&self.generation, ids)
     }
 
     pub fn opds_entity_count(&self, field: Field, query: &NameQuery) -> Result<usize> {
+        self.opds_entity_count_restricted(field, query, &GenreFilter::none())
+    }
+
+    pub fn opds_entity_count_restricted(
+        &self,
+        field: Field,
+        query: &NameQuery,
+        restriction: &GenreFilter,
+    ) -> Result<usize> {
         self.check_lease()?;
-        let selected = self.opds_selection("")?;
+        let selected = self.opds_selection("", restriction)?;
         Ok(self.opds_matching_books(field, query, &selected)?.len())
     }
 
     pub fn opds_search(&self, term: &str, genre: &str, needed: usize) -> Result<Vec<Record>> {
+        self.opds_search_restricted(term, genre, needed, &GenreFilter::none())
+    }
+
+    pub fn opds_search_restricted(
+        &self,
+        term: &str,
+        genre: &str,
+        needed: usize,
+        restriction: &GenreFilter,
+    ) -> Result<Vec<Record>> {
         self.check_lease()?;
         let term = term.trim();
         if term.is_empty() {
@@ -185,7 +240,7 @@ impl Catalogue {
         }
         let term = catalog_text::lower(term);
         let query = NameQuery::Contains(term.to_string());
-        let selected = self.opds_selection(genre)?;
+        let selected = self.opds_selection(genre, restriction)?;
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
         for field in [Field::Title, Field::Series, Field::Author] {

@@ -10,6 +10,7 @@ use hyper::{Request, Response, StatusCode};
 use inpx_catalog::Result as CatalogueResult;
 use inpx_catalog::book_conversion::{Conversion, Error as ConversionError, Format as Converted};
 use inpx_catalog::book_delivery::{self, Book, DownloadError, Representation};
+use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::legacy_library_files::{Covers, MissingDecoder};
 use inpx_catalog::library_sources::Source;
 use inpx_catalog::reader_document::{Document, Image};
@@ -657,7 +658,18 @@ impl Downloads {
         catalogue: &RwLock<Option<Catalogue>>,
         generation: u64,
         sources: &[Source],
+        restriction: &GenreFilter,
     ) -> Result<Prepared, StatusCode> {
+        let mut loaded_book = None;
+        if restriction.is_active() {
+            let book = load_book(catalogue, uid)
+                .map_err(failure)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            if !restriction.allows_book_genres(&book.genre) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            loaded_book = Some(book);
+        }
         let (epoch, hit) = {
             let mut cache = self.recent_covers.lock().expect("cover cache");
             (cache.epoch, cache.get(generation, uid))
@@ -666,9 +678,12 @@ impl Downloads {
             Some(Some(file)) if file.bytes.is_some() || file.available() => file,
             Some(None) => return Err(StatusCode::NOT_FOUND),
             _ => {
-                let book = load_book(catalogue, uid)
-                    .map_err(failure)?
-                    .ok_or(StatusCode::NOT_FOUND)?;
+                let book = match loaded_book {
+                    Some(book) => book,
+                    None => load_book(catalogue, uid)
+                        .map_err(failure)?
+                        .ok_or(StatusCode::NOT_FOUND)?,
+                };
                 let file = self
                     .book_cover(&book, sources)
                     .map_err(failure)?
@@ -792,6 +807,7 @@ impl Downloads {
         catalogue: &RwLock<Option<Catalogue>>,
         sources: &[Source],
         sync: Option<&Access>,
+        restriction: &GenreFilter,
     ) -> Result<Prepared, StatusCode> {
         let initial = match &request.target {
             Target::ByUid => None,
@@ -805,6 +821,9 @@ impl Downloads {
         let book = load_book(catalogue, uid)
             .map_err(failure)?
             .ok_or(StatusCode::NOT_FOUND)?;
+        if !restriction.allows_book_genres(&book.genre) {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let source = book.source(sources).ok_or(StatusCode::NOT_FOUND)?;
         if request
             .format

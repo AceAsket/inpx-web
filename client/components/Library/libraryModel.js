@@ -54,9 +54,11 @@ function personalAccess(config = {}, settings = {}) {
 }
 
 function identity(config = {}, settings = {}) {
+    const profileGenreFilter = require('../../../shared/ProfileGenreFilter');
     return JSON.stringify([config.rootPathStatic || '', settings.currentUserId || config.currentUserId || 'default', config.currentUserId || '',
         !!config.profileAuthorized, !!config.profileLoginRequired, !!config.currentUserProfile?.requiresLogin,
-        config.discovery?.enabled !== false, settings.profileAccessToken || '', config.dbConfig?.inpxHash || '']);
+        config.discovery?.enabled !== false, settings.profileAccessToken || '', config.dbConfig?.inpxHash || '',
+        profileGenreFilter.cacheKey(config.currentUserProfile?.genreFilter)]);
 }
 
 function overviewShelfColumns(width) {

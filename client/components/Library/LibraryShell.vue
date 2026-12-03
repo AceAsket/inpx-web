@@ -25,7 +25,13 @@
                     <AppConnection v-if="settings.showAppPromo !== false" class="library-shell__app-promo" variant="sidebar" :root-path="config.rootPathStatic || ''" @hide-promo="store.commit('setSettings', {showAppPromo:false})" />
                     <RouterLink to="/profile" class="library-shell__nav-bottom" aria-label="Открыть мой профиль">
                     <span class="library-shell__profile-initial">{{ profileName.slice(0, 1).toUpperCase() }}</span>
-                    <div><strong>{{ profileName }}</strong><small>{{ config.profileAuthorized ? 'Личная библиотека' : 'Общая библиотека' }}</small></div>
+                    <div>
+                        <div class="library-shell__profile-row">
+                            <strong>{{ profileName }}</strong>
+                            <span v-if="profileBadge" class="library-shell__profile-badge" :class="`library-shell__profile-badge--${profileBadge.kind}`">{{ profileBadge.label }}</span>
+                        </div>
+                        <small>{{ profileSubtitle }}</small>
+                    </div>
                     </RouterLink>
                 </div>
             </nav>
@@ -52,6 +58,7 @@ import {libraryContextKey} from './libraryContext';
 import {LibraryRepository, emptyState} from './libraryRepository';
 import {catalogTarget} from './catalogSearchModel';
 import {bookUid, readable, progress, catalogRoutes, genreMapFromTree} from './libraryModel';
+import profileGenreFilter from '../../../shared/ProfileGenreFilter';
 import AppConnection from '../Search/AppConnection.vue';
 
 const SettingsDialog = defineAsyncComponent(() => import('../Search/SettingsDialog/SettingsDialog.vue'));
@@ -74,6 +81,12 @@ let detailRequest = 0;
 let genreRequest = null;
 let genresLoaded = false;
 const profileName = computed(() => config.value.currentUserProfile?.name || (config.value.profileAuthorized ? 'Мой профиль' : 'Общий профиль'));
+const profileBadge = computed(() => profileGenreFilter.badge(config.value.currentUserProfile?.genreFilter));
+const profileSubtitle = computed(() => {
+    if (profileBadge.value?.kind === 'child') return 'Детский профиль';
+    if (profileBadge.value) return 'Фильтр жанров';
+    return config.value.profileAuthorized ? 'Личная библиотека' : 'Общая библиотека';
+});
 const collection = computed(() => String(config.value.dbConfig?.inpxInfo?.collection || 'Ваша библиотека').split('\n')[0]);
 const activeSection = computed(() => route.path === '/overview' ? 'overview' : route.path === '/my-books' ? 'books' : route.path === '/profile' ? 'profile' : 'catalog');
 const navigation = computed(() => [
@@ -281,7 +294,11 @@ body[data-catalog-appearance="shelves"] .q-btn.bg-primary {color: var(--library-
 .library-shell__nav-bottom:focus-visible {outline: 2px solid var(--app-primary); outline-offset: 2px;}
 .library-shell__profile-initial {display: grid; place-items: center; background: var(--app-surface-2); border-radius: 11px; width: 34px; height: 34px; color: var(--app-primary); flex-shrink: 0; font-weight: 600;}
 .library-shell__nav-bottom > div {min-width: 0; flex: 1;}
+.library-shell__profile-row {display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0;}
 .library-shell__nav-bottom strong {display: block; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere;}
+.library-shell__profile-badge {display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 9px; font-weight: 700; line-height: 1.4; white-space: nowrap;}
+.library-shell__profile-badge--child {background: var(--app-surface-2); color: var(--app-primary);}
+.library-shell__profile-badge--restricted {background: rgba(201, 140, 0, 0.16); color: #b77b00;}
 .library-shell__nav-bottom small {display: block; color: var(--app-muted); font-size: 10px; line-height: 1.5; margin-top: 3px; white-space: nowrap;}
 @media (min-width: 600px) and (max-width: 899px) {.library-shell--active {grid-template-columns: 84px minmax(0, 1fr);} .library-shell__nav {padding: 22px 8px;} .library-nav-link {flex-direction: column; justify-content: center; gap: 3px; font-size: 10px; padding: 8px 2px;} .library-shell__nav-bottom {justify-content: center;} .library-shell__nav-bottom > div, .library-shell__nav-bottom > .q-icon {display: none;}}
 @media (max-width: 899px) {.library-shell__app-promo {display: none;} .library-shell__header-actions .library-shell__app-mobile {display: inline-flex;}}

@@ -1053,7 +1053,18 @@ impl State {
                 let Some(catalogue) = catalogue.as_ref() else {
                     return error(StatusCode::SERVICE_UNAVAILABLE);
                 };
-                match opds.serve(&request, catalogue, &grant, reading.as_ref()) {
+                let default_restriction = if grant.scope.is_none() {
+                    state.access.profile_genre_filter("default")
+                } else {
+                    inpx_catalog::genre_filter::GenreFilter::none()
+                };
+                match opds.serve(
+                    &request,
+                    catalogue,
+                    &grant,
+                    reading.as_ref(),
+                    &default_restriction,
+                ) {
                     Ok(response) => response,
                     Err(_) => {
                         log::error!(target: "inpx::opds", "Не удалось сформировать выдачу OPDS");
@@ -1147,12 +1158,17 @@ impl State {
                 {
                     return Err(Rejection::Unauthorized);
                 }
+                let restriction =
+                    state
+                        .access
+                        .download_genre_filter(&request, &admission, &grant);
                 let prepared = if let Some(uid) = cover {
                     state.downloads.cover(
                         &uid,
                         &state.index.catalogue,
                         state.index.generation(),
                         &state.index.sources(),
+                        &restriction,
                     )
                 } else {
                     state.downloads.prepare(
@@ -1160,6 +1176,7 @@ impl State {
                         &state.index.catalogue,
                         &state.index.sources(),
                         state.access.kosync_enabled().then_some(&state.access),
+                        &restriction,
                     )
                 };
                 let owner = (download && state.metrics.activity.is_some())

@@ -79,10 +79,11 @@ class AuthorPage extends BasePage {
             query.others = true;
         }
 
+        const restriction = await this.getRestriction(req);
         const entry = [];
         if (query.series) {
             //книги по серии
-            const bookList = await this.webWorker.getSeriesBookList(query.series);
+            const bookList = await this.webWorker.getSeriesBookList(query.series, {}, restriction);
 
             if (bookList.books) {
                 let books = bookList.books;
@@ -121,7 +122,7 @@ class AuthorPage extends BasePage {
             }
         } else if (query.author && query.author[0] == '=') {
             //книги по автору
-            const bookList = await this.webWorker.getAuthorBookList(0, query.author.substring(1));
+            const bookList = await this.webWorker.getAuthorBookList(0, query.author.substring(1), {}, restriction);
 
             if (bookList.books) {
                 let books = bookList.books;
@@ -171,7 +172,7 @@ class AuthorPage extends BasePage {
             }
 
             //навигация по каталогу
-            const queryRes = await this.opdsQuery('author', query, '[Остальные авторы]');
+            const queryRes = await this.opdsQuery('author', query, '[Остальные авторы]', 0, restriction);
 
             for (const rec of queryRes) {
                 const e = {

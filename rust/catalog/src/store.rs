@@ -1016,6 +1016,31 @@ impl BookStore {
         })
     }
 
+    pub(crate) fn apply_genre_restriction<'a>(
+        &self,
+        base: Cow<'a, SelectedBooks>,
+        restriction: &crate::genre_filter::GenreFilter,
+    ) -> Result<Cow<'a, SelectedBooks>> {
+        if !restriction.is_active() {
+            return Ok(base);
+        }
+        match restriction.mode {
+            crate::genre_filter::GenreFilterMode::None => Ok(base),
+            crate::genre_filter::GenreFilterMode::Allow => {
+                let selected = self.select_facet(Facet::Genre, Some(base.as_ref()), |label| {
+                    matches!(label, Label::Text(genre) if restriction.contains_genre(genre))
+                })?;
+                Ok(Cow::Owned(selected))
+            }
+            crate::genre_filter::GenreFilterMode::Exclude => {
+                let excluded = self.select_facet(Facet::Genre, Some(base.as_ref()), |label| {
+                    matches!(label, Label::Text(genre) if restriction.contains_genre(genre))
+                })?;
+                Ok(Cow::Owned(base.without(&excluded)))
+            }
+        }
+    }
+
     pub(crate) fn opds_genres(&self) -> Result<Vec<String>> {
         self.facet_text(Facet::Genre)
     }

@@ -261,6 +261,13 @@ const componentOptions = {
             },
             deep: true,
         },
+        'config.currentUserProfile.genreFilter': {
+            handler() {
+                if (this.list.inpxHash)
+                    this.updateGenreTreeIfNeeded();
+            },
+            deep: true,
+        },
         selectedList(newValue) {
             if (this.selectedListComponent) {
                 this.pageCount = 1;
@@ -1487,11 +1494,14 @@ class Search {
 
         this.genreTreeUpdating = true;
         try {
-            if (this.genreTreeInpxHash !== this.list.inpxHash) {
+            const profileGenreFilter = require('../../../shared/ProfileGenreFilter');
+            const restrictionKey = profileGenreFilter.cacheKey(this.config?.currentUserProfile?.genreFilter);
+            const treeCacheKey = restrictionKey ? `${this.list.inpxHash}|${restrictionKey}` : this.list.inpxHash;
+            if (this.genreTreeInpxHash !== treeCacheKey) {
                 let result;
 
                 if (this.abCacheEnabled) {
-                    const key = `genre-tree-${this.list.inpxHash}`;
+                    const key = `genre-tree-${treeCacheKey}`;
                     const data = await authorBooksStorage.getData(key);
                     if (data) {
                         result = JSON.parse(data);
@@ -1513,7 +1523,7 @@ class Search {
 
                 this.langList = result.langList;
                 this.extList = result.extList;
-                this.genreTreeInpxHash = result.inpxHash;
+                this.genreTreeInpxHash = treeCacheKey;
             }
         } catch (e) {
             this.$root.stdDialog.alert(e.message, 'Ошибка');

@@ -173,19 +173,24 @@ class WebSocketController {
                     this.send(await require('../core/LibraryExchange').respond(this.webWorker, req), req, ws); break;
                 case 'get-worker-state':
                     await this.getWorkerState(req, ws); break;
-                case 'catalog-suggest':
-                    this.send(await this.readWithBudget(req, ws, () => this.webWorker.getCatalogDiscovery().suggest(req.options)), req, ws); break;
+                case 'catalog-suggest': {
+                    const restriction = await this.requestGenreFilter(req);
+                    this.send(await this.readWithBudget(req, ws, () => this.webWorker.getCatalogDiscovery().suggest(req.options, restriction)), req, ws); break;
+                }
                 case 'telegram-bot-account':
                     this.send(await this.webWorker.telegramBotAccount(req.userId, req.profileAccessToken, req.operation, req.options), req, ws); break;
                 case 'admin-telegram-bot-status':
                     await this.webWorker.requireAdmin(req.userId, req.profileAccessToken);
                     this.send({telegramBotStatus:this.webWorker.getTelegramBot().status()}, req, ws); break;
-                case 'catalog-browse':
-                    this.send(await this.readWithBudget(req, ws, () => this.webWorker.getCatalogDiscovery().browse(req.options)), req, ws); break;
+                case 'catalog-browse': {
+                    const restriction = await this.requestGenreFilter(req);
+                    this.send(await this.readWithBudget(req, ws, () => this.webWorker.getCatalogDiscovery().browse(req.options, restriction)), req, ws); break;
+                }
                 case 'catalog-entity': {
                     const id = await this.webWorker.getProfileSessionUser(req.profileAccessToken,req[profileAdmission]);
                     const user = id ? await this.webWorker.requireAuthorizedUser(id, req.profileAccessToken, {profileProof:req[profileAdmission]}) : null;
-                    this.send(await this.readWithBudget(req, ws, () => this.webWorker.getCatalogDiscovery().entity(req.options, user)), req, ws); break;
+                    const restriction = await this.requestGenreFilter(req);
+                    this.send(await this.readWithBudget(req, ws, () => this.webWorker.getCatalogDiscovery().entity(req.options, user, restriction)), req, ws); break;
                 }
                 case 'mark-series-until': {
                     const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
@@ -269,9 +274,11 @@ class WebSocketController {
                     await this.getBookLink(req, ws); break;
                 case 'get-book-info':
                     await this.getBookInfo(req, ws); break;
-                case 'get-book-preview':
+                case 'get-book-preview': {
                     if(typeof req.bookUid!=='string'||!req.bookUid||req.bookUid.length>1024)throw new Error('Invalid book UID');
-                    this.send(await this.readWithBudget(req,ws,()=>this.webWorker.getBookPreview(req.bookUid)),req,ws);break;
+                    const restriction = await this.requestGenreFilter(req);
+                    this.send(await this.readWithBudget(req,ws,()=>this.webWorker.getBookPreview(req.bookUid, restriction)),req,ws);break;
+                }
                 case 'get-book-reviews':
                     if (!req.bookUid) throw new Error('bookUid is empty');
                     this.send(await this.webWorker.getBookReviewDetails(req.bookUid, req.wantProgress === true
@@ -393,6 +400,12 @@ class WebSocketController {
                     await this.createUserProfile(req, ws); break;
                 case 'update-user-profile':
                     await this.updateUserProfile(req, ws); break;
+                case 'set-user-genre-filter':
+                    this.send(await this.webWorker.setUserGenreFilter(req.userId, req.profileAccessToken, req.targetUserId, req.genreFilter), req, ws); break;
+                case 'save-genre-filter-preset':
+                    this.send(await this.webWorker.saveGenreFilterPreset(req.userId, req.profileAccessToken, req.preset), req, ws); break;
+                case 'delete-genre-filter-preset':
+                    this.send(await this.webWorker.deleteGenreFilterPreset(req.userId, req.profileAccessToken, req.presetId), req, ws); break;
                 case 'set-user-profile-blocked':
                     this.send(await this.webWorker.setUserProfileBlocked(req.userId, req.profileAccessToken, req.targetUserId, req.blocked), req, ws); break;
                 case 'delete-user-profile':
@@ -487,6 +500,9 @@ class WebSocketController {
             'logout-user-profile',
             'create-user-profile',
             'update-user-profile',
+            'set-user-genre-filter',
+            'save-genre-filter-preset',
+            'delete-genre-filter-preset',
             'set-user-profile-blocked',
             'delete-user-profile',
             'update-discovery-preferences',
@@ -652,6 +668,7 @@ class WebSocketController {
         );
         if (currentUser && currentUser.isAdmin && config.profileAuthorized) {
             if (!this.profileAccess?.bindingEnabled) config.profileAuthPolicy = this.webWorker.readingListStore?.profileAuthPolicy;
+            config.genreFilterPresets = await this.webWorker.readingListStore.getGenreFilterPresets();
             config.adminIntegrations = this.webWorker.getAdminIntegrationConfig();
             config.adminOpds = this.webWorker.getAdminOpdsConfig();
         }
@@ -672,13 +689,18 @@ class WebSocketController {
         this.send((state ? state : {}), req, ws);
     }
 
+    async requestGenreFilter(req) {
+        return this.webWorker.resolveGenreFilter(req.userId, req.profileAccessToken, req[profileAdmission]);
+    }
+
     async search(req, ws) {
         if (!req.query)
             throw new Error(`query is empty`);
         if (!req.from)
             throw new Error(`from is empty`);
 
-        const result = await this.readWithBudget(req,ws,()=>this.webWorker.search(req.from, req.query));
+        const restriction = await this.requestGenreFilter(req);
+        const result = await this.readWithBudget(req,ws,()=>this.webWorker.search(req.from, req.query, restriction));
 
         this.send(result, req, ws);
     }
@@ -689,19 +711,22 @@ class WebSocketController {
         if (!req.query)
             throw new Error(`query is empty`);
 
-        const result = await this.readWithBudget(req,ws,()=>this.webWorker.bookSearch(req.query));
+        const restriction = await this.requestGenreFilter(req);
+        const result = await this.readWithBudget(req,ws,()=>this.webWorker.bookSearch(req.query, restriction));
 
         this.send(result, req, ws);
     }
 
     async getAuthorBookList(req, ws) {
-        const result = await this.readWithBudget(req,ws,()=>this.webWorker.getAuthorBookList(req.authorId, undefined, req.query));
+        const restriction = await this.requestGenreFilter(req);
+        const result = await this.readWithBudget(req,ws,()=>this.webWorker.getAuthorBookList(req.authorId, undefined, req.query, restriction));
 
         this.send(result, req, ws);
     }
 
     async getAuthorSeriesList(req, ws) {
-        const result = await this.readWithBudget(req,ws,()=>this.webWorker.getAuthorSeriesList(req.authorId, req.query));
+        const restriction = await this.requestGenreFilter(req);
+        const result = await this.readWithBudget(req,ws,()=>this.webWorker.getAuthorSeriesList(req.authorId, req.query, restriction));
 
         this.send(result, req, ws);
     }
@@ -713,13 +738,15 @@ class WebSocketController {
     }
 
     async getSeriesBookList(req, ws) {
-        const result = await this.readWithBudget(req,ws,()=>this.webWorker.getSeriesBookList(req.series, req.query));
+        const restriction = await this.requestGenreFilter(req);
+        const result = await this.readWithBudget(req,ws,()=>this.webWorker.getSeriesBookList(req.series, req.query, restriction));
 
         this.send(result, req, ws);
     }
 
     async getGenreTree(req, ws) {
-        const result = await this.webWorker.getGenreTree();
+        const restriction = await this.requestGenreFilter(req);
+        const result = await this.webWorker.getGenreTree(restriction);
 
         this.send(result, req, ws);
     }
@@ -880,7 +907,8 @@ class WebSocketController {
         if (!utils.hasProp(req, 'bookUid'))
             throw new Error(`bookUid is empty`);
 
-        const result = await this.webWorker.getBookLink(req.bookUid);
+        const restriction = await this.requestGenreFilter(req);
+        const result = await this.webWorker.getBookLink(req.bookUid, restriction);
 
         this.send(result, req, ws);
     }
@@ -889,8 +917,9 @@ class WebSocketController {
         if (!utils.hasProp(req, 'bookUid'))
             throw new Error(`bookUid is empty`);
 
-        const result = (req.card === true ? await this.webWorker.getBookCardInfo(req.bookUid, {lazyExtras:req.lazyExtras === true})
-            : await this.webWorker.getBookInfo(req.bookUid, {readerOnly: req.readerOnly === true}));
+        const restriction = await this.requestGenreFilter(req);
+        const result = (req.card === true ? await this.webWorker.getBookCardInfo(req.bookUid, {lazyExtras:req.lazyExtras === true, restriction})
+            : await this.webWorker.getBookInfo(req.bookUid, {readerOnly: req.readerOnly === true, restriction}));
 
         this.send(result, req, ws);
     }
@@ -899,7 +928,8 @@ class WebSocketController {
         if (!utils.hasProp(req, 'bookUid'))
             throw new Error(`bookUid is empty`);
 
-        this.send(await this.readWithBudget(req, ws, () => this.webWorker.getBookGallery(req.bookUid)), req, ws);
+        const restriction = await this.requestGenreFilter(req);
+        this.send(await this.readWithBudget(req, ws, () => this.webWorker.getBookGallery(req.bookUid, restriction)), req, ws);
     }
 
     async getReadingLists(req, ws) {
@@ -1117,10 +1147,13 @@ class WebSocketController {
         const target = await this.webWorker.readingListStore.getUser(req.targetUserId);
         const current = await this.webWorker.getEffectiveUser(req.userId, req.profileAccessToken);
         const isOwnProfile = !!(current && current.id === target.id);
+        let isAdminActor = false;
         if (isOwnProfile) {
-            await this.webWorker.requireAuthorizedUser(req.targetUserId, req.profileAccessToken);
+            const actor = await this.webWorker.requireAuthorizedUser(req.targetUserId, req.profileAccessToken);
+            isAdminActor = !!actor.isAdmin;
         } else {
             await this.webWorker.requireAdmin(req.userId, req.profileAccessToken);
+            isAdminActor = true;
         }
 
         const profile = Object.assign({}, req.profile || {});
@@ -1133,7 +1166,7 @@ class WebSocketController {
         delete profile.password;
         delete profile.isAdmin;
 
-        const result = await this.webWorker.updateUserProfile(req.targetUserId, profile);
+        const result = await this.webWorker.updateUserProfile(req.targetUserId, profile, {isAdminActor});
         this.send(result, req, ws);
     }
 

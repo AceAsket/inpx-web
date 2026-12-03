@@ -8,6 +8,7 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode, body::Incoming};
 use inpx_catalog::Result;
 use inpx_catalog::book_batch::{self, Batch, BatchLimits};
+use inpx_catalog::genre_filter::{GenreFilter, RESTRICTED_BOOK_ERROR};
 use serde_json::{Value, json};
 
 use super::{State, delivery::Queue};
@@ -98,7 +99,8 @@ impl Downloads {
         } else {
             BatchLimits::STANDARD
         };
-        let uids = select(state, profile, selection, limits)?;
+        let restriction = state.access.profile_genre_filter(owner);
+        let uids = select(state, profile, selection, limits, &restriction)?;
         let output_budget = {
             let mut tickets = self.tickets.lock().expect("batch tickets");
             prune(&mut tickets);
@@ -119,6 +121,9 @@ impl Downloads {
             let mut add = || -> Result<()> {
                 let book =
                     load_book(&state.index.catalogue, uid)?.ok_or("Книга не найдена в каталоге")?;
+                if !restriction.allows_book_genres(&book.genre) {
+                    return Err(RESTRICTED_BOOK_ERROR.into());
+                }
                 let file = state
                     .downloads
                     .raw_book(&book, &state.index.sources())
@@ -254,6 +259,7 @@ fn select(
     profile: BrowserProfileRequest<'_>,
     selection: &Value,
     limits: BatchLimits,
+    restriction: &GenreFilter,
 ) -> Result<Vec<String>> {
     let list = selection["listId"].as_str().unwrap_or_default().trim();
     let series = selection["series"].as_str().unwrap_or_default();
@@ -272,7 +278,7 @@ fn select(
         let catalogue = catalogue
             .as_ref()
             .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-        json!(catalogue.batch_series(series)?)
+        json!(catalogue.batch_series_restricted(series, restriction)?)
     } else {
         values
     };

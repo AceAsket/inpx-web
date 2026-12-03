@@ -7,6 +7,7 @@ use flate2::{Compression, write::GzEncoder};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming};
 use inpx_catalog::Result;
+use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::opds_access::{Grant, Scope};
 use inpx_catalog::opds_catalogue::{Field, NameQuery};
 use inpx_catalog::reader_state::PublishedReading;
@@ -94,6 +95,7 @@ struct Page<'a> {
     query: HashMap<String, String>,
     json: bool,
     profile: Option<&'a Scope>,
+    restriction: &'a GenreFilter,
 }
 
 impl Page<'_> {
@@ -183,6 +185,7 @@ impl Opds {
         catalogue: &Catalogue,
         grant: &Grant,
         reading: Option<&PublishedReading>,
+        default_restriction: &GenreFilter,
     ) -> Result<Response<Body>> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
@@ -199,6 +202,10 @@ impl Opds {
                 .entry(key.into_owned())
                 .or_insert_with(|| value.into_owned());
         }
+        let restriction = grant
+            .scope
+            .as_ref()
+            .map_or(default_restriction, |scope| &scope.genre_filter);
         let page = Page {
             root,
             route,
@@ -206,6 +213,7 @@ impl Opds {
             query,
             json,
             profile: grant.scope.as_ref(),
+            restriction,
         };
         let rendered = match self.render(catalogue, &page, reading) {
             Err(failure) if failure.is::<shelves::Unavailable>() => {
@@ -285,6 +293,9 @@ impl Opds {
                 let Some(book) = catalogue.browser_book(uid)? else {
                     return Ok(None);
                 };
+                if !page.restriction.allows_book_value(&book) {
+                    return Ok(None);
+                }
                 let book = entry(&book, false);
                 let mut feed = Feed::new("book", &book.title);
                 feed.entries.push(book);
@@ -427,7 +438,12 @@ fn search(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
     let genre = page.text("genre");
     match kind {
         "title" => {
-            let rows = catalogue.opds_search(term, genre, end.saturating_add(1))?;
+            let rows = catalogue.opds_search_restricted(
+                term,
+                genre,
+                end.saturating_add(1),
+                page.restriction,
+            )?;
             page.pages(&mut feed, "page", current, rows.len() > end);
             feed.entries = rows
                 .into_iter()
@@ -456,7 +472,13 @@ fn search(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
                 let Ok(query) = NameQuery::parse(term) else {
                     return Ok(feed);
                 };
-                let rows = catalogue.opds_names(kind.field, &query, genre, false)?;
+                let rows = catalogue.opds_names_restricted(
+                    kind.field,
+                    &query,
+                    genre,
+                    false,
+                    page.restriction,
+                )?;
                 page.pages(&mut feed, "page", current, rows.len() > end);
                 for name in rows.into_iter().skip(start).take(PAGE_SIZE) {
                     feed.navigation.push(page.nav(
@@ -494,7 +516,12 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
         } else {
             Field::Series
         };
-        let rows = catalogue.opds_entity(field, &query, if all { "" } else { genre })?;
+        let rows = catalogue.opds_entity_restricted(
+            field,
+            &query,
+            if all { "" } else { genre },
+            page.restriction,
+        )?;
         let mut books: Vec<_> = rows.into_iter().map(Value::Object).collect();
         let series_listing = kind.key == "series" || !series.is_empty();
         let initial = books.len();
@@ -509,7 +536,9 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
         if series_listing
             && !all
             && (initial > books.len()
-                || !genre.is_empty() && catalogue.opds_entity_count(field, &query)? > books.len())
+                || !genre.is_empty()
+                    && catalogue.opds_entity_count_restricted(field, &query, page.restriction)?
+                        > books.len())
         {
             let mut args = vec![(kind.key, raw), ("all", "1")];
             if !series.is_empty() {
@@ -557,7 +586,9 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
     let Ok(query) = NameQuery::parse(raw) else {
         return Ok(feed);
     };
-    for name in catalogue.opds_names(kind.field, &query, genre, true)? {
+    for name in
+        catalogue.opds_names_restricted(kind.field, &query, genre, true, page.restriction)?
+    {
         let label = if name.query == "___others" {
             kind.other.into()
         } else {
@@ -731,8 +762,11 @@ fn catalogue_genres(codes: &[String]) -> Vec<GenreSection<'_>> {
     groups
 }
 
-pub(crate) fn genre_tree(catalogue: &Catalogue) -> Result<Value> {
-    let codes = catalogue.opds_genres()?;
+pub(crate) fn genre_tree_restricted(
+    catalogue: &Catalogue,
+    restriction: &GenreFilter,
+) -> Result<Value> {
+    let codes = catalogue.opds_genres_restricted(restriction)?;
     let (langs, exts) = catalogue.browser_facets()?;
     let tree: Vec<_> = catalogue_genres(&codes)
         .into_iter()
@@ -749,7 +783,7 @@ pub(crate) fn genre_tree(catalogue: &Catalogue) -> Result<Value> {
 
 fn genres(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
     let mut feed = Feed::new("genre", "Жанры");
-    let codes = catalogue.opds_genres()?;
+    let codes = catalogue.opds_genres_restricted(page.restriction)?;
     let term = page.text("term");
     let from = match page.text("from") {
         key @ ("author" | "series" | "title") => key,

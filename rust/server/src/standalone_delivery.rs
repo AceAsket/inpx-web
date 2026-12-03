@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use inpx_catalog::genre_filter::RESTRICTED_BOOK_ERROR;
 use inpx_catalog::{Result, book_delivery};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -215,13 +216,16 @@ impl Delivery {
             }
         };
         destination(&self.channels(), &initial)?;
-        let task = self
-            .outgoing
-            .enter(initial["id"].as_str().ok_or("need_profile_login")?)?;
+        let owner_id = initial["id"].as_str().ok_or("need_profile_login")?;
+        let task = self.outgoing.enter(owner_id)?;
         let details_before = details()?;
         let channels = self.channels();
         let to = destination(&channels, &details_before)?;
         let book = load_book(&state.index.catalogue, uid)?.ok_or("Книга не найдена в каталоге")?;
+        let restriction = state.access.profile_genre_filter(owner_id);
+        if !restriction.allows_book_genres(&book.genre) {
+            return Err(RESTRICTED_BOOK_ERROR.into());
+        }
         let (preference, zip) = if telegram {
             ("defaultTelegramFormat", "telegramAsZip")
         } else {
@@ -303,6 +307,10 @@ impl State {
         let task = self.delivery.outgoing.enter(owner)?;
         let profile = details()?;
         let book = load_book(&self.index.catalogue, uid)?.ok_or("Книга не найдена в каталоге")?;
+        let restriction = self.access.profile_genre_filter(owner);
+        if !restriction.allows_book_genres(&book.genre) {
+            return Err(RESTRICTED_BOOK_ERROR.into());
+        }
         let (path, filename) = self
             .downloads
             .attachment(

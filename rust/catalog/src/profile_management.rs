@@ -1,8 +1,11 @@
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use super::bookmarks::words;
 use super::shelves::truthy;
 use super::{ReaderState, now, preferences, string, transfer};
+use crate::genre_filter::{GenreFilter, GenreFilterPreset, MAX_PRESETS};
 use crate::profile_store::Account;
 use crate::{Result, crypto_support, profile_decode, profile_password};
 
@@ -57,6 +60,14 @@ impl ReaderState {
         let target = string(&request["targetUserId"]).trim();
         if (action != "update-user-profile" || target != owner) && !admin {
             return Err(ADMIN_ONLY.into());
+        }
+        if matches!(
+            action,
+            "save-genre-filter-preset" | "delete-genre-filter-preset"
+        ) {
+            let reply = manage_genre_filter_presets(data, action, request)?;
+            self.publish(snapshot, stamp)?;
+            return Ok(ProfileChange::reply(reply));
         }
         let users = data["users"]
             .as_array_mut()
@@ -132,6 +143,17 @@ impl ReaderState {
                 user["login"] = login.into();
                 user["passwordHash"] = hash.into();
                 apply_settings(&mut user, patch);
+                if let Some(raw_filter) = patch.get("genreFilter") {
+                    if !admin {
+                        return Err(
+                            "Только администратор может изменять ограничение жанров".into(),
+                        );
+                    }
+                    let filter = GenreFilter::from_input(raw_filter, is_admin(&user))?;
+                    user["genreFilter"] = filter.to_value();
+                } else if create || is_admin(&user) {
+                    user["genreFilter"] = GenreFilter::none().to_value();
+                }
                 if !has_password(&user) {
                     if policy.otp_required || user["otpRequired"] == true {
                         return Err(if create {
@@ -174,6 +196,14 @@ impl ReaderState {
                         ProfileSessionsChange::None
                     },
                 }
+            }
+            "set-user-genre-filter" => {
+                let index = target_index(users, target)?;
+                let user = &mut users[index];
+                let filter = GenreFilter::from_input(&request["genreFilter"], is_admin(user))?;
+                user["genreFilter"] = filter.to_value();
+                user["updatedAt"] = updated.into();
+                ProfileChange::reply(json!({"user": public_profile(user)}))
             }
             "set-user-profile-blocked" => {
                 let blocked = request["blocked"]
@@ -301,8 +331,52 @@ pub(super) fn public_profile(user: &Value) -> Value {
         "defaultDownloadFormat":download,"defaultOpdsFormat":transfer::format(&user["defaultOpdsFormat"]),
         "defaultEmailFormat":user.get("defaultEmailFormat").map_or(download,transfer::format),
         "defaultTelegramFormat":user.get("defaultTelegramFormat").map_or(download,transfer::format),
+        "genreFilter":GenreFilter::from_stored(&user["genreFilter"], is_admin(user)).to_value(),
         "createdAt":user["createdAt"],"updatedAt":user["updatedAt"],
     })
+}
+
+fn manage_genre_filter_presets(data: &mut Value, action: &str, request: &Value) -> Result<Value> {
+    let mut presets = GenreFilterPreset::from_stored_list(&data["genreFilterPresets"]);
+    match action {
+        "save-genre-filter-preset" => {
+            let existing_ids: HashSet<String> = presets.iter().map(|p| p.id.clone()).collect();
+            let preset = GenreFilterPreset::from_input(&request["preset"], &existing_ids)?;
+            let lower_name = preset.name.to_lowercase();
+            if presets
+                .iter()
+                .any(|item| item.id != preset.id && item.name.to_lowercase() == lower_name)
+            {
+                return Err("Пресет с таким названием уже существует".into());
+            }
+            if let Some(pos) = presets.iter().position(|item| item.id == preset.id) {
+                presets[pos] = preset.clone();
+            } else {
+                if presets.len() >= MAX_PRESETS {
+                    return Err("Достигнуто максимальное количество пресетов".into());
+                }
+                presets.push(preset.clone());
+            }
+            let stored = Value::Array(presets.iter().map(GenreFilterPreset::to_value).collect());
+            data["genreFilterPresets"] = stored.clone();
+            Ok(json!({"preset": preset.to_value(), "genreFilterPresets": stored}))
+        }
+        "delete-genre-filter-preset" => {
+            let preset_id = string(&request["presetId"]).trim();
+            if preset_id.is_empty() {
+                return Err("presetId is empty".into());
+            }
+            let before = presets.len();
+            presets.retain(|item| item.id != preset_id);
+            if presets.len() == before {
+                return Err("Пресет не найден".into());
+            }
+            let stored = Value::Array(presets.iter().map(GenreFilterPreset::to_value).collect());
+            data["genreFilterPresets"] = stored.clone();
+            Ok(json!({"success": true, "genreFilterPresets": stored}))
+        }
+        _ => Err("Неизвестная команда пресетов".into()),
+    }
 }
 
 pub(super) fn target_index(users: &[Value], target: &str) -> Result<usize> {
@@ -338,4 +412,216 @@ pub(super) fn login(value: &Value) -> String {
     preferences::text(value)
         .trim_matches(crate::fb2_prepare::js_space)
         .to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn test_state() -> Result<(tempfile::TempDir, ReaderState)> {
+        let dir = tempfile::tempdir()?;
+        let data = json!({
+            "version": 5,
+            "users": [
+                {
+                    "id": "admin",
+                    "name": "Администратор",
+                    "login": "admin",
+                    "isAdmin": true,
+                    "passwordHash": "fixture-hash",
+                    "opdsEnabled": false,
+                    "opdsAuthEnabled": false
+                },
+                {
+                    "id": "default",
+                    "name": "Общий профиль",
+                    "login": "",
+                    "isAdmin": false,
+                    "opdsEnabled": true,
+                    "opdsAuthEnabled": false
+                }
+            ],
+            "lists": []
+        });
+        std::fs::write(dir.path().join("reading-lists.json"), data.to_string())?;
+        let state = ReaderState::new(dir.path());
+        Ok((dir, state))
+    }
+
+    #[test]
+    fn admin_only_genre_filter_and_custom_presets() -> Result<()> {
+        let (_dir, state) = test_state()?;
+
+        let created = state.manage_profile(
+            "admin",
+            "s",
+            "create-user-profile",
+            &json!({
+                "profile": {
+                    "name": "Детский профиль",
+                    "login": "kid",
+                    "password": "kid-password",
+                    "genreFilter": {
+                        "mode": "allow",
+                        "genres": ["child_tale", "child_sf"],
+                        "child": true
+                    }
+                }
+            }),
+            "",
+        )?;
+        let kid_id = created.reply["user"]["id"]
+            .as_str()
+            .expect("created user id")
+            .to_string();
+        assert_eq!(created.reply["user"]["genreFilter"]["mode"], "allow");
+        assert_eq!(created.reply["user"]["genreFilter"]["child"], true);
+        assert_eq!(
+            created.reply["user"]["genreFilter"]["genres"],
+            json!(["child_sf", "child_tale"])
+        );
+
+        let admin_restrict = state.manage_profile(
+            "admin",
+            "s",
+            "set-user-genre-filter",
+            &json!({
+                "targetUserId": "admin",
+                "genreFilter": {"mode": "exclude", "genres": ["love_erotica"], "child": false}
+            }),
+            "",
+        );
+        assert!(admin_restrict.is_err());
+
+        let kid_self_strip = state.manage_profile(
+            &kid_id,
+            "s",
+            "update-user-profile",
+            &json!({
+                "targetUserId": kid_id,
+                "profile": {
+                    "name": "Детский профиль",
+                    "genreFilter": {"mode": "none", "genres": [], "child": false}
+                }
+            }),
+            "",
+        );
+        assert!(kid_self_strip.is_err());
+
+        let kid_direct_set = state.manage_profile(
+            &kid_id,
+            "s",
+            "set-user-genre-filter",
+            &json!({
+                "targetUserId": kid_id,
+                "genreFilter": {"mode": "none", "genres": [], "child": false}
+            }),
+            "",
+        );
+        assert!(kid_direct_set.is_err());
+
+        let kid_rename = state.manage_profile(
+            &kid_id,
+            "s",
+            "update-user-profile",
+            &json!({
+                "targetUserId": kid_id,
+                "profile": {"name": "Маша"}
+            }),
+            "",
+        )?;
+        assert_eq!(kid_rename.reply["user"]["genreFilter"]["mode"], "allow");
+        assert_eq!(kid_rename.reply["user"]["genreFilter"]["child"], true);
+
+        let updated = state.manage_profile(
+            "admin",
+            "s",
+            "set-user-genre-filter",
+            &json!({
+                "targetUserId": kid_id,
+                "genreFilter": {
+                    "mode": "exclude",
+                    "genres": ["love_erotica"],
+                    "child": false
+                }
+            }),
+            "",
+        )?;
+        assert_eq!(updated.reply["user"]["genreFilter"]["mode"], "exclude");
+        assert_eq!(updated.reply["user"]["genreFilter"]["child"], false);
+
+        let kid_preset = state.manage_profile(
+            &kid_id,
+            "s",
+            "save-genre-filter-preset",
+            &json!({
+                "preset": {
+                    "name": "Нельзя",
+                    "mode": "exclude",
+                    "genres": ["sf"],
+                    "child": false
+                }
+            }),
+            "",
+        );
+        assert!(kid_preset.is_err());
+
+        let saved = state.manage_profile(
+            "admin",
+            "s",
+            "save-genre-filter-preset",
+            &json!({
+                "preset": {
+                    "name": "Без эротики",
+                    "mode": "exclude",
+                    "genres": ["love_erotica", "home_sex"],
+                    "child": false
+                }
+            }),
+            "",
+        )?;
+        let preset_id = saved.reply["preset"]["id"]
+            .as_str()
+            .expect("preset id")
+            .to_string();
+        assert_eq!(
+            saved.reply["genreFilterPresets"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        let duplicate = state.manage_profile(
+            "admin",
+            "s",
+            "save-genre-filter-preset",
+            &json!({
+                "preset": {
+                    "name": "без эротики",
+                    "mode": "exclude",
+                    "genres": ["love_erotica"],
+                    "child": false
+                }
+            }),
+            "",
+        );
+        assert!(duplicate.is_err());
+
+        let deleted = state.manage_profile(
+            "admin",
+            "s",
+            "delete-genre-filter-preset",
+            &json!({"presetId": preset_id}),
+            "",
+        )?;
+        assert_eq!(
+            deleted.reply["genreFilterPresets"]
+                .as_array()
+                .map(Vec::len),
+            Some(0)
+        );
+        Ok(())
+    }
 }

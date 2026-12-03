@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::Result;
+use crate::genre_filter::GenreFilter;
 use crate::lookup::Table;
 use crate::reader_state::{FILTERS, normalize_filters, relative_date};
 use crate::standalone_catalogue::Catalogue;
@@ -180,8 +181,17 @@ impl Selection {
         query: &Map<String, Value>,
         grouping: Grouping,
     ) -> Result<Self> {
+        Self::build_restricted(catalogue, query, grouping, &GenreFilter::none())
+    }
+
+    pub fn build_restricted(
+        catalogue: &Catalogue,
+        query: &Map<String, Value>,
+        grouping: Grouping,
+        restriction: &GenreFilter,
+    ) -> Result<Self> {
         catalogue.check_lease()?;
-        let books = catalogue.filtered_shelf_ids(query)?;
+        let books = catalogue.filtered_shelf_ids_restricted(query, restriction)?;
         let generation = catalogue.generation.clone();
         let groups = match grouping {
             Grouping::Books => Vec::new(),

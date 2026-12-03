@@ -115,8 +115,12 @@ impl Page<'_> {
         if !author.is_empty() {
             query["author"] = term(author, "words").into();
         }
+        let restriction = self.restriction();
         let mut result = self.catalogue(|catalogue| {
-            Ok(catalogue.browser_books(query.as_object().expect("search"))?)
+            Ok(catalogue.browser_books_restricted(
+                query.as_object().expect("search"),
+                &restriction,
+            )?)
         })?;
         apply_search_metadata(
             &mut result,
@@ -264,12 +268,29 @@ impl Page<'_> {
         content
     }
 
+    pub(super) fn restriction(&self) -> inpx_catalog::genre_filter::GenreFilter {
+        let target = self.access.owner.as_deref().unwrap_or("default");
+        self.access
+            .users
+            .iter()
+            .find(|profile| profile.id == target)
+            .map(|profile| profile.genre_filter.clone())
+            .unwrap_or_default()
+    }
+
     pub(super) fn find_book(&self, uid: &str) -> Result<Value> {
+        let restriction = self.restriction();
         let mut book = self.catalogue(|catalogue| {
             catalogue
                 .browser_book(uid)?
                 .ok_or_else(|| Failure::missing("Книга не найдена."))
         })?;
+        if !restriction.allows_book_value(&book) {
+            return Err(Failure::new(
+                StatusCode::FORBIDDEN,
+                inpx_catalog::genre_filter::RESTRICTED_BOOK_ERROR,
+            ));
+        }
         if let Some(fields) = book.as_object_mut() {
             apply_metadata_override(fields, self.state.access.metadata_overrides()?.as_ref());
         }

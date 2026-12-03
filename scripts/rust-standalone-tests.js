@@ -4003,10 +4003,198 @@ async function verifyReaderBookHttp(binary, root) {
     console.log('ok streaming gzip/identity /reader-book HTTP endpoint, error codes, library password and profile auth');
 }
 
+async function verifyProfileGenreFilters(binary, root) {
+    const {connect} = require('./rust-events-tests');
+    const library = join(root, 'library'), data = join(root, 'data'), web = join(root, 'web.json');
+    const config = join(root, 'config.json');
+    const adminPassword = 'genre-filter-admin-fixture';
+    await fs.mkdir(library, {recursive: true});
+    await bundle(web);
+
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const makeFb2 = title =>
+        '<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">'
+        + `<description><title-info><book-title>${title}</book-title><coverpage><image l:href="#cover"/></coverpage><lang>ru</lang></title-info></description>`
+        + `<body><section><p>Текст книги ${title}</p></section></body><binary id="cover" content-type="image/png">${png}</binary></FictionBook>`;
+    const books = [
+        {id: '1', author: 'Сказочник,Иван:', genre: 'child_tale:', title: 'Книга сказок', body: makeFb2('Книга сказок')},
+        {id: '2', author: 'Фантаст,Пётр:', genre: 'sf:', title: 'Книга звёзд', body: makeFb2('Книга звёзд')},
+        {id: '3', author: 'Романист,Олег:', genre: 'love_erotica:', title: 'Книга страсти', body: makeFb2('Книга страсти')},
+    ];
+    const rows = books.map(book => [
+        book.author, book.genre, book.title, '', '0', book.id, String(Buffer.byteLength(book.body)),
+        book.id, '0', 'fb2', '2026-10-10', 'ru', '0', '',
+    ].join('\x04')).join('\n') + '\n';
+    await fs.writeFile(join(library, 'genres.inpx'), await zip([
+        ['collection.info', 'Жанровый фильтр\n'],
+        ['version.info', '20261010'],
+        ['genres.inp', rows],
+    ]));
+    await fs.writeFile(join(library, 'genres.zip'), await zip(books.map(book => [`${book.id}.fb2`, book.body])));
+    await fs.writeFile(config, JSON.stringify({
+        server: {host: '127.0.0.1', root: '/reader'},
+        opds: {enabled: true, root: '/opds', auth: {enabled: false}},
+    }));
+
+    const args = [
+        '--standalone', '--config=' + config, '--data-dir=' + data,
+        '--lib-dir=' + library, '--web-bundle=' + web, '--admin-password=' + adminPassword,
+    ];
+    const server = await start(binary, args);
+    let adminClient, kidClient, teenClient;
+    try {
+        adminClient = await connect(server.url, '/reader');
+        assert(adminClient.config.clientApi.features.includes('profileGenreFilter'));
+        const adminLogin = await adminClient.send('login-user-profile', {login: 'admin', password: adminPassword});
+        assert.equal(adminLogin.userId, 'admin', adminLogin.error);
+        const adminAuth = {userId: 'admin', profileAccessToken: adminLogin.profileAccessToken};
+
+        const allBooks = await adminClient.send('bookSearch', {query: {del: '0'}, ...adminAuth});
+        assert.equal(allBooks.found.length, 3, allBooks.error);
+        const byTitle = Object.fromEntries(allBooks.found.map(book => [book.title, book._uid]));
+        const childUid = byTitle['Книга сказок'];
+        const eroticaUid = byTitle['Книга страсти'];
+        assert(childUid && eroticaUid);
+
+        const savedPreset = await adminClient.send('save-genre-filter-preset', {
+            preset: {name: 'Без 18+ тест', mode: 'exclude', genres: ['love_erotica'], child: false},
+            ...adminAuth,
+        });
+        assert(!savedPreset.error, savedPreset.error);
+        assert.equal(savedPreset.genreFilterPresets.length, 1);
+
+        const dupPreset = await adminClient.send('save-genre-filter-preset', {
+            preset: {name: 'без 18+ тест', mode: 'exclude', genres: ['love_erotica'], child: false},
+            ...adminAuth,
+        });
+        assert.match(String(dupPreset.error || ''), /уже существует/i);
+
+        const adminCfg = await adminClient.send('get-config', adminAuth);
+        assert.equal(adminCfg.genreFilterPresets.length, 1);
+
+        const adminRestrict = await adminClient.send('set-user-genre-filter', {
+            targetUserId: 'admin',
+            genreFilter: {mode: 'exclude', genres: ['love_erotica'], child: false},
+            ...adminAuth,
+        });
+        assert.match(String(adminRestrict.error || ''), /администратора/i);
+
+        const kidCreated = await adminClient.send('create-user-profile', {
+            profile: {
+                name: 'Ребёнок', login: 'kid', password: 'kid-password-1',
+                opdsEnabled: true, opdsAuthEnabled: true,
+                genreFilter: {mode: 'allow', genres: ['child_tale'], child: true},
+            },
+            ...adminAuth,
+        });
+        assert(!kidCreated.error, kidCreated.error);
+        const kidId = kidCreated.user.id;
+        assert.equal(kidCreated.user.genreFilter.mode, 'allow');
+        assert.equal(kidCreated.user.genreFilter.child, true);
+
+        const teenCreated = await adminClient.send('create-user-profile', {
+            profile: {
+                name: 'Подросток', login: 'teen', password: 'teen-password-1',
+                opdsEnabled: true, opdsAuthEnabled: true,
+                genreFilter: {mode: 'exclude', genres: ['love_erotica'], child: false},
+            },
+            ...adminAuth,
+        });
+        assert(!teenCreated.error, teenCreated.error);
+
+        kidClient = await connect(server.url, '/reader');
+        const kidLogin = await kidClient.send('login-user-profile', {login: 'kid', password: 'kid-password-1'});
+        assert.equal(kidLogin.userId, kidId, kidLogin.error);
+        const kidAuth = {userId: kidId, profileAccessToken: kidLogin.profileAccessToken};
+
+        const kidCfg = await kidClient.send('get-config', kidAuth);
+        assert.equal(kidCfg.currentUserProfile.genreFilter.mode, 'allow');
+        assert.equal(kidCfg.currentUserProfile.genreFilter.child, true);
+        assert.equal(kidCfg.genreFilterPresets, undefined);
+
+        const kidSearch = await kidClient.send('bookSearch', {query: {del: '0'}, ...kidAuth});
+        assert.deepEqual(kidSearch.found.map(book => book.title), ['Книга сказок']);
+
+        const kidBrowse = await kidClient.send('catalog-browse', {options: {scope: 'books', q: 'Книга'}, ...kidAuth});
+        assert.deepEqual(kidBrowse.items.map(book => book.title), ['Книга сказок']);
+
+        const kidSuggest = await kidClient.send('catalog-suggest', {options: {q: 'Книга'}, ...kidAuth});
+        assert.deepEqual(kidSuggest.titles.map(item => item.title), ['Книга сказок']);
+
+        const kidGenres = await kidClient.send('get-genre-tree', kidAuth);
+        const kidGenreCodes = kidGenres.genreTree.flatMap(sec => sec.value.map(item => item.value));
+        assert.deepEqual(kidGenreCodes, ['child_tale']);
+
+        const allowedInfo = await kidClient.send('get-book-info', {bookUid: childUid, readerOnly: true, ...kidAuth});
+        assert(!allowedInfo.error, allowedInfo.error);
+        const blockedInfo = await kidClient.send('get-book-info', {bookUid: eroticaUid, readerOnly: true, ...kidAuth});
+        assert.match(String(blockedInfo.error || ''), /ограничений профиля/i);
+        const blockedLink = await kidClient.send('get-book-link', {bookUid: eroticaUid, ...kidAuth});
+        assert.match(String(blockedLink.error || ''), /ограничений профиля/i);
+
+        const kidHttpHeaders = {cookie: kidClient.cookie, 'x-inpx-profile-token': kidLogin.profileAccessToken};
+        assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
+        assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
+        assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
+        assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
+        assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
+        assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
+
+        const kidOpdsAuth = {authorization: 'Basic ' + Buffer.from('kid:kid-password-1').toString('base64')};
+        const opdsSearch = await fetch(`${server.url}/reader/opds/v2/search?type=title&term=${encodeURIComponent('Книга')}&user=kid`, {headers: kidOpdsAuth});
+        assert.equal(opdsSearch.status, 200);
+        const opdsSearchBody = await opdsSearch.json();
+        assert.deepEqual(opdsSearchBody.publications.map(item => item.metadata.title), ['Книга сказок']);
+        const opdsBlocked = await fetch(`${server.url}/reader/opds/v2/book?uid=${encodeURIComponent(eroticaUid)}&user=kid`, {headers: kidOpdsAuth});
+        assert.equal(opdsBlocked.status, 404);
+
+        const kidTrySelfStrip = await kidClient.send('update-user-profile', {
+            targetUserId: kidId,
+            profile: {name: 'Ребёнок', genreFilter: {mode: 'none', genres: [], child: false}},
+            ...kidAuth,
+        });
+        assert.match(String(kidTrySelfStrip.error || ''), /администратор/i);
+        const kidTryPreset = await kidClient.send('save-genre-filter-preset', {
+            preset: {name: 'Взлом', mode: 'exclude', genres: ['sf'], child: false},
+            ...kidAuth,
+        });
+        assert.match(String(kidTryPreset.error || ''), /администратор/i);
+
+        teenClient = await connect(server.url, '/reader');
+        const teenLogin = await teenClient.send('login-user-profile', {login: 'teen', password: 'teen-password-1'});
+        const teenAuth = {userId: teenLogin.userId, profileAccessToken: teenLogin.profileAccessToken};
+        const teenSearch = await teenClient.send('bookSearch', {query: {del: '0'}, ...teenAuth});
+        assert.deepEqual(teenSearch.found.map(book => book.title).sort(), ['Книга звёзд', 'Книга сказок']);
+
+        const cleared = await adminClient.send('set-user-genre-filter', {
+            targetUserId: kidId,
+            genreFilter: {mode: 'none', genres: [], child: false},
+            ...adminAuth,
+        });
+        assert(!cleared.error, cleared.error);
+        const kidAfterClear = await kidClient.send('bookSearch', {query: {del: '0'}, ...kidAuth});
+        assert.equal(kidAfterClear.found.length, 3);
+
+        const deletedPreset = await adminClient.send('delete-genre-filter-preset', {
+            presetId: savedPreset.preset.id,
+            ...adminAuth,
+        });
+        assert(!deletedPreset.error, deletedPreset.error);
+        assert.equal(deletedPreset.genreFilterPresets.length, 0);
+    } finally {
+        kidClient?.close();
+        teenClient?.close();
+        adminClient?.close();
+        await server.stop();
+    }
+    console.log('ok per-profile genre filters (allow/exclude, presets, WS, HTTP, OPDS, admin-only enforcement)');
+}
+
 (async()=>{
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        await verifyProfileGenreFilters(binary,join(root,'genre-filters'));
         await verifyAdminBackupHttpUpload(binary,join(root,'backup-upload'));
         await verifyReaderBookHttp(binary,join(root,'reader-book-http'));
         await verifyStandaloneIpv6(binary,join(root,'ipv6'));

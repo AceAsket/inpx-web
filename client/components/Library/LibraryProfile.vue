@@ -5,7 +5,13 @@
             <p class="library-page__subtitle">Ваша библиотека и её оформление</p>
             <section class="profile-card" aria-label="Текущий профиль">
                 <span class="profile-avatar">{{ name.slice(0, 1).toUpperCase() }}</span>
-                <div><h2>{{ name }}</h2><p>{{ config.profileAuthorized ? (config.currentUserProfile?.isAdmin ? 'Администратор библиотеки' : 'Личный профиль') : 'Общий профиль' }}</p></div>
+                <div>
+                    <div class="profile-title-row">
+                        <h2>{{ name }}</h2>
+                        <span v-if="genreBadge" class="profile-genre-badge" :class="`profile-genre-badge--${genreBadge.kind}`">{{ genreBadge.label }}</span>
+                    </div>
+                    <p>{{ profileSubtitle }}</p>
+                </div>
                 <q-btn flat no-caps :label="config.profileAuthorized ? 'Сменить' : 'Войти'" @click="config.profileAuthorized ? library.openProfiles() : library.login()" />
             </section>
             <section class="profile-section" aria-label="Оформление">
@@ -42,6 +48,7 @@ import AppConnectionSettings from './AppConnectionSettings.vue';
 import DialogSurface from '../share/DialogSurface.vue';
 import ProfileLogout from '../share/ProfileLogout.vue';
 import {useLibraryPage} from './useLibraryPage';
+import profileGenreFilter from '../../../shared/ProfileGenreFilter';
 
 const ReadingGoalsPanel = defineAsyncComponent(() => import('./ReadingGoalsPanel.vue'));
 const ProfileTotpPanel = defineAsyncComponent(() => import('./ProfileTotpPanel.vue'));
@@ -49,6 +56,18 @@ const {library, active} = useLibraryPage('Профиль', () => {});
 const {config, settings} = library;
 const store = useStore();
 const name = computed(() => config.value.currentUserProfile?.name || 'Общий профиль');
+const genreBadge = computed(() => profileGenreFilter.badge(config.value.currentUserProfile?.genreFilter));
+const profileSubtitle = computed(() => {
+    if (!config.value.profileAuthorized)
+        return genreBadge.value ? 'Общий профиль (фильтр жанров)' : 'Общий профиль';
+    if (config.value.currentUserProfile?.isAdmin)
+        return 'Администратор библиотеки';
+    if (genreBadge.value?.kind === 'child')
+        return 'Детский профиль (фильтр жанров)';
+    if (genreBadge.value)
+        return 'Личный профиль (фильтр жанров)';
+    return 'Личный профиль';
+});
 const hasReadingGoals = computed(() => config.value.profileAuthorized && config.value.clientApi?.features?.includes('readingGoals'));
 const goalsOpen = ref(false);
 watch([active, hasReadingGoals, () => config.value.currentUserId], () => {goalsOpen.value = false;});
@@ -59,6 +78,10 @@ watch([active, hasReadingGoals, () => config.value.currentUserId], () => {goalsO
 .profile-card {display: flex; align-items: center; gap: 18px; padding: 24px; border-radius: 22px; background: var(--app-surface); margin-bottom: 24px;}
 .profile-avatar {display: grid; place-items: center; width: 60px; height: 60px; border-radius: 19px; font-size: 25px; background: var(--app-surface-2); color: var(--app-primary); flex-shrink: 0;}
 .profile-card > div {flex: 1; min-width: 0;}
+.profile-title-row {display: flex; align-items: center; flex-wrap: wrap; gap: 8px;}
+.profile-genre-badge {display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; line-height: 1.4;}
+.profile-genre-badge--child {background: var(--app-surface-2); color: var(--app-primary);}
+.profile-genre-badge--restricted {background: rgba(201, 140, 0, 0.16); color: #b77b00;}
 h2 {font-size: 20px; line-height: 1.4; font-weight: 550; margin: 0; overflow-wrap: anywhere;}
 .profile-card p {font-size: 12px; color: var(--app-muted); margin: 5px 0 0;}
 .profile-section {padding: 24px; border-radius: 22px; background: var(--app-surface); margin-bottom: 24px;}

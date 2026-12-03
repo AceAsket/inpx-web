@@ -167,10 +167,16 @@ class BookPage extends BasePage {
         this.genreMap = await this.webWorker.getGenreMap();
         result.link = this.baseLinks(req, true);
 
+        const restriction = await this.getRestriction(req);
+        const profileGenreFilter = require('../../../shared/ProfileGenreFilter');
         const bookUid = req.query.uid;
         const entry = [];
         if (bookUid) {
             const record = await this.webWorker.getBookRecordByUid(bookUid);
+            if (record && !profileGenreFilter.allowsBook(restriction, record)) {
+                result.entry = entry;
+                return this.makeBody(result, req);
+            }
             const directDownload = record && String(record.ext).toLowerCase() !== 'fb2';
             let bookInfo;
             if (directDownload) {
@@ -179,7 +185,7 @@ class BookPage extends BasePage {
                 // loading reviews here can time out before Kindle gets a link.
                 bookInfo = {book: record, cover: '', fb2: false};
             } else if (record) {
-                ({bookInfo} = await this.webWorker.getBookCardInfo(bookUid, {lazyExtras:!this.webWorker.remoteLib}));
+                ({bookInfo} = await this.webWorker.getBookCardInfo(bookUid, {lazyExtras:!this.webWorker.remoteLib, restriction}));
             }
 
             if (bookInfo) {

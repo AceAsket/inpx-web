@@ -35,6 +35,7 @@ use crate::standalone_access::{
 };
 use crate::standalone_library::Admission as LibraryAdmission;
 use inpx_catalog::book_preview;
+use inpx_catalog::genre_filter::{GenreFilter, GenreFilterMode, RESTRICTED_BOOK_ERROR};
 use inpx_catalog::reader_state::shared_discovery;
 use inpx_catalog::reader_state::{apply_metadata_override, apply_search_metadata};
 
@@ -368,6 +369,9 @@ impl Socket {
                 | "set-profile-auth-policy"
                 | "create-user-profile"
                 | "update-user-profile"
+                | "set-user-genre-filter"
+                | "save-genre-filter-preset"
+                | "delete-genre-filter-preset"
                 | "set-user-profile-blocked"
                 | "delete-user-profile"
                 | "import-reading-lists"
@@ -437,6 +441,9 @@ impl Socket {
         if !access.bound && access.required && !bootstrap && !permitted_scope {
             return fault("need_profile_login");
         }
+        let restriction = select_profile(&access, requested)
+            .map(|profile| profile.genre_filter.clone())
+            .unwrap_or_default();
         let response = match action.as_str() {
             "test" => json!({"message":format!("{NAME} project is awesome")}),
             "get-config" => self.config(state, &access, requested, connection_access, &request),
@@ -616,7 +623,7 @@ impl Socket {
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
             "get-discovery-shelves" => self
-                .discovery(state, profile_request, &request, admin)
+                .discovery(state, profile_request, &request, admin, &restriction)
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "update-discovery-preferences"
             | "record-discovery-events"
@@ -644,7 +651,11 @@ impl Socket {
                     let catalogue = catalogue
                         .as_ref()
                         .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-                    catalogue.browser_entity(&request["options"], &reading)
+                    catalogue.browser_entity_restricted(
+                        &request["options"],
+                        &reading,
+                        &restriction,
+                    )
                 };
                 read().unwrap_or_else(|failure| fault(&failure.to_string()))
             }
@@ -690,6 +701,9 @@ impl Socket {
             | "set-profile-auth-policy"
             | "create-user-profile"
             | "update-user-profile"
+            | "set-user-genre-filter"
+            | "save-genre-filter-preset"
+            | "delete-genre-filter-preset"
             | "set-user-profile-blocked"
             | "delete-user-profile" => state
                 .access
@@ -782,6 +796,20 @@ impl Socket {
                     Ok(owner) => owner,
                     Err(error) => return fault(&error.to_string()),
                 };
+                if restriction.is_active()
+                    && matches!(action.as_str(), "prepare-reader-audio" | "get-reader-audio-plan")
+                {
+                    let uid = text(&request, "bookUid");
+                    if !uid.is_empty() {
+                        match crate::standalone_download::load_book(&state.index.catalogue, uid) {
+                            Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
+                                return fault(RESTRICTED_BOOK_ERROR);
+                            }
+                            Ok(_) => (),
+                            Err(failure) => return fault(&failure.to_string()),
+                        }
+                    }
+                }
                 state
                     .speech
                     .request(state, owner.as_str().unwrap_or_default(), &request)
@@ -814,9 +842,14 @@ impl Socket {
                 if title.is_empty() && author.is_empty() {
                     return fault("Укажите название или автора");
                 }
-                self.catalogue(state, "bookSearch", &json!({
-                    "query":{"title":title,"author":author,"ext":"fb2","del":"0","limit":20,"offset":0}
-                }))
+                self.catalogue(
+                    state,
+                    "bookSearch",
+                    &json!({
+                        "query":{"title":title,"author":author,"ext":"fb2","del":"0","limit":20,"offset":0}
+                    }),
+                    &restriction,
+                )
             }
             "relink-reader-book" => state
                 .access
@@ -830,10 +863,13 @@ impl Socket {
                     if catalogue.browser_book(source)?.is_some() {
                         return Err("Исходная книга доступна. Перенос не требуется".into());
                     }
-                    if !catalogue
-                        .browser_book(target)?
-                        .is_some_and(|row| text(&row, "ext").eq_ignore_ascii_case("fb2"))
-                    {
+                    let Some(row) = catalogue.browser_book(target)? else {
+                        return Err("Выберите доступную книгу в формате FB2".into());
+                    };
+                    if !restriction.allows_book_value(&row) {
+                        return Err(RESTRICTED_BOOK_ERROR.into());
+                    }
+                    if !text(&row, "ext").eq_ignore_ascii_case("fb2") {
                         return Err("Выберите доступную книгу в формате FB2".into());
                     }
                     store.relink_progress(owner, stamp, source, target, &request["baseRevision"])
@@ -967,6 +1003,9 @@ impl Socket {
                     Err(error) => return fault(&error.to_string()),
                 };
                 match crate::standalone_download::load_book(&state.index.catalogue, uid) {
+                    Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
+                        fault(RESTRICTED_BOOK_ERROR)
+                    }
                     Ok(book) => book_preview::read(uid, book.as_ref(), &state.index.sources()),
                     Err(failure) => fault(&failure.to_string()),
                 }
@@ -981,6 +1020,15 @@ impl Socket {
                 let uid = text(&request, "bookUid");
                 if uid.is_empty() {
                     return fault("bookUid is empty");
+                }
+                if restriction.is_active() {
+                    match crate::standalone_download::load_book(&state.index.catalogue, uid) {
+                        Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
+                            return fault(RESTRICTED_BOOK_ERROR);
+                        }
+                        Ok(_) => (),
+                        Err(failure) => return fault(&failure.to_string()),
+                    }
                 }
                 let Some(_permit) = state.download_slots.try_take() else {
                     return fault("server_busy");
@@ -1034,7 +1082,7 @@ impl Socket {
                     }
                 }
             }
-            _ => self.catalogue(state, &action, &request),
+            _ => self.catalogue(state, &action, &request, &restriction),
         };
         if permitted_scope {
             state.diagnostics.log_action(state, &action, &response);
@@ -1116,7 +1164,13 @@ impl Socket {
             .and_then(|api| api["features"].as_array_mut())
         {
             features.extend(
-                ["profileTotp", "adminProfileTotpReset", "adminProfileBlock"].map(Value::from),
+                [
+                    "profileTotp",
+                    "adminProfileTotpReset",
+                    "adminProfileBlock",
+                    "profileGenreFilter",
+                ]
+                .map(Value::from),
             );
             if !binding {
                 features.extend(["adminProfileTotpPolicy", "profileAuthPolicy"].map(Value::from));
@@ -1142,6 +1196,7 @@ impl Socket {
                 "defaultDownloadFormat":"original","defaultOpdsFormat":if authorized && !profile.preferred_format.is_empty() { &profile.preferred_format } else { "original" },
                 "currentReading":[],"currentReadingCount":0,"readerPreferences":null,
                 "personalRecommendationsEnabled":authorized && profile.personal_recommendations_enabled,
+                "genreFilter":profile.genre_filter.to_value(),
             })),
             "userProfiles":if bare { Vec::new() } else { profile_rows(access) },
         }).as_object().expect("browser profile config").clone());
@@ -1172,6 +1227,18 @@ impl Socket {
             }
             if !binding && profile.is_admin {
                 config.insert("profileAuthPolicy".into(), access.auth_policy.clone());
+            }
+            if profile.is_admin {
+                config.insert(
+                    "genreFilterPresets".into(),
+                    Value::Array(
+                        access
+                            .genre_filter_presets
+                            .iter()
+                            .map(|preset| preset.to_value())
+                            .collect(),
+                    ),
+                );
             }
         }
         let (telegram, email) = if authorized {
@@ -1272,7 +1339,13 @@ impl Socket {
         Value::Object(config)
     }
 
-    fn catalogue(&self, state: &State, action: &str, request: &Value) -> Value {
+    fn catalogue(
+        &self,
+        state: &State,
+        action: &str,
+        request: &Value,
+        restriction: &GenreFilter,
+    ) -> Value {
         if !matches!(
             action,
             "search"
@@ -1316,24 +1389,37 @@ impl Socket {
         let returned = match action {
             "search" => match text(request, "from") {
                 "" => return fault("from is empty"),
-                table => catalogue.browser_names(table, query),
+                table => catalogue.browser_names_restricted(table, query, restriction),
             },
             "bookSearch" if !state.settings.extended_search() => {
                 return fault("config.extendedSearch disabled");
             }
-            "bookSearch" => catalogue.browser_books(query),
-            "catalog-browse" => catalogue.browser_browse(&request["options"]),
-            "catalog-suggest" => catalogue.browser_suggest(&request["options"]),
+            "bookSearch" => catalogue.browser_books_restricted(query, restriction),
+            "catalog-browse" => {
+                catalogue.browser_browse_restricted(&request["options"], restriction)
+            }
+            "catalog-suggest" => {
+                catalogue.browser_suggest_restricted(&request["options"], restriction)
+            }
             "get-author-book-list" | "get-author-series-list" => {
                 let id = request["authorId"]
                     .as_u64()
                     .and_then(|id| id.try_into().ok())
                     .or_else(|| request["authorId"].as_str().and_then(|id| id.parse().ok()))
                     .unwrap_or(0);
-                catalogue.browser_author(id, query, action == "get-author-series-list")
+                catalogue.browser_author_restricted(
+                    id,
+                    query,
+                    action == "get-author-series-list",
+                    restriction,
+                )
             }
-            "get-series-book-list" => catalogue.browser_series(text(request, "series"), query),
-            "get-genre-tree" => crate::opds::standalone::genre_tree(catalogue),
+            "get-series-book-list" => {
+                catalogue.browser_series_restricted(text(request, "series"), query, restriction)
+            }
+            "get-genre-tree" => {
+                crate::opds::standalone::genre_tree_restricted(catalogue, restriction)
+            }
             _ => unreachable!("catalogue action already selected"),
         };
         returned
@@ -1352,6 +1438,7 @@ impl Socket {
         profile: BrowserProfileRequest<'_>,
         request: &Value,
         admin: bool,
+        restriction: &GenreFilter,
     ) -> inpx_catalog::Result<Value> {
         let mut config = self.discovery_config(&state.access.shared_discovery_config()?);
         if config["enabled"] == false {
@@ -1384,13 +1471,21 @@ impl Socket {
         let mut result = if external_only {
             json!({"shelves":[]})
         } else {
-            self.local_discovery(state, profile, request, &config, recommendations_only)?
+            self.local_discovery(
+                state,
+                profile,
+                request,
+                &config,
+                recommendations_only,
+                restriction,
+            )?
         };
         if !recommendations_only
             && (external_only || request["includeExternal"] != false)
+            && restriction.mode != GenreFilterMode::Allow
             && let Some(options) = ExternalOptions::new(&config, request, admin)
         {
-            let shelf = self
+            let mut shelf = self
                 .external
                 .feed(&options)
                 .and_then(|feed| {
@@ -1401,6 +1496,15 @@ impl Socket {
                     self.external.build_shelf(catalogue, &options, feed)
                 })
                 .unwrap_or_else(|error| options.error_shelf(&error));
+            if restriction.is_active()
+                && let Some(items) = shelf["items"].as_array_mut()
+            {
+                items.retain(|item| {
+                    item.get("genre")
+                        .and_then(Value::as_str)
+                        .is_none_or(|genre| restriction.allows_book_genres(genre))
+                });
+            }
             result["shelves"]
                 .as_array_mut()
                 .expect("discovery shelves")
@@ -1424,6 +1528,7 @@ impl Socket {
         request: &Value,
         config: &Value,
         recommendations_only: bool,
+        restriction: &GenreFilter,
     ) -> inpx_catalog::Result<Value> {
         let default = discovery_limit(&config["shelfLimit"], 8, 24);
         let personal_limit = discovery_limit(
@@ -1455,10 +1560,11 @@ impl Socket {
             .as_ref()
             .ok_or("Каталог недоступен. Перезапустите сервер.")?;
         let mut result = if let Some(scores) = scores {
-            catalogue.local_overview(
+            catalogue.local_overview_restricted(
                 discovery_limit(&request["newestLimit"], default, 24),
                 discovery_limit(&request["popularLimit"], default, 24),
                 &scores,
+                restriction,
             )?
         } else {
             json!({"shelves":[]})
@@ -1469,11 +1575,12 @@ impl Socket {
             } else {
                 (request["personalSimilarEnabled"] != false).then_some(personal_limit.max(16))
             };
-            let shelves = catalogue.personal_overview(
+            let shelves = catalogue.personal_overview_restricted(
                 &personal,
                 personal_limit,
                 similar_limit,
                 recommendations_only,
+                restriction,
             )?;
             result["shelves"]
                 .as_array_mut()
@@ -1927,7 +2034,8 @@ fn profile_rows(access: &BrowserAccess) -> Vec<Value> {
     users.into_iter().map(|user| {
         let mut row = json!({"id":user.id,"name":user.name,"login":user.login,
         "requiresLogin":user.requires_login && Some(user.id.as_str()) != owner,"anonymousProfile":user.anonymous_profile,"isAdmin":user.is_admin,
-        "opdsEnabled":user.opds_enabled,"opdsAuthEnabled":user.opds_auth_enabled,"currentReadingCount":0});
+        "opdsEnabled":user.opds_enabled,"opdsAuthEnabled":user.opds_auth_enabled,"currentReadingCount":0,
+        "genreFilter":user.genre_filter.to_value()});
         if admin {
             row["otpEnabled"] = user.otp_enabled.into();
             row["otpRequired"] = user.otp_required_individual.into();
@@ -1938,7 +2046,21 @@ fn profile_rows(access: &BrowserAccess) -> Vec<Value> {
 }
 
 fn profiles(access: &BrowserAccess, requested: &str) -> Value {
-    json!({"users":profile_rows(access),"currentUserId":select_profile(access,requested).map_or("",|user| user.id.as_str())})
+    let admin = access
+        .users
+        .iter()
+        .any(|user| user.is_admin && Some(user.id.as_str()) == access.owner.as_deref());
+    let mut reply = json!({"users":profile_rows(access),"currentUserId":select_profile(access,requested).map_or("",|user| user.id.as_str())});
+    if admin {
+        reply["genreFilterPresets"] = Value::Array(
+            access
+                .genre_filter_presets
+                .iter()
+                .map(|preset| preset.to_value())
+                .collect(),
+        );
+    }
+    reply
 }
 
 fn worker_state(state: &State, access: &BrowserAccess, worker: &str) -> Value {

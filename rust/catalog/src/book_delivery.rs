@@ -28,6 +28,8 @@ pub struct Book {
     pub title: String,
     #[serde(default)]
     pub series: String,
+    #[serde(default)]
+    pub genre: String,
     pub serno: Option<f64>,
     pub folder: String,
     pub file: String,

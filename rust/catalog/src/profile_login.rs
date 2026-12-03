@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::access_runtime::now_ms;
 use crate::crypto_support::Secret;
+use crate::genre_filter::{GenreFilter, GenreFilterPreset};
 use crate::profile_store::{Account, CHANGED, CredentialPatch, Lookup, Policy, Snapshot};
 use crate::{Result, profile_password, profile_second_factor, trusted_devices};
 
@@ -101,6 +102,7 @@ pub struct BrowserProfile {
     pub opds_auth_enabled: bool,
     pub otp_enabled: bool,
     pub otp_required: bool,
+    pub genre_filter: GenreFilter,
     #[serde(skip)]
     pub otp_required_individual: bool,
     #[serde(skip)]
@@ -117,6 +119,7 @@ pub struct BrowserProfiles {
     pub blocked_users: Vec<BrowserProfile>,
     pub require_otp: bool,
     pub auth_policy: serde_json::Value,
+    pub genre_filter_presets: Vec<GenreFilterPreset>,
     pub stamp: String,
 }
 
@@ -150,6 +153,7 @@ impl Store {
                     opds_auth_enabled: user.opds_auth_enabled,
                     otp_enabled: user.profile_totp.is_some(),
                     otp_required: require_otp || user.otp_required,
+                    genre_filter: user.genre_filter.clone(),
                     otp_required_individual: user.otp_required,
                     blocked: user.blocked,
                     preferred_format: user.default_opds_format.clone(),
@@ -172,6 +176,7 @@ impl Store {
                 .collect(),
             require_otp,
             auth_policy: serde_json::to_value(document.policy)?,
+            genre_filter_presets: document.genre_filter_presets.clone(),
             stamp: stamp.to_owned(),
         })
     }

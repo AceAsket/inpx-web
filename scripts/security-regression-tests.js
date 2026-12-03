@@ -519,7 +519,67 @@ async function testLibraryHtmlIsCleaned() {
         assert.ok(!/<(?!\/?(p|br|b|i|u|em|strong|h[1-6]|sub|sup|ul|ol|li|blockquote|div|span)>)/i.test(safeHtml(hostile)), hostile);
 }
 
+async function testProfileGenreFilterAndAdminOnlyPresets() {
+    const profileGenreFilter = require('../shared/ProfileGenreFilter');
+    const childPreset = profileGenreFilter.BUILTIN_PRESETS.find(item => item.id === 'builtin-children');
+    assert.ok(childPreset && childPreset.mode === 'allow' && childPreset.child === true);
+    assert.strictEqual(profileGenreFilter.badge(childPreset).label, 'Детский');
+    assert.strictEqual(profileGenreFilter.allowsBook(childPreset, {genre: 'child_tale'}), true);
+    assert.strictEqual(profileGenreFilter.allowsBook(childPreset, {genre: 'sf'}), false);
+
+    const excludeFilter = profileGenreFilter.normalizeFilter({mode: 'exclude', genres: ['love_erotica'], child: false}, {strict: true});
+    assert.strictEqual(profileGenreFilter.badge(excludeFilter).label, 'Ограничен');
+    assert.strictEqual(profileGenreFilter.allowsBook(excludeFilter, {genre: 'sf'}), true);
+    assert.strictEqual(profileGenreFilter.allowsBook(excludeFilter, {genre: 'sf,love_erotica'}), false);
+    const filteredTree = profileGenreFilter.filterGenreTree(excludeFilter, [
+        {name: 'Фантастика', value: [{name: 'НФ', value: 'sf'}]},
+        {name: 'Любовные', value: [{name: 'Эротика', value: 'love_erotica'}]},
+    ]);
+    assert.strictEqual(filteredTree.length, 1);
+    assert.strictEqual(filteredTree[0].value[0].value, 'sf');
+
+    await temporary(async(dataDir) => {
+        const store = new ReadingListStore({dataDir, adminLogin: 'admin', adminPassword: 'fixture-admin-password'});
+        const {user: kid} = await store.createUser({
+            name: 'Ребёнок',
+            login: 'kid',
+            genreFilter: {mode: 'allow', genres: ['child_tale'], child: true},
+        });
+        assert.deepStrictEqual(kid.genreFilter, {mode: 'allow', genres: ['child_tale'], child: true});
+
+        await assert.rejects(
+            () => store.setUserGenreFilter('admin', {mode: 'exclude', genres: ['love_erotica'], child: false}),
+            /администратора/i,
+        );
+        await assert.rejects(
+            () => store.updateUser(kid.id, {name: 'Ребёнок', genreFilter: {mode: 'none', genres: [], child: false}}, {isAdminActor: false}),
+            /администратор/i,
+        );
+        const renamed = await store.updateUser(kid.id, {name: 'Петя'}, {isAdminActor: false});
+        assert.deepStrictEqual(renamed.user.genreFilter, {mode: 'allow', genres: ['child_tale'], child: true});
+
+        const updated = await store.setUserGenreFilter(kid.id, {mode: 'exclude', genres: ['love_erotica'], child: false});
+        assert.deepStrictEqual(updated.user.genreFilter, {mode: 'exclude', genres: ['love_erotica'], child: false});
+
+        const saved = await store.saveGenreFilterPreset({name: 'Подростковый', mode: 'exclude', genres: ['love_erotica', 'home_sex'], child: false});
+        assert.strictEqual(saved.genreFilterPresets.length, 1);
+        await assert.rejects(
+            () => store.saveGenreFilterPreset({name: 'подростковый', mode: 'exclude', genres: ['love_erotica'], child: false}),
+            /уже существует/i,
+        );
+
+        const reloaded = new ReadingListStore({dataDir, adminLogin: 'admin', adminPassword: 'fixture-admin-password'});
+        const presets = await reloaded.getGenreFilterPresets();
+        assert.strictEqual(presets.length, 1);
+        assert.strictEqual(presets[0].name, 'Подростковый');
+
+        const deleted = await reloaded.deleteGenreFilterPreset(saved.preset.id);
+        assert.strictEqual(deleted.genreFilterPresets.length, 0);
+    });
+}
+
 module.exports = [testNoIndexHeadersCoverStaticErrorsAndProtectedResponses, testBookRouteRejectsTraversal, testLibraryHtmlIsCleaned,
+    testProfileGenreFilterAndAdminOnlyPresets,
     testStoreLoadCacheStaysCurrent, testStoreReadErrorKeepsData, testAdminGetsRandomPasswordByDefault,
     testConcurrentSecretKeyCreation, testConcurrentStoreMutations, testAtomicConfigSave,
     testSessionLifetimeAndMalformedCookies, testProfileCredentialChangesRevokeSessions,

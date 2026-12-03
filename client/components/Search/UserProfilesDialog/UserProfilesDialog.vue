@@ -40,6 +40,21 @@
                             <q-toggle class="profile-toggle" v-model="newProfile.opdsAuthEnabled" :disable="!newProfile.opdsEnabled || !newProfile.login || !newProfile.password" :label="uiText.requireOpdsAuth" />
                         </div>
                     </details>
+                    <details v-if="canManageGenreFilters" class="profile-create-extra" @toggle="onCreateGenreDetailsToggle">
+                        <summary>
+                            <span>Ограничение жанров<small>{{ genreFilterSummary(newProfile.genreFilter) }}</small></span>
+                            <q-icon name="la la-angle-down" size="18px" aria-hidden="true" />
+                        </summary>
+                        <ProfileGenreFilterEditor
+                            v-model="newProfile.genreFilter"
+                            :genre-tree="genreTree"
+                            :custom-presets="customGenrePresets"
+                            :busy="creatingProfile || genrePresetBusy"
+                            :loading-genres="genreTreeLoading"
+                            @save-preset="saveGenrePreset"
+                            @delete-preset="deleteGenrePreset"
+                        />
+                    </details>
                     <button type="submit" hidden aria-hidden="true" tabindex="-1"></button>
                 </form>
             </template>
@@ -94,6 +109,10 @@
                             <span v-if="item.id === currentUserId" class="current-badge">{{ uiText.current }}</span>
                             <span v-if="item.id === currentUserId && item.requiresLogin && !config.profileAuthorized" class="pending-badge">{{ uiText.loginNotCompleted }}</span>
                             <span v-if="item.isAdmin && item.name !== 'Администратор'" class="admin-badge">Администратор</span>
+                            <span
+                                v-if="profileGenreBadge(item)"
+                                :class="profileGenreBadge(item).kind === 'child' ? 'child-badge' : 'restricted-badge'"
+                            >{{ profileGenreBadge(item).label }}</span>
                             <span v-if="item.blocked" class="pending-badge" role="status">Заблокирован</span>
                             <template v-else>
                                 <span v-if="item.requiresLogin && !item.isAdmin" class="lock-badge"><q-icon name="la la-lock" size="14px" /> Пароль</span>
@@ -104,6 +123,14 @@
                             <q-btn v-if="item.id !== currentUserId && !item.blocked" :disable="!!config.profileBoundId && item.id !== config.profileBoundId" outline dense no-caps color="primary" @click="selectProfile(item)">
                                 {{ uiText.select }}
                             </q-btn>
+                            <q-btn
+                                v-if="canManageGenreFilters && !item.isAdmin"
+                                flat dense round icon="la la-filter"
+                                :color="profileGenreBadge(item) ? 'warning' : 'primary'"
+                                :aria-label="`Ограничение жанров: ${item.name}`"
+                                :title="`Ограничение жанров: ${item.name}`"
+                                @click="openGenreFilterDialog(item)"
+                            />
                             <q-btn
                                 v-if="canManageProfiles && !item.isAdmin && !item.anonymousProfile"
                                 flat dense round icon="la la-key" color="primary" :aria-label="`Сменить пароль: ${item.name}`" :title="`Сменить пароль: ${item.name}`"
@@ -303,6 +330,12 @@
                                 </div>
                             </section>
                             <KoSyncSettings class="profile-settings-section" :user-id="currentUserId" />
+                            <section v-if="!currentProfile.isAdmin && profileGenreBadge(currentProfile)" class="profile-settings-section">
+                                <h3>Ограничение жанров</h3>
+                                <div class="profile-format-hint">
+                                    {{ genreFilterSummary(currentProfile.genreFilter) }}. Изменять ограничения жанров может только администратор.
+                                </div>
+                            </section>
                             <div class="profile-submit-row">
                                 <q-btn v-if="config.profileAuthorized" unelevated no-caps color="primary" label="Сохранить изменения" :disable="!passwordsMatch" :loading="savingProfile" @click="saveCurrentProfile" />
                             </div>
@@ -408,6 +441,29 @@
                 </form>
             </q-card>
         </q-dialog>
+        <q-dialog :model-value="!!genreFilterTarget" :persistent="genreFilterBusy || genrePresetBusy" @update:model-value="value => {if (!value) closeGenreFilterDialog();}">
+            <q-card v-if="genreFilterTarget" class="profile-genre-dialog" aria-labelledby="genre-filter-dialog-title">
+                <q-card-section>
+                    <h2 id="genre-filter-dialog-title">Ограничение жанров: {{ genreFilterTarget.name }}</h2>
+                </q-card-section>
+                <q-card-section class="profile-genre-dialog__body">
+                    <ProfileGenreFilterEditor
+                        v-model="genreFilterDraft"
+                        :genre-tree="genreTree"
+                        :custom-presets="customGenrePresets"
+                        :busy="genreFilterBusy || genrePresetBusy"
+                        :loading-genres="genreTreeLoading"
+                        @save-preset="saveGenrePreset"
+                        @delete-preset="deleteGenrePreset"
+                    />
+                    <p v-if="genreFilterError" class="text-negative q-mt-sm q-mb-none" role="alert">{{ genreFilterError }}</p>
+                </q-card-section>
+                <q-card-actions align="right">
+                    <q-btn flat no-caps label="Отмена" :disable="genreFilterBusy || genrePresetBusy" @click="closeGenreFilterDialog" />
+                    <q-btn unelevated no-caps color="primary" label="Сохранить" :loading="genreFilterBusy" :disable="genrePresetBusy" @click="saveUserGenreFilter" />
+                </q-card-actions>
+            </q-card>
+        </q-dialog>
     </Dialog>
 </template>
 
@@ -418,9 +474,11 @@ import Dialog from '../../share/Dialog.vue';
 import TelegramAccountPanel from '../../Library/TelegramAccountPanel.vue';
 import ReadingListsDialog from '../ReadingListsDialog/ReadingListsDialog.vue';
 import KoSyncSettings from './KoSyncSettings.vue';
+import ProfileGenreFilterEditor from './ProfileGenreFilterEditor.vue';
 import ProfileLogout from '../../share/ProfileLogout.vue';
 import CurrentReadingList from '../../Library/CurrentReadingList.vue';
 const bookFormats = require('../../../../shared/BookFormats');
+const profileGenreFilter = require('../../../../shared/ProfileGenreFilter');
 
 const componentOptions = {
     components: {
@@ -430,6 +488,7 @@ const componentOptions = {
         Dialog,
         ReadingListsDialog,
         KoSyncSettings,
+        ProfileGenreFilterEditor,
         ProfileLogout,
     },
     watch: {
@@ -449,6 +508,7 @@ const componentOptions = {
             if (!newValue) {
                 this.closeOtpAdmin();
                 this.closeAuthPolicy();
+                this.closeGenreFilterDialog();
             }
         },
     },
@@ -492,6 +552,13 @@ class UserProfilesDialog {
     authPolicyError = '';
     authPolicyPassword = '';
     authPolicyCode = '';
+    genreTree = [];
+    genreTreeLoading = false;
+    genreFilterTarget = null;
+    genreFilterDraft = profileGenreFilter.emptyFilter();
+    genreFilterBusy = false;
+    genreFilterError = '';
+    genrePresetBusy = false;
 
     created() {
         this.api = this.$root.api;
@@ -523,6 +590,14 @@ class UserProfilesDialog {
 
     get canManageProfileBlocking() {
         return this.canManageProfiles && this.config.clientApi?.features?.includes('adminProfileBlock');
+    }
+
+    get canManageGenreFilters() {
+        return this.canManageProfiles && this.config.clientApi?.features?.includes('profileGenreFilter');
+    }
+
+    get customGenrePresets() {
+        return Array.isArray(this.config.genreFilterPresets) ? this.config.genreFilterPresets : [];
     }
 
     get otpAdminLabel() {
@@ -651,6 +726,7 @@ class UserProfilesDialog {
             telegramChatId: '',
             opdsEnabled: true,
             opdsAuthEnabled: false,
+            genreFilter: profileGenreFilter.emptyFilter(),
         };
     }
 
@@ -720,6 +796,7 @@ class UserProfilesDialog {
             opdsEnabled: item.opdsEnabled !== false,
             opdsAuthEnabled: item.opdsAuthEnabled === true,
             anonymousProfile: !!item.anonymousProfile,
+            genreFilter: profileGenreFilter.normalizeFilter(item.genreFilter, {isAdmin: !!item.isAdmin}),
         }));
         if (!preserveState) {
             this.currentProfileTab = 'reading';
@@ -1182,6 +1259,119 @@ class UserProfilesDialog {
         }
     }
 
+    profileGenreBadge(profile) {
+        return profileGenreFilter.badge(profile?.genreFilter);
+    }
+
+    genreFilterSummary(filter) {
+        if (!profileGenreFilter.isActive(filter))
+            return 'Без ограничений';
+        const modeLabel = filter.mode === 'allow' ? 'Только выбранные' : 'Скрыть выбранные';
+        const count = Array.isArray(filter.genres) ? filter.genres.length : 0;
+        return `${modeLabel}: ${count}${filter.child ? ' • Детский' : ''}`;
+    }
+
+    async ensureGenreTree() {
+        if (this.genreTree.length || this.genreTreeLoading)
+            return;
+        this.genreTreeLoading = true;
+        try {
+            const result = await this.api.getGenreTree();
+            this.genreTree = Array.isArray(result?.genreTree) ? result.genreTree : [];
+        } catch (error) {
+            if (this.genreFilterTarget)
+                this.genreFilterError = error.message || String(error);
+        } finally {
+            this.genreTreeLoading = false;
+        }
+    }
+
+    onCreateGenreDetailsToggle(event) {
+        if (event?.target?.open)
+            this.ensureGenreTree();
+    }
+
+    openGenreFilterDialog(profile) {
+        this.genreFilterTarget = profile;
+        this.genreFilterDraft = profileGenreFilter.normalizeFilter(profile?.genreFilter, {isAdmin: !!profile?.isAdmin});
+        this.genreFilterError = '';
+        this.ensureGenreTree();
+    }
+
+    closeGenreFilterDialog() {
+        this.genreFilterTarget = null;
+        this.genreFilterDraft = profileGenreFilter.emptyFilter();
+        this.genreFilterError = '';
+    }
+
+    async saveUserGenreFilter() {
+        const target = this.genreFilterTarget;
+        if (!target || this.genreFilterBusy)
+            return;
+        const mode = String(this.genreFilterDraft?.mode || 'none').trim().toLowerCase();
+        const genres = profileGenreFilter.normalizeGenresList(this.genreFilterDraft?.genres || []);
+        if (mode !== 'none' && !genres.length) {
+            this.genreFilterError = 'Выберите хотя бы один жанр для ограничения профиля';
+            return;
+        }
+        this.genreFilterBusy = true;
+        this.genreFilterError = '';
+        try {
+            const payload = mode === 'none'
+                ? profileGenreFilter.emptyFilter()
+                : {mode, genres, child: this.genreFilterDraft?.child === true};
+            const result = await this.api.setUserGenreFilter(target.id, payload);
+            if (result?.user?.genreFilter)
+                target.genreFilter = result.user.genreFilter;
+            this.closeGenreFilterDialog();
+            await this.loadProfiles({preserveState: true});
+            this.$root.notify.success('Ограничение жанров сохранено');
+        } catch (error) {
+            if (this.genreFilterTarget === target)
+                this.genreFilterError = error.message || String(error);
+        } finally {
+            this.genreFilterBusy = false;
+        }
+    }
+
+    async saveGenrePreset(preset) {
+        if (this.genrePresetBusy)
+            return;
+        this.genrePresetBusy = true;
+        try {
+            const result = await this.api.saveGenreFilterPreset(preset);
+            if (Array.isArray(result?.genreFilterPresets))
+                this.commit('setConfig', {...this.config, genreFilterPresets: result.genreFilterPresets});
+            this.$root.notify.success('Пресет сохранён');
+        } catch (error) {
+            this.$root.stdDialog.alert(error.message, this.uiText.errorTitle);
+        } finally {
+            this.genrePresetBusy = false;
+        }
+    }
+
+    async deleteGenrePreset(preset) {
+        if (this.genrePresetBusy || !preset?.id)
+            return;
+        const confirmed = await this.$root.stdDialog.confirm(
+            `Удалить пресет «${String(preset.name || '')}»?`,
+            'Удаление пресета',
+        );
+        if (!confirmed)
+            return;
+        this.genrePresetBusy = true;
+        try {
+            const result = await this.api.deleteGenreFilterPreset(preset.id);
+            if (Array.isArray(result?.genreFilterPresets))
+                this.commit('setConfig', {...this.config, genreFilterPresets: result.genreFilterPresets});
+            this.$root.notify.success('Пресет удалён');
+        } catch (error) {
+            this.$root.stdDialog.alert(error.message, this.uiText.errorTitle);
+        } finally {
+            this.genrePresetBusy = false;
+        }
+    }
+
     async selectProfile(item) {
         if (this.config.profileAuthorized) {
             try {
@@ -1401,12 +1591,24 @@ export default vueComponent(UserProfilesDialog);
 .pending-badge,
 .lock-badge,
 .admin-badge,
+.child-badge,
+.restricted-badge,
 .reading-badge {
     margin-left: 8px;
     padding: 2px 8px;
     border-radius: 999px;
     font-size: 11px;
     font-weight: 700;
+}
+
+.child-badge {
+    background: rgba(15, 159, 143, 0.16);
+    color: var(--app-link);
+}
+
+.restricted-badge {
+    background: rgba(201, 140, 0, 0.16);
+    color: #b77b00;
 }
 
 .current-badge {
@@ -1711,6 +1913,9 @@ export default vueComponent(UserProfilesDialog);
 .profile-otp-reset h2 {font-size: 19px; line-height: 1.4; margin: 0 0 10px;}
 .profile-otp-reset p {margin: 0; overflow-wrap: anywhere;}
 .profile-otp-reset__fields {display: grid; gap: 12px;}
+.profile-genre-dialog {width: min(620px, 94vw); max-width: 94vw; background: var(--app-surface); color: var(--app-text);}
+.profile-genre-dialog h2 {font-size: 19px; line-height: 1.4; margin: 0; overflow-wrap: anywhere;}
+.profile-genre-dialog__body {padding-top: 0;}
 .profile-auth-policy {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;

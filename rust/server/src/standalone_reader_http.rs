@@ -10,6 +10,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use inpx_catalog::book_conversion::Error as ConversionError;
 use inpx_catalog::book_delivery::{self, DownloadError};
+use inpx_catalog::genre_filter::RESTRICTED_BOOK_ERROR;
 use inpx_catalog::reader_state::apply_metadata_override;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -35,14 +36,24 @@ pub(super) async fn serve(
     let headers = request.headers().clone();
     let state = state.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        if let Err(auth_error) = state.access.authorize_http_reader(&headers, &admission) {
-            return Err(auth_failure(auth_error));
-        }
+        let restriction = match state.access.authorize_http_reader(&headers, &admission) {
+            Ok(restriction) => restriction,
+            Err(auth_error) => return Err(auth_failure(auth_error)),
+        };
         if !state.settings.online_reader() {
             return Err(err(StatusCode::FORBIDDEN, "Онлайн-читалка отключена."));
         }
         if uid.is_empty() || uid.encode_utf16().count() > 1024 {
             return Err(err(StatusCode::BAD_REQUEST, "bookUid is empty"));
+        }
+        if restriction.is_active() {
+            match crate::standalone_download::load_book(&state.index.catalogue, &uid) {
+                Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
+                    return Err(err(StatusCode::FORBIDDEN, RESTRICTED_BOOK_ERROR));
+                }
+                Ok(_) => (),
+                Err(error) => return Err(book_info_failure(error.as_ref())),
+            }
         }
         let Some(permit) = state.download_slots.try_take() else {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server_busy"));

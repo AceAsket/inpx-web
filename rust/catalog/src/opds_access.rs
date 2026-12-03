@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::crypto_support::{Sensitive, equal};
 use crate::fb2_prepare::js_space;
+use crate::genre_filter::GenreFilter;
 use crate::profile_store::{Account, CredentialPatch, Position, Snapshot, Store};
 use crate::{Result, atomic_file, opds_password, profile_password};
 
@@ -95,6 +96,7 @@ pub struct Request<'a> {
 pub struct Scope {
     pub id: String,
     pub preferred_format: String,
+    pub genre_filter: GenreFilter,
 }
 
 #[derive(Clone)]
@@ -267,6 +269,7 @@ pub fn prepare_authorize(store: &mut Store, request: &Request<'_>) -> Result<Pre
                 account_scope: Scope {
                     id: account.id.clone(),
                     preferred_format: account.default_opds_format.clone(),
+                    genre_filter: account.genre_filter.clone(),
                 },
                 fallback: fallback_decision,
             })));
@@ -394,6 +397,7 @@ fn allow(profile: Option<&Account>, authenticated: bool, stamp: &str) -> Decisio
         scope: profile.map(|account| Scope {
             id: account.id.clone(),
             preferred_format: account.default_opds_format.clone(),
+            genre_filter: account.genre_filter.clone(),
         }),
         authenticated,
         profile_stamp: stamp.into(),

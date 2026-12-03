@@ -11,6 +11,7 @@ use inpx_auth_state::login_rate::{Kind, LoginRate, Policy};
 use inpx_auth_state::totp_attempts::TotpAttempts;
 use inpx_catalog::access_runtime::now_ms;
 use inpx_catalog::book_delivery::Book;
+use inpx_catalog::genre_filter::{GenreFilter, GenreFilterPreset};
 use inpx_catalog::kosync::{KoSync, ProgressRequest, Session};
 use inpx_catalog::opds_access::{self, Decision, Grant, Resource, Scope, SharedPassword};
 use inpx_catalog::profile_login::{self, BrowserProfile, BrowserProfiles, Store};
@@ -176,6 +177,7 @@ pub(crate) struct BrowserAccess {
     pub(crate) users: Vec<BrowserProfile>,
     pub(crate) blocked_users: Vec<BrowserProfile>,
     pub(crate) auth_policy: Value,
+    pub(crate) genre_filter_presets: Vec<GenreFilterPreset>,
     stamp: String,
 }
 
@@ -591,7 +593,7 @@ impl Access {
         &self,
         headers: &HeaderMap,
         admission: &Admission,
-    ) -> Result<(), ReaderAuthError> {
+    ) -> Result<GenreFilter, ReaderAuthError> {
         if !self.http_library_allowed(headers, admission.cookie_port) {
             return Err(ReaderAuthError::NeedAccessToken);
         }
@@ -620,14 +622,11 @@ impl Access {
             if !profile_scope(profile, requested) {
                 return Err(ReaderAuthError::ProxyScope);
             }
-            return Ok(());
+            return Ok(profile.genre_filter.clone());
         }
         let required = transport == ProfileTransport::AdminOnly
             || policy.local_login_required()
             || profiles.require_otp;
-        if !required {
-            return Ok(());
-        }
         let token = headers
             .get("x-inpx-profile-token")
             .and_then(|value| value.to_str().ok())
@@ -635,20 +634,117 @@ impl Access {
         let identity = self
             .sessions
             .http_profile(headers, admission.cookie_port, token);
-        let Some((session_token, identity)) = identity else {
-            return Err(ReaderAuthError::NeedProfileLogin);
-        };
-        let Some(profile) = profiles.users.iter().find(|profile| {
-            profile.id == identity.owner
-                && profile.credential_version == identity.credential_version
-        }) else {
-            self.sessions.revoke(&session_token);
-            return Err(ReaderAuthError::NeedProfileLogin);
-        };
-        if !transport.permits(profile.is_admin) || !profile_scope(profile, requested) {
+        if let Some((session_token, identity)) = identity {
+            if let Some(profile) = profiles.users.iter().find(|profile| {
+                profile.id == identity.owner
+                    && profile.credential_version == identity.credential_version
+            }) {
+                if !transport.permits(profile.is_admin) || !profile_scope(profile, requested) {
+                    if required {
+                        return Err(ReaderAuthError::NeedProfileLogin);
+                    }
+                } else {
+                    return Ok(profile.genre_filter.clone());
+                }
+            } else {
+                self.sessions.revoke(&session_token);
+                if required {
+                    return Err(ReaderAuthError::NeedProfileLogin);
+                }
+            }
+        } else if required {
             return Err(ReaderAuthError::NeedProfileLogin);
         }
-        Ok(())
+        if !requested.is_empty()
+            && let Some(profile) = profiles.users.iter().find(|profile| {
+                profile.id == requested
+                    && !profile.requires_login
+                    && !profile.otp_required
+                    && transport.permits(profile.is_admin)
+            })
+        {
+            return Ok(profile.genre_filter.clone());
+        }
+        Ok(profiles
+            .users
+            .iter()
+            .find(|profile| profile.id == "default")
+            .map(|profile| profile.genre_filter.clone())
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn download_genre_filter<B>(
+        &self,
+        request: &Request<B>,
+        admission: &Admission,
+        grant: &Grant,
+    ) -> GenreFilter {
+        if let Some(scope) = &grant.scope {
+            return scope.genre_filter.clone();
+        }
+        let Ok(mut store) = self.profiles.lock() else {
+            return GenreFilter::none();
+        };
+        let Ok(profiles) = store.browser_profiles(&self.file) else {
+            return GenreFilter::none();
+        };
+        if let Ok(Some(profile)) = bound_profile(&profiles, admission.proxy_login.as_deref()) {
+            return profile.genre_filter.clone();
+        }
+        let token = request
+            .headers()
+            .get("x-inpx-profile-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let identity = self
+            .sessions
+            .http_profile(request.headers(), admission.cookie_port, token);
+        if let Some((_, owner)) = identity
+            && let Some(profile) = profiles.users.iter().find(|profile| {
+                profile.id == owner.owner
+                    && profile.credential_version == owner.credential_version
+            })
+        {
+            return profile.genre_filter.clone();
+        }
+        let requested_scope = url::form_urlencoded::parse(
+            request.uri().query().unwrap_or_default().as_bytes(),
+        )
+        .find(|(key, _)| key == "user")
+        .map(|(_, value)| value.trim().to_owned())
+        .unwrap_or_default();
+        if !requested_scope.is_empty()
+            && let Some(profile) = profiles
+                .users
+                .iter()
+                .find(|profile| profile.id == requested_scope || profile.login == requested_scope)
+        {
+            return profile.genre_filter.clone();
+        }
+        profiles
+            .users
+            .iter()
+            .find(|profile| profile.id == "default")
+            .map(|profile| profile.genre_filter.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn profile_genre_filter(&self, owner: &str) -> GenreFilter {
+        if owner.is_empty() {
+            return GenreFilter::none();
+        }
+        let Ok(mut store) = self.profiles.lock() else {
+            return GenreFilter::none();
+        };
+        let Ok(profiles) = store.browser_profiles(&self.file) else {
+            return GenreFilter::none();
+        };
+        profiles
+            .users
+            .iter()
+            .find(|profile| profile.id == owner)
+            .map(|profile| profile.genre_filter.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn catalogue_reading(
@@ -1069,6 +1165,7 @@ impl Access {
                 users: profiles.users,
                 blocked_users: profiles.blocked_users,
                 auth_policy: profiles.auth_policy,
+                genre_filter_presets: profiles.genre_filter_presets,
                 required: policy.local_login_required(),
                 bound: true,
                 stamp: profiles.stamp,
@@ -1087,6 +1184,7 @@ impl Access {
             users: profiles.users,
             blocked_users: profiles.blocked_users,
             auth_policy: profiles.auth_policy,
+            genre_filter_presets: profiles.genre_filter_presets,
             required: transport == ProfileTransport::AdminOnly
                 || policy.local_login_required()
                 || profiles.require_otp,
@@ -1482,6 +1580,7 @@ fn profile_grant(profile: &BrowserProfile, stamp: &str) -> Grant {
         scope: Some(Scope {
             id: profile.id.clone(),
             preferred_format: profile.preferred_format.clone(),
+            genre_filter: profile.genre_filter.clone(),
         }),
         authenticated: true,
         profile_stamp: stamp.into(),
@@ -1569,6 +1668,7 @@ mod tests {
             scope: Some(Scope {
                 id: id.into(),
                 preferred_format: "fb2".into(),
+                genre_filter: inpx_catalog::genre_filter::GenreFilter::none(),
             }),
             authenticated: true,
             profile_stamp: stamp.into(),
