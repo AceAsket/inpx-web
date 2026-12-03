@@ -108,7 +108,7 @@ async function verify(base, root = '') {
         assert.equal((await other.send('subscribe-client-events',otherIdentity)).enabled,true);
         assert.equal((await send('subscribe-client-events')).enabled,true);
         const empty = await observer.send('get-mobile-home',watching);
-        assert.deepEqual(Object.keys(empty.profile).sort(),['createdAt','id','isAdmin','login','name']);
+        assert.deepEqual(Object.keys(empty.profile).sort(),['createdAt','genreFilter','id','isAdmin','login','name']);
         assert.equal(empty.profile.id,owner.userId);
         assert.equal(empty.reading.state,'all');
         assert.equal(empty.reading.items.length,0);
