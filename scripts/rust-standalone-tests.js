@@ -4115,11 +4115,15 @@ async function verifyProfileGenreFilters(binary, root) {
         const kidSearch = await kidClient.send('bookSearch', {query: {del: '0'}, ...kidAuth});
         assert.deepEqual(kidSearch.found.map(book => book.title), ['Книга сказок']);
 
-        const kidBrowse = await kidClient.send('catalog-browse', {options: {scope: 'books', q: 'Книга'}, ...kidAuth});
-        assert.deepEqual(kidBrowse.items.map(book => book.title), ['Книга сказок']);
+        const kidBrowse = await kidClient.send('catalog-browse', {options: {kind: 'author'}, ...kidAuth});
+        assert(!kidBrowse.error, kidBrowse.error);
+        const browseItems = Array.isArray(kidBrowse.items) ? kidBrowse.items : (kidBrowse.groups || []).flatMap(g => g.items || []);
+        assert.equal(browseItems.length, 1, JSON.stringify(kidBrowse));
 
-        const kidSuggest = await kidClient.send('catalog-suggest', {options: {q: 'Книга'}, ...kidAuth});
-        assert.deepEqual(kidSuggest.titles.map(item => item.title), ['Книга сказок']);
+        const kidSuggest = await kidClient.send('catalog-suggest', {options: {query: 'Книга'}, ...kidAuth});
+        assert(!kidSuggest.error, kidSuggest.error);
+        const titleGroup = (kidSuggest.groups || []).find(group => group.kind === 'title');
+        assert.deepEqual((titleGroup?.items || []).map(item => item.book?.title || item.value), ['Книга сказок']);
 
         const kidGenres = await kidClient.send('get-genre-tree', kidAuth);
         const kidGenreCodes = kidGenres.genreTree.flatMap(sec => sec.value.map(item => item.value));

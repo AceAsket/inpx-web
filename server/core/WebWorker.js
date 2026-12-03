@@ -26,6 +26,7 @@ const {withFileTransaction, writeFileAtomic} = require('./FilePersistence');
 const profilePassword = require('./ProfilePassword');
 const profileTotp = require('./ProfileTotp');
 const profileAuthPolicy = require('./ProfileAuthPolicy');
+const profileGenreFilter = require('../../shared/ProfileGenreFilter');
 const trustedDevices = require('./ProfileTrustedDevices');
 const SecretStore = require('./SecretStore');
 const ProfileSessions = require('./ProfileSessions');
@@ -6614,7 +6615,8 @@ class WebWorker {
     //одновременные запросы одной книги (карточка в фоне, «Читать», «Скачать»)
     //ждут одну подготовку
     async getBookLink(bookUid, restriction = null) {
-        await this.assertBookAllowedForFilter(bookUid, restriction);
+        if (profileGenreFilter.isActive(restriction))
+            await this.assertBookAllowedForFilter(bookUid, restriction);
         return await this.runForeground(async() => {
             this.checkMyState();
             const generation = this.libraryAssetGeneration;
@@ -7296,7 +7298,8 @@ class WebWorker {
     }
 
     async getBookInfo(bookUid, options = {}) {
-        await this.assertBookAllowedForFilter(bookUid, options.restriction);
+        if (profileGenreFilter.isActive(options.restriction))
+            await this.assertBookAllowedForFilter(bookUid, options.restriction);
         return this.runForeground(() => this.shareBookJob('info', [bookUid, options.readerOnly === true], () => this.buildBookInfo(bookUid, options)));
     }
 
@@ -7466,7 +7469,8 @@ class WebWorker {
     //Карточке книги нужны описание FB2, содержание и отзывы. Иллюстрации и обложку
     //не извлекаем: обложку клиент берёт из /cover/by-uid, иллюстрации - из getBookGallery
     async getBookCardInfo(bookUid, {lazyExtras = false, restriction = null} = {}) {
-        await this.assertBookAllowedForFilter(bookUid, restriction);
+        if (profileGenreFilter.isActive(restriction))
+            await this.assertBookAllowedForFilter(bookUid, restriction);
         return await this.runForeground(() => this.shareBookJob('card', [bookUid, lazyExtras], () => this.buildBookCard(bookUid, {lazyExtras})));
     }
 
@@ -7640,13 +7644,15 @@ class WebWorker {
 
     // Ограниченное превью без полной подготовки документа для читалки.
     async getBookPreview(bookUid, restriction = null) {
-        await this.assertBookAllowedForFilter(bookUid, restriction);
+        if (profileGenreFilter.isActive(restriction))
+            await this.assertBookAllowedForFilter(bookUid, restriction);
         if(!this.bookPreview)this.bookPreview=new (require('./BookPreview'))(this);
         return await this.bookPreview.read(bookUid);
     }
 
     async getBookGallery(bookUid, restriction = null) {
-        await this.assertBookAllowedForFilter(bookUid, restriction);
+        if (profileGenreFilter.isActive(restriction))
+            await this.assertBookAllowedForFilter(bookUid, restriction);
         if (!this.bookGallery) this.bookGallery = new (require('./BookGallery'))(this);
         return await this.bookGallery.read(bookUid);
     }
