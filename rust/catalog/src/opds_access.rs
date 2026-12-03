@@ -177,7 +177,8 @@ pub fn prepare_authorize(store: &mut Store, request: &Request<'_>) -> Result<Pre
     };
     let global_otp = profiles.policy.otp_required;
     let require_profile = request.require_profile || global_otp;
-    if request.resource == Resource::Download && !require_profile {
+    let scope = request.scope.trim_matches(js_space);
+    if request.resource == Resource::Download && !require_profile && scope.is_empty() {
         let decision =
             if atomic_file::current_stamp(request.profile_file)?.as_deref() == Some(stamp) {
                 allow(None, false, stamp)
@@ -193,7 +194,6 @@ pub fn prepare_authorize(store: &mut Store, request: &Request<'_>) -> Result<Pre
     let login = credentials
         .as_ref()
         .map(|value| value.login().trim_matches(js_space).to_lowercase());
-    let scope = request.scope.trim_matches(js_space);
     let scoped = !scope.is_empty();
     let requested = if scoped {
         profiles

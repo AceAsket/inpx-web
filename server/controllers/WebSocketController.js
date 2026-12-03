@@ -170,7 +170,7 @@ class WebSocketController {
                 case 'cancel-library-audit':
                     this.send({audit:await this.webWorker.auditLibrary(req.userId,req.profileAccessToken,'cancel')},req,ws); break;
                 case 'get-library-metadata':
-                    this.send(await require('../core/LibraryExchange').respond(this.webWorker, req), req, ws); break;
+                    this.send(await require('../core/LibraryExchange').respond(this.webWorker, req, await this.requestGenreFilter(req)), req, ws); break;
                 case 'get-worker-state':
                     await this.getWorkerState(req, ws); break;
                 case 'catalog-suggest': {
@@ -279,10 +279,14 @@ class WebSocketController {
                     const restriction = await this.requestGenreFilter(req);
                     this.send(await this.readWithBudget(req,ws,()=>this.webWorker.getBookPreview(req.bookUid, restriction)),req,ws);break;
                 }
-                case 'get-book-reviews':
+                case 'get-book-reviews': {
                     if (!req.bookUid) throw new Error('bookUid is empty');
+                    const restriction = await this.requestGenreFilter(req);
+                    if (restriction)
+                        await this.webWorker.assertBookAllowedForFilter(req.bookUid, restriction);
                     this.send(await this.webWorker.getBookReviewDetails(req.bookUid, req.wantProgress === true
                         ? progress => this.send({_progress:true,progress},req,ws) : null), req, ws); break;
+                }
                 case 'get-book-gallery':
                     await this.getBookGallery(req, ws); break;
                 case 'get-reader-state':
@@ -306,7 +310,8 @@ class WebSocketController {
                     const title = String(req.title || '').trim().slice(0, 200);
                     const author = String(req.author || '').trim().slice(0, 200);
                     if (!title && !author) throw new Error('Укажите название или автора');
-                    this.send(await this.webWorker.bookSearch({title, author, ext: 'fb2', del: '0', limit: 20, offset: 0}), req, ws);
+                    this.send(await this.webWorker.bookSearch({title, author, ext: 'fb2', del: '0', limit: 20, offset: 0},
+                        await this.requestGenreFilter(req)), req, ws);
                     break;
                 }
                 case 'update-reader-progress':
@@ -1333,6 +1338,9 @@ class WebSocketController {
     async getInpxFile(req, ws) {
         if (!this.config.allowRemoteLib)
             throw new Error('Remote lib access disabled');
+        const {isActive, RESTRICTED_EXPORT_ERROR} = require('../../shared/ProfileGenreFilter');
+        if (isActive(await this.requestGenreFilter(req)))
+            throw new Error(RESTRICTED_EXPORT_ERROR);
 
         const result = await this.webWorker.getInpxFile(req);
 

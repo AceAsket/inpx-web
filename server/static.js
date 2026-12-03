@@ -344,11 +344,43 @@ module.exports = (app, config, webWorker = null, security = null) => {
     */
     const webAppBasePath = normalizeWebAppBasePath(config.rootPathStatic);
     const webAppRoutePrefix = (webAppBasePath === '/' ? '' : webAppBasePath.slice(0, -1));
+    const profileGenreFilter = require('../shared/ProfileGenreFilter');
+    const resolveHttpGenreFilter = async(req) => {
+        const user = req.opdsUser || req.profileAccessIdentity?.user;
+        if (user)
+            return profileGenreFilter.normalizeFilter(user.genreFilter, {isAdmin: !!user.isAdmin});
+        const token = req.get('x-inpx-profile-token') || security?.getSession(req)?.profileAccessToken;
+        return webWorker?.resolveGenreFilter
+            ? webWorker.resolveGenreFilter('default', token)
+            : profileGenreFilter.emptyFilter();
+    };
     require('./core/ReaderSpeech').registerSpeechRoute(app, config);
     if (webWorker) require('./core/ReaderAssets').register(app, config, webWorker, security);
     if (webWorker && security) {
-        const guard = new (require('./core/ProfileAccess'))(config, webWorker, security).httpGuard();
-        app.use([config.bookPathStatic, `${webAppRoutePrefix}/cover`, `${webAppRoutePrefix}/reader-lab-source`, `${webAppRoutePrefix}/admin-backups`], guard);
+        const access = new (require('./core/ProfileAccess'))(config, webWorker, security);
+        const contentPaths = [config.bookPathStatic, `${webAppRoutePrefix}/cover`, `${webAppRoutePrefix}/reader-lab-source`];
+        app.use([...contentPaths, `${webAppRoutePrefix}/admin-backups`], access.httpGuard());
+        const authorizeOpds = require('./core/opds/Auth')(config, (...args) => webWorker.verifyOpdsPassword(...args), security);
+        const loadOpdsScope = require('./core/opds').scopeGuard(() => webWorker);
+        app.use(contentPaths, async(req, res, next) => {
+            const scope = String(req.query?.user || '').trim();
+            if (!scope || req.profileAccessIdentity?.user)
+                return next();
+            try {
+                const identity = await access.resolve(req, req.get('x-inpx-profile-token'));
+                if (identity) {
+                    access.assertProfile(identity, scope);
+                    req.profileAccessIdentity = identity;
+                    return next();
+                }
+                if (!config.opds?.enabled)
+                    return res.sendStatus(401);
+                return await authorizeOpds(req, res, error => error ? next(error) : loadOpdsScope(req, res, next));
+            } catch (error) {
+                if (error.status) return res.status(error.status).send(error.message);
+                next(error);
+            }
+        });
     }
     const recordDownload = async (req, count = 1) => {
         const activity = webWorker?.serverActivity;
@@ -366,6 +398,8 @@ module.exports = (app, config, webWorker = null, security = null) => {
 
     app.get(`${config.rootPathStatic || ''}/reader-lab-source/:fileName`, async(req, res) => {
         try {
+            if (profileGenreFilter.isActive(await resolveHttpGenreFilter(req)))
+                return res.sendStatus(403);
             const safeFileName = path.basename(String(req.params.fileName || '').trim());
             if (!safeFileName || path.extname(safeFileName).toLowerCase() !== '.fb2') {
                 res.sendStatus(404);
@@ -396,6 +430,8 @@ module.exports = (app, config, webWorker = null, security = null) => {
         }
 
         try {
+            if (profileGenreFilter.isActive(await resolveHttpGenreFilter(req)))
+                return res.sendStatus(403);
             const cacheDir = config.coverDir || `${config.publicFilesDir}/cover`;
             if (await sendCachedCover(res, cacheDir, coverCacheKey(libid, normalizedSourceId)))
                 return;
@@ -449,33 +485,6 @@ module.exports = (app, config, webWorker = null, security = null) => {
 
             res.sendStatus(404);
         }
-    };
-
-    const profileGenreFilter = require('../shared/ProfileGenreFilter');
-    const resolveHttpGenreFilter = async(req) => {
-        if (!webWorker?.readingListStore)
-            return profileGenreFilter.emptyFilter();
-        let user = req.opdsUser || req.profileAccessIdentity?.user || null;
-        if (!user) {
-            const session = security && security.getSession(req);
-            const token = session && session.profileAccessToken;
-            if (token) {
-                const userId = await webWorker.getProfileSessionUser(token);
-                if (userId)
-                    user = await webWorker.readingListStore.getUser(userId);
-            }
-        }
-        if (!user && req.query && req.query.user) {
-            user = await webWorker.readingListStore.getOpdsUser(String(req.query.user || '').trim());
-        }
-        if (!user) {
-            try {
-                user = await webWorker.readingListStore.getUser('default');
-            } catch (e) {
-                user = null;
-            }
-        }
-        return profileGenreFilter.normalizeFilter(user?.genreFilter, {isAdmin: !!user?.isAdmin});
     };
 
     app.get(`${config.rootPathStatic || ''}/cover/by-uid`, async(req, res) => {
@@ -671,7 +680,7 @@ module.exports = (app, config, webWorker = null, security = null) => {
                     let downFileName = desc.downFileName;
                     const book = (config.bookFilenameTemplate || bookNaming.titleTemplate(config) || profileGenreFilter.isActive(restriction))
                         ? await bookNaming.cachedBook(webWorker, desc, fileName, String(req.query.uid || '').trim()) : {};
-                    if (profileGenreFilter.isActive(restriction) && (!book || !profileGenreFilter.allowsBook(restriction, book))) {
+                    if (profileGenreFilter.isActive(restriction) && (!book?._uid || !profileGenreFilter.allowsBook(restriction, book))) {
                         res.sendStatus(403);
                         return;
                     }
@@ -746,7 +755,16 @@ module.exports = (app, config, webWorker = null, security = null) => {
         return next();
     });
 
-    //иначе просто отдаем запрошенный файл из /public-files
+    // Raw cache files do not carry a reliable catalogue identity.
+    app.use(config.bookPathStatic, async(req, res, next) => {
+        try {
+            if (profileGenreFilter.isActive(await resolveHttpGenreFilter(req)))
+                return res.sendStatus(403);
+            next();
+        } catch (error) {
+            next(error);
+        }
+    });
     app.use(config.bookPathStatic, express.static(config.bookDir));
 
     app.use(require('./core/RustHttpServer').assetProbe);

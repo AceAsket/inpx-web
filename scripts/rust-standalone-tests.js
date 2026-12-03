@@ -4034,6 +4034,7 @@ async function verifyProfileGenreFilters(binary, root) {
     await fs.writeFile(config, JSON.stringify({
         server: {host: '127.0.0.1', root: '/reader'},
         opds: {enabled: true, root: '/opds', auth: {enabled: false}},
+        allowRemoteLib: true,
     }));
 
     const args = [
@@ -4135,6 +4136,20 @@ async function verifyProfileGenreFilters(binary, root) {
         assert.match(String(blockedInfo.error || ''), /ограничений профиля/i);
         const blockedLink = await kidClient.send('get-book-link', {bookUid: eroticaUid, ...kidAuth});
         assert.match(String(blockedLink.error || ''), /ограничений профиля/i);
+        const blockedReview = await kidClient.send('get-book-reviews', {bookUid: eroticaUid, ...kidAuth});
+        assert.match(String(blockedReview.error || ''), /ограничений профиля/i);
+        for (const kind of ['reviews', 'rating']) {
+            const blocked = await kidClient.send('get-library-metadata', {kind, bookUid: eroticaUid, ...kidAuth});
+            assert.match(String(blocked.error || ''), /ограничений профиля/i);
+            const allowed = await kidClient.send('get-library-metadata', {kind, bookUid: childUid, ...kidAuth});
+            assert(!allowed.error, allowed.error);
+        }
+        const blockedRatings = await kidClient.send('get-library-metadata', {kind: 'ratings', ...kidAuth});
+        assert.match(String(blockedRatings.error || ''), /Экспорт полного каталога недоступен/);
+        const blockedExport = await kidClient.send('get-inpx-file', kidAuth);
+        assert.match(String(blockedExport.error || ''), /Экспорт полного каталога недоступен/);
+        const adminExport = await adminClient.send('get-inpx-file', adminAuth);
+        assert(adminExport.data, adminExport.error);
 
         const kidHttpHeaders = {cookie: kidClient.cookie, 'x-inpx-profile-token': kidLogin.profileAccessToken};
         assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
@@ -4152,6 +4167,28 @@ async function verifyProfileGenreFilters(binary, root) {
         assert.match(opdsSearchBody.publications[0].metadata.title, /Книга сказок/);
         const opdsBlocked = await fetch(`${server.url}/opds/v2/book?uid=${encodeURIComponent(eroticaUid)}&user=kid`, {headers: kidOpdsAuth});
         assert.equal(opdsBlocked.status, 404);
+        const guestRule = await adminClient.send('set-user-genre-filter', {
+            targetUserId: 'default',
+            genreFilter: {mode: 'exclude', genres: ['love_erotica']},
+            ...adminAuth,
+        });
+        assert(!guestRule.error, guestRule.error);
+        const guest = await connect(server.url, '/reader');
+        try {
+            const found = await guest.send('bookSearch', {userId: 'admin', query: {del: '0'}});
+            assert.deepEqual(found.found.map(book => book.title).sort(), ['Книга звёзд', 'Книга сказок']);
+        } finally {
+            guest.close();
+        }
+        for (const path of ['book', 'cover']) {
+            const asset = `${server.url}/reader/${path}/by-uid?uid=${encodeURIComponent(eroticaUid)}`;
+            assert.equal((await fetch(asset)).status, 403);
+            assert([401, 404].includes((await fetch(`${asset}&user=admin`)).status));
+            const allowed = `${server.url}/reader/${path}/by-uid?uid=${encodeURIComponent(childUid)}&user=kid`;
+            assert.equal((await fetch(allowed)).status, 401);
+            assert.equal((await fetch(allowed, {headers: kidOpdsAuth})).status, 200);
+        }
+        assert.equal((await fetch(`${server.url}/reader/cover/3`)).status, 403);
 
         const kidTrySelfStrip = await kidClient.send('update-user-profile', {
             targetUserId: kidId,

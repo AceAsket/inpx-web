@@ -673,58 +673,22 @@ impl Access {
             .unwrap_or_default())
     }
 
-    pub(crate) fn download_genre_filter<B>(
-        &self,
-        request: &Request<B>,
-        admission: &Admission,
-        grant: &Grant,
-    ) -> GenreFilter {
+    pub(crate) fn download_genre_filter(&self, grant: &Grant) -> Result<GenreFilter, Rejection> {
         if let Some(scope) = &grant.scope {
-            return scope.genre_filter.clone();
+            return Ok(scope.genre_filter.clone());
         }
-        let Ok(mut store) = self.profiles.lock() else {
-            return GenreFilter::none();
-        };
-        let Ok(profiles) = store.browser_profiles(&self.file) else {
-            return GenreFilter::none();
-        };
-        if let Ok(Some(profile)) = bound_profile(&profiles, admission.proxy_login.as_deref()) {
-            return profile.genre_filter.clone();
-        }
-        let token = request
-            .headers()
-            .get("x-inpx-profile-token")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        let identity = self
-            .sessions
-            .http_profile(request.headers(), admission.cookie_port, token);
-        if let Some((_, owner)) = identity
-            && let Some(profile) = profiles.users.iter().find(|profile| {
-                profile.id == owner.owner && profile.credential_version == owner.credential_version
-            })
-        {
-            return profile.genre_filter.clone();
-        }
-        let requested_scope =
-            url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-                .find(|(key, _)| key == "user")
-                .map(|(_, value)| value.trim().to_owned())
-                .unwrap_or_default();
-        if !requested_scope.is_empty()
-            && let Some(profile) = profiles
-                .users
-                .iter()
-                .find(|profile| profile.id == requested_scope || profile.login == requested_scope)
-        {
-            return profile.genre_filter.clone();
-        }
-        profiles
+        let profiles = self
+            .profiles
+            .lock()
+            .map_err(|_| Rejection::Unavailable)?
+            .browser_profiles(&self.file)
+            .map_err(report)?;
+        Ok(profiles
             .users
             .iter()
             .find(|profile| profile.id == "default")
             .map(|profile| profile.genre_filter.clone())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     pub(crate) fn profile_genre_filter(&self, owner: &str) -> GenreFilter {
@@ -1414,9 +1378,18 @@ impl Access {
         } else {
             Some(&[][..])
         };
-        let local = self
-            .sessions
-            .http_owner(request.headers(), admission.cookie_port);
+        let profile_token = if resource == Resource::Download {
+            request
+                .headers()
+                .get("x-inpx-profile-token")
+                .and_then(|header| header.to_str().ok())
+                .unwrap_or_default()
+        } else {
+            ""
+        };
+        let local =
+            self.sessions
+                .http_profile(request.headers(), admission.cookie_port, profile_token);
         if local.is_some() || admission.proxy_login.is_some() {
             let profiles = self
                 .profiles
@@ -1434,6 +1407,9 @@ impl Access {
                 return Ok(profile_grant(profile, &profiles.stamp));
             }
             if let Some((token, owner)) = local {
+                let browser_auth_required = self.request_access.current().local_login_required()
+                    || profiles.require_otp
+                    || transport == ProfileTransport::AdminOnly;
                 let profile = profiles.users.iter().find(|profile| {
                     profile.id == owner.owner
                         && profile.credential_version == owner.credential_version
@@ -1441,14 +1417,14 @@ impl Access {
                 match profile {
                     Some(profile)
                         if transport.permits(profile.is_admin)
-                            && (self.request_access.current().local_login_required()
-                                || profiles.require_otp
-                                || transport == ProfileTransport::AdminOnly) =>
+                            && (browser_auth_required || resource == Resource::Download) =>
                     {
                         if !profile_scope(profile, scope.trim()) {
                             return Err(Rejection::Unauthorized);
                         }
-                        return Ok(profile_grant(profile, &profiles.stamp));
+                        let mut grant = profile_grant(profile, &profiles.stamp);
+                        grant.authenticated = browser_auth_required;
+                        return Ok(grant);
                     }
                     Some(_) => (),
                     None => self.sessions.revoke(&token),

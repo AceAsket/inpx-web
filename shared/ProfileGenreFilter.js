@@ -4,6 +4,7 @@ const MAX_GENRE_LENGTH = 80;
 const MAX_PRESETS = 50;
 const MAX_PRESET_NAME = 80;
 const RESTRICTED_BOOK_ERROR = 'Книга недоступна из-за ограничений профиля';
+const RESTRICTED_EXPORT_ERROR = 'Экспорт полного каталога недоступен из-за ограничений профиля';
 
 const BUILTIN_PRESETS = Object.freeze([
     Object.freeze({
@@ -310,6 +311,7 @@ module.exports = {
     MAX_PRESETS,
     MAX_PRESET_NAME,
     RESTRICTED_BOOK_ERROR,
+    RESTRICTED_EXPORT_ERROR,
     BUILTIN_PRESETS,
     emptyFilter,
     normalizeGenreCode,

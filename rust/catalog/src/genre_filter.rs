@@ -14,6 +14,8 @@ pub const MAX_GENRE_LENGTH: usize = 80;
 pub const MAX_PRESETS: usize = 50;
 pub const MAX_PRESET_NAME: usize = 80;
 pub const RESTRICTED_BOOK_ERROR: &str = "Книга недоступна из-за ограничений профиля";
+pub const RESTRICTED_EXPORT_ERROR: &str =
+    "Экспорт полного каталога недоступен из-за ограничений профиля";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]

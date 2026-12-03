@@ -1187,7 +1187,10 @@ class WebWorker {
         const profileGenreFilter = require('../../shared/ProfileGenreFilter');
         if (!this.readingListStore || typeof this.readingListStore.getUser !== 'function')
             return profileGenreFilter.emptyFilter();
-        let user = await this.getEffectiveUser(userId, profileAccessToken, profileProof);
+        const owner = await this.getProfileSessionUser(profileAccessToken, profileProof);
+        let user = await this.readingListStore.getUser(owner || userId);
+        if (!owner && (user?.id !== userId || user?.isAdmin || user?.passwordHash || user?.profileTotp || user?.otpRequired))
+            user = null;
         if (!user || user.blocked) {
             try {
                 user = await this.readingListStore.getUser('default');

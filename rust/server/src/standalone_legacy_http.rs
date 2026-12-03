@@ -114,6 +114,15 @@ impl Routes {
                         .content_response(request.headers()),
                 ));
             }
+            if state
+                .access
+                .download_genre_filter(&grant)
+                .map_err(|rejected| Box::new(rejected.content_response(request.headers())))?
+                .is_active()
+            {
+                // These legacy URLs do not identify a unique catalogue book.
+                return Err(Box::new(error(StatusCode::FORBIDDEN)));
+            }
             let sources = state.index.sources();
             let _resource = state
                 .resources

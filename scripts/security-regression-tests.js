@@ -586,8 +586,70 @@ async function testProfileGenreFilterAndAdminOnlyPresets() {
     });
 }
 
+async function testGenrePolicyForNodeContent() {
+    await temporary(async(dataDir) => {
+        const config = {
+            dataDir, adminPassword: 'fixture-admin-password', rootPathStatic: '', bookPathStatic: '/book',
+            publicDir: path.join(dataDir, 'public'), bookDir: path.join(dataDir, 'books'), opds: {enabled: true},
+        };
+        const store = new ReadingListStore(config);
+        const reader = await store.createUser({
+            name: 'Читатель', login: 'reader',
+            passwordHash: require('../server/core/ProfilePassword').legacy('reader', 'fixture-reader-password'),
+            opdsEnabled: true, opdsAuthEnabled: true,
+        });
+        await store.setUserGenreFilter('admin', 'default', {mode: 'exclude', genres: ['sf']});
+        const worker = Object.assign(Object.create(require('../server/core/WebWorker').prototype), {
+            readingListStore: store,
+            getProfileSessionUser: async() => '',
+            getBookRecordByUid: async uid => uid === 'sample' ? {_uid: uid, genre: 'sf'} : null,
+            getBookLink: async function(uid, restriction) {
+                await this.assertBookAllowedForFilter(uid, restriction);
+                return {link:'/book/fixture', downFileName:'fixture.fb2'};
+            },
+            checkMyState: () => {},
+            getBookLibraryRating: async() => ({count:1}),
+        });
+        const restriction = await worker.resolveGenreFilter(reader.id);
+        assert.deepEqual(restriction.genres, ['sf']);
+        const exchange = require('../server/core/LibraryExchange');
+        await assert.rejects(() => exchange.respond(worker, {kind:'rating', bookUid:'sample'}, restriction),
+            /Книга недоступна/);
+        await assert.rejects(() => exchange.respond(worker, {kind:'ratings'}, restriction), /Экспорт полного каталога/);
+        assert.deepEqual(await exchange.respond(worker, {kind:'rating', bookUid:'sample'}), {rating:{count:1}});
+
+        await fs.outputFile(path.join(config.bookDir, 'fixture.raw'), 'cache fixture');
+        const security = new Security(config);
+        await security.init();
+        const app = require('express')();
+        app.use(security.middleware());
+        require('../server/static')(app, config, worker, security);
+        const server = http.createServer(app);
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        const status = async(route, headers) => {
+            const response = await fetch(`http://127.0.0.1:${server.address().port}${route}`, {headers, redirect:'manual'});
+            await response.arrayBuffer();
+            return response.status;
+        };
+        try {
+            const book = '/book/by-uid?uid=sample';
+            const cover = '/cover/by-uid?uid=sample';
+            assert.equal(await status(book), 403);
+            assert.equal(await status(cover), 403);
+            assert.equal(await status('/book/fixture.raw'), 403);
+            assert.equal(await status('/cover/3'), 403);
+            assert.equal(await status(`${book}&user=${reader.id}`), 401);
+            assert.equal(await status(`${cover}&user=${reader.id}`), 401);
+            const headers = {authorization:'Basic ' + Buffer.from('reader:fixture-reader-password').toString('base64')};
+            assert.equal(await status(`${book}&user=${reader.id}`, headers), 302);
+        } finally {
+            await new Promise(resolve => server.close(resolve));
+        }
+    });
+}
+
 module.exports = [testNoIndexHeadersCoverStaticErrorsAndProtectedResponses, testBookRouteRejectsTraversal, testLibraryHtmlIsCleaned,
-    testProfileGenreFilterAndAdminOnlyPresets,
+    testProfileGenreFilterAndAdminOnlyPresets, testGenrePolicyForNodeContent,
     testStoreLoadCacheStaysCurrent, testStoreReadErrorKeepsData, testAdminGetsRandomPasswordByDefault,
     testConcurrentSecretKeyCreation, testConcurrentStoreMutations, testAtomicConfigSave,
     testSessionLifetimeAndMalformedCookies, testProfileCredentialChangesRevokeSessions,

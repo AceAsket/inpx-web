@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use inpx_catalog::Result;
 use inpx_catalog::book_delivery::Book;
+use inpx_catalog::genre_filter::{GenreFilter, RESTRICTED_BOOK_ERROR, RESTRICTED_EXPORT_ERROR};
 use inpx_catalog::library_media::{InpxExchange, LibraryMedia, Rating, RatingIndex, author_info};
 use inpx_catalog::library_sources::{Kind, Source};
 use serde_json::{Value, json};
@@ -47,9 +48,17 @@ impl Exchange {
         }
     }
 
-    pub(super) fn inpx(&self, previous: &str, sources: &[Source]) -> Result<Value> {
+    pub(super) fn inpx(
+        &self,
+        previous: &str,
+        sources: &[Source],
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
         if !self.remote_enabled {
             return Err("Remote lib access disabled".into());
+        }
+        if restriction.is_active() {
+            return Err(RESTRICTED_EXPORT_ERROR.into());
         }
         let path = &sources
             .iter()
@@ -95,11 +104,16 @@ impl Exchange {
         Ok(json!({"authorInfo":info}))
     }
 
-    pub(super) fn reviews(&self, state: &State, uid: &str) -> Result<Value> {
+    pub(super) fn reviews(
+        &self,
+        state: &State,
+        uid: &str,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
         if uid.is_empty() {
             return Err("bookUid is empty".into());
         }
-        let book = load_book(&state.index.catalogue, uid)?.ok_or("404 Файл не найден")?;
+        let book = allowed_book(state, uid, restriction)?.ok_or("404 Файл не найден")?;
         if let Some(remote) = state.downloads.remote() {
             return Ok(
                 json!({"reviews":remote.reviews(&book)?,"libraryRating":remote.rating(&book)?}),
@@ -114,7 +128,12 @@ impl Exchange {
         Ok(json!({"reviews":reviews,"libraryRating":library_rating}))
     }
 
-    pub(super) fn metadata(&self, state: &State, request: &Value) -> Result<Value> {
+    pub(super) fn metadata(
+        &self,
+        state: &State,
+        request: &Value,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
         let cursor = match request.get("cursor") {
             None | Some(Value::Null | Value::Bool(false)) => Some(0.0),
             Some(Value::Bool(true)) => Some(1.0),
@@ -131,6 +150,9 @@ impl Exchange {
         .ok_or("Некорректная позиция обмена")? as usize;
         let kind = text(request, "kind");
         if kind == "ratings" {
+            if restriction.is_active() {
+                return Err(RESTRICTED_EXPORT_ERROR.into());
+            }
             let index = self.rating_index(state)?;
             let given = text(request, "revision");
             if !given.is_empty() && given != index.revision {
@@ -159,7 +181,7 @@ impl Exchange {
                 "html":clip(text(info,"html"),128_000),"text":clip(text(info,"text"),128_000),
             }))}));
         }
-        let book = load_book(&state.index.catalogue, text(request, "bookUid"))?
+        let book = allowed_book(state, text(request, "bookUid"), restriction)?
             .ok_or("Книга не найдена")?;
         match kind {
             "rating" => Ok(json!({"rating":match state.downloads.remote() {
@@ -364,6 +386,17 @@ impl Exchange {
             "done":tracker.done,"total":tracker.total,"progress":super::tasks::fraction(tracker.done,tracker.total),
             "remainingSeconds":remaining}))
     }
+}
+
+fn allowed_book(state: &State, uid: &str, restriction: &GenreFilter) -> Result<Option<Book>> {
+    let book = load_book(&state.index.catalogue, uid)?;
+    if book
+        .as_ref()
+        .is_some_and(|book| !restriction.allows_book_genres(&book.genre))
+    {
+        return Err(RESTRICTED_BOOK_ERROR.into());
+    }
+    Ok(book)
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {

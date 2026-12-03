@@ -1,11 +1,13 @@
 const {safeHtml} = require('../../shared/safeHtml');
+const {allowsBook, isActive, RESTRICTED_BOOK_ERROR, RESTRICTED_EXPORT_ERROR} = require('../../shared/ProfileGenreFilter');
 const protocol = {version:1, features:['metadata', 'ratings']};
 
-async function respond(worker, request) {
+async function respond(worker, request, restriction) {
     worker.checkMyState();
     const offset = Number(request.cursor || 0);
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > 10000000) throw new Error('Некорректная позиция обмена');
     if (request.kind === 'ratings') {
+        if (isActive(restriction)) throw new Error(RESTRICTED_EXPORT_ERROR);
         const index = await worker.dbSearcher.ratingIndex.load();
         if (request.revision && request.revision !== index.signature) throw new Error('Индекс оценок обновился. Повторите синхронизацию');
         const slice = index.entries.slice(offset, offset + 1000);
@@ -26,6 +28,7 @@ async function respond(worker, request) {
     const uid = String(request.bookUid || '');
     const book = uid && await worker.getBookRecordByUid(uid);
     if (!book) throw new Error('Книга не найдена');
+    if (!allowsBook(restriction, book)) throw new Error(RESTRICTED_BOOK_ERROR);
     if (request.kind === 'rating') return {rating:await worker.getBookLibraryRating(book)};
     if (request.kind === 'reviews') {
         const reviews = await worker.getBookReviews(book);

@@ -441,7 +441,7 @@ impl Socket {
         if !access.bound && access.required && !bootstrap && !permitted_scope {
             return fault("need_profile_login");
         }
-        let restriction = select_profile(&access, requested)
+        let restriction = select_content_profile(&access, requested)
             .map(|profile| profile.genre_filter.clone())
             .unwrap_or_default();
         let response = match action.as_str() {
@@ -471,7 +471,11 @@ impl Socket {
             }
             "get-inpx-file" => state
                 .exchange
-                .inpx(text(&request, "inpxFileHash"), &state.index.sources())
+                .inpx(
+                    text(&request, "inpxFileHash"),
+                    &state.index.sources(),
+                    &restriction,
+                )
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "get-author-info" => {
                 let id = request["authorId"]
@@ -485,7 +489,7 @@ impl Socket {
             }
             "get-book-reviews" => state
                 .exchange
-                .reviews(state, text(&request, "bookUid"))
+                .reviews(state, text(&request, "bookUid"), &restriction)
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "get-rating-index-status" => super::exchange::Exchange::rating_status(state),
             "prepare-batch-download" => state
@@ -594,7 +598,7 @@ impl Socket {
             }
             "get-library-metadata" => state
                 .exchange
-                .metadata(state, &request)
+                .metadata(state, &request, &restriction)
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "start-isbn-index" | "cancel-isbn-index" => {
                 if !permitted_scope {
@@ -1997,6 +2001,25 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     id: Option<Value>,
 ) -> std::result::Result<(), Error> {
     send_text(socket, encode_reply(result, id)).await
+}
+
+fn select_content_profile<'a>(
+    access: &'a BrowserAccess,
+    requested: &str,
+) -> Option<&'a inpx_catalog::profile_login::BrowserProfile> {
+    if let Some(owner) = &access.owner {
+        return access.users.iter().find(|profile| &profile.id == owner);
+    }
+    access
+        .users
+        .iter()
+        .find(|profile| {
+            profile.id == requested
+                && !profile.is_admin
+                && !profile.requires_login
+                && !profile.otp_required
+        })
+        .or_else(|| access.users.iter().find(|profile| profile.id == "default"))
 }
 
 fn select_profile<'a>(
