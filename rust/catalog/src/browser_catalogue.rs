@@ -51,10 +51,6 @@ const DIRECT_ROW_LIMIT: usize = 65_536;
 const PREPARED_ORDER_MIN: usize = 4_096;
 
 impl Search {
-    fn new(query: &Map<String, Value>, except: &str) -> Result<Self> {
-        Self::with_restriction(query, except, &GenreFilter::none())
-    }
-
     fn with_restriction(
         query: &Map<String, Value>,
         except: &str,

@@ -236,7 +236,7 @@ export default class BaseList {
     get sourceFilterCacheSuffix() {
         const profileGenreFilter = require('../../../shared/ProfileGenreFilter');
         const query = this.getQuery();
-        const restrictionKey = profileGenreFilter.cacheKey(this.config?.currentUserProfile?.genreFilter);
+        const restrictionKey = profileGenreFilter.cacheKey(this.$store?.state?.config?.currentUserProfile?.genreFilter);
         return [
             query.sourceId ? `source=${query.sourceId}` : '',
             query.hideCopies ? 'hideCopies=1' : '',

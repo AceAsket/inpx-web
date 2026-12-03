@@ -29,7 +29,7 @@ pub struct Request {
 #[serde(tag = "source", rename_all = "camelCase")]
 enum Source {
     Registry { file: PathBuf, login: String },
-    Profile { profile: LegacyProfile },
+    Profile { profile: Box<LegacyProfile> },
 }
 
 #[derive(Deserialize)]
