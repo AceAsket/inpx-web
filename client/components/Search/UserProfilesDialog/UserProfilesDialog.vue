@@ -40,20 +40,22 @@
                             <q-toggle class="profile-toggle" v-model="newProfile.opdsAuthEnabled" :disable="!newProfile.opdsEnabled || !newProfile.login || !newProfile.password" :label="uiText.requireOpdsAuth" />
                         </div>
                     </details>
-                    <details v-if="canManageGenreFilters" class="profile-create-extra" @toggle="onCreateGenreDetailsToggle">
+                    <details v-if="canManageGenreFilters" class="profile-create-genre" @toggle="onCreateGenreDetailsToggle">
                         <summary>
                             <span>Ограничение жанров<small>{{ genreFilterSummary(newProfile.genreFilter) }}</small></span>
                             <q-icon name="la la-angle-down" size="18px" aria-hidden="true" />
                         </summary>
-                        <ProfileGenreFilterEditor
-                            v-model="newProfile.genreFilter"
-                            :genre-tree="genreTree"
-                            :custom-presets="customGenrePresets"
-                            :busy="creatingProfile || genrePresetBusy"
-                            :loading-genres="genreTreeLoading"
-                            @save-preset="saveGenrePreset"
-                            @delete-preset="deleteGenrePreset"
-                        />
+                        <div class="profile-create-genre__body">
+                            <ProfileGenreFilterEditor
+                                v-model="newProfile.genreFilter"
+                                :genre-tree="genreTree"
+                                :custom-presets="customGenrePresets"
+                                :busy="creatingProfile || genrePresetBusy"
+                                :loading-genres="genreTreeLoading"
+                                @save-preset="saveGenrePreset"
+                                @delete-preset="deleteGenrePreset"
+                            />
+                        </div>
                     </details>
                     <button type="submit" hidden aria-hidden="true" tabindex="-1"></button>
                 </form>
@@ -1442,15 +1444,15 @@ export default vueComponent(UserProfilesDialog);
 
 .profiles-dialog--new {max-height: none; overflow: visible;}
 .profile-form-intro {color: var(--app-muted); line-height: 1.6; margin: 0 0 20px; font-size: 13px;}
-.profile-name-field, .profile-create-extra {grid-column: 1 / -1;}
-.profile-create-extra {border: 1px solid var(--app-border); border-radius: 12px; overflow: hidden; margin-top: 6px;}
-.profile-create-extra summary {display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; cursor: pointer; list-style: none; font-size: 13px;}
-.profile-create-extra summary::-webkit-details-marker {display: none;}
-.profile-create-extra summary small {display: block; margin-top: 4px; color: var(--app-muted); font-size: 11px;}
-.profile-create-extra[open] summary {border-bottom: 1px solid var(--app-border);}
-.profile-create-extra[open] summary .q-icon {transform: rotate(180deg);}
-.profile-create-extra summary:focus-visible {outline: 2px solid var(--app-primary); outline-offset: -3px; border-radius: 10px;}
-.profile-create-extra .profile-grid {padding: 16px;}
+.profile-name-field, .profile-create-extra, .profile-create-genre {grid-column: 1 / -1;}
+.profile-create-extra, .profile-create-genre {border: 1px solid var(--app-border); border-radius: 12px; overflow: hidden; margin-top: 6px;}
+.profile-create-extra summary, .profile-create-genre summary {display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; cursor: pointer; list-style: none; font-size: 13px;}
+.profile-create-extra summary::-webkit-details-marker, .profile-create-genre summary::-webkit-details-marker {display: none;}
+.profile-create-extra summary small, .profile-create-genre summary small {display: block; margin-top: 4px; color: var(--app-muted); font-size: 11px;}
+.profile-create-extra[open] summary, .profile-create-genre[open] summary {border-bottom: 1px solid var(--app-border);}
+.profile-create-extra[open] summary .q-icon, .profile-create-genre[open] summary .q-icon {transform: rotate(180deg);}
+.profile-create-extra summary:focus-visible, .profile-create-genre summary:focus-visible {outline: 2px solid var(--app-primary); outline-offset: -3px; border-radius: 10px;}
+.profile-create-extra .profile-grid, .profile-create-genre__body {padding: 16px;}
 .profile-avatar {display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: 10px; flex-shrink: 0; background: var(--app-surface-2); color: var(--app-primary); font-size: 13px;}
 .profiles-dialog--new .profile-card:not(.profile-card--current) {padding: 12px 14px;}
 .profiles-dialog--new .profile-card--current {border-color: var(--app-primary);}

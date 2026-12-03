@@ -100,7 +100,7 @@ impl ReaderState {
                 .filter(|book| restriction.allows_book_value(book))
                 .map(|book| (string(&book["_uid"]).to_owned(), book))
                 .collect();
-            for entry in page {
+            for entry in &page {
                 if restriction.is_active() && !by_uid.contains_key(&entry.book_uid) {
                     continue;
                 }
@@ -597,6 +597,7 @@ fn change_list(
     }
     let mut row = data["lists"][position].clone();
     let mut entries = entries(&row);
+    let restriction = user_restriction(&data["users"][user_index]);
     let mut extra = Map::new();
     match action {
         "rename-reading-list" => {
@@ -646,6 +647,7 @@ fn change_list(
                     &data["lists"][position],
                     &read_uids(data, &data["users"][user_index], owner),
                     catalogue,
+                    &restriction,
                 )?;
                 return Ok(
                     json!({"list":stats(&data["lists"][position], owner, &entries, ""),"bookUid":uid,"read":read}),
@@ -664,7 +666,7 @@ fn change_list(
             if row["filters"].is_object() {
                 return Err(SMART_MEMBERSHIP.into());
             }
-            let (series, uids) = series_books(catalogue, request)?;
+            let (series, uids) = series_books(catalogue, request, &restriction)?;
             let existing: HashSet<_> = entries
                 .iter()
                 .map(|entry| entry.book_uid.as_str())

@@ -540,7 +540,7 @@ async function testProfileGenreFilterAndAdminOnlyPresets() {
 
     await temporary(async(dataDir) => {
         const store = new ReadingListStore({dataDir, adminLogin: 'admin', adminPassword: 'fixture-admin-password'});
-        const {user: kid} = await store.createUser({
+        const kid = await store.createUser({
             name: 'Ребёнок',
             login: 'kid',
             genreFilter: {mode: 'allow', genres: ['child_tale'], child: true},
@@ -548,24 +548,32 @@ async function testProfileGenreFilterAndAdminOnlyPresets() {
         assert.deepStrictEqual(kid.genreFilter, {mode: 'allow', genres: ['child_tale'], child: true});
 
         await assert.rejects(
-            () => store.setUserGenreFilter('admin', {mode: 'exclude', genres: ['love_erotica'], child: false}),
+            () => store.setUserGenreFilter('admin', 'admin', {mode: 'exclude', genres: ['love_erotica'], child: false}),
             /администратора/i,
+        );
+        await assert.rejects(
+            () => store.setUserGenreFilter(kid.id, kid.id, {mode: 'none', genres: [], child: false}),
+            /администратор/i,
         );
         await assert.rejects(
             () => store.updateUser(kid.id, {name: 'Ребёнок', genreFilter: {mode: 'none', genres: [], child: false}}, {isAdminActor: false}),
             /администратор/i,
         );
         const renamed = await store.updateUser(kid.id, {name: 'Петя'}, {isAdminActor: false});
-        assert.deepStrictEqual(renamed.user.genreFilter, {mode: 'allow', genres: ['child_tale'], child: true});
+        assert.deepStrictEqual(renamed.genreFilter, {mode: 'allow', genres: ['child_tale'], child: true});
 
-        const updated = await store.setUserGenreFilter(kid.id, {mode: 'exclude', genres: ['love_erotica'], child: false});
-        assert.deepStrictEqual(updated.user.genreFilter, {mode: 'exclude', genres: ['love_erotica'], child: false});
+        const updated = await store.setUserGenreFilter('admin', kid.id, {mode: 'exclude', genres: ['love_erotica'], child: false});
+        assert.deepStrictEqual(updated.genreFilter, {mode: 'exclude', genres: ['love_erotica'], child: false});
 
-        const saved = await store.saveGenreFilterPreset({name: 'Подростковый', mode: 'exclude', genres: ['love_erotica', 'home_sex'], child: false});
+        const saved = await store.saveGenreFilterPreset('admin', {name: 'Подростковый', mode: 'exclude', genres: ['love_erotica', 'home_sex'], child: false});
         assert.strictEqual(saved.genreFilterPresets.length, 1);
         await assert.rejects(
-            () => store.saveGenreFilterPreset({name: 'подростковый', mode: 'exclude', genres: ['love_erotica'], child: false}),
+            () => store.saveGenreFilterPreset('admin', {name: 'подростковый', mode: 'exclude', genres: ['love_erotica'], child: false}),
             /уже существует/i,
+        );
+        await assert.rejects(
+            () => store.saveGenreFilterPreset(kid.id, {name: 'Попытка', mode: 'exclude', genres: ['sf'], child: false}),
+            /администратор/i,
         );
 
         const reloaded = new ReadingListStore({dataDir, adminLogin: 'admin', adminPassword: 'fixture-admin-password'});
@@ -573,7 +581,7 @@ async function testProfileGenreFilterAndAdminOnlyPresets() {
         assert.strictEqual(presets.length, 1);
         assert.strictEqual(presets[0].name, 'Подростковый');
 
-        const deleted = await reloaded.deleteGenreFilterPreset(saved.preset.id);
+        const deleted = await reloaded.deleteGenreFilterPreset('admin', saved.preset.id);
         assert.strictEqual(deleted.genreFilterPresets.length, 0);
     });
 }
