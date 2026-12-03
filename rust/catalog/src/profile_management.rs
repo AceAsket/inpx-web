@@ -450,11 +450,15 @@ mod tests {
 
     #[test]
     fn admin_only_genre_filter_and_custom_presets() -> Result<()> {
-        let (_dir, state) = test_state()?;
+        let (dir, state) = test_state()?;
+        let path = dir.path().join("reading-lists.json");
+        let stamp = || -> Result<String> {
+            Ok(crate::atomic_file::current_stamp(&path)?.expect("profile file stamp"))
+        };
 
         let created = state.manage_profile(
             "admin",
-            "s",
+            &stamp()?,
             "create-user-profile",
             &json!({
                 "profile": {
@@ -483,7 +487,7 @@ mod tests {
 
         let admin_restrict = state.manage_profile(
             "admin",
-            "s",
+            &stamp()?,
             "set-user-genre-filter",
             &json!({
                 "targetUserId": "admin",
@@ -495,7 +499,7 @@ mod tests {
 
         let kid_self_strip = state.manage_profile(
             &kid_id,
-            "s",
+            &stamp()?,
             "update-user-profile",
             &json!({
                 "targetUserId": kid_id,
@@ -510,7 +514,7 @@ mod tests {
 
         let kid_direct_set = state.manage_profile(
             &kid_id,
-            "s",
+            &stamp()?,
             "set-user-genre-filter",
             &json!({
                 "targetUserId": kid_id,
@@ -522,7 +526,7 @@ mod tests {
 
         let kid_rename = state.manage_profile(
             &kid_id,
-            "s",
+            &stamp()?,
             "update-user-profile",
             &json!({
                 "targetUserId": kid_id,
@@ -535,7 +539,7 @@ mod tests {
 
         let updated = state.manage_profile(
             "admin",
-            "s",
+            &stamp()?,
             "set-user-genre-filter",
             &json!({
                 "targetUserId": kid_id,
@@ -552,7 +556,7 @@ mod tests {
 
         let kid_preset = state.manage_profile(
             &kid_id,
-            "s",
+            &stamp()?,
             "save-genre-filter-preset",
             &json!({
                 "preset": {
@@ -568,7 +572,7 @@ mod tests {
 
         let saved = state.manage_profile(
             "admin",
-            "s",
+            &stamp()?,
             "save-genre-filter-preset",
             &json!({
                 "preset": {
@@ -591,7 +595,7 @@ mod tests {
 
         let duplicate = state.manage_profile(
             "admin",
-            "s",
+            &stamp()?,
             "save-genre-filter-preset",
             &json!({
                 "preset": {
@@ -607,7 +611,7 @@ mod tests {
 
         let deleted = state.manage_profile(
             "admin",
-            "s",
+            &stamp()?,
             "delete-genre-filter-preset",
             &json!({"presetId": preset_id}),
             "",
