@@ -1185,7 +1185,7 @@ class WebWorker {
 
     async resolveGenreFilter(userId = '', profileAccessToken = '', profileProof = undefined) {
         const profileGenreFilter = require('../../shared/ProfileGenreFilter');
-        if (!this.readingListStore)
+        if (!this.readingListStore || typeof this.readingListStore.getUser !== 'function')
             return profileGenreFilter.emptyFilter();
         let user = await this.getEffectiveUser(userId, profileAccessToken, profileProof);
         if (!user || user.blocked) {

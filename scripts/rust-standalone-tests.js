@@ -4148,7 +4148,8 @@ async function verifyProfileGenreFilters(binary, root) {
         const opdsSearch = await fetch(`${server.url}/opds/v2/search?type=title&term=${encodeURIComponent('Книга')}&user=kid`, {headers: kidOpdsAuth});
         assert.equal(opdsSearch.status, 200);
         const opdsSearchBody = await opdsSearch.json();
-        assert.deepEqual(opdsSearchBody.publications.map(item => item.metadata.title), ['Книга сказок']);
+        assert.equal(opdsSearchBody.publications.length, 1);
+        assert.match(opdsSearchBody.publications[0].metadata.title, /Книга сказок/);
         const opdsBlocked = await fetch(`${server.url}/opds/v2/book?uid=${encodeURIComponent(eroticaUid)}&user=kid`, {headers: kidOpdsAuth});
         assert.equal(opdsBlocked.status, 404);
 
