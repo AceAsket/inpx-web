@@ -4145,11 +4145,11 @@ async function verifyProfileGenreFilters(binary, root) {
         assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
 
         const kidOpdsAuth = {authorization: 'Basic ' + Buffer.from('kid:kid-password-1').toString('base64')};
-        const opdsSearch = await fetch(`${server.url}/reader/opds/v2/search?type=title&term=${encodeURIComponent('Книга')}&user=kid`, {headers: kidOpdsAuth});
+        const opdsSearch = await fetch(`${server.url}/opds/v2/search?type=title&term=${encodeURIComponent('Книга')}&user=kid`, {headers: kidOpdsAuth});
         assert.equal(opdsSearch.status, 200);
         const opdsSearchBody = await opdsSearch.json();
         assert.deepEqual(opdsSearchBody.publications.map(item => item.metadata.title), ['Книга сказок']);
-        const opdsBlocked = await fetch(`${server.url}/reader/opds/v2/book?uid=${encodeURIComponent(eroticaUid)}&user=kid`, {headers: kidOpdsAuth});
+        const opdsBlocked = await fetch(`${server.url}/opds/v2/book?uid=${encodeURIComponent(eroticaUid)}&user=kid`, {headers: kidOpdsAuth});
         assert.equal(opdsBlocked.status, 404);
 
         const kidTrySelfStrip = await kidClient.send('update-user-profile', {

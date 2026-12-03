@@ -690,6 +690,8 @@ class WebSocketController {
     }
 
     async requestGenreFilter(req) {
+        if (!this.webWorker || typeof this.webWorker.resolveGenreFilter !== 'function')
+            return null;
         return this.webWorker.resolveGenreFilter(req.userId, req.profileAccessToken, req[profileAdmission]);
     }
 
