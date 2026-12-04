@@ -71,7 +71,7 @@ volumes:
 
 Откройте `http://SERVER_IP:12380`. Начальный пароль задаётся через `INPX_ADMIN_PASSWORD` или выводится в журнал при первом запуске.
 
-При обновлении используйте тот же том или папку. Если в журнале, «Профилях» или «Настройках» появилось предупреждение о хранилище, скачайте полный бэкап перед сменой подключения. [Подробности](https://github.com/AceAsket/inpx-web#запуск-rust-в-docker)
+При обновлении используйте тот же том или папку. Rust-образ выводит предупреждение о риске потери данных в журнале, «Профилях» и «Настройках». Перед сменой подключения скачайте полный бэкап. [Подробности](https://github.com/AceAsket/inpx-web#запуск-rust-в-docker)
 
 ### Caddy на Synology
 
@@ -214,7 +214,7 @@ Replace the service's data mount with `/path/to/inpx-web-data:/usr/local/bin/.in
 
 Open `http://SERVER_IP:12380`. Set `INPX_ADMIN_PASSWORD` or find the generated password in the first startup log.
 
-Reuse the same volume or folder on updates. If the logs or admin UI warn about storage, download a full backup before changing the mount. [Details](https://github.com/AceAsket/inpx-web#запуск-rust-в-docker)
+Reuse the same volume or folder on updates. The Rust image reports storage risks in the logs and admin UI. Download a full backup before changing the mount. [Details](https://github.com/AceAsket/inpx-web#запуск-rust-в-docker)
 
 ### Caddy on Synology
 

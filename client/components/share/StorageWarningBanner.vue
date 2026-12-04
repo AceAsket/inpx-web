@@ -1,5 +1,5 @@
 <template>
-    <aside v-if="dismissed !== warningKey" class="storage-warning" aria-label="Риск потери данных">
+    <aside v-if="!isDismissed" class="storage-warning" aria-label="Риск потери данных">
         <q-icon class="storage-warning__icon" name="la la-exclamation-triangle" size="20px" aria-hidden="true" />
         <div class="storage-warning__copy">
             <strong>Риск потери профилей и настроек</strong>
@@ -12,27 +12,42 @@
 </template>
 
 <script>
-import {computed, ref} from 'vue';
+import {computed, reactive} from 'vue';
+import {useStore} from 'vuex';
 
 const storageKey = 'inpx-dismissed-storage-warning';
-const dismissed = ref('');
-try {
-    dismissed.value = sessionStorage.getItem(storageKey) || '';
-} catch {
-    // The warning can still be dismissed when browser storage is disabled.
-}
+const dismissed = reactive(new Map());
 </script>
 
 <script setup>
 const props = defineProps({warning: {type: Object, required: true}});
-const warningKey = computed(() => JSON.stringify([
-    window.location.pathname, props.warning.path, props.warning.filesystem, props.warning.reason,
-]));
+const store = useStore();
+const rootPath = computed(() => store.state.config.rootPathStatic || '');
+const libraryKey = computed(() => `${storageKey}:${rootPath.value}`);
+const warningParts = computed(() => [props.warning.path, props.warning.filesystem, props.warning.reason]);
+const warningKey = computed(() => JSON.stringify(warningParts.value));
+const isDismissed = computed(() => {
+    const key = libraryKey.value;
+    if (dismissed.has(key))
+        return dismissed.get(key) === warningKey.value;
+    try {
+        const saved = sessionStorage.getItem(key);
+        if (saved !== null)
+            return saved === warningKey.value;
+
+        // RC10 stored one dismissal under the browser entry path, with an optional trailing slash.
+        const legacy = sessionStorage.getItem(storageKey);
+        const root = rootPath.value.replace(/\/+$/, '');
+        return [root, `${root}/`].some(path => legacy === JSON.stringify([path, ...warningParts.value]));
+    } catch {
+        return false;
+    }
+});
 
 function dismiss() {
-    dismissed.value = warningKey.value;
+    dismissed.set(libraryKey.value, warningKey.value);
     try {
-        sessionStorage.setItem(storageKey, dismissed.value);
+        sessionStorage.setItem(libraryKey.value, warningKey.value);
     } catch {
         // Keep the dismissal for the current page.
     }
