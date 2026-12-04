@@ -944,7 +944,7 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         await check(regular,jsonRoot+'?user=blocked-fixture',404);
         await check(regular,feed,401);
         const privatePage = await privateFeed(regular,feed,scoped.id,alice);
-        assert.match(privatePage.links.find(link=>link.rel==='search').href,/\{&query\}$/);
+        assert(privatePage.links.find(link=>link.rel==='search').href.endsWith('&query={query}'));
         const listPath = jsonRoot+'/reading-lists/list?id=published-fixture';
         const identity = await (await check(regular,jsonRoot+'/reading-profiles',200)).json();
         assert(identity.navigation.some(link=>link.title==='Protected fixture' && new URL(link.href,regular.url).searchParams.get('user')===scoped.login));
