@@ -57,7 +57,7 @@ function publication(entry, req, page) {
         for (const value of acquisitionLinks.forBook({...book, _uid:uid}, page.config, req.opdsUser))
             if (!links.some(item => item.href === value.href && item.type === value.type))
                 links.push({...value, rel:'http://opds-spec.org/acquisition'});
-        if (!images.length) images.push({href:(page.config.rootPathStatic || '') + '/cover/by-uid?uid=' + encodeURIComponent(uid), type:'image/jpeg'});
+        if (!images.length) images.push({href:acquisitionLinks.coverForBook(uid, page.config, req.opdsUser), type:'image/jpeg'});
     }
     const self = page.scopedHref(page.opdsRoot + '/book',req,{uid});
     const canonical = href => {const url=new URL(href,'http://opds.invalid');url.searchParams.sort();return url.href;};
@@ -71,7 +71,11 @@ function publication(entry, req, page) {
 function makeFeed(content, req, page) {
     const links = array(content.link || page.baseLinks(req)).map(value => link(value,page)).filter(value => value && value.type !== 'application/opensearchdescription+xml');
     const search = links.find(value => value.rel === 'search');
-    if (search) {search.href = page.scopedHref(page.opdsRoot + '/search', req) + (page.getScopeUserId(req) ? '{&query}' : '{?query}'); search.type = feedType; search.templated = true;}
+    if (search) {
+        search.href = page.scopedHref(page.opdsRoot + '/search', req) + (page.getScopeUserId(req) ? '&query={query}' : '{?query}');
+        search.type = feedType;
+        search.templated = true;
+    }
     const publications = [], navigation = [];
     for (const entry of content.entry || []) {
         if (entry[bookRecord] || page.id === 'book') {publications.push(entry); continue;}

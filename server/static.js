@@ -650,7 +650,8 @@ module.exports = (app, config, webWorker = null, security = null) => {
 
             const query = new URLSearchParams({uid: bookUid});
             if (req.query.filename === 'ascii') query.set('filename', 'ascii');
-            if (req.query.user) query.set('user', String(req.query.user));
+            const profileId = req.opdsUser?.id || req.profileAccessIdentity?.user?.id;
+            if (req.query.user && profileId) query.set('user', profileId);
             res.redirect(302, `${href}?${query}`);
         } catch(e) {
             log(LM_ERR, `book by uid error: ${e.message}`);

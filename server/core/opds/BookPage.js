@@ -1,4 +1,3 @@
-const path = require('path');
 const _ = require('lodash');
 const dayjs = require('dayjs');
 
@@ -321,20 +320,9 @@ class BookPage extends BasePage {
                         e.link.push(this.makeLink({href, rel, type: navigationType, title: this.escape(title)}));
                 }
 
-                let coverHref = bookInfo.cover || '';
-                let coverType = 'image/jpeg';
-                if (coverHref && path.extname(coverHref) == '.png')
-                    coverType = 'image/png';
-
-                if (!coverHref && bookUid) {
-                    coverHref = `${this.config.rootPathStatic || ''}/cover/by-uid?uid=${encodeURIComponent(bookUid)}`;
-                    coverType = 'image/png';
-                }
-
-                if (coverHref) {
-                    e.link.push(this.imgLink({href: coverHref, type: coverType}));
-                    e.link.push(this.imgLink({href: coverHref, type: coverType, thumb: true}));
-                }
+                const coverHref = acquisitionLinks.coverForBook(bookUid, this.config, req.opdsUser);
+                e.link.push(this.imgLink({href: coverHref}));
+                e.link.push(this.imgLink({href: coverHref, thumb: true}));
 
                 entry.push(e);
             }

@@ -828,7 +828,7 @@ impl Policy {
             let value = value.to_str().map_err(|_| Forward)?;
             if value.split(',').map(str::trim).any(|token| {
                 !token.is_empty()
-                    && !["keep-alive", "close", "upgrade"]
+                    && !["keep-alive", "close", "upgrade", "te"]
                         .iter()
                         .any(|name| name.eq_ignore_ascii_case(token))
             }) {

@@ -58,6 +58,25 @@ module.exports = async function checkOpds2(url, {adminPassword='browser-speech-t
         assert.equal((await fetch(url+'/opds/v2?user='+userId)).status,401);
         const scoped=await read('/opds/v2?user='+userId,headers);assert.match(scoped.response.headers.get('cache-control'),/private.*no-store/);
         for(const link of [...scoped.body.links,...scoped.body.navigation].filter(link=>!link.templated))assert.equal(new URL(link.href,url).searchParams.get('user'),userId);
+        const scopedSearch=scoped.body.links.find(link=>link.rel==='search').href;
+        // KOReader expects the query parameter name outside the template expression.
+        assert(scopedSearch.endsWith('&query={query}'));
+        const scopedResults=await read(scopedSearch.replace('{query}','Packaged'),headers);
+        const scopedBook=scopedResults.body.publications.find(item=>item.metadata.identifier===book.metadata.identifier);
+        assert(scopedBook,'Search must return the fixture in the selected profile');
+        const scopedDownload=scopedBook.links.find(link=>link.rel==='http://opds-spec.org/acquisition'&&link.type==='application/fb2+xml');
+        const asset = new URL(scopedDownload.href,url);
+        assert.equal(asset.searchParams.get('user'),userId);
+        assert.equal((await fetch(asset,{headers,method:'HEAD'})).status,200);
+        const redirect=await fetch(asset,{headers,redirect:'manual'});
+        assert.equal(redirect.status,302);
+        const location=new URL(redirect.headers.get('location'),url);
+        assert.equal(location.searchParams.get('user'),userId);
+        assert.match(await (await fetch(location,{headers})).text(),/<FictionBook\b/);
+        const cover=new URL(scopedBook.images[0].href,url);
+        assert.equal(cover.searchParams.get('user'),userId);
+        assert.match((await fetch(cover,{headers})).headers.get('content-type'),/^image\//);
+        for(const target of [asset,location,cover]) assert.equal((await fetch(target)).status,401);
         const userLogin=await request({action:'login-user-profile',login:'opds-two',password:'opds-two-fixture'});
         common={csrfToken:common.csrfToken,...userLogin};delete common.requestId;
         await request({action:'update-reader-progress',bookUid:uid,progress:{percent:.4,textSnippet:'Smoke text'}});

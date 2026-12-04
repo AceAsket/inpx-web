@@ -358,7 +358,7 @@ impl Opds {
                 .profile
                 .map(|profile| profile.preferred_format.clone())
                 .unwrap_or_default(),
-            fallback_cover: Some(false),
+            fallback_cover: None,
         };
         let updated = catalogue.index_update["updatedAt"]
             .as_str()
@@ -857,11 +857,9 @@ fn render_atom(
             ACQ_FEED,
         )];
         if let Some(edition) = book.book {
-            links.extend(acquisition(
-                &context,
-                &urls::component(&book.uid),
-                &edition.extension,
-            ));
+            let uid = urls::component(&book.uid);
+            links.extend(acquisition(&context, &uid, &edition.extension));
+            links.push(context.cover_link(&uid));
             if !edition.series.is_empty() {
                 links.push(Link::new(
                     context.catalog("/series", Some(("series", &format!("={}", edition.series)))),

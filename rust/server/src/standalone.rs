@@ -1174,6 +1174,7 @@ impl State {
                         &state.index.sources(),
                         state.access.kosync_enabled().then_some(&state.access),
                         &restriction,
+                        grant.scope.as_ref().map(|scope| scope.id.as_str()),
                     )
                 };
                 let owner = (download && state.metrics.activity.is_some())

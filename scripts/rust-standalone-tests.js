@@ -932,7 +932,7 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         assert.match(response.headers.get('vary'),/Authorization.*Cookie/i);
         const payload = await response.json();
         for (const link of [...payload.links,...payload.navigation]) {
-            assert.equal(new URL(link.href.replace('{&query}',''),server.url).searchParams.get('user'),id);
+            assert.equal(new URL(link.href,server.url).searchParams.get('user'),id);
         }
         return payload;
     };
@@ -1098,6 +1098,23 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         await check(shared,jsonRoot,401,{headers:wrong});
         await check(shared,jsonRoot,200,{headers:sharedHeaders});
         await check(shared,root,200,{headers:unpadded});
+        // LuaSocket sends this Connection option even without a TE field.
+        const luaSocketFeed = headers => new Promise((resolve, reject) => {
+            httpRequest(shared.url + root, {headers, signal: AbortSignal.timeout(5000)}, async response => {
+                try {
+                    response.setEncoding('utf8');
+                    let body = '';
+                    for await (const chunk of response) body += chunk;
+                    resolve({status:response.statusCode, body});
+                } catch (error) { reject(error); }
+            }).on('error', reject).end();
+        });
+        for (const extra of [{connection:'close'}, {connection:'close, TE'}, {connection:'close, te', te:'trailers'}]) {
+            const reply = await luaSocketFeed({...sharedHeaders, ...extra, accept:'application/atom+xml'});
+            assert.equal(reply.status, 200, JSON.stringify(extra));
+            assert.match(reply.body, /<feed[\s>]/);
+        }
+        assert.equal((await luaSocketFeed({connection:'close, TE'})).status, 401);
         await privateFeed(shared,feed,scoped.id,sharedHeaders);
         await check(shared,otpFeed,401,{headers:sharedHeaders});
         await privateFeed(shared,otpFeed,otp.id,app);
@@ -4169,14 +4186,14 @@ async function verifyProfileGenreFilters(binary, root) {
         assert.equal(opdsBlocked.status, 404);
         const guestRule = await adminClient.send('set-user-genre-filter', {
             targetUserId: 'default',
-            genreFilter: {mode: 'exclude', genres: ['love_erotica']},
+            genreFilter: {mode: 'exclude', genres: ['love_erotica','child_tale']},
             ...adminAuth,
         });
         assert(!guestRule.error, guestRule.error);
         const guest = await connect(server.url, '/reader');
         try {
             const found = await guest.send('bookSearch', {userId: 'admin', query: {del: '0'}});
-            assert.deepEqual(found.found.map(book => book.title).sort(), ['Книга звёзд', 'Книга сказок']);
+            assert.deepEqual(found.found.map(book => book.title), ['Книга звёзд']);
         } finally {
             guest.close();
         }
@@ -4189,6 +4206,36 @@ async function verifyProfileGenreFilters(binary, root) {
             assert.equal((await fetch(allowed, {headers: kidOpdsAuth})).status, 200);
         }
         assert.equal((await fetch(`${server.url}/reader/cover/3`)).status, 403);
+        const kidRoot = await (await fetch(server.url+'/opds/v2?user=kid',{headers:kidOpdsAuth})).json();
+        const template = kidRoot.links.find(link=>link.rel==='search').href;
+        assert(template.endsWith('&query={query}'));
+        const searchPath = template.replace('{query}',encodeURIComponent('Книга'));
+        const searched = await fetch(server.url+searchPath,{headers:kidOpdsAuth});
+        assert.equal(searched.status,200);
+        const [publication] = (await searched.json()).publications;
+        const atom = await fetch(server.url+'/opds/book?'+new URLSearchParams({uid:childUid,user:'kid'}),{headers:kidOpdsAuth});
+        assert.equal(atom.status,200);
+        const atomLinks=[];
+        const parser=require('sax').parser(true);
+        parser.onopentag=node=>{if(node.name==='link')atomLinks.push(node.attributes);};
+        parser.write(await atom.text()).close();
+        for (const [downloads, cover] of [[publication.links, publication.images[0]], [atomLinks, atomLinks.find(link=>link.rel==='http://opds-spec.org/image')]]) {
+            const download=downloads.find(link=>link.rel==='http://opds-spec.org/acquisition' && link.type==='application/fb2+xml');
+            const asset=new URL(download.href,server.url);
+            assert.equal(asset.searchParams.get('user'),kidId);
+            const redirect=await fetch(asset,{headers:kidOpdsAuth,redirect:'manual'});
+            assert.equal(redirect.status,302);
+            const location=new URL(redirect.headers.get('location'),server.url);
+            assert.equal(location.searchParams.get('user'),kidId);
+            const received=await fetch(location,{headers:{...kidOpdsAuth,range:'bytes=0-31'}});
+            assert.equal(received.status,206);
+            assert.equal((await received.arrayBuffer()).byteLength,32);
+            const imageUrl=new URL(cover.href,server.url);
+            assert.equal(imageUrl.searchParams.get('user'),kidId);
+            const image=await fetch(imageUrl,{headers:kidOpdsAuth});
+            assert.equal(image.status,200);
+            assert.equal(image.headers.get('content-type'),'image/png');
+        }
 
         const kidTrySelfStrip = await kidClient.send('update-user-profile', {
             targetUserId: kidId,

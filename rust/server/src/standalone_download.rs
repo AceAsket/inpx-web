@@ -48,6 +48,7 @@ pub(crate) struct Requested {
     format: Option<Format>,
     gzip: bool,
     ascii_only: bool,
+    scoped: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -755,6 +756,7 @@ impl Downloads {
         let mut ascii_only = false;
         let mut query_format = None;
         let mut zip = false;
+        let mut scoped = false;
         for (name, value) in
             url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
         {
@@ -767,6 +769,7 @@ impl Downloads {
                     query_format = Some(value.trim().to_ascii_lowercase())
                 }
                 "zip" => zip = value == "1",
+                "user" => scoped = true,
                 _ => {}
             }
         }
@@ -798,6 +801,7 @@ impl Downloads {
             format,
             gzip: accepts_gzip(request.headers()),
             ascii_only,
+            scoped,
         }))
     }
 
@@ -808,6 +812,7 @@ impl Downloads {
         sources: &[Source],
         sync: Option<&Access>,
         restriction: &GenreFilter,
+        profile_id: Option<&str>,
     ) -> Result<Prepared, StatusCode> {
         let initial = match &request.target {
             Target::ByUid => None,
@@ -864,6 +869,11 @@ impl Downloads {
             query.append_pair("uid", &book.uid);
             if request.ascii_only {
                 query.append_pair("filename", "ascii");
+            }
+            if request.scoped
+                && let Some(profile_id) = profile_id
+            {
+                query.append_pair("user", profile_id);
             }
             href.push('?');
             href.push_str(&query.finish());
