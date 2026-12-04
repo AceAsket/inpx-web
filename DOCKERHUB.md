@@ -45,7 +45,7 @@ docker run -d \
   -e LIBDIR=/library \
   -e CACHE_DIR=/usr/local/bin/.inpx-web/cache \
   -e INPX_COVER_CACHE_SIZE_MB=512 \
-  -v /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web \
+  --mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web \
   -v /mnt/user/books/my-library:/library:ro \
   aceasket/inpx-web-7z:latest
 ```
@@ -75,7 +75,7 @@ docker run -d \
     {"id":"flibusta-rus-ec","name":"Flibusta lib.rus.ec","inpx":"/library/fb2.flibusta.lib.rus.ec.7z/fb2.flibusta.lib.rus.ec.7z.inpx","libDir":"/library/fb2.flibusta.lib.rus.ec.7z"},
     {"id":"flibusta-net","name":"Fb2.Flibusta.Net","inpx":"/library/fb2.Flibusta.Net/flibusta_fb2_local.inpx","libDir":"/library/fb2.Flibusta.Net"}
   ]' \
-  -v /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web \
+  --mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web \
   -v /mnt/user/Torrents:/library:ro \
   aceasket/inpx-web-7z:latest
 ```
@@ -99,7 +99,11 @@ services:
       CACHE_DIR: /usr/local/bin/.inpx-web/cache
       INPX_COVER_CACHE_SIZE_MB: "512"
     volumes:
-      - /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web
+      - type: bind
+        source: /path/to/inpx-web-data
+        target: /usr/local/bin/.inpx-web
+        bind:
+          create_host_path: false
       - /mnt/user/books/my-library:/library:ro
 ```
 
@@ -171,7 +175,7 @@ docker run -d \
   -e LIBDIR=/library \
   -e INPX_METRICS_ENABLED=true \
   -e INPX_METRICS_PATH=/metrics \
-  -v /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web \
+  --mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web \
   -v /mnt/user/books/my-library:/library:ro \
   aceasket/inpx-web-7z:latest
 ```

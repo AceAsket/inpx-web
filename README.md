@@ -36,19 +36,55 @@
 
 ## Запуск Rust в Docker
 
-Замените путь к папке библиотеки и имя файла `.inpx` на свои.
+### Portainer Stack и Docker Compose
 
-```sh
-docker run -d --name inpx-web --restart unless-stopped \
-  -p 12380:12380 \
-  -e INPX=/library/my-library.inpx \
-  -e LIBDIR=/library \
-  -v inpx-web-data:/usr/local/bin/.inpx-web \
-  -v /path/to/library:/library:ro \
-  aceasket/inpx-web-7z:2.0.4
+В Portainer откройте **Stacks → Add stack → Web editor**. Подставьте абсолютный путь к папке с книгами на хосте Docker и имя своего INPX-файла. Для запуска из терминала сохраните пример в `compose.yaml` и выполните `docker compose up -d`.
+
+```yaml
+services:
+  inpx-web:
+    image: aceasket/inpx-web-7z:2.0.4
+    restart: unless-stopped
+    ports:
+      - "12380:12380"
+    environment:
+      INPX: /library/my-library.inpx
+      LIBDIR: /library
+    volumes:
+      - inpx-web-data:/usr/local/bin/.inpx-web
+      - type: bind
+        source: /path/to/library
+        target: /library
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  inpx-web-data:
 ```
 
-Откройте `http://localhost:12380` на сервере или укажите его адрес вместо `localhost`. Профили и настройки сохраняются в томе `inpx-web-data`. [Пример Docker Compose](./docker-compose.full.yml) · [Docker Hub](https://hub.docker.com/r/aceasket/inpx-web-7z)
+Откройте `http://localhost:12380` на сервере или подставьте его адрес. Именованный том хранит настройки, профили, полки, закладки и прогресс чтения. При обновлении меняйте тег образа в существующем стеке и используйте тот же том. При переносе установки сначала скачайте полный бэкап или скопируйте данные остановленного контейнера. [Docker Hub](https://hub.docker.com/r/aceasket/inpx-web-7z)
+
+### Своя папка данных на NAS
+
+Чтобы хранить данные в папке на NAS, замените подключение `inpx-web-data:/usr/local/bin/.inpx-web` в сервисе на bind-mount. Создайте папку заранее или укажите уже существующую папку с данными. `create_host_path: false` останавливает запуск с ошибкой, если путь отсутствует. Для `docker run` используйте `--mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web`. [Bind mounts в Docker](https://docs.docker.com/engine/storage/bind-mounts/)
+
+```yaml
+      - type: bind
+        source: /path/to/inpx-web-data
+        target: /usr/local/bin/.inpx-web
+        bind:
+          create_host_path: false
+```
+
+| Система | Пример папки данных на хосте |
+| --- | --- |
+| ASUSTOR | `/volume1/Docker/inpx-web-data` |
+| Synology | `/volume1/docker/inpx-web-data` |
+| QNAP | `/share/Container/inpx-web-data` |
+| Unraid | `/mnt/user/appdata/inpx-web-data` |
+
+Подставьте путь к реальной общей папке на диске вашего NAS. При риске потери данных Rust-образ покажет путь и тип файловой системы в журнале запуска и предупреждении в «Профилях» и «Настройках». Предположение об анонимном томе можно сверить в **Portainer → Containers → Inspect → Mounts**. Перед сменой подключения скачайте полный бэкап в «Настройки → Резервная копия».
 
 При стандартном запуске Docker сервер слушает `0.0.0.0:12380`. Чтобы открыть библиотеку на внешнем порту `12382`, задайте в Compose проброс `12382:12380`. Чтобы изменить внутренний порт, задайте `PORT` в окружении контейнера и укажите тот же порт справа в пробросе. Переменная `HOST` задаёт адрес слушателя внутри контейнера.
 

@@ -295,7 +295,7 @@ docker run -d \
   -e CACHE_DIR=/usr/local/bin/.inpx-web/cache \
   -e INPX_BOOK_CACHE_SIZE_MB=2048 \
   -e INPX_COVER_CACHE_SIZE_MB=512 \
-  -v /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web \
+  --mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web \
   -v /mnt/user/books/my-library:/library:ro \
   aceasket/inpx-web-7z:2.0.4
 ```
@@ -316,7 +316,7 @@ docker run -d \
   -e CACHE_DIR=/usr/local/bin/.inpx-web/cache \
   -e INPX_BOOK_CACHE_SIZE_MB=2048 \
   -e INPX_COVER_CACHE_SIZE_MB=512 \
-  -v /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web \
+  --mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web \
   -v /mnt/user/books/my-library:/library:ro \
   aceasket/inpx-web-7z:2.0.4
 ```
@@ -726,7 +726,7 @@ docker run -d \
   -e SMTP_USER=user@example.com \
   -e SMTP_PASS=<smtp_password> \
   -e EMAIL_FROM=user@example.com \
-  -v /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web \
+  --mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web \
   -v /mnt/user/books/my-library:/library:ro \
   aceasket/inpx-web-7z:2.0.4
 ```

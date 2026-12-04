@@ -20,9 +20,13 @@ services:
       # MOBI7/KF8 conversion is enabled by default in the full image.
       # INPX_MOBI_ENABLED: "false"
     volumes:
-      - /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web
+      - type: bind
+        source: /path/to/inpx-web-data
+        target: /usr/local/bin/.inpx-web
+        bind:
+          create_host_path: false
       # Left side is a host path, right side is a path inside the container.
       # INPX=/library/... and LIBDIR=/library must point to this mounted path.
-      - /mnt/user/books/my-library:/library:ro
-      # - /mnt/user/appdata/inpx-web-fb2cng:/config/fb2cng:ro
-      # - /mnt/user/appdata/inpx-web-opds:/config/opds:ro
+      - /path/to/library:/library:ro
+      # - /path/to/fb2cng-config:/config/fb2cng:ro
+      # - /path/to/opds-config:/config/opds:ro

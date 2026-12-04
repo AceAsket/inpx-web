@@ -43,25 +43,35 @@ Android-клиент подключается по QR с адресом без �
 
 Docker-образы выпускаются для Linux x64 (`linux/amd64`), standalone ZIP — для Linux x64 и ARM64. Из ZIP запускайте `inpx-web`, после сборки Cargo — `inpx-server --standalone`. [Запуск без Docker](https://github.com/AceAsket/inpx-web#запуск-rust-без-docker)
 
-### Быстрый запуск
+### Portainer Stack и Docker Compose
 
-Замените пути на свои. В `/path/to/library` должны находиться INPX-индекс и архивы библиотеки.
+В Portainer откройте **Stacks → Add stack → Web editor**. Подставьте путь к книгам и имя INPX-файла. В терминале сохраните пример в `compose.yaml` и выполните `docker compose up -d`.
 
-```sh
-docker run -d \
-  --name inpx-web \
-  --restart unless-stopped \
-  -p 12380:12380 \
-  -e INPX=/library/my-library.inpx \
-  -e LIBDIR=/library \
-  -v /path/to/data:/usr/local/bin/.inpx-web \
-  -v /path/to/library:/library:ro \
-  aceasket/inpx-web-7z:2.0.4
+```yaml
+services:
+  inpx-web:
+    image: aceasket/inpx-web-7z:2.0.4
+    restart: unless-stopped
+    ports:
+      - "12380:12380"
+    environment:
+      INPX: /library/my-library.inpx
+      LIBDIR: /library
+    volumes:
+      - inpx-web-data:/usr/local/bin/.inpx-web
+      - /path/to/library:/library:ro
+
+volumes:
+  inpx-web-data:
 ```
 
-Откройте `http://SERVER_IP:12380`. Пути `INPX` и `LIBDIR` указываются **внутри контейнера**. При первом запуске дождитесь индексации; её продолжительность зависит от размера библиотеки. Свой начальный пароль администратора задаётся через `INPX_ADMIN_PASSWORD`. На новой установке без этой настройки пароль генерируется и выводится в журнал запуска. При обновлении пароль существующего профиля сохраняется.
+### Запуск с папкой данных на NAS
 
-Каталог `/usr/local/bin/.inpx-web` должен быть постоянным: в нём хранятся настройки, профили, позиции чтения, закладки, списки, индекс и кэш. Книги монтируются отдельно, обычно только для чтения. При обновлении пересоздайте контейнер с новым тегом, сохранив свои тома, порты, сеть и переменные окружения.
+Для bind-mount используйте `/path/to/inpx-web-data:/usr/local/bin/.inpx-web` вместо тома в сервисе. Укажите существующую папку на диске NAS. Примеры путей на хосте — `/volume1/Docker/inpx-web-data` на ASUSTOR, `/volume1/docker/inpx-web-data` на Synology, `/share/Container/inpx-web-data` на QNAP и `/mnt/user/appdata/inpx-web-data` на Unraid.
+
+Откройте `http://SERVER_IP:12380`. Начальный пароль задаётся через `INPX_ADMIN_PASSWORD` или выводится в журнал при первом запуске.
+
+При обновлении используйте тот же том или папку. Если в журнале, «Профилях» или «Настройках» появилось предупреждение о хранилище, скачайте полный бэкап перед сменой подключения. [Подробности](https://github.com/AceAsket/inpx-web#запуск-rust-в-docker)
 
 ### Caddy на Synology
 
@@ -176,25 +186,35 @@ Updating a container pinned to `latest` switches it to Rust. Stop the server and
 
 Docker images target Linux x64 (`linux/amd64`). Standalone Linux ZIPs support x64 and ARM64. Run `inpx-web` from the ZIP or `inpx-server --standalone` after a Cargo build. [Standalone guide](https://github.com/AceAsket/inpx-web#запуск-rust-без-docker)
 
-### Quick start
+### Portainer Stack and Docker Compose
 
-Replace the host paths below. `/path/to/library` must contain your INPX index and book archives.
+In Portainer, go to **Stacks → Add stack → Web editor**. Set your library path and INPX filename. From a terminal, save as `compose.yaml` and run `docker compose up -d`.
 
-```sh
-docker run -d \
-  --name inpx-web \
-  --restart unless-stopped \
-  -p 12380:12380 \
-  -e INPX=/library/my-library.inpx \
-  -e LIBDIR=/library \
-  -v /path/to/data:/usr/local/bin/.inpx-web \
-  -v /path/to/library:/library:ro \
-  aceasket/inpx-web-7z:2.0.4
+```yaml
+services:
+  inpx-web:
+    image: aceasket/inpx-web-7z:2.0.4
+    restart: unless-stopped
+    ports:
+      - "12380:12380"
+    environment:
+      INPX: /library/my-library.inpx
+      LIBDIR: /library
+    volumes:
+      - inpx-web-data:/usr/local/bin/.inpx-web
+      - /path/to/library:/library:ro
+
+volumes:
+  inpx-web-data:
 ```
 
-Open `http://SERVER_IP:12380`. `INPX` and `LIBDIR` must refer to paths **inside the container**. Wait for initial indexing; the time required depends on the library size. Set `INPX_ADMIN_PASSWORD` to supply your own initial admin password. On a new installation without this setting, a password is generated and printed in the startup log. Existing profile passwords are preserved on upgrade.
+### Bind-mount a NAS data folder
 
-Keep `/usr/local/bin/.inpx-web` in a persistent volume: it stores settings, profiles, reading positions, bookmarks, lists, the index and caches. Mount your books separately, normally read-only. To update, recreate the container with the new image tag while preserving your volumes, ports, network and environment variables.
+Replace the service's data mount with `/path/to/inpx-web-data:/usr/local/bin/.inpx-web` and point it to an existing NAS folder. Example host paths are `/volume1/Docker/inpx-web-data` (ASUSTOR), `/volume1/docker/inpx-web-data` (Synology), `/share/Container/inpx-web-data` (QNAP), and `/mnt/user/appdata/inpx-web-data` (Unraid).
+
+Open `http://SERVER_IP:12380`. Set `INPX_ADMIN_PASSWORD` or find the generated password in the first startup log.
+
+Reuse the same volume or folder on updates. If the logs or admin UI warn about storage, download a full backup before changing the mount. [Details](https://github.com/AceAsket/inpx-web#запуск-rust-в-docker)
 
 ### Caddy on Synology
 

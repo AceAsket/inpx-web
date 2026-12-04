@@ -5,6 +5,8 @@
         </template>
 
         <div class="settings-dialog-body">
+            <StorageWarningBanner v-if="canEditExternalDiscovery && config.adminLaunch?.dataStorageWarning"
+                :warning="config.adminLaunch.dataStorageWarning" />
             <h2 class="settings-heading">Личные настройки</h2>
             <details class="settings-group">
                 <summary><q-icon name="la la-book-open" />Каталог и карточки</summary>
@@ -619,6 +621,7 @@ import vueComponent from '../../vueComponent.js';
 
 import Dialog from '../../share/Dialog.vue';
 import AppConnectionSettings from '../../Library/AppConnectionSettings.vue';
+import StorageWarningBanner from '../../share/StorageWarningBanner.vue';
 import DiscoverySourceDialog from '../DiscoverySourceDialog/DiscoverySourceDialog.vue';
 import PerformancePanel from './PerformancePanel.vue';
 import ServerSettingsPanel from './ServerSettingsPanel.vue';
@@ -631,6 +634,7 @@ const componentOptions = {
     components: {
         Dialog,
         AppConnectionSettings,
+        StorageWarningBanner,
         DiscoverySourceDialog,
         PerformancePanel,
         ServerSettingsPanel,

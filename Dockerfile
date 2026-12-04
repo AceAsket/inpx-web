@@ -116,6 +116,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 FROM ${RUNTIME_IMAGE} AS runtime-base
 
 WORKDIR /app
+ENV INPX_DOCKER_IMAGE=1
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \

@@ -9,6 +9,8 @@
         </template>
 
         <div class="dialog-box profiles-dialog profiles-dialog--new">
+            <StorageWarningBanner v-if="config.profileAuthorized && config.currentUserProfile?.isAdmin && config.adminLaunch?.dataStorageWarning"
+                :warning="config.adminLaunch.dataStorageWarning" />
             <template v-if="canManageProfiles && showCreateProfileForm">
                 <p class="profile-form-intro">У каждого профиля свои книги, прогресс и настройки. Логин и пароль нужны для входа с другого устройства.</p>
                 <form class="profile-grid create-grid" @submit.prevent="createProfile">
@@ -478,6 +480,7 @@ import ReadingListsDialog from '../ReadingListsDialog/ReadingListsDialog.vue';
 import KoSyncSettings from './KoSyncSettings.vue';
 import ProfileGenreFilterEditor from './ProfileGenreFilterEditor.vue';
 import ProfileLogout from '../../share/ProfileLogout.vue';
+import StorageWarningBanner from '../../share/StorageWarningBanner.vue';
 import CurrentReadingList from '../../Library/CurrentReadingList.vue';
 const bookFormats = require('../../../../shared/BookFormats');
 const profileGenreFilter = require('../../../../shared/ProfileGenreFilter');
@@ -492,6 +495,7 @@ const componentOptions = {
         KoSyncSettings,
         ProfileGenreFilterEditor,
         ProfileLogout,
+        StorageWarningBanner,
     },
     watch: {
         'currentProfile.telegramChatId'(chatId) {

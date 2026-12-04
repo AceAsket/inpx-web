@@ -81,6 +81,8 @@ mod socket;
 mod speech;
 #[path = "standalone_startup.rs"]
 mod startup;
+#[path = "standalone_storage.rs"]
+mod storage;
 #[path = "standalone_tasks.rs"]
 mod tasks;
 #[path = "standalone_telegram.rs"]
@@ -253,6 +255,10 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     let prefix = text(&config["server"]["root"]).unwrap_or_default();
     let data = text(&config["dataDir"]).map_or(default_data, PathBuf::from);
     logging::init(args.get("--log-level"), &config, &data)?;
+    let storage_warning = storage::Warning::detect(&data);
+    if let Some(warning) = &storage_warning {
+        warning.log();
+    }
     let remote = remote::Remote::new(&config, &data)?.map(Arc::new);
     let kosync_enabled = runtime::kosync_enabled(&config);
     let fb2_download = fb2_download_enabled(&config);
@@ -436,7 +442,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         metrics,
         launch: json!({
             "host":host, "address":listener.local_addr()?.to_string(), "prefix":prefix,
-            "dataDir":data, "configFile":file
+            "dataDir":data, "configFile":file, "dataStorageWarning":storage_warning
         }),
         lease_lost: lease_lost_tx,
     });
