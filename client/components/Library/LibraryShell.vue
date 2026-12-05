@@ -9,9 +9,9 @@
                 <span class="library-shell__collection" :title="collection">{{ collection }}</span>
                 <div class="library-shell__header-actions">
                     <AppConnection class="library-shell__app-mobile" :root-path="config.rootPathStatic || ''" />
-                    <q-btn flat round :icon="settings.darkTheme ? 'la la-sun' : 'la la-moon'"
-                        :aria-label="settings.darkTheme ? 'Включить светлую тему' : 'Включить тёмную тему'"
-                        @click="store.commit('setSettings', {darkTheme: !settings.darkTheme})" />
+                    <q-btn flat round :icon="isDark ? 'la la-sun' : 'la la-moon'"
+                        :aria-label="isDark ? 'Включить светлую тему' : 'Включить тёмную тему'"
+                        @click="toggleDarkTheme" />
                     <q-btn flat round icon="la la-cog" aria-label="Настройки библиотеки" @click="settingsVisible = true" />
                 </div>
             </header>
@@ -53,12 +53,14 @@
 import {computed, ref, reactive, watch, provide, getCurrentInstance, defineAsyncComponent} from 'vue';
 import {useStore} from 'vuex';
 import {useRoute, useRouter} from 'vue-router';
+import {useQuasar} from 'quasar';
 import './librarySurfaces.css';
 import {libraryContextKey} from './libraryContext';
 import {LibraryRepository, emptyState} from './libraryRepository';
 import {catalogTarget} from './catalogSearchModel';
 import {bookUid, readable, progress, catalogRoutes, genreMapFromTree} from './libraryModel';
 import profileGenreFilter from '../../../shared/ProfileGenreFilter';
+import uiThemes from '../../../shared/UiThemes';
 import AppConnection from '../Search/AppConnection.vue';
 
 const SettingsDialog = defineAsyncComponent(() => import('../Search/SettingsDialog/SettingsDialog.vue'));
@@ -68,9 +70,10 @@ const BookInfoDialog = defineAsyncComponent(() => import('../Search/BookInfoDial
 const LibraryTools = defineAsyncComponent(() => import('../Search/LibraryTools.vue'));
 const BookActionsDialog = defineAsyncComponent(() => import('./BookActionsDialog.vue'));
 const props = defineProps({enabled: Boolean});
-const store = useStore(), route = useRoute(), router = useRouter();
+const store = useStore(), route = useRoute(), router = useRouter(), $q = useQuasar();
 const root = getCurrentInstance().proxy.$root;
 const config = computed(() => store.state.config), settings = computed(() => store.state.settings);
+const isDark = computed(() => $q.dark.isActive);
 const state = reactive(emptyState());
 const repository = new LibraryRepository(root.api, patch => Object.assign(state, patch));
 const lastCatalog = ref('/books');
@@ -98,6 +101,11 @@ const navigation = computed(() => [
 watch(() => route.fullPath, () => {
     if (catalogRoutes.has(route.path))
         lastCatalog.value = route.path === '/' && !Object.keys(route.query || {}).length ? '/books' : route.fullPath;
+    const trackedSection = (route.path === '/overview' || route.path === '/my-books' || route.path === '/profile')
+        ? route.path
+        : (catalogRoutes.has(route.path) ? '/books' : '');
+    if (trackedSection && settings.value.lastSection !== trackedSection)
+        store.commit('setSettings', {lastSection: trackedSection});
     settingsVisible.value = false;
     profilesVisible.value = false;
     listsVisible.value = false;
@@ -150,6 +158,10 @@ watch(() => props.enabled, enabled => {
     if (!enabled) {settingsVisible.value = false; profilesVisible.value = false; detailsVisible.value = false; listsVisible.value = false; actionsVisible.value = false; returnToActions.value = false;}
 });
 
+function toggleDarkTheme() {
+    const nextDark = !isDark.value;
+    store.commit('setSettings', {darkTheme: nextDark, themeMode: nextDark ? 'dark' : 'light'});
+}
 function openBook(book) {
     if (readable(book, config.value)) router.push({path: '/reader', query: {bookUid: bookUid(book)}});
     else openActions(book);
@@ -162,6 +174,15 @@ function openActions(book) {
     actionsVisible.value = true;
 }
 function openCard(book) {
+    const action = uiThemes.normalizeBookClickAction(settings.value.bookClickAction);
+    if (action === 'details') {
+        openDetails(book, false);
+        return;
+    }
+    if (action === 'reader') {
+        openBook(book);
+        return;
+    }
     openActions(book);
 }
 function detailsVisibilityChanged(visible) {

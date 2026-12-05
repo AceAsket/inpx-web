@@ -316,6 +316,69 @@ async function testLibraryBookActionsHideUnsupportedReadingAndUnknownSize() {
     assert.equal(value.markedRead, true); assert.deepEqual(events, ['updated']); assert.equal(errors.length, 1);
 }
 
+async function testUiThemesContrastModesAndReaderPreferences() {
+    const uiThemes = require('../shared/UiThemes');
+    const ReadingListStore = require('../server/core/ReadingListStore');
+
+    assert.equal(uiThemes.UI_THEMES.length, 6);
+    for (const theme of uiThemes.UI_THEMES) {
+        for (const isDark of [false, true]) {
+            const resolved = uiThemes.resolveThemeTokens(theme.id, isDark, '');
+            assert.equal(resolved.id, theme.id);
+            assert(uiThemes.contrastRatio(resolved.palette.primary, resolved.palette.surface) >= 4.5,
+                `${theme.id} (${isDark ? 'dark' : 'light'}) primary must pass WCAG AA on surface`);
+            assert(uiThemes.contrastRatio(resolved.palette.onPrimary, resolved.palette.primary) >= 4.5,
+                `${theme.id} (${isDark ? 'dark' : 'light'}) onPrimary must pass WCAG AA on primary`);
+            assert(uiThemes.contrastRatio(resolved.palette.text, resolved.palette.bg) >= 7,
+                `${theme.id} (${isDark ? 'dark' : 'light'}) text must have high contrast on bg`);
+        }
+    }
+
+    const lightYellow = uiThemes.resolveThemeTokens('emerald', false, '#ffee00');
+    assert.equal(lightYellow.accentInfo.adjusted, true);
+    assert(lightYellow.accentInfo.finalRatio >= 4.5, 'Low-contrast light accent must be auto-adjusted to >= 4.5:1');
+    const darkNavy = uiThemes.resolveThemeTokens('oled', true, '#111830');
+    assert.equal(darkNavy.accentInfo.adjusted, true);
+    assert(darkNavy.accentInfo.finalRatio >= 4.5, 'Low-contrast dark accent must be auto-adjusted to >= 4.5:1');
+    const goodAccent = uiThemes.resolveThemeTokens('emerald', false, '#00796f');
+    assert.equal(goodAccent.accentInfo.adjusted, false);
+    assert(goodAccent.accentInfo.finalRatio >= 4.5);
+
+    assert.equal(uiThemes.resolveEffectiveDark('', false, true), false);
+    assert.equal(uiThemes.resolveEffectiveDark('', true, false), true);
+    assert.equal(uiThemes.resolveEffectiveDark('auto', false, true), true);
+    assert.equal(uiThemes.resolveEffectiveDark('auto', true, false), false);
+    assert.equal(uiThemes.resolveEffectiveDark('light', true, true), false);
+    assert.equal(uiThemes.resolveEffectiveDark('dark', false, false), true);
+
+    assert.equal(uiThemes.resolveStartPath('overview', '/my-books'), '/overview');
+    assert.equal(uiThemes.resolveStartPath('catalog', '/my-books'), '/books');
+    assert.equal(uiThemes.resolveStartPath('my-books', '/books'), '/my-books');
+    assert.equal(uiThemes.resolveStartPath('last', '/my-books'), '/my-books');
+    assert.equal(uiThemes.resolveStartPath('last', '/evil'), '/overview');
+    assert.equal(uiThemes.normalizeBookClickAction('reader'), 'reader');
+    assert.equal(uiThemes.normalizeBookClickAction('details'), 'details');
+    assert.equal(uiThemes.normalizeBookClickAction('invalid'), 'actions');
+
+    assert.equal(uiThemes.resolveReaderThemeForApp('sepia', false, true, 'oled'), 'sepia');
+    assert.equal(uiThemes.resolveReaderThemeForApp('light', true, true, 'oled'), 'oled');
+    assert.equal(uiThemes.resolveReaderThemeForApp('light', true, true, 'sepia'), 'warm-dark');
+    assert.equal(uiThemes.resolveReaderThemeForApp('oled', true, true, 'emerald'), 'oled');
+    assert.equal(uiThemes.resolveReaderThemeForApp('oled', true, false, 'sepia'), 'sepia');
+    assert.equal(uiThemes.resolveReaderThemeForApp('dark', true, false, 'emerald'), 'light');
+    assert.equal(uiThemes.resolveReaderThemeForApp('eink', true, true, 'oled'), 'eink');
+
+    const store = Object.create(ReadingListStore.prototype);
+    const oledPrefs = store.normalizeReaderPreferences({theme: 'oled', followAppTheme: true});
+    assert.equal(oledPrefs.theme, 'oled');
+    assert.equal(oledPrefs.followAppTheme, true);
+    const warmPrefs = store.normalizeReaderPreferences({theme: 'warm-dark'});
+    assert.equal(warmPrefs.theme, 'warm-dark');
+    assert.equal(warmPrefs.followAppTheme, false);
+    const invalidPrefs = store.normalizeReaderPreferences({theme: 'neon'});
+    assert.equal(invalidPrefs.theme, 'dark');
+}
+
 module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndependently, testLibraryHomeCoalescesConcurrentRefreshes,
     testLibraryHomeClearsPrivateDataAndRejectsLateProfileResponses, testLibraryHomeProtectsProfileSwitchBeforeNewConfigArrives,
     testLibraryHomeFallbackDoesNotOpenLoginAndKeepsHistoryWhenListsFail, testLibraryHomeRetainsCachedShelvesOnFailureAndAllowsRetry,
@@ -325,4 +388,5 @@ module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndepe
     testLibraryBooksUseStructuredProgressStableIdsAndRealAvailability,
     testLibrarySearchPreservesMatchingModesAndNeverSearchesBlankWildcards, testOverviewSearchUsesEffectiveCatalogLanguageScope,
     testLibraryDialogsSupportLazyInitialOpening,
-    testLibraryPaginationHandlesLargeCatalogsWithoutUnboundedButtons, testLibraryBookActionsHideUnsupportedReadingAndUnknownSize];
+    testLibraryPaginationHandlesLargeCatalogsWithoutUnboundedButtons, testLibraryBookActionsHideUnsupportedReadingAndUnknownSize,
+    testUiThemesContrastModesAndReaderPreferences];

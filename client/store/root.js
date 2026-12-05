@@ -27,6 +27,14 @@ const state = {
         showJson: false,
         showNewReleaseAvailable: true,
         darkTheme: false,
+        themeMode: '',
+        uiTheme: 'emerald',
+        uiAccent: '',
+        uiDensity: 'normal',
+        startPage: 'overview',
+        lastSection: '/overview',
+        bookClickAction: 'actions',
+        readerFollowAppTheme: false,
         showAppPromo: true,
         showDiscoveryNewest: true,
         showDiscoveryPopular: true,
@@ -62,7 +70,18 @@ const mutations = {
         state.config = value;
     },
     setSettings(state, value) {
-        state.settings = Object.assign({}, state.settings, value);
+        const patch = Object.assign({}, value);
+        if (Object.prototype.hasOwnProperty.call(patch, 'darkTheme')
+            && !Object.prototype.hasOwnProperty.call(patch, 'themeMode')) {
+            patch.themeMode = patch.darkTheme ? 'dark' : 'light';
+        } else if (Object.prototype.hasOwnProperty.call(patch, 'themeMode')
+            && !Object.prototype.hasOwnProperty.call(patch, 'darkTheme')) {
+            if (patch.themeMode === 'dark')
+                patch.darkTheme = true;
+            else if (patch.themeMode === 'light')
+                patch.darkTheme = false;
+        }
+        state.settings = Object.assign({}, state.settings, patch);
     },
 };
 
