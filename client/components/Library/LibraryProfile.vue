@@ -15,7 +15,8 @@
                 <q-btn flat no-caps :label="config.profileAuthorized ? 'Сменить' : 'Войти'" @click="config.profileAuthorized ? library.openProfiles() : library.login()" />
             </section>
             <section class="profile-section" aria-label="Оформление">
-                <q-toggle :model-value="!!settings.darkTheme" label="Ночная тема" color="primary" @update:model-value="store.commit('setSettings', {darkTheme: $event})" />
+                <ThemeAppearancePanel />
+                <div class="profile-section__divider" />
                 <AppConnectionSettings />
             </section>
             <section class="profile-section profile-links" aria-label="Настройки профиля и библиотеки">
@@ -42,9 +43,9 @@
 
 <script setup>
 import {computed, defineAsyncComponent, ref, watch} from 'vue';
-import {useStore} from 'vuex';
 import TelegramAccountPanel from './TelegramAccountPanel.vue';
 import AppConnectionSettings from './AppConnectionSettings.vue';
+import ThemeAppearancePanel from '../share/ThemeAppearancePanel.vue';
 import DialogSurface from '../share/DialogSurface.vue';
 import ProfileLogout from '../share/ProfileLogout.vue';
 import {useLibraryPage} from './useLibraryPage';
@@ -53,8 +54,7 @@ import profileGenreFilter from '../../../shared/ProfileGenreFilter';
 const ReadingGoalsPanel = defineAsyncComponent(() => import('./ReadingGoalsPanel.vue'));
 const ProfileTotpPanel = defineAsyncComponent(() => import('./ProfileTotpPanel.vue'));
 const {library, active} = useLibraryPage('Профиль', () => {});
-const {config, settings} = library;
-const store = useStore();
+const {config} = library;
 const name = computed(() => config.value.currentUserProfile?.name || 'Общий профиль');
 const genreBadge = computed(() => profileGenreFilter.badge(config.value.currentUserProfile?.genreFilter));
 const profileSubtitle = computed(() => {
@@ -85,6 +85,7 @@ watch([active, hasReadingGoals, () => config.value.currentUserId], () => {goalsO
 h2 {font-size: 20px; line-height: 1.4; font-weight: 550; margin: 0; overflow-wrap: anywhere;}
 .profile-card p {font-size: 12px; color: var(--app-muted); margin: 5px 0 0;}
 .profile-section {padding: 24px; border-radius: 22px; background: var(--app-surface); margin-bottom: 24px;}
+.profile-section__divider {height: 1px; background: var(--app-border); margin: 18px 0 12px;}
 .profile-links {padding: 10px 24px;}
 .profile-links button {display: flex; align-items: center; gap: 16px; width: 100%; background: transparent; color: var(--app-text); border: 0; padding: 18px 0; font: inherit; cursor: pointer; text-align: left;}
 .profile-links button + button {border-top: 1px solid var(--app-border);}

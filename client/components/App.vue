@@ -24,6 +24,7 @@ import StdDialog from './share/StdDialog.vue';
 
 import Api from './Api/Api.vue';
 import LibraryShell from './Library/LibraryShell.vue';
+import uiThemes from '../../shared/UiThemes';
 
 const componentOptions = {
     components: {
@@ -34,12 +35,13 @@ const componentOptions = {
         LibraryShell,
     },
     watch: {
-        darkTheme(newValue) {
-            this.applyTheme(newValue);
+        themeSignature() {
+            this.applyTheme();
         },
         '$route.path'(path, previous) {
             this.applyPwaManifest();
             this.applyLibraryLayout();
+            this.applyTheme();
             if (previous === '/reader-lab' && path !== previous && !this.accessGranted)
                 this.$root.api?.updateConfig();
         },
@@ -49,6 +51,7 @@ const componentOptions = {
 class App {
     _options = componentOptions;
     accessGranted = false;
+    systemDark = false;
 
     created() {
         this.commit = this.$store.commit;
@@ -102,10 +105,43 @@ class App {
         this.$root.notify = this.$refs.notify;
         this.$root.stdDialog = this.$refs.stdDialog;
 
-        this.applyTheme(this.darkTheme);
-        this.applyPwaManifest();
+        this.setupSystemThemeListener();
         this.applyLibraryLayout();
+        this.applyTheme();
+        this.applyPwaManifest();
         this.setAppTitle();
+    }
+
+    beforeUnmount() {
+        this.teardownSystemThemeListener();
+    }
+
+    setupSystemThemeListener() {
+        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function')
+            return;
+        const media = window.matchMedia('(prefers-color-scheme: dark)');
+        this.systemDark = !!media.matches;
+        this._systemThemeMedia = media;
+        this._systemThemeHandler = event => {
+            this.systemDark = !!event.matches;
+        };
+        if (typeof media.addEventListener === 'function')
+            media.addEventListener('change', this._systemThemeHandler);
+        else if (typeof media.addListener === 'function')
+            media.addListener(this._systemThemeHandler);
+    }
+
+    teardownSystemThemeListener() {
+        const media = this._systemThemeMedia;
+        const handler = this._systemThemeHandler;
+        if (!media || !handler)
+            return;
+        if (typeof media.removeEventListener === 'function')
+            media.removeEventListener('change', handler);
+        else if (typeof media.removeListener === 'function')
+            media.removeListener(handler);
+        this._systemThemeMedia = null;
+        this._systemThemeHandler = null;
     }
 
     get config() {
@@ -125,7 +161,27 @@ class App {
     }
 
     get darkTheme() {
-        return !!this.settings.darkTheme;
+        return uiThemes.resolveEffectiveDark(
+            this.settings.themeMode,
+            this.settings.darkTheme,
+            this.systemDark,
+        );
+    }
+
+    get uiTheme() {
+        return uiThemes.normalizeUiTheme(this.settings.uiTheme);
+    }
+
+    get uiAccent() {
+        return uiThemes.normalizeHex(this.settings.uiAccent);
+    }
+
+    get uiDensity() {
+        return uiThemes.normalizeUiDensity(this.settings.uiDensity);
+    }
+
+    get themeSignature() {
+        return `${this.darkTheme ? '1' : '0'}|${this.uiTheme}|${this.uiAccent}|${this.uiDensity}|${this.isShelvesLayout ? '1' : '0'}`;
     }
 
     get isShelvesLayout() {
@@ -137,8 +193,26 @@ class App {
         else delete document.body.dataset.catalogAppearance;
     }
 
-    applyTheme(value) {
-        this.$q.dark.set(!!value);
+    applyTheme() {
+        const isDark = this.darkTheme;
+        this.$q.dark.set(isDark);
+        if (!this.isShelvesLayout) {
+            delete document.body.dataset.uiTheme;
+            delete document.body.dataset.uiDensity;
+            if (Array.isArray(this._appliedThemeVars)) {
+                for (const key of this._appliedThemeVars)
+                    document.body.style.removeProperty(key);
+                this._appliedThemeVars = [];
+            }
+            return;
+        }
+        document.body.dataset.uiTheme = this.uiTheme;
+        document.body.dataset.uiDensity = this.uiDensity;
+        const resolved = uiThemes.resolveThemeTokens(this.uiTheme, isDark, this.uiAccent);
+        const appliedKeys = Object.keys(resolved.cssVars);
+        for (const key of appliedKeys)
+            document.body.style.setProperty(key, resolved.cssVars[key]);
+        this._appliedThemeVars = appliedKeys;
     }
 
     applyPwaManifest() {
@@ -472,13 +546,13 @@ body.body--dark .q-btn-toggle {
 }
 
 body.body--dark .q-btn-toggle .q-btn {
-    background: #1c2224;
+    background: var(--app-surface-3);
     color: var(--app-text);
 }
 
 body.body--dark .q-btn-toggle .q-btn.bg-primary {
     background: var(--app-primary) !important;
-    color: #071b1a !important;
+    color: var(--library-on-primary, #071b1a) !important;
 }
 
 body.body--dark .q-dialog__inner > div:not(.std-dialog-card--reader) {
@@ -570,6 +644,117 @@ body.body--dark pre {
     } to { 
         transform: rotate(360deg); 
     }
+}
+
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] {
+    --app-shadow: none;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] *,
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] *::before,
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] *::after {
+    transition: none !important;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] .profile-card,
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] .profile-section,
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] .library-result-card,
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] .current-book,
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] .library-dialog-card,
+body[data-catalog-appearance="shelves"][data-ui-theme="eink"] .std-dialog-card:not(.std-dialog-card--reader) {
+    border: 1px solid var(--app-border) !important;
+    box-shadow: none !important;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .library-page {
+    padding: 18px 24px 28px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .library-page h1 {
+    font-size: 24px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .library-page__subtitle {
+    margin: 6px 0 18px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .library-result-card {
+    padding: 13px;
+    gap: 13px;
+    border-radius: 14px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .library-result-card__cover {
+    width: 68px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .library-result-card__title {
+    font-size: 15px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .search--shelves .title-grid:not(.title-grid--list),
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .search--shelves .extended-grid:not(.extended-grid--list),
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .search--shelves .discovery-grid:not(.discovery-grid--list) {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+    gap: 12px 14px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .book-shelf {
+    margin-top: 18px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .book-shelf__strip {
+    gap: 14px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .profile-card,
+body[data-catalog-appearance="shelves"][data-ui-density="compact"] .profile-section {
+    padding: 18px;
+    margin-bottom: 16px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .library-page {
+    padding: 28px 36px 42px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .library-page h1 {
+    font-size: 32px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .library-result-card {
+    padding: 24px;
+    gap: 22px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .library-result-card__cover {
+    width: 104px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .library-result-card__title {
+    font-size: 19px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .library-result-card__author {
+    font-size: 15px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .book-tile__title {
+    font-size: 15px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .book-tile__author {
+    font-size: 13px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .search--shelves .title-grid:not(.title-grid--list),
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .search--shelves .extended-grid:not(.extended-grid--list),
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .search--shelves .discovery-grid:not(.discovery-grid--list) {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
+    gap: 20px 22px;
+}
+
+body[data-catalog-appearance="shelves"][data-ui-density="large"] .book-shelf__strip {
+    gap: 24px;
 }
 
 </style>

@@ -16,11 +16,14 @@
 </template>
 
 <script setup>
-import {ref, onBeforeUnmount, watch} from 'vue';
+import {computed, inject, ref, onBeforeUnmount, watch} from 'vue';
 import BookTile from './BookTile.vue';
+import {libraryContextKey} from './libraryContext';
 import {bookUid, overviewShelfColumns} from './libraryModel';
 
 const props = defineProps({title: {type: String, required: true}, books: {type: Array, required: true}, headingId: {type: String, required: true}});
+const library = inject(libraryContextKey, null);
+const uiDensity = computed(() => library?.settings?.value?.uiDensity || 'normal');
 const strip = ref(null), canBack = ref(false), canForward = ref(false);
 let observer;
 function measure() {
@@ -33,9 +36,18 @@ function measureLayout() {
     const node = strip.value;
     const width = (node?.clientWidth || 0) - 8;
     if (width > 0) {
-        const minimum = Math.ceil((width + 20) / 185);
-        const columns = Math.min(overviewShelfColumns(width), Math.max(minimum, props.books.length));
-        node.style.setProperty('--shelf-tile-width', `${(width - 20 * (columns - 1)) / columns}px`);
+        const density = uiDensity.value;
+        const gap = density === 'compact' ? 14 : density === 'large' ? 24 : 20;
+        const targetWidth = density === 'compact' ? 150 : density === 'large' ? 225 : 185;
+        const baseColumns = overviewShelfColumns(width);
+        const maxColumns = density === 'compact'
+            ? baseColumns + 1
+            : density === 'large'
+                ? Math.max(2, baseColumns - 1)
+                : baseColumns;
+        const minimum = Math.ceil((width + gap) / targetWidth);
+        const columns = Math.min(maxColumns, Math.max(minimum, props.books.length));
+        node.style.setProperty('--shelf-tile-width', `${(width - gap * (columns - 1)) / columns}px`);
     }
     measure();
 }
@@ -48,7 +60,7 @@ watch(strip, node => {
     if (node) {observer = new ResizeObserver(measureLayout); observer.observe(node);}
     measureLayout();
 }, {flush: 'post'});
-watch(() => props.books, measureLayout, {flush: 'post'});
+watch([() => props.books, uiDensity], measureLayout, {flush: 'post'});
 onBeforeUnmount(() => observer?.disconnect());
 </script>
 

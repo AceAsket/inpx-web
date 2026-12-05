@@ -9,6 +9,17 @@
                 :warning="config.adminLaunch.dataStorageWarning" />
             <h2 class="settings-heading">Личные настройки</h2>
             <details class="settings-group">
+                <summary><q-icon name="la la-palette" />Оформление и интерфейс</summary>
+                <div class="settings-group-body">
+                    <ThemeAppearancePanel compact />
+                    <div class="settings-fields settings-divider">
+                        <q-select v-model="startPage" :options="startPageOptions" label="Стартовая страница" outlined dense emit-value map-options />
+                        <q-select v-model="bookClickAction" :options="bookClickActionOptions" label="Нажатие на книгу" outlined dense emit-value map-options />
+                    </div>
+                </div>
+            </details>
+
+            <details class="settings-group">
                 <summary><q-icon name="la la-book-open" />Каталог и карточки</summary>
                 <div class="settings-group-body">
                     <div class="settings-fields">
@@ -628,12 +639,15 @@ import ServerSettingsPanel from './ServerSettingsPanel.vue';
 import BackupPanel from './BackupPanel.vue';
 import TelegramBotStatus from './TelegramBotStatus.vue';
 import {telegramProbeNotice} from './telegramStatusModel';
+import ThemeAppearancePanel from '../../share/ThemeAppearancePanel.vue';
+import uiThemes from '../../../../shared/UiThemes';
 
 const componentOptions = {
     emits: ['update:modelValue', 'open-library-tasks'],
     components: {
         Dialog,
         AppConnectionSettings,
+        ThemeAppearancePanel,
         StorageWarningBanner,
         DiscoverySourceDialog,
         PerformancePanel,
@@ -699,7 +713,18 @@ const componentOptions = {
             this.commit('setSettings', {showNewReleaseAvailable: newValue});
         },
         darkTheme(newValue) {
-            this.commit('setSettings', {darkTheme: newValue});
+            if (!!newValue !== !!this.settings.darkTheme)
+                this.commit('setSettings', {darkTheme: newValue});
+        },
+        startPage(newValue) {
+            const normalized = uiThemes.normalizeStartPage(newValue);
+            if (normalized !== uiThemes.normalizeStartPage(this.settings.startPage))
+                this.commit('setSettings', {startPage: normalized});
+        },
+        bookClickAction(newValue) {
+            const normalized = uiThemes.normalizeBookClickAction(newValue);
+            if (normalized !== uiThemes.normalizeBookClickAction(this.settings.bookClickAction))
+                this.commit('setSettings', {bookClickAction: normalized});
         },
         showDiscoveryNewest(newValue) {
             this.commit('setSettings', {showDiscoveryNewest: newValue});
@@ -758,6 +783,8 @@ class SettingsDialog {
     abCacheEnabled = true;
     showNewReleaseAvailable = true;
     darkTheme = false;
+    startPage = 'overview';
+    bookClickAction = 'actions';
     showDiscoveryNewest = true;
     showDiscoveryPopular = true;
     showDiscoveryContinueReading = true;
@@ -968,6 +995,10 @@ class SettingsDialog {
         {label: 'Список', value: 'list'},
     ];
 
+    startPageOptions = uiThemes.START_PAGES;
+
+    bookClickActionOptions = uiThemes.BOOK_CLICK_ACTIONS;
+
     get adminCacheFrequencyOptions() {
         const options = [
             {label: 'Каждый день', value: 'daily'},
@@ -1164,6 +1195,8 @@ class SettingsDialog {
         this.abCacheEnabled = settings.abCacheEnabled;
         this.showNewReleaseAvailable = settings.showNewReleaseAvailable;
         this.darkTheme = settings.darkTheme;
+        this.startPage = uiThemes.normalizeStartPage(settings.startPage);
+        this.bookClickAction = uiThemes.normalizeBookClickAction(settings.bookClickAction);
         this.showDiscoveryNewest = (settings.showDiscoveryNewest !== false);
         this.showDiscoveryPopular = (settings.showDiscoveryPopular !== false);
         this.showDiscoveryContinueReading = (settings.showDiscoveryContinueReading !== false);

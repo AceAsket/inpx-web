@@ -1,4 +1,6 @@
 import { createRouter, createWebHashHistory } from 'vue-router';
+import store from './store';
+import uiThemes from '../shared/UiThemes';
 
 const Search = () => import('./components/Search/Search.vue');
 const Reader = () => import('./components/Reader/Reader.vue');
@@ -60,8 +62,13 @@ const router = createRouter({
 });
 
 router.beforeEach(to => {
-    if (to.path === '/' && !Object.keys(to.query).length)
-        return {path: '/overview', replace: true};
+    if (to.path === '/' && !Object.keys(to.query).length) {
+        const settings = store.state.settings || {};
+        return {
+            path: uiThemes.resolveStartPath(settings.startPage, settings.lastSection),
+            replace: true,
+        };
+    }
 });
 
 export default router;

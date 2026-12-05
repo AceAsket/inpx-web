@@ -205,12 +205,22 @@
 
                             <div class="reader-control-field">
                                 <div class="reader-control-label">{{ uiText.controlsTheme }}</div>
-                                <div class="reader-theme-switch">
-                                    <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'dark'}" @click="setTheme('dark')">{{ uiText.themeDark }}</q-btn>
-                                    <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'sepia'}" @click="setTheme('sepia')">{{ uiText.themeSepia }}</q-btn>
-                                    <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'light'}" @click="setTheme('light')">{{ uiText.themeLight }}</q-btn>
-                                    <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'eink'}" @click="setTheme('eink')">{{ uiText.themeEink }}</q-btn>
+                                <div class="reader-theme-switch reader-theme-switch--themes">
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'dark'}" @click="setTheme('dark')">{{ uiText.themeDark }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'oled'}" @click="setTheme('oled')">{{ uiText.themeOled }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'warm-dark'}" @click="setTheme('warm-dark')">{{ uiText.themeWarmDark }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'sepia'}" @click="setTheme('sepia')">{{ uiText.themeSepia }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'light'}" @click="setTheme('light')">{{ uiText.themeLight }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'eink'}" @click="setTheme('eink')">{{ uiText.themeEink }}</q-btn>
                                 </div>
+                                <q-toggle
+                                    :model-value="readerFollowAppTheme"
+                                    dense
+                                    size="sm"
+                                    class="reader-follow-theme-toggle"
+                                    :label="uiText.controlsFollowAppTheme"
+                                    @update:model-value="setFollowAppTheme"
+                                />
                             </div>
 
                             <div class="reader-control-field">
@@ -220,7 +230,7 @@
                                     :options="fontFamilyOptions"
                                     class="reader-font-select"
                                     behavior="menu"
-                                    :dark="preferences.theme === 'dark'"
+                                    :dark="isDarkReaderTheme"
                                     popup-content-class="reader-font-menu"
                                     :popup-content-style="readerDialogStyle"
                                     borderless
@@ -285,7 +295,7 @@
                             </div>
                         </section>
 
-                        <section v-if="preferences.theme === 'eink'" class="reader-controls-group">
+                        <section v-if="effectiveReaderTheme === 'eink'" class="reader-controls-group">
                             <div class="reader-controls-group-title">{{ uiText.controlsInk }}</div>
 
                             <div class="reader-control-field">
@@ -603,11 +613,13 @@
                         <div class="reader-home-subtitle">{{ readerHomeSubtitle }}</div>
                     </div>
                     <div class="reader-home-actions">
-                        <div class="reader-theme-switch reader-home-theme">
-                            <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'dark'}" @click="setTheme('dark')">{{ uiText.themeDark }}</q-btn>
-                            <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'sepia'}" @click="setTheme('sepia')">{{ uiText.themeSepia }}</q-btn>
-                            <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'light'}" @click="setTheme('light')">{{ uiText.themeLight }}</q-btn>
-                            <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'eink'}" @click="setTheme('eink')">{{ uiText.themeEink }}</q-btn>
+                        <div class="reader-theme-switch reader-theme-switch--themes reader-home-theme">
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'dark'}" @click="setTheme('dark')">{{ uiText.themeDark }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'oled'}" @click="setTheme('oled')">{{ uiText.themeOled }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'warm-dark'}" @click="setTheme('warm-dark')">{{ uiText.themeWarmDark }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'sepia'}" @click="setTheme('sepia')">{{ uiText.themeSepia }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'light'}" @click="setTheme('light')">{{ uiText.themeLight }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'eink'}" @click="setTheme('eink')">{{ uiText.themeEink }}</q-btn>
                         </div>
                         <q-btn
                             v-if="readerHomeCanLogin"
@@ -673,7 +685,7 @@
                     <div class="reader-home-search-row">
                         <q-input
                             v-model="readerHomeSearch"
-                            :dark="preferences.theme === 'dark'"
+                            :dark="isDarkReaderTheme"
                             dense
                             outlined
                             clearable
@@ -691,7 +703,7 @@
                             v-model="readerHomeSort"
                             :options="readerHomeSortOptions"
                             behavior="menu"
-                            :dark="preferences.theme === 'dark'"
+                            :dark="isDarkReaderTheme"
                             popup-content-class="reader-font-menu"
                             :popup-content-style="readerDialogStyle"
                             dense
@@ -1628,6 +1640,7 @@ import * as readerSearchUtils from './readerSearchUtils';
 import * as readerPaginationUtils from './readerPaginationUtils';
 import * as readerProgressUtils from './readerProgressUtils';
 import * as readerSpeechUtils from './readerSpeechUtils';
+import uiThemes from '../../../shared/UiThemes';
 
 const readerPreferencesVersion = 3;
 const readerDeviceProfileKeys = ['regularProfile', 'compactProfile'];
@@ -1773,6 +1786,7 @@ class Reader {
     preferences = {
         readerPreferencesVersion,
         theme: 'dark',
+        followAppTheme: false,
         readMode: 'scroll',
         pagedNavigation: 'tap',
         pagedDirection: 'vertical',
@@ -2370,8 +2384,28 @@ class Reader {
         return ['1', 'true', 'yes', 'on'].includes(String(this.$route.query.debugReader || '').trim().toLowerCase());
     }
 
+    get readerFollowAppTheme() {
+        const settings = (this.$store && this.$store.state && this.$store.state.settings) || {};
+        return !!(this.preferences.followAppTheme || settings.readerFollowAppTheme);
+    }
+
+    get effectiveReaderTheme() {
+        const settings = (this.$store && this.$store.state && this.$store.state.settings) || {};
+        const appIsDark = !!(this.$q && this.$q.dark && this.$q.dark.isActive);
+        return uiThemes.resolveReaderThemeForApp(
+            this.preferences.theme,
+            this.readerFollowAppTheme,
+            appIsDark,
+            settings.uiTheme,
+        );
+    }
+
+    get isDarkReaderTheme() {
+        return uiThemes.DARK_READER_THEMES.has(this.effectiveReaderTheme);
+    }
+
     get readerThemeClass() {
-        return `reader-theme-${this.preferences.theme || 'dark'}`;
+        return `reader-theme-${this.effectiveReaderTheme}`;
     }
 
     get readerBackgroundClass() {
@@ -2402,7 +2436,7 @@ class Reader {
     }
 
     get activePreferences() {
-        const basePreferences = (this.preferences.theme === 'eink')
+        const basePreferences = (this.effectiveReaderTheme === 'eink')
             ? Object.assign({}, this.preferences, this.preferences.einkProfile || {})
             : this.preferences;
         return Object.assign(
@@ -2519,7 +2553,7 @@ class Reader {
 
     get readerThemeStyle() {
         const backgroundStyle = this.readerBackgroundStyle;
-        if (this.preferences.theme !== 'eink')
+        if (this.effectiveReaderTheme !== 'eink')
             return backgroundStyle;
 
         const contrast = Math.max(72, Math.min(100, Number(this.activePreferences.einkContrast || 92) || 92));
@@ -2548,8 +2582,7 @@ class Reader {
         if (this.localReaderBackground?.source === image) image = this.localReaderBackground.data;
         else if (this.isReaderBackgroundPath(image)) return {};
 
-        const theme = String(this.preferences.theme || 'dark');
-        const overlay = (theme === 'dark')
+        const overlay = this.isDarkReaderTheme
             ? 'rgba(18, 23, 27, 0.58)'
             : 'rgba(248, 241, 229, 0.46)';
 
@@ -2560,7 +2593,8 @@ class Reader {
     }
 
     get readerDialogStyle() {
-        if (this.preferences.theme === 'eink') {
+        const theme = this.effectiveReaderTheme;
+        if (theme === 'eink') {
             const themeStyle = this.readerThemeStyle;
             return Object.assign({}, themeStyle, {
                 '--reader-bg': themeStyle['--reader-eink-bg'],
@@ -2574,7 +2608,32 @@ class Reader {
             });
         }
 
-        const theme = String(this.preferences.theme || 'dark');
+        if (theme === 'oled') {
+            return {
+                '--reader-bg': '#000000',
+                '--reader-surface': '#0a0c0f',
+                '--reader-surface-2': '#14181e',
+                '--reader-text': '#d6dbe0',
+                '--reader-muted': '#8a96a3',
+                '--reader-border': 'rgba(150, 166, 184, 0.2)',
+                '--reader-accent': '#58b4ff',
+                '--reader-accent-soft': 'rgba(88, 180, 255, 0.14)',
+            };
+        }
+
+        if (theme === 'warm-dark') {
+            return {
+                '--reader-bg': '#1a140f',
+                '--reader-surface': '#231b14',
+                '--reader-surface-2': '#2f241b',
+                '--reader-text': '#e8dac4',
+                '--reader-muted': '#b59f84',
+                '--reader-border': 'rgba(210, 180, 144, 0.2)',
+                '--reader-accent': '#e5a467',
+                '--reader-accent-soft': 'rgba(229, 164, 103, 0.14)',
+            };
+        }
+
         if (theme === 'sepia') {
             return {
                 '--reader-bg': '#f4ecdd',
@@ -2742,9 +2801,12 @@ class Reader {
             untitledBook: '\u0411\u0435\u0437 \u043d\u0430\u0437\u0432\u0430\u043d\u0438\u044f',
             series: '\u0421\u0435\u0440\u0438\u044f',
             themeDark: '\u0422\u0451\u043c\u043d\u0430\u044f',
+            themeOled: 'AMOLED',
+            themeWarmDark: '\u0422\u0451\u043f\u043b\u0430\u044f \u043d\u043e\u0447\u044c',
             themeSepia: '\u0421\u0435\u043f\u0438\u044f',
             themeLight: '\u0421\u0432\u0435\u0442\u043b\u0430\u044f',
             themeEink: 'eink',
+            controlsFollowAppTheme: '\u0421\u043b\u0435\u0434\u043e\u0432\u0430\u0442\u044c \u0437\u0430 \u0442\u0435\u043c\u043e\u0439 \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u044f',
             readModeScroll: '\u041b\u0435\u043d\u0442\u0430',
             readModePages: '\u0421\u0442\u0440\u0430\u043d\u0438\u0446\u044b',
             widthFixed: '\u0424\u0438\u043a\u0441',
@@ -4447,7 +4509,7 @@ class Reader {
     }
 
     changeEinkContrast(delta = 0) {
-        if (this.preferences.theme !== 'eink')
+        if (this.effectiveReaderTheme !== 'eink')
             return;
         this.updateActivePreferences({
             einkContrast: Math.max(72, Math.min(100, (Number(this.activePreferences.einkContrast || 92) || 92) + delta)),
@@ -4456,7 +4518,7 @@ class Reader {
     }
 
     changeEinkPaperTone(delta = 0) {
-        if (this.preferences.theme !== 'eink')
+        if (this.effectiveReaderTheme !== 'eink')
             return;
         this.updateActivePreferences({
             einkPaperTone: Math.max(84, Math.min(99, (Number(this.activePreferences.einkPaperTone || 94) || 94) + delta)),
@@ -4465,7 +4527,7 @@ class Reader {
     }
 
     changeEinkInkTone(delta = 0) {
-        if (this.preferences.theme !== 'eink')
+        if (this.effectiveReaderTheme !== 'eink')
             return;
         this.updateActivePreferences({
             einkInkTone: Math.max(4, Math.min(26, (Number(this.activePreferences.einkInkTone || 10) || 10) + delta)),
@@ -4486,7 +4548,7 @@ class Reader {
         const hasGlobalPatch = Object.keys(globalPatch).length > 0;
         const deviceProfileKey = this.activeReaderDeviceProfileKey;
 
-        if (this.preferences.theme === 'eink') {
+        if (this.effectiveReaderTheme === 'eink') {
             const currentEinkProfile = this.preferences.einkProfile || {};
             const nextEinkProfile = Object.assign({}, currentEinkProfile, globalPatch);
             if (hasScopedPatch) {
@@ -10199,9 +10261,28 @@ class Reader {
         return this.progressSavePromise;
     }
 
+    setFollowAppTheme(enabled) {
+        const value = !!enabled;
+        this.preferences = Object.assign({}, this.preferences, {followAppTheme: value});
+        if (this.$store)
+            this.$store.commit('setSettings', {readerFollowAppTheme: value});
+        this.savePreferencesDebounced();
+    }
+
     async setTheme(theme) {
+        const nextPatch = {theme};
+        if (this.readerFollowAppTheme) {
+            const appIsDark = !!(this.$q && this.$q.dark && this.$q.dark.isActive);
+            const wantsDark = uiThemes.DARK_READER_THEMES.has(theme);
+            const wantsLight = uiThemes.LIGHT_READER_THEMES.has(theme);
+            if ((appIsDark && wantsLight) || (!appIsDark && wantsDark)) {
+                nextPatch.followAppTheme = false;
+                if (this.$store)
+                    this.$store.commit('setSettings', {readerFollowAppTheme: false});
+            }
+        }
         if (!this.bookUid) {
-            this.preferences = Object.assign({}, this.preferences, {theme});
+            this.preferences = Object.assign({}, this.preferences, nextPatch);
             this.savePreferencesDebounced();
             return;
         }
@@ -10209,9 +10290,9 @@ class Reader {
         const previousSignature = this.layoutSignatureForPreferences(this.activePreferences);
         this.beginLayoutRefresh();
         await this.afterLayoutRefreshPaint();
-        this.preferences = Object.assign({}, this.preferences, {theme});
+        this.preferences = Object.assign({}, this.preferences, nextPatch);
         this.savePreferencesDebounced();
-        const nextSignature = this.layoutSignatureForPreferences(this.getActivePreferencesForTheme(theme, this.preferences));
+        const nextSignature = this.layoutSignatureForPreferences(this.getActivePreferencesForTheme(this.effectiveReaderTheme, this.preferences));
         if (previousSignature !== nextSignature) {
             this.reflowReaderLayout();
         } else {
@@ -10694,6 +10775,16 @@ export default vueComponent(Reader);
     flex: 1 1 0;
     min-width: 0;
     border-radius: 12px;
+}
+
+.reader-theme-switch--themes :deep(.q-btn) {
+    flex: 1 1 auto;
+}
+
+.reader-follow-theme-toggle {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--reader-muted);
 }
 
 .reader-stepper :deep(.q-btn--round) {
@@ -12495,6 +12586,28 @@ export default vueComponent(Reader);
     --reader-border: rgba(157, 176, 188, 0.22);
     --reader-accent: #5eead4;
     --reader-accent-soft: rgba(94, 234, 212, 0.12);
+}
+
+.reader-theme-oled {
+    --reader-bg: #000000;
+    --reader-surface: #0a0c0f;
+    --reader-surface-2: #14181e;
+    --reader-text: #d6dbe0;
+    --reader-muted: #8a96a3;
+    --reader-border: rgba(150, 166, 184, 0.2);
+    --reader-accent: #58b4ff;
+    --reader-accent-soft: rgba(88, 180, 255, 0.14);
+}
+
+.reader-theme-warm-dark {
+    --reader-bg: #1a140f;
+    --reader-surface: #231b14;
+    --reader-surface-2: #2f241b;
+    --reader-text: #e8dac4;
+    --reader-muted: #b59f84;
+    --reader-border: rgba(210, 180, 144, 0.2);
+    --reader-accent: #e5a467;
+    --reader-accent-soft: rgba(229, 164, 103, 0.14);
 }
 
 .reader-theme-sepia {

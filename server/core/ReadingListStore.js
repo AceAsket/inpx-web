@@ -185,7 +185,7 @@ class ReadingListStore {
 
     normalizeReaderTheme(theme) {
         const value = String(theme || '').trim().toLowerCase();
-        return (['light', 'sepia', 'dark', 'eink'].includes(value) ? value : 'dark');
+        return (['light', 'sepia', 'dark', 'oled', 'warm-dark', 'eink'].includes(value) ? value : 'dark');
     }
 
     normalizeReaderRuntimeSettings(value = {}, defaults = {}) {
@@ -387,6 +387,7 @@ class ReadingListStore {
         return {
             readerPreferencesVersion,
             theme: this.normalizeReaderTheme(preferences.theme),
+            followAppTheme: preferences.followAppTheme === true,
             ...this.normalizeReaderRuntimeSettings(preferences, defaults),
             showPageFootnotes: preferences.showPageFootnotes !== false,
             regularProfile: this.normalizeReaderDeviceSettings(preferences.regularProfile || {}, defaults),

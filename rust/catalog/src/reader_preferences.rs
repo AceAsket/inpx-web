@@ -226,7 +226,15 @@ pub(super) fn normalize(value: &Value) -> Value {
     );
     main.insert(
         "theme".into(),
-        choice(&value["theme"], &["light", "sepia", "dark", "eink"], "dark"),
+        choice(
+            &value["theme"],
+            &["light", "sepia", "dark", "oled", "warm-dark", "eink"],
+            "dark",
+        ),
+    );
+    main.insert(
+        "followAppTheme".into(),
+        (value["followAppTheme"] == true).into(),
     );
     main.into()
 }
@@ -438,4 +446,26 @@ pub(super) fn integer(value: &Value) -> i64 {
                 i64::MAX
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::normalize;
+
+    #[test]
+    fn normalize_supports_oled_warm_dark_and_follow_app_theme() {
+        let oled = normalize(&json!({"theme": "oled", "followAppTheme": true}));
+        assert_eq!(oled["theme"], "oled");
+        assert_eq!(oled["followAppTheme"], json!(true));
+
+        let warm = normalize(&json!({"theme": "warm-dark"}));
+        assert_eq!(warm["theme"], "warm-dark");
+        assert_eq!(warm["followAppTheme"], json!(false));
+
+        let invalid = normalize(&json!({"theme": "unknown"}));
+        assert_eq!(invalid["theme"], "dark");
+        assert_eq!(invalid["followAppTheme"], json!(false));
+    }
 }
