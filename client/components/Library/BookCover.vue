@@ -9,6 +9,26 @@
     </span>
 </template>
 
+<script>
+let sharedObserver = null;
+const observedCallbacks = new WeakMap();
+
+function getSharedObserver() {
+    if (sharedObserver || typeof window === 'undefined' || !window.IntersectionObserver)
+        return sharedObserver;
+    sharedObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const callback = observedCallbacks.get(entry.target);
+            sharedObserver.unobserve(entry.target);
+            observedCallbacks.delete(entry.target);
+            if (callback) callback();
+        }
+    }, {rootMargin: '160px'});
+    return sharedObserver;
+}
+</script>
+
 <script setup>
 import {computed, ref, watch, onMounted, onBeforeUnmount} from 'vue';
 import {useStore} from 'vuex';
@@ -29,7 +49,6 @@ const color = computed(() => {
     const seed = bookUid(props.book) || props.book.title || '';
     return colors[Array.from(seed).reduce((sum, c) => sum + c.codePointAt(0), 0) % colors.length];
 });
-let observer;
 let retried = false;
 function loaded() {
     retried = false;
@@ -57,13 +76,17 @@ watch(failed, (needsRetry, _, onCleanup) => {
     });
 });
 onMounted(() => {
-    if (!window.IntersectionObserver) {visible.value = true; return;}
-    observer = new IntersectionObserver(entries => {
-        if (entries.some(entry => entry.isIntersecting)) {visible.value = true; observer.disconnect();}
-    }, {rootMargin: '160px'});
-    observer.observe(element.value);
+    const obs = getSharedObserver();
+    if (!obs || !element.value) {visible.value = true; return;}
+    observedCallbacks.set(element.value, () => {visible.value = true;});
+    obs.observe(element.value);
 });
-onBeforeUnmount(() => observer?.disconnect());
+onBeforeUnmount(() => {
+    if (sharedObserver && element.value) {
+        sharedObserver.unobserve(element.value);
+        observedCallbacks.delete(element.value);
+    }
+});
 </script>
 
 <style scoped>

@@ -1,9 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
+use flate2::{Compression, write::GzEncoder};
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming};
 use inpx_catalog::Result;
+use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::opds_access::{Grant, Scope};
 use inpx_catalog::opds_catalogue::{Field, NameQuery};
 use inpx_catalog::reader_state::PublishedReading;
@@ -24,6 +28,7 @@ const NAV: &str = "application/atom+xml;profile=opds-catalog;kind=navigation";
 const ACQ_FEED: &str = "application/atom+xml;profile=opds-catalog;kind=acquisition";
 const SEARCH: &str = "application/opensearchdescription+xml";
 const UNKNOWN_BOOK: &str = "Без названия";
+const GZIP_MIN_BYTES: usize = 1024;
 
 pub(crate) struct Opds {
     root: String,
@@ -90,6 +95,7 @@ struct Page<'a> {
     query: HashMap<String, String>,
     json: bool,
     profile: Option<&'a Scope>,
+    restriction: &'a GenreFilter,
 }
 
 impl Page<'_> {
@@ -154,7 +160,7 @@ impl Opds {
         book_path: &str,
         tolino: bool,
         formats: &[&str],
-        shelves_file: Option<PathBuf>,
+        shelves_file: Option<(PathBuf, Option<PathBuf>)>,
     ) -> Self {
         let root = root.trim_end_matches('/');
         Self {
@@ -179,6 +185,7 @@ impl Opds {
         catalogue: &Catalogue,
         grant: &Grant,
         reading: Option<&PublishedReading>,
+        default_restriction: &GenreFilter,
     ) -> Result<Response<Body>> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
@@ -195,6 +202,10 @@ impl Opds {
                 .entry(key.into_owned())
                 .or_insert_with(|| value.into_owned());
         }
+        let restriction = grant
+            .scope
+            .as_ref()
+            .map_or(default_restriction, |scope| &scope.genre_filter);
         let page = Page {
             root,
             route,
@@ -202,6 +213,7 @@ impl Opds {
             query,
             json,
             profile: grant.scope.as_ref(),
+            restriction,
         };
         let rendered = match self.render(catalogue, &page, reading) {
             Err(failure) if failure.is::<shelves::Unavailable>() => {
@@ -212,22 +224,14 @@ impl Opds {
         let Some((data, media)) = rendered else {
             return Ok(error(StatusCode::NOT_FOUND));
         };
-        let (mut parts, _) = Response::builder()
-            .header(header::CONTENT_TYPE, media)
-            .header(header::CACHE_CONTROL, "no-store")
-            .header("x-robots-tag", "noindex, nofollow")
-            .body(())?
-            .into_parts();
-        if grant.private() {
-            standalone_access::private(&mut parts.headers);
-        }
-        response::document(
-            parts,
+        finish_document(
             data,
+            media,
+            json,
+            grant.private(),
             request.headers(),
             *request.method() == Method::HEAD,
         )
-        .ok_or_else(|| "Invalid catalogue response".into())
     }
 
     pub(crate) fn published_reading(&self, path: &str) -> Option<bool> {
@@ -289,6 +293,9 @@ impl Opds {
                 let Some(book) = catalogue.browser_book(uid)? else {
                     return Ok(None);
                 };
+                if !page.restriction.allows_book_value(&book) {
+                    return Ok(None);
+                }
                 let book = entry(&book, false);
                 let mut feed = Feed::new("book", &book.title);
                 feed.entries.push(book);
@@ -351,7 +358,7 @@ impl Opds {
                 .profile
                 .map(|profile| profile.preferred_format.clone())
                 .unwrap_or_default(),
-            fallback_cover: Some(false),
+            fallback_cover: None,
         };
         let updated = catalogue.index_update["updatedAt"]
             .as_str()
@@ -431,7 +438,12 @@ fn search(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
     let genre = page.text("genre");
     match kind {
         "title" => {
-            let rows = catalogue.opds_search(term, genre, end.saturating_add(1))?;
+            let rows = catalogue.opds_search_restricted(
+                term,
+                genre,
+                end.saturating_add(1),
+                page.restriction,
+            )?;
             page.pages(&mut feed, "page", current, rows.len() > end);
             feed.entries = rows
                 .into_iter()
@@ -460,7 +472,13 @@ fn search(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
                 let Ok(query) = NameQuery::parse(term) else {
                     return Ok(feed);
                 };
-                let rows = catalogue.opds_names(kind.field, &query, genre, false)?;
+                let rows = catalogue.opds_names_restricted(
+                    kind.field,
+                    &query,
+                    genre,
+                    false,
+                    page.restriction,
+                )?;
                 page.pages(&mut feed, "page", current, rows.len() > end);
                 for name in rows.into_iter().skip(start).take(PAGE_SIZE) {
                     feed.navigation.push(page.nav(
@@ -498,7 +516,12 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
         } else {
             Field::Series
         };
-        let rows = catalogue.opds_entity(field, &query, if all { "" } else { genre })?;
+        let rows = catalogue.opds_entity_restricted(
+            field,
+            &query,
+            if all { "" } else { genre },
+            page.restriction,
+        )?;
         let mut books: Vec<_> = rows.into_iter().map(Value::Object).collect();
         let series_listing = kind.key == "series" || !series.is_empty();
         let initial = books.len();
@@ -513,7 +536,9 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
         if series_listing
             && !all
             && (initial > books.len()
-                || !genre.is_empty() && catalogue.opds_entity_count(field, &query)? > books.len())
+                || !genre.is_empty()
+                    && catalogue.opds_entity_count_restricted(field, &query, page.restriction)?
+                        > books.len())
         {
             let mut args = vec![(kind.key, raw), ("all", "1")];
             if !series.is_empty() {
@@ -561,7 +586,9 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
     let Ok(query) = NameQuery::parse(raw) else {
         return Ok(feed);
     };
-    for name in catalogue.opds_names(kind.field, &query, genre, true)? {
+    for name in
+        catalogue.opds_names_restricted(kind.field, &query, genre, true, page.restriction)?
+    {
         let label = if name.query == "___others" {
             kind.other.into()
         } else {
@@ -735,8 +762,11 @@ fn catalogue_genres(codes: &[String]) -> Vec<GenreSection<'_>> {
     groups
 }
 
-pub(crate) fn genre_tree(catalogue: &Catalogue) -> Result<Value> {
-    let codes = catalogue.opds_genres()?;
+pub(crate) fn genre_tree_restricted(
+    catalogue: &Catalogue,
+    restriction: &GenreFilter,
+) -> Result<Value> {
+    let codes = catalogue.opds_genres_restricted(restriction)?;
     let (langs, exts) = catalogue.browser_facets()?;
     let tree: Vec<_> = catalogue_genres(&codes)
         .into_iter()
@@ -753,7 +783,7 @@ pub(crate) fn genre_tree(catalogue: &Catalogue) -> Result<Value> {
 
 fn genres(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
     let mut feed = Feed::new("genre", "Жанры");
-    let codes = catalogue.opds_genres()?;
+    let codes = catalogue.opds_genres_restricted(page.restriction)?;
     let term = page.text("term");
     let from = match page.text("from") {
         key @ ("author" | "series" | "title") => key,
@@ -827,11 +857,9 @@ fn render_atom(
             ACQ_FEED,
         )];
         if let Some(edition) = book.book {
-            links.extend(acquisition(
-                &context,
-                &urls::component(&book.uid),
-                &edition.extension,
-            ));
+            let uid = urls::component(&book.uid);
+            links.extend(acquisition(&context, &uid, &edition.extension));
+            links.push(context.cover_link(&uid));
             if !edition.series.is_empty() {
                 links.push(Link::new(
                     context.catalog("/series", Some(("series", &format!("={}", edition.series)))),
@@ -863,4 +891,186 @@ fn render_atom(
         }}}),
     )?;
     Ok(atom::render(&model))
+}
+
+fn gzip_xml(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < raw.len()).then_some(compressed)
+}
+
+fn finish_document(
+    data: Vec<u8>,
+    media: &'static str,
+    json: bool,
+    private: bool,
+    request_headers: &HeaderMap,
+    head: bool,
+) -> Result<Response<Body>> {
+    let (mut parts, _) = Response::builder()
+        .header(header::CONTENT_TYPE, media)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-robots-tag", "noindex, nofollow")
+        .body(())?
+        .into_parts();
+    if private {
+        standalone_access::private(&mut parts.headers);
+    }
+    if !json {
+        parts
+            .headers
+            .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    let (payload, gzipped) =
+        if !json && data.len() > GZIP_MIN_BYTES && crate::assets::accepts_gzip(request_headers) {
+            match gzip_xml(&data) {
+                Some(compressed) => (compressed, true),
+                None => (data, false),
+            }
+        } else {
+            (data, false)
+        };
+    let mut response = response::document(parts, payload, request_headers, head)
+        .ok_or("Invalid catalogue response")?;
+    if gzipped && response.status() == StatusCode::OK {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use flate2::read::GzDecoder;
+    use http_body_util::BodyExt;
+    use hyper::StatusCode;
+    use hyper::header::{self, HeaderMap, HeaderValue};
+
+    use super::{ATOM, finish_document};
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                header::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                HeaderValue::from_str(value).expect("header value"),
+            );
+        }
+        map
+    }
+
+    #[tokio::test]
+    async fn opds_xml_gzip_negotiation_and_threshold() {
+        let large_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed>{}</feed>",
+            "<entry><title>Sample Book</title></entry>".repeat(60)
+        )
+        .into_bytes();
+        assert!(large_xml.len() > 1024);
+
+        // Large XML with Accept-Encoding: gzip is compressed.
+        let gz_headers = headers_with(&[("accept-encoding", "gzip, deflate")]);
+        let gz_resp =
+            finish_document(large_xml.clone(), ATOM, false, true, &gz_headers, false).unwrap();
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(gz_resp.headers()[header::CONTENT_ENCODING], "gzip");
+        let vary: Vec<_> = gz_resp
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(vary.iter().any(|v| v.contains("Accept-Encoding")));
+        assert!(vary.iter().any(|v| v.contains("Authorization")));
+        let gz_etag = gz_resp.headers()[header::ETAG].to_str().unwrap().to_owned();
+        let gz_len = gz_resp.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let gz_body = gz_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(gz_body.len() < large_xml.len());
+        let mut decoded = Vec::new();
+        GzDecoder::new(gz_body.as_ref())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, large_xml);
+
+        // HEAD matches GET headers with empty body.
+        let head_resp =
+            finish_document(large_xml.clone(), ATOM, false, true, &gz_headers, true).unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(head_resp.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(head_resp.headers()[header::ETAG], gz_etag.as_str());
+        assert_eq!(head_resp.headers()[header::CONTENT_LENGTH], gz_len.as_str());
+        assert!(
+            head_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+
+        // Conditional If-None-Match returns 304 without Content-Encoding.
+        let inm_headers = headers_with(&[("accept-encoding", "gzip"), ("if-none-match", &gz_etag)]);
+        let not_mod =
+            finish_document(large_xml.clone(), ATOM, false, false, &inm_headers, false).unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert!(not_mod.headers().get(header::CONTENT_ENCODING).is_none());
+
+        // gzip;q=0 returns raw XML with different ETag and Vary: Accept-Encoding.
+        let q0_headers = headers_with(&[("accept-encoding", "gzip;q=0")]);
+        let raw_resp =
+            finish_document(large_xml.clone(), ATOM, false, false, &q0_headers, false).unwrap();
+        assert_eq!(raw_resp.status(), StatusCode::OK);
+        assert!(raw_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_ne!(raw_resp.headers()[header::ETAG].to_str().unwrap(), gz_etag);
+        assert_eq!(raw_resp.headers()[header::VARY], "Accept-Encoding");
+        assert_eq!(
+            raw_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            large_xml.as_slice()
+        );
+
+        // Small XML (<= 1024 bytes) stays uncompressed even with Accept-Encoding: gzip.
+        let small_xml = b"<?xml version=\"1.0\"?><feed><title>Tiny</title></feed>".to_vec();
+        let small_resp =
+            finish_document(small_xml.clone(), ATOM, false, false, &gz_headers, false).unwrap();
+        assert_eq!(small_resp.status(), StatusCode::OK);
+        assert!(small_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            small_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            small_xml.as_slice()
+        );
+
+        // OPDS v2 JSON is not gzip-compressed by the XML path.
+        let large_json = format!("{{\"items\":[{}]}}", "\"x\",".repeat(500)).into_bytes();
+        let json_resp = finish_document(
+            large_json,
+            "application/opds+json; charset=utf-8",
+            true,
+            false,
+            &gz_headers,
+            false,
+        )
+        .unwrap();
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        assert!(json_resp.headers().get(header::CONTENT_ENCODING).is_none());
+    }
 }

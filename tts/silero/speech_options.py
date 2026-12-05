@@ -1,10 +1,14 @@
 """Validated speech controls; book text is always escaped before creating SSML."""
+from functools import lru_cache
+import hashlib
 import re
 from xml.sax.saxutils import escape
 
 
 # The Russian model skips other alphabets in plain text but rejects them in SSML.
 FOREIGN_LETTERS = re.compile(r"(?![А-Яа-яЁё])[^\W\d_]")
+TEXT_PREP_CACHE_SIZE = 2048
+TEXT_PREP_CACHE_MAX_CHARS = 4096
 
 
 def normalize_options(value=None):
@@ -43,22 +47,61 @@ def normalize_options(value=None):
     return options
 
 
-def dictionary_replacer(dictionary):
-    rules = {word.strip().lower(): pronunciation.strip() for word, pronunciation in
-             (line.split("=", 1) for line in dictionary.splitlines())}
+def dictionary_fingerprint(dictionary):
+    if not dictionary:
+        return ""
+    return hashlib.sha256(dictionary.encode("utf-8")).hexdigest()
+
+
+@lru_cache(maxsize=64)
+def _compiled_dictionary(dictionary):
+    rules = {
+        word.strip().lower(): pronunciation.strip()
+        for word, pronunciation in (
+            line.split("=", 1) for line in dictionary.splitlines() if line.strip()
+        )
+    }
     if not rules:
+        return dictionary, None, {}
+    pattern = re.compile(
+        r"(?<!\w)(?:" + "|".join(re.escape(word) for word in sorted(rules, key=len, reverse=True)) + r")(?!\w)",
+        re.I,
+    )
+    return dictionary, pattern, rules
+
+
+def _apply_dictionary_uncached(text, pattern, rules):
+    length = len(text)
+
+    def replacement(match):
+        nonlocal length
+        value = rules[match.group().lower()]
+        length += len(value) - len(match.group())
+        if length > 3000000:
+            raise ValueError("Dictionary expansion exceeds text limit")
+        return value
+
+    return pattern.sub(replacement, text)
+
+
+@lru_cache(maxsize=TEXT_PREP_CACHE_SIZE)
+def _apply_dictionary_cached(text, dictionary):
+    _, pattern, rules = _compiled_dictionary(dictionary)
+    if pattern is None:
+        return text
+    return _apply_dictionary_uncached(text, pattern, rules)
+
+
+def dictionary_replacer(dictionary):
+    canonical, pattern, rules = _compiled_dictionary(dictionary or "")
+    if pattern is None:
         return lambda text: text
-    pattern = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(word) for word in sorted(rules, key=len, reverse=True)) + r")(?!\w)", re.I)
+
     def replace(text):
-        length = len(text)
-        def replacement(match):
-            nonlocal length
-            value = rules[match.group().lower()]
-            length += len(value) - len(match.group())
-            if length > 3000000:
-                raise ValueError("Dictionary expansion exceeds text limit")
-            return value
-        return pattern.sub(replacement, text)
+        if len(text) <= TEXT_PREP_CACHE_MAX_CHARS:
+            return _apply_dictionary_cached(text, canonical)
+        return _apply_dictionary_uncached(text, pattern, rules)
+
     return replace
 
 
@@ -78,20 +121,51 @@ def validate_segments(segments, text):
     return segments
 
 
+_SENTENCE_END_PUNCT = frozenset(".!?…")
+_SENTENCE_CLOSERS = frozenset("\"»”'")
+
+
+def _split_sentences(paragraph):
+    sentences = []
+    start = 0
+    index = 0
+    length = len(paragraph)
+    while index < length:
+        if paragraph[index] in _SENTENCE_END_PUNCT:
+            while index < length and paragraph[index] in _SENTENCE_END_PUNCT:
+                index += 1
+            while index < length and paragraph[index] in _SENTENCE_CLOSERS:
+                index += 1
+            if index == length or paragraph[index].isspace():
+                piece = paragraph[start:index].strip()
+                if piece:
+                    sentences.append(piece)
+                start = index
+            continue
+        index += 1
+    tail = paragraph[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
 def tuned_chunks(segments, options, normalize_text, limit=700, accentuate=None):
-    replace = dictionary_replacer(options["dictionary"])
+    dictionary = options["dictionary"]
+    replace = dictionary_replacer(dictionary)
+    dict_fingerprint = dictionary_fingerprint(dictionary)
+    use_cache_key = bool(getattr(accentuate, "supports_cache_key", False))
     processed = 0
     for segment in segments:
         paragraphs = [paragraph.strip() for paragraph in re.split(r"\n\s*\n", segment["text"]) if paragraph.strip()]
         for index, original in enumerate(paragraphs):
             paragraph = normalize_text(replace(original))
             if accentuate is not None:
-                paragraph = accentuate(paragraph)
+                paragraph = accentuate(paragraph, cache_key=dict_fingerprint) if use_cache_key else accentuate(paragraph)
             paragraph = FOREIGN_LETTERS.sub("", paragraph)
             if not re.search(r"[А-Яа-яЁё]", paragraph):
                 continue
             last = index == len(paragraphs) - 1
-            sentences = [sentence.strip() for sentence in re.findall(r".*?(?:[.!?…]+[\"»”']*(?=\s|$)|$)", paragraph) if sentence.strip()]
+            sentences = _split_sentences(paragraph)
             buffer, count = [], 0
             for number, sentence in enumerate(sentences):
                 pieces = []
@@ -100,7 +174,7 @@ def tuned_chunks(segments, options, normalize_text, limit=700, accentuate=None):
                     if cut < 1:
                         cut = limit
                     # Keep an explicit stress marker attached to its vowel.
-                    if sentence[cut - 1] == "+":
+                    if cut > 1 and sentence[cut - 1] == "+":
                         cut -= 1
                     pieces.append(sentence[:cut].strip())
                     sentence = sentence[cut:].strip()

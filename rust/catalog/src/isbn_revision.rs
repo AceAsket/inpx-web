@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -93,7 +92,7 @@ impl IsbnInputBuilder {
 impl IsbnInputs {
     pub(crate) fn signature(&self, sources: &[Source]) -> String {
         let mut hash = Sha256::new();
-        hash.update(b"inpx-isbn-inputs-v1\0");
+        hash.update(b"inpx-isbn-inputs-v2\0");
         hash.update(self.books.as_bytes());
         let mut loose = BTreeSet::<PathBuf>::new();
         for (id, directory, name) in &self.locations {
@@ -103,12 +102,11 @@ impl IsbnInputs {
                 Some(folder) => {
                     hash_bytes(&mut hash, folder.path.as_os_str().as_encoded_bytes());
                     if folder.archived {
-                        let metadata = fs::metadata(&folder.path)
-                            .and_then(|meta| Ok((meta.len(), meta.modified()?)));
-                        if let Ok((size, modified)) = metadata {
+                        if let Ok(stamp) = crate::file_stamp::path_stamp(&folder.path) {
                             hash.update([1]);
-                            hash.update(size.to_le_bytes());
-                            hash.update(folder_inventory::modified_ms(modified).to_le_bytes());
+                            hash.update(stamp.inode.to_le_bytes());
+                            hash.update(stamp.len.to_le_bytes());
+                            hash.update(stamp.modified_ns.to_le_bytes());
                         } else {
                             hash.update([2]);
                         }

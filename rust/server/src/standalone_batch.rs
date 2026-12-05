@@ -8,6 +8,7 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode, body::Incoming};
 use inpx_catalog::Result;
 use inpx_catalog::book_batch::{self, Batch, BatchLimits};
+use inpx_catalog::genre_filter::{GenreFilter, RESTRICTED_BOOK_ERROR};
 use serde_json::{Value, json};
 
 use super::{State, delivery::Queue};
@@ -36,15 +37,38 @@ struct Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let path = std::mem::take(&mut self.path);
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = std::fs::remove_file(path);
+            });
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
 impl Downloads {
     pub(super) fn new(data: &Path, book_root: &str) -> Self {
+        let directory = data.join("batch-downloads");
+        if let Ok(entries) = std::fs::read_dir(&directory) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("batch-") && name.ends_with(".zip"))
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
         Self {
             root: format!("{book_root}/batch/"),
-            directory: data.join("batch-downloads"),
+            directory,
             tickets: Mutex::new(HashMap::new()),
             queue: Queue::new(1, 4, "batch-download", "Подготовка пакетного ZIP"),
         }
@@ -75,7 +99,8 @@ impl Downloads {
         } else {
             BatchLimits::STANDARD
         };
-        let uids = select(state, profile, selection, limits)?;
+        let restriction = state.access.profile_genre_filter(owner);
+        let uids = select(state, profile, selection, limits, &restriction)?;
         let output_budget = {
             let mut tickets = self.tickets.lock().expect("batch tickets");
             prune(&mut tickets);
@@ -96,6 +121,9 @@ impl Downloads {
             let mut add = || -> Result<()> {
                 let book =
                     load_book(&state.index.catalogue, uid)?.ok_or("Книга не найдена в каталоге")?;
+                if !restriction.allows_book_genres(&book.genre) {
+                    return Err(RESTRICTED_BOOK_ERROR.into());
+                }
                 let file = state
                     .downloads
                     .raw_book(&book, &state.index.sources())
@@ -159,6 +187,14 @@ impl Downloads {
                 &admission,
                 inpx_catalog::opds_access::Resource::Download,
             )?;
+            if server.access.library.protected()
+                && !grant.authenticated
+                && !server
+                    .access
+                    .http_library_allowed(request.headers(), admission.cookie_port)
+            {
+                return Err(crate::standalone_access::Rejection::Unauthorized);
+            }
             Ok::<_, crate::standalone_access::Rejection>(server.access.download_profile(
                 request.headers(),
                 admission.cookie_port,
@@ -167,10 +203,11 @@ impl Downloads {
         })
         .await;
         match grant {
-            Ok(Ok(Some(owner))) if owner != expected_owner => return error(StatusCode::FORBIDDEN),
+            Ok(Ok(Some(owner))) if owner == expected_owner => {}
+            Ok(Ok(None)) if expected_owner == "default" => {}
+            Ok(Ok(_)) => return error(StatusCode::FORBIDDEN),
             Ok(Err(rejected)) => return rejected.response(),
             Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR),
-            _ => {}
         }
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -222,6 +259,7 @@ fn select(
     profile: BrowserProfileRequest<'_>,
     selection: &Value,
     limits: BatchLimits,
+    restriction: &GenreFilter,
 ) -> Result<Vec<String>> {
     let list = selection["listId"].as_str().unwrap_or_default().trim();
     let series = selection["series"].as_str().unwrap_or_default();
@@ -240,7 +278,7 @@ fn select(
         let catalogue = catalogue
             .as_ref()
             .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-        json!(catalogue.batch_series(series)?)
+        json!(catalogue.batch_series_restricted(series, restriction)?)
     } else {
         values
     };

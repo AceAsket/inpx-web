@@ -49,6 +49,70 @@ async function testWebSocketConnectionReportsFailuresWithoutNativeMessage() {
     }
 }
 
+async function testWebSocketConnectionOpenDoesNotPoisonOnThrowOrAbort() {
+    const {EventEmitter} = require('events');
+    const WebSocketConnection = require('../server/core/WebSocketConnection');
+    class TestConnection extends WebSocketConnection {
+        periodicClean() {}
+    }
+    class HangingSocket extends EventEmitter {
+        constructor() {
+            super();
+            this.readyState = 0;
+            this.terminated = false;
+        }
+        terminate() { this.terminated = true; }
+    }
+    class OpeningSocket extends EventEmitter {
+        constructor() {
+            super();
+            this.readyState = 0;
+            queueMicrotask(() => {
+                this.readyState = OpeningSocket.OPEN;
+                this.emit('open');
+            });
+        }
+        terminate() { this.readyState = 3; }
+    }
+    OpeningSocket.OPEN = 1;
+
+    const connection = new TestConnection('ws://fixture.invalid', 5);
+    try {
+        connection.WebSocket = function() { throw new SyntaxError('invalid ws url'); };
+        await assert.rejects(connection._open(), /invalid ws url/);
+        assert.equal(connection.connecting, false);
+        assert.equal(connection._openPromise, null);
+
+        connection.WebSocket = HangingSocket;
+        const pendingTerminate = connection._open();
+        assert.equal(connection.connecting, true);
+        const hanging = connection.ws;
+        connection.terminate();
+        await assert.rejects(pendingTerminate, /по WebSocket/);
+        assert.equal(hanging.terminated, true);
+        assert.equal(connection.connecting, false);
+        assert.equal(connection._openPromise, null);
+
+        connection.WebSocket = OpeningSocket;
+        const opened = await connection._open();
+        assert.equal(opened.readyState, OpeningSocket.OPEN);
+        assert.equal(connection.connecting, false);
+        assert.equal(connection._openPromise, null);
+        connection.terminate();
+
+        connection.WebSocket = HangingSocket;
+        const pendingClose = connection._open();
+        connection.close();
+        await assert.rejects(pendingClose, /по WebSocket/);
+        assert.equal(connection.closed, true);
+        assert.equal(connection.connecting, false);
+        assert.equal(connection._openPromise, null);
+        await assert.rejects(connection._open(), /уничтожен/);
+    } finally {
+        connection.close();
+    }
+}
+
 async function testLoginRateReservesAttemptsDuringCredentialVerification() {
     const security = new Security({loginRateLimitMaxAttempts:1});
     const request = {headers:{},socket:{remoteAddress:'192.0.2.7'}};
@@ -455,10 +519,141 @@ async function testLibraryHtmlIsCleaned() {
         assert.ok(!/<(?!\/?(p|br|b|i|u|em|strong|h[1-6]|sub|sup|ul|ol|li|blockquote|div|span)>)/i.test(safeHtml(hostile)), hostile);
 }
 
+async function testProfileGenreFilterAndAdminOnlyPresets() {
+    const profileGenreFilter = require('../shared/ProfileGenreFilter');
+    const childPreset = profileGenreFilter.BUILTIN_PRESETS.find(item => item.id === 'builtin-children');
+    assert.ok(childPreset && childPreset.mode === 'allow' && childPreset.child === true);
+    assert.strictEqual(profileGenreFilter.badge(childPreset).label, 'Детский');
+    assert.strictEqual(profileGenreFilter.allowsBook(childPreset, {genre: 'child_tale'}), true);
+    assert.strictEqual(profileGenreFilter.allowsBook(childPreset, {genre: 'sf'}), false);
+
+    const excludeFilter = profileGenreFilter.normalizeFilter({mode: 'exclude', genres: ['love_erotica'], child: false}, {strict: true});
+    assert.strictEqual(profileGenreFilter.badge(excludeFilter).label, 'Ограничен');
+    assert.strictEqual(profileGenreFilter.allowsBook(excludeFilter, {genre: 'sf'}), true);
+    assert.strictEqual(profileGenreFilter.allowsBook(excludeFilter, {genre: 'sf,love_erotica'}), false);
+    const filteredTree = profileGenreFilter.filterGenreTree(excludeFilter, [
+        {name: 'Фантастика', value: [{name: 'НФ', value: 'sf'}]},
+        {name: 'Любовные', value: [{name: 'Эротика', value: 'love_erotica'}]},
+    ]);
+    assert.strictEqual(filteredTree.length, 1);
+    assert.strictEqual(filteredTree[0].value[0].value, 'sf');
+
+    await temporary(async(dataDir) => {
+        const store = new ReadingListStore({dataDir, adminLogin: 'admin', adminPassword: 'fixture-admin-password'});
+        const kid = await store.createUser({
+            name: 'Ребёнок',
+            login: 'kid',
+            genreFilter: {mode: 'allow', genres: ['child_tale'], child: true},
+        });
+        assert.deepStrictEqual(kid.genreFilter, {mode: 'allow', genres: ['child_tale'], child: true});
+
+        await assert.rejects(
+            () => store.setUserGenreFilter('admin', 'admin', {mode: 'exclude', genres: ['love_erotica'], child: false}),
+            /администратора/i,
+        );
+        await assert.rejects(
+            () => store.setUserGenreFilter(kid.id, kid.id, {mode: 'none', genres: [], child: false}),
+            /администратор/i,
+        );
+        await assert.rejects(
+            () => store.updateUser(kid.id, {name: 'Ребёнок', genreFilter: {mode: 'none', genres: [], child: false}}, {isAdminActor: false}),
+            /администратор/i,
+        );
+        const renamed = await store.updateUser(kid.id, {name: 'Петя'}, {isAdminActor: false});
+        assert.deepStrictEqual(renamed.genreFilter, {mode: 'allow', genres: ['child_tale'], child: true});
+
+        const updated = await store.setUserGenreFilter('admin', kid.id, {mode: 'exclude', genres: ['love_erotica'], child: false});
+        assert.deepStrictEqual(updated.genreFilter, {mode: 'exclude', genres: ['love_erotica'], child: false});
+
+        const saved = await store.saveGenreFilterPreset('admin', {name: 'Подростковый', mode: 'exclude', genres: ['love_erotica', 'home_sex'], child: false});
+        assert.strictEqual(saved.genreFilterPresets.length, 1);
+        await assert.rejects(
+            () => store.saveGenreFilterPreset('admin', {name: 'подростковый', mode: 'exclude', genres: ['love_erotica'], child: false}),
+            /уже существует/i,
+        );
+        await assert.rejects(
+            () => store.saveGenreFilterPreset(kid.id, {name: 'Попытка', mode: 'exclude', genres: ['sf'], child: false}),
+            /администратор/i,
+        );
+
+        const reloaded = new ReadingListStore({dataDir, adminLogin: 'admin', adminPassword: 'fixture-admin-password'});
+        const presets = await reloaded.getGenreFilterPresets();
+        assert.strictEqual(presets.length, 1);
+        assert.strictEqual(presets[0].name, 'Подростковый');
+
+        const deleted = await reloaded.deleteGenreFilterPreset('admin', saved.preset.id);
+        assert.strictEqual(deleted.genreFilterPresets.length, 0);
+    });
+}
+
+async function testGenrePolicyForNodeContent() {
+    await temporary(async(dataDir) => {
+        const config = {
+            dataDir, adminPassword: 'fixture-admin-password', rootPathStatic: '', bookPathStatic: '/book',
+            publicDir: path.join(dataDir, 'public'), bookDir: path.join(dataDir, 'books'), opds: {enabled: true},
+        };
+        const store = new ReadingListStore(config);
+        const reader = await store.createUser({
+            name: 'Читатель', login: 'reader',
+            passwordHash: require('../server/core/ProfilePassword').legacy('reader', 'fixture-reader-password'),
+            opdsEnabled: true, opdsAuthEnabled: true,
+        });
+        await store.setUserGenreFilter('admin', 'default', {mode: 'exclude', genres: ['sf']});
+        const worker = Object.assign(Object.create(require('../server/core/WebWorker').prototype), {
+            readingListStore: store,
+            getProfileSessionUser: async() => '',
+            getBookRecordByUid: async uid => uid === 'sample' ? {_uid: uid, genre: 'sf'} : null,
+            getBookLink: async function(uid, restriction) {
+                await this.assertBookAllowedForFilter(uid, restriction);
+                return {link:'/book/fixture', downFileName:'fixture.fb2'};
+            },
+            checkMyState: () => {},
+            getBookLibraryRating: async() => ({count:1}),
+        });
+        const restriction = await worker.resolveGenreFilter(reader.id);
+        assert.deepEqual(restriction.genres, ['sf']);
+        const exchange = require('../server/core/LibraryExchange');
+        await assert.rejects(() => exchange.respond(worker, {kind:'rating', bookUid:'sample'}, restriction),
+            /Книга недоступна/);
+        await assert.rejects(() => exchange.respond(worker, {kind:'ratings'}, restriction), /Экспорт полного каталога/);
+        assert.deepEqual(await exchange.respond(worker, {kind:'rating', bookUid:'sample'}), {rating:{count:1}});
+
+        await fs.outputFile(path.join(config.bookDir, 'fixture.raw'), 'cache fixture');
+        const security = new Security(config);
+        await security.init();
+        const app = require('express')();
+        app.use(security.middleware());
+        require('../server/static')(app, config, worker, security);
+        const server = http.createServer(app);
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        const status = async(route, headers) => {
+            const response = await fetch(`http://127.0.0.1:${server.address().port}${route}`, {headers, redirect:'manual'});
+            await response.arrayBuffer();
+            return response.status;
+        };
+        try {
+            const book = '/book/by-uid?uid=sample';
+            const cover = '/cover/by-uid?uid=sample';
+            assert.equal(await status(book), 403);
+            assert.equal(await status(cover), 403);
+            assert.equal(await status('/book/fixture.raw'), 403);
+            assert.equal(await status('/cover/3'), 403);
+            assert.equal(await status(`${book}&user=${reader.id}`), 401);
+            assert.equal(await status(`${cover}&user=${reader.id}`), 401);
+            const headers = {authorization:'Basic ' + Buffer.from('reader:fixture-reader-password').toString('base64')};
+            assert.equal(await status(`${book}&user=${reader.id}`, headers), 302);
+        } finally {
+            await new Promise(resolve => server.close(resolve));
+        }
+    });
+}
+
 module.exports = [testNoIndexHeadersCoverStaticErrorsAndProtectedResponses, testBookRouteRejectsTraversal, testLibraryHtmlIsCleaned,
+    testProfileGenreFilterAndAdminOnlyPresets, testGenrePolicyForNodeContent,
     testStoreLoadCacheStaysCurrent, testStoreReadErrorKeepsData, testAdminGetsRandomPasswordByDefault,
     testConcurrentSecretKeyCreation, testConcurrentStoreMutations, testAtomicConfigSave,
     testSessionLifetimeAndMalformedCookies, testProfileCredentialChangesRevokeSessions,
     testDownloaderClosesFailedTransfers, testDownloaderVerifiesTlsCertificates, testWebSocketOriginUsesTrustedProxyPairs,
     testWebSocketConnectionReportsFailuresWithoutNativeMessage,
+    testWebSocketConnectionOpenDoesNotPoisonOnThrowOrAbort,
     testLoginRateReservesAttemptsDuringCredentialVerification, testLibraryAccessChallengesExpireAndPromoteOnlyOnUse];

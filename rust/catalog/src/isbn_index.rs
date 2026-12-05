@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Checkpoint, Progress, Row, Store};
+use super::{
+    Checkpoint, FORMAT_EPUB, FORMAT_FB2, Progress, Row, SourceCacheQuery, SourceCacheWrite,
+    SourceStamp, Store,
+};
 use crate::Result;
 use crate::book_archive::{IsbnMember, IsbnReader};
 use crate::book_delivery::Book;
@@ -23,6 +26,7 @@ const INVALID: &str = "Не удалось прочитать индекс ISBN.
 
 pub struct IsbnIndex {
     file: PathBuf,
+    book_limit: AtomicU64,
     shared: Mutex<Shared>,
     store: Mutex<Store>,
 }
@@ -42,18 +46,26 @@ struct Active {
 
 pub struct IsbnBuild {
     progress: Progress,
+    catalogue_signature: String,
+    book_limit: u64,
     pending: Vec<Row>,
+    pending_cache: Vec<SourceCacheWrite>,
     cancel: Arc<AtomicBool>,
     checkpoint: Instant,
 }
 
 impl IsbnIndex {
-    pub fn new(file: PathBuf) -> Self {
+    pub fn new(file: PathBuf, book_limit: u64) -> Self {
         Self {
             file,
+            book_limit: AtomicU64::new(book_limit),
             shared: Mutex::default(),
             store: Mutex::default(),
         }
+    }
+
+    pub fn set_book_limit(&self, bytes: u64) {
+        self.book_limit.store(bytes, Ordering::Relaxed);
     }
 
     pub fn has_saved(&self) -> bool {
@@ -65,6 +77,7 @@ impl IsbnIndex {
     }
 
     pub fn status(&self, signature: &str) -> Value {
+        let signature = index_signature(signature, self.book_limit.load(Ordering::Relaxed));
         let shared = self.shared.lock().expect("ISBN job");
         if let Some(job) = &shared.build {
             let mut current = status(
@@ -105,6 +118,9 @@ impl IsbnIndex {
         if shared.build.is_some() {
             return Err("Подготовка ISBN уже выполняется".into());
         }
+        let catalogue_signature = signature;
+        let book_limit = self.book_limit.load(Ordering::Relaxed);
+        let signature = index_signature(&catalogue_signature, book_limit);
         let mut store = self.store.lock().expect("ISBN store");
         let saved = if force {
             None
@@ -141,8 +157,10 @@ impl IsbnIndex {
                     Checkpoint {
                         progress: progress.clone(),
                         entries: Vec::new(),
+                        cache_entries: Vec::new(),
                     },
                     true,
+                    force,
                 )?;
                 progress
             }
@@ -157,7 +175,10 @@ impl IsbnIndex {
         shared.error.clear();
         Ok(Some(IsbnBuild {
             progress,
+            catalogue_signature,
+            book_limit,
             pending: Vec::new(),
+            pending_cache: Vec::new(),
             cancel,
             checkpoint: Instant::now(),
         }))
@@ -171,8 +192,9 @@ impl IsbnIndex {
 
     pub fn checkpoint(&self, build: &mut IsbnBuild) -> Result<bool> {
         let mut shared = self.shared.lock().expect("ISBN job");
-        let saved =
-            build.pending.len() >= 4096 || build.checkpoint.elapsed() >= Duration::from_secs(30);
+        let saved = build.pending.len() >= 4096
+            || build.pending_cache.len() >= 4096
+            || build.checkpoint.elapsed() >= Duration::from_secs(30);
         if saved {
             self.save(build)?;
         }
@@ -212,21 +234,31 @@ impl IsbnIndex {
         let checkpoint = Checkpoint {
             progress: build.progress.clone(),
             entries: build.pending.clone(),
+            cache_entries: build.pending_cache.clone(),
         };
         let mut store = self.store.lock().expect("ISBN store");
-        store.save(&self.file, checkpoint, false)?;
+        store.save(&self.file, checkpoint, false, false)?;
         build.pending.clear();
+        build.pending_cache.clear();
         build.checkpoint = Instant::now();
         Ok(())
     }
 
+    fn lookup_cache(&self, queries: &[SourceCacheQuery<'_>]) -> Result<Vec<Option<Vec<String>>>> {
+        self.store
+            .lock()
+            .expect("ISBN store")
+            .lookup_cache(&self.file, queries)
+    }
+
     fn select(&self, signature: &str, value: &str) -> Result<HashSet<u32>> {
+        let signature = index_signature(signature, self.book_limit.load(Ordering::Relaxed));
         let mut store = self.store.lock().expect("ISBN store");
         let progress = store
             .load(&self.file)?
             .filter(|progress| progress.complete && progress.signature == signature)
             .ok_or(READY)?;
-        let response = store.select(&self.file, signature, &progress.revision, value)?;
+        let response = store.select(&self.file, &signature, &progress.revision, value)?;
         let ids = response["ids"]
             .as_array()
             .into_iter()
@@ -237,9 +269,13 @@ impl IsbnIndex {
     }
 }
 
+fn index_signature(catalogue: &str, book_limit: u64) -> String {
+    format!("isbn-v2:{book_limit}:{catalogue}")
+}
+
 impl IsbnBuild {
     pub fn signature(&self) -> &str {
-        &self.progress.signature
+        &self.catalogue_signature
     }
     pub fn last_id(&self) -> u32 {
         self.progress.last_id
@@ -260,15 +296,16 @@ impl IsbnBuild {
         self.cancel.load(Ordering::Acquire)
     }
 
-    pub fn reader(&self, limit: u64) -> BookIsbnReader {
+    pub fn reader(&self) -> BookIsbnReader {
         BookIsbnReader {
             archive: IsbnReader::default(),
-            limit,
+            limit: self.book_limit,
         }
     }
 
     pub fn record_batch<P>(
         &mut self,
+        index: &IsbnIndex,
         rows: Vec<Value>,
         sources: &[Source],
         reader: &mut BookIsbnReader,
@@ -324,24 +361,158 @@ impl IsbnBuild {
             if self.cancelled() {
                 return Ok(());
             }
-            reading(
-                source,
-                std::path::Path::new(&folder)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(""),
-            );
-            if let Ok(folder) = Folder::resolve(library, &folder) {
+            let Ok(resolved) = Folder::resolve(library, &folder) else {
+                continue;
+            };
+            let archive_name = Path::new(&folder)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if resolved.archived {
+                let source_key = resolved.path.as_os_str().as_encoded_bytes();
+                let stamp = path_source_stamp(&resolved.path);
+                let uncached = if let Some(stamp) = stamp {
+                    let queries: Vec<_> = members
+                        .iter()
+                        .map(|member| SourceCacheQuery {
+                            source_key,
+                            stamp,
+                            member: member.name.as_str(),
+                            format: format_tag(member.format),
+                            limit: reader.limit,
+                        })
+                        .collect();
+                    let hits = index
+                        .lookup_cache(&queries)
+                        .unwrap_or_else(|_| vec![None; queries.len()]);
+                    let mut remaining = Vec::new();
+                    for (member, hit) in members.into_iter().zip(hits) {
+                        if let Some(numbers) = hit {
+                            records[member.row].2 = Outcome::Numbers(numbers);
+                        } else {
+                            remaining.push(member);
+                        }
+                    }
+                    remaining
+                } else {
+                    members
+                };
+                if uncached.is_empty() {
+                    continue;
+                }
+                reading(source, archive_name);
+                let mut parsed = Vec::new();
                 let _ = reader.archive.read_group(
-                    &folder,
-                    &members,
+                    &resolved,
+                    &uncached,
                     reader.limit,
                     &self.cancel,
                     &spare_workers,
                     |row, numbers| {
-                        records[row].2 = Outcome::Numbers(numbers);
+                        records[row].2 = Outcome::Numbers(numbers.clone());
+                        parsed.push((row, numbers));
                     },
                 );
+                if let Some(stamp) = stamp
+                    && !parsed.is_empty()
+                    && path_source_stamp(&resolved.path) == Some(stamp)
+                {
+                    let by_row: HashMap<usize, (&str, u8)> = uncached
+                        .iter()
+                        .map(|m| (m.row, (m.name.as_str(), format_tag(m.format))))
+                        .collect();
+                    let mut seen = HashSet::new();
+                    for (row, numbers) in parsed {
+                        if let Some(&(member, format)) = by_row.get(&row)
+                            && seen.insert(member)
+                        {
+                            self.pending_cache.push(SourceCacheWrite {
+                                source_key: source_key.to_vec(),
+                                stamp,
+                                member: member.to_owned(),
+                                format,
+                                limit: reader.limit,
+                                numbers,
+                            });
+                        }
+                    }
+                }
+            } else {
+                let mut loose_meta = Vec::with_capacity(members.len());
+                for member in &members {
+                    let meta = resolved
+                        .loose_path(&member.name)
+                        .ok()
+                        .and_then(|path| path_source_stamp(&path).map(|stamp| (path, stamp)));
+                    loose_meta.push(meta);
+                }
+                let mut queries = Vec::new();
+                let mut query_slots = Vec::new();
+                for (pos, (member, meta)) in members.iter().zip(&loose_meta).enumerate() {
+                    if let Some((path, stamp)) = meta {
+                        queries.push(SourceCacheQuery {
+                            source_key: path.as_os_str().as_encoded_bytes(),
+                            stamp: *stamp,
+                            member: "",
+                            format: format_tag(member.format),
+                            limit: reader.limit,
+                        });
+                        query_slots.push(pos);
+                    }
+                }
+                let hits = index
+                    .lookup_cache(&queries)
+                    .unwrap_or_else(|_| vec![None; queries.len()]);
+                let mut cached_pos = HashSet::new();
+                for (pos, hit) in query_slots.into_iter().zip(hits) {
+                    if let Some(numbers) = hit {
+                        records[members[pos].row].2 = Outcome::Numbers(numbers);
+                        cached_pos.insert(pos);
+                    }
+                }
+                let mut uncached = Vec::new();
+                let mut uncached_meta = HashMap::new();
+                for (pos, (member, meta)) in members.into_iter().zip(loose_meta).enumerate() {
+                    if !cached_pos.contains(&pos) {
+                        if let Some((path, stamp)) = meta {
+                            let format = format_tag(member.format);
+                            uncached_meta.insert(member.row, (path, stamp, format));
+                        }
+                        uncached.push(member);
+                    }
+                }
+                if uncached.is_empty() {
+                    continue;
+                }
+                reading(source, archive_name);
+                let mut parsed = Vec::new();
+                let _ = reader.archive.read_group(
+                    &resolved,
+                    &uncached,
+                    reader.limit,
+                    &self.cancel,
+                    &spare_workers,
+                    |row, numbers| {
+                        records[row].2 = Outcome::Numbers(numbers.clone());
+                        parsed.push((row, numbers));
+                    },
+                );
+                let mut seen = HashSet::<&Path>::new();
+                for (row, numbers) in parsed {
+                    if let Some((path, stamp, format)) = uncached_meta.get(&row)
+                        && path_source_stamp(path) == Some(*stamp)
+                        && seen.insert(path.as_path())
+                    {
+                        self.pending_cache.push(SourceCacheWrite {
+                            source_key: path.as_os_str().as_encoded_bytes().to_vec(),
+                            stamp: *stamp,
+                            member: String::new(),
+                            format: *format,
+                            limit: reader.limit,
+                            numbers,
+                        });
+                    }
+                }
             }
         }
         // A checkpoint advances only over a complete page in catalogue ID order.
@@ -447,6 +618,192 @@ fn status(label: &str, progress: Option<&Progress>, error: &str) -> Value {
     value
 }
 
+fn format_tag(format: Format) -> u8 {
+    match format {
+        Format::Fb2 | Format::FolderFb2 => FORMAT_FB2,
+        Format::Epub => FORMAT_EPUB,
+    }
+}
+
+fn path_source_stamp(path: &Path) -> Option<SourceStamp> {
+    crate::file_stamp::path_stamp(path)
+        .ok()
+        .map(|stamp| SourceStamp {
+            inode: stamp.inode,
+            len: stamp.len,
+            modified_ns: stamp.modified_ns,
+        })
+}
+
 fn millis() -> u64 {
     crate::access_runtime::now_ms().max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io::Write;
+
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    use super::*;
+
+    fn fb2(isbn: &str) -> String {
+        format!(
+            "<FictionBook><description><title-info><book-title>T</book-title><lang>ru</lang>\
+             </title-info><publish-info><isbn>{isbn}</isbn></publish-info></description>\
+             <body><section><p>Text</p></section></body></FictionBook>"
+        )
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &str)]) {
+        let file = File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        for &(name, content) in entries {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn book_row(id: u32, folder: &str, file: &str) -> Value {
+        json!({
+            "id": id,
+            "_uid": format!("u-{id}"),
+            "title": format!("Book {id}"),
+            "folder": folder,
+            "file": file,
+            "ext": "fb2",
+            "sourceId": "lib",
+            "sourceLibDir": "",
+            "isbn": "",
+            "del": 0
+        })
+    }
+
+    #[test]
+    fn incremental_build_skips_unchanged_archives_and_force_rescans_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        let one = fb2("0-306-40615-2");
+        let empty = fb2("");
+        write_zip(
+            &lib.join("a.zip"),
+            &[("1.fb2", &one), ("empty.fb2", &empty)],
+        );
+        write_zip(&lib.join("b.zip"), &[("2.fb2", &fb2("0-8044-2957-X"))]);
+
+        let sources = vec![Source {
+            kind: None,
+            id: "lib".into(),
+            name: "Lib".into(),
+            inpx: PathBuf::new(),
+            inpx_file: PathBuf::new(),
+            lib_dir: lib.clone(),
+            enabled: true,
+            remote: false,
+        }];
+        let index = IsbnIndex::new(dir.path().join("isbn-index.json"), 1024 * 1024);
+
+        // Initial scan reads both a.zip and b.zip.
+        let mut build = index.start("sig-1".into(), 3, false).unwrap().unwrap();
+        let mut reader = build.reader();
+        let mut opened = HashSet::new();
+        build
+            .record_batch(
+                &index,
+                vec![
+                    book_row(1, "a.zip", "1"),
+                    book_row(2, "a.zip", "empty"),
+                    book_row(3, "b.zip", "2"),
+                ],
+                &sources,
+                &mut reader,
+                |_| Vec::<()>::new(),
+                |_, archive| {
+                    opened.insert(archive.to_owned());
+                },
+            )
+            .unwrap();
+        assert_eq!(index.finish(build, Ok(true)), "ready");
+        assert_eq!(
+            opened,
+            HashSet::from(["a.zip".to_owned(), "b.zip".to_owned()])
+        );
+        assert_eq!(
+            index.select("sig-1", "9780306406157").unwrap(),
+            HashSet::from([1])
+        );
+
+        // Add archive c.zip and simulate a catalogue update (new signature & new book IDs).
+        write_zip(&lib.join("c.zip"), &[("3.fb2", &fb2("9780131103627"))]);
+        let mut build = index.start("sig-2".into(), 4, false).unwrap().unwrap();
+        let mut reader = build.reader();
+        let mut reopened = HashSet::new();
+        build
+            .record_batch(
+                &index,
+                vec![
+                    book_row(10, "a.zip", "1"),
+                    book_row(11, "a.zip", "empty"),
+                    book_row(12, "b.zip", "2"),
+                    book_row(13, "c.zip", "3"),
+                ],
+                &sources,
+                &mut reader,
+                |_| Vec::<()>::new(),
+                |_, archive| {
+                    reopened.insert(archive.to_owned());
+                },
+            )
+            .unwrap();
+        assert_eq!(index.finish(build, Ok(true)), "ready");
+        assert_eq!(reopened, HashSet::from(["c.zip".to_owned()]));
+        assert_eq!(
+            index.select("sig-2", "9780306406157").unwrap(),
+            HashSet::from([10])
+        );
+        assert_eq!(
+            index.select("sig-2", "9780804429573").unwrap(),
+            HashSet::from([12])
+        );
+        assert_eq!(
+            index.select("sig-2", "9780131103627").unwrap(),
+            HashSet::from([13])
+        );
+
+        index.set_book_limit(2 * 1024 * 1024);
+        assert_eq!(index.status("sig-2")["state"], "empty");
+        assert!(index.select("sig-2", "9780306406157").is_err());
+        let build = index.start("sig-2".into(), 4, false).unwrap().unwrap();
+        assert_eq!(build.reader().limit, 2 * 1024 * 1024);
+        assert_eq!(index.finish(build, Ok(false)), "cancelled");
+
+        // Full rebuild (force = true) clears cache and reads all three archives again.
+        let mut build = index.start("sig-2".into(), 4, true).unwrap().unwrap();
+        let mut reader = build.reader();
+        let mut forced = HashSet::new();
+        build
+            .record_batch(
+                &index,
+                vec![
+                    book_row(10, "a.zip", "1"),
+                    book_row(11, "a.zip", "empty"),
+                    book_row(12, "b.zip", "2"),
+                    book_row(13, "c.zip", "3"),
+                ],
+                &sources,
+                &mut reader,
+                |_| Vec::<()>::new(),
+                |_, archive| {
+                    forced.insert(archive.to_owned());
+                },
+            )
+            .unwrap();
+        assert_eq!(index.finish(build, Ok(true)), "ready");
+        let expected = HashSet::from(["a.zip", "b.zip", "c.zip"].map(str::to_owned));
+        assert_eq!(forced, expected);
+    }
 }

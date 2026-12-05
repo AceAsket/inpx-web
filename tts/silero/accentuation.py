@@ -1,15 +1,20 @@
 """Optional, lazy CPU accentuation before TTS/SSML. No text is retained."""
+from functools import lru_cache
 import re
 import torch
 
 STRESS_VERSION = "1.5"
+STRESS_CACHE_SIZE = 2048
 
 
 class StressProcessor:
-    def __init__(self, enabled=False, loader=None):
+    supports_cache_key = True
+
+    def __init__(self, enabled=False, loader=None, cache_size=STRESS_CACHE_SIZE):
         self.enabled = enabled
         self.model = None
         self.loader = loader
+        self._cached_block = lru_cache(maxsize=cache_size)(self._accentuate_block)
 
     @property
     def cache_identity(self):
@@ -32,15 +37,27 @@ class StressProcessor:
                 torch.set_num_threads(threads)
         return self.model
 
-    def __call__(self, text):
+    def _accentuate_block(self, block, enabled, cache_key):
+        if not enabled:
+            return block
+        model = self.load()
+        with torch.inference_mode():
+            # Explicit + and ё from the pronunciation dictionary are preserved.
+            return model(block, stress_single_vowel=False)
+
+    def cache_info(self):
+        return self._cached_block.cache_info()
+
+    def cache_clear(self):
+        self._cached_block.cache_clear()
+
+    def __call__(self, text, cache_key=""):
         if not self.enabled:
             return text
-        model = self.load()
+        enabled = bool(self.enabled)
         result = []
-        with torch.inference_mode():
-            for block in context_blocks(text):
-                # Explicit + and ё from the pronunciation dictionary are preserved.
-                result.append(model(block, stress_single_vowel=False))
+        for block in context_blocks(text):
+            result.append(self._cached_block(block, enabled, cache_key))
         return " ".join(result)
 
 
@@ -52,7 +69,7 @@ def context_blocks(text, limit=1500):
         cut = ends[-1].end() if ends else prefix.rfind(" ")
         if cut < 1:
             cut = limit
-        if text[cut - 1] == "+":
+        if cut > 1 and text[cut - 1] == "+":
             cut -= 1
         yield text[:cut].strip()
         text = text[cut:].strip()

@@ -47,7 +47,7 @@ const authorized = computed(() => !!library.config.value.profileAuthorized);
 </script>
 
 <style scoped>
-.library-result-card {display: flex; align-items: stretch; gap: 18px; padding: 20px; min-width: 0; border-radius: 18px; background: var(--app-surface); color: var(--app-text); margin: 8px 0;}
+.library-result-card {display: flex; align-items: stretch; gap: 18px; padding: 20px; min-width: 0; border-radius: 18px; background: var(--app-surface); color: var(--app-text); margin: 8px 0; content-visibility: auto; contain-intrinsic-size: auto 240px;}
 .library-result-card__cover {width: 86px; flex-shrink: 0; position: relative; padding-top: 3px;}
 .library-result-card__cover > button {display: block; width: 100%; border: 0; padding: 0; background: transparent; border-radius: 9px; cursor: pointer;}
 .library-result-card__select {position: absolute; top: 0; left: -8px; background: var(--app-surface); border-radius: 8px;}
@@ -69,7 +69,7 @@ const authorized = computed(() => !!library.config.value.profileAuthorized);
 .library-result-card__actions {display: flex; gap: 13px; align-items: center; flex-wrap: wrap; margin-top: auto; padding-top: 14px;}
 .library-result-card__actions > .q-btn {border-radius: 10px; padding: 6px 16px; min-height: 34px; font-size: 12px; font-weight: 550;}
 .library-result-card__actions > a, .library-result-card__actions > button {display: flex; align-items: center; gap: 5px; color: var(--app-muted); font: inherit; font-size: 12px; border: 0; border-radius: 6px; background: transparent; padding: 5px 0; text-decoration: none; cursor: pointer;}
-.library-result-card.library-result-card--compact {padding: 12px; gap: 12px; border-radius: 14px;}
+.library-result-card.library-result-card--compact {padding: 12px; gap: 12px; border-radius: 14px; contain-intrinsic-size: auto 150px;}
 .library-result-card--compact .library-result-card__cover {width: 60px;}
 .library-result-card--compact .library-result-card__title {font-size: 15px; line-height: 1.4; max-height: 2.8em;}
 .library-result-card--compact .library-result-card__author, .library-result-card--compact .library-result-card__series {font-size: 12px;}

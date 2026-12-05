@@ -106,6 +106,36 @@ impl SelectedBooks {
         }
     }
 
+    pub(crate) fn without(&self, excluded: &Self) -> Self {
+        if excluded.is_empty() {
+            return self.clone();
+        }
+        match (self, excluded) {
+            (Self::Bitmap(left), Self::Bitmap(right)) => {
+                let mut out = left.clone();
+                for (dst, &mask) in out.iter_mut().zip(right.iter()) {
+                    *dst &= !mask;
+                }
+                Self::Bitmap(out)
+            }
+            (Self::Bitmap(left), Self::Ids(right)) => {
+                let mut out = left.clone();
+                for &id in right {
+                    if let Some(bits) = out.get_mut((id / 8) as usize) {
+                        *bits &= !(1 << (id % 8));
+                    }
+                }
+                Self::Bitmap(out)
+            }
+            (Self::Ids(left), right) => Self::Ids(
+                left.iter()
+                    .copied()
+                    .filter(|id| !right.contains(*id))
+                    .collect(),
+            ),
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Bitmap(data) => data.iter().all(|&byte| byte == 0),

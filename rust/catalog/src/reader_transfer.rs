@@ -218,7 +218,7 @@ impl ReaderState {
             "opdsEnabled":user["opdsEnabled"]!=false,"opdsAuthEnabled":user["opdsAuthEnabled"]==true,
             "overviewShelfLayout":overview_layout(&user["overviewShelfLayout"]),
             "personalRecommendationsEnabled":user["personalRecommendationsEnabled"]!=false,
-            "readerPreferences":preferences,"readerProgress":normalize_progress(&user["readerProgress"]),
+            "readingGoals":user["readingGoals"],"readerPreferences":preferences,"readerProgress":normalize_progress(&user["readerProgress"]),
             "readerBookmarks":bookmarks,"audioProgress":normalize_audio(&user["audioProgress"]),
             "discoveryPreferences":discovery::preferences(&user["discoveryPreferences"]),
             "libraryFollows":follows::normalize_follows(&user["libraryFollows"]),"overviewShelfNames":pinned,
@@ -296,6 +296,7 @@ impl ReaderState {
         if let Some(pins) = pins {
             user["overviewShelfIds"] = pins;
         }
+        super::goals::merge_import(user, &incoming["readingGoals"])?;
         import_settings(user, incoming)?;
         import_positions(user, incoming, &updated, &mut summary)?;
         if incoming.get("readerPreferences").is_some() {

@@ -382,8 +382,8 @@ async function testFb2ContentsExcludeNotesBodies() {
 
 async function testReaderAnnotationStaysOutsideReadingFlow() {
     const readerSource = await fs.readFile(path.resolve(__dirname, '../client/components/Reader/Reader.vue'), 'utf8');
-    const annotationBuilderStart = readerSource.indexOf('    buildReaderAnnotationHtml(parser, annotationNodes = []) {');
-    const readerBuilderStart = readerSource.indexOf('    buildReaderHtml(parser) {', annotationBuilderStart);
+    const annotationBuilderStart = readerSource.indexOf('    buildReaderAnnotationHtml(imageMap, annotationNodes = []) {');
+    const readerBuilderStart = readerSource.indexOf('    buildReaderHtml(', annotationBuilderStart);
     const readerBuilderEnd = readerSource.indexOf('    createFb2Parser(source = \'\') {', readerBuilderStart);
 
     assert.ok(annotationBuilderStart >= 0 && readerBuilderStart > annotationBuilderStart);
@@ -393,16 +393,16 @@ async function testReaderAnnotationStaysOutsideReadingFlow() {
     assert.match(annotationBuilder, /this\.renderBlockNodes\(annotationNodes/);
     assert.doesNotMatch(annotationBuilder, /annotationHtml|v-html|innerHTML/);
     assert.doesNotMatch(readerBuilder, /annotation/i);
-    assert.match(readerSource, /this\.readerAnnotationHtml = this\.buildReaderAnnotationHtml\(/);
+    assert.match(readerSource, /this\.readerAnnotationHtml = this\.hydrateReaderImages\(this\.buildReaderAnnotationHtml\(/);
     assert.match(readerSource, /this\.readerSearchText = this\.normalizeReaderSearchText\(this\.stripHtml\(this\.readerHtml \|\| ''\)\)\.toLowerCase\(\);/);
     assert.match(readerSource, /get hasContentsMenu\(\)[\s\S]{0,160}this\.hasContents \|\| this\.hasAnnotation/);
     assert.match(readerSource, /v-if="hasContentsMenu"/);
     assert.match(readerSource, /contentsPanelView === 'annotation'/);
     assert.match(readerSource, /this\.findPagedPageIndexByAnchor\(targetId\)/);
     assert.match(readerSource, /this\.readerHtmlHasAnchor\(targetId\)/);
-    assert.match(readerSource, /\.filter\(\(img\) => !img\.closest\('\.reader-annotation-html'\)\)/);
-    assert.match(readerSource, /\.filter\(\(link\) => !link\.closest\('\.reader-annotation-html'\)\)/);
-    assert.strictEqual((readerSource.match(/src="\$\{this\.escapeHtml\(src\)\}"/g) || []).length, 2);
+    assert.match(readerSource, /bindReaderImageListeners\(\) \{[\s\S]{0,450}img\.closest\('\.reader-annotation-html'\)/);
+    assert.match(readerSource, /bindReaderLinkDelegation\(\) \{[\s\S]{0,600}target\.closest\('\.reader-annotation-html'\)/);
+    assert.strictEqual((readerSource.match(/this\.createReaderImageHtml\(this\.resolveReaderImage\(attrs, imageMap\)\)/g) || []).length, 2);
 
     const handlerStart = readerSource.indexOf('    handleReaderAnnotationClick(event) {');
     const handlerEnd = readerSource.indexOf('    captureReaderNoteReturnPoint() {', handlerStart);
@@ -468,7 +468,7 @@ async function testReaderBookNotesMenuAndReturnLayout() {
     assert.ok(firstFeatureSeparator > firstNotesLink);
 
     const anchorMethodStart = readerSource.indexOf('    createReaderNotesAnchorId(parser) {');
-    const anchorMethodEnd = readerSource.indexOf('    buildReaderHtml(parser) {', anchorMethodStart);
+    const anchorMethodEnd = readerSource.indexOf('    buildReaderHtml(', anchorMethodStart);
     assert.ok(anchorMethodStart >= 0 && anchorMethodEnd > anchorMethodStart);
     const anchorMethod = readerSource.slice(anchorMethodStart, anchorMethodEnd).trim();
     const NotesAnchor = new Function(`return class NotesAnchor {${anchorMethod}}`)();
@@ -481,7 +481,7 @@ async function testReaderBookNotesMenuAndReturnLayout() {
     });
     assert.strictEqual(anchorId, 'reader-book-notes-3');
 
-    const builderMethodStart = readerSource.indexOf('    buildReaderHtml(parser) {');
+    const builderMethodStart = readerSource.indexOf('    buildReaderHtml(');
     const builderMethodEnd = readerSource.indexOf('    createFb2Parser(source = \'\') {', builderMethodStart);
     assert.ok(builderMethodStart >= 0 && builderMethodEnd > builderMethodStart);
     const builderMethod = readerSource.slice(builderMethodStart, builderMethodEnd).trim();
@@ -697,10 +697,10 @@ async function testAppCacheRecoveryBootstrapAndRoute() {
     assert.ok(bootstrapStart >= 0 && bootstrapEnd > bootstrapStart);
     const bootstrapSource = mainSource.slice(bootstrapStart, bootstrapEnd);
     const resetIndex = bootstrapSource.indexOf('await handleRequestedCacheReset()');
-    const buildIndex = bootstrapSource.indexOf('await ensureCurrentAppBuild()');
     const mountIndex = bootstrapSource.indexOf('mountApplication()');
-    assert.ok(resetIndex >= 0 && resetIndex < buildIndex);
-    assert.ok(buildIndex < mountIndex);
+    const buildIndex = bootstrapSource.indexOf('ensureCurrentAppBuild()');
+    assert.ok(resetIndex >= 0 && resetIndex < mountIndex);
+    assert.ok(buildIndex > resetIndex);
     assert.match(mainSource, /Promise\.allSettled\(\[\s*clearKnownAppCaches\(\),\s*unregisterScopedServiceWorkers\(\)/);
     assert.match(mainSource, /const appReloadMaxAttempts = 3;/);
     assert.doesNotMatch(mainSource, /searchParams\.get\('appBuild'\) === deployedBuildId/);
@@ -1794,6 +1794,146 @@ async function testPersonalDiscoveryDiversifiesAuthorsAndSeries() {
     });
 }
 
+async function testChildProcessExitUnblocksLeakedStdioHandles() {
+    const {spawn} = require('node:child_process');
+    const {createInterface} = require('node:readline');
+    const {waitForChildClose} = require('../server/core/ChildProcessExit');
+
+    const isAlive = pid => {
+        try {
+            process.kill(pid, 0);
+            return true;
+        } catch {
+            return false;
+        }
+    };
+    const killPid = pid => {
+        if (!pid) return;
+        try { process.kill(pid, 'SIGKILL'); } catch { /* Already exited. */ }
+    };
+
+    // Case 1: success + leaked stdout/stderr handles held by detached sleeper.
+    {
+        const script = [
+            "const {spawn} = require('node:child_process');",
+            "const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {detached: true, stdio: 'inherit', windowsHide: true});",
+            'sleeper.unref();',
+            "process.stdout.write(JSON.stringify({pid: sleeper.pid, summary: true}) + '\\n');",
+        ].join('\n');
+        const started = Date.now();
+        const child = spawn(process.execPath, ['-e', script], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
+        const lines = createInterface({input: child.stdout, crlfDelay: Infinity});
+        const done = waitForChildClose(child, {onDrainTimeout: () => lines.close(), drainMs: 100});
+        let sleeperPid = 0;
+        let summary = false;
+        try {
+            for await (const line of lines) {
+                const message = JSON.parse(line);
+                sleeperPid = message.pid;
+                if (message.summary) {
+                    summary = true;
+                    break;
+                }
+            }
+            const result = await done;
+            assert.strictEqual(summary, true);
+            assert.deepStrictEqual(result, {error: undefined, code: 0, signal: null});
+            assert.ok(Date.now() - started < 5000, 'waitForChildClose must resolve quickly despite leaked stdio handles');
+            assert.strictEqual(isAlive(sleeperPid), true, 'Detached sleeper should still be alive when waitForChildClose resolves');
+        } finally {
+            lines.close();
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            killPid(sleeperPid);
+            await done;
+        }
+    }
+
+    // Case 2: non-zero exit + stderr + leaked stdout/stderr without breaking out of readline loop.
+    {
+        const script = [
+            "const {spawn} = require('node:child_process');",
+            "const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {detached: true, stdio: 'inherit', windowsHide: true});",
+            'sleeper.unref();',
+            "process.stdout.write(JSON.stringify({pid: sleeper.pid}) + '\\n');",
+            "process.stderr.write('boom\\n');",
+            'process.exitCode = 2;',
+        ].join('\n');
+        const started = Date.now();
+        const child = spawn(process.execPath, ['-e', script], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
+        let stderr = '';
+        child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+        const lines = createInterface({input: child.stdout, crlfDelay: Infinity});
+        const done = waitForChildClose(child, {onDrainTimeout: () => lines.close(), drainMs: 100});
+        let sleeperPid = 0;
+        try {
+            for await (const line of lines) {
+                const message = JSON.parse(line);
+                sleeperPid = message.pid;
+            }
+            const result = await done;
+            assert.strictEqual(result.error, undefined);
+            assert.strictEqual(result.code, 2);
+            assert.strictEqual(result.signal, null);
+            assert.ok(stderr.includes('boom'), `Expected stderr to contain boom, got: ${stderr}`);
+            assert.ok(Date.now() - started < 5000, 'Non-zero exit must unblock readline loop and resolve quickly');
+            assert.strictEqual(isAlive(sleeperPid), true, 'Detached sleeper should still be alive when non-zero waitForChildClose resolves');
+        } finally {
+            lines.close();
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            killPid(sleeperPid);
+            await done;
+        }
+    }
+
+    // Case 3: canDrain defers drain while a JSON Lines consumer is busy.
+    {
+        const readJsonLines = require('../server/core/readJsonLines');
+        const script = [
+            "const {spawn} = require('node:child_process');",
+            "const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {detached: true, stdio: 'inherit', windowsHide: true});",
+            'sleeper.unref();',
+            "process.stdout.write(JSON.stringify({pid: sleeper.pid}) + '\\n');",
+        ].join('\n');
+        const started = Date.now();
+        const child = spawn(process.execPath, ['-e', script], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
+        child.stderr.resume();
+        let allowDrain = false;
+        let drained = false;
+        let exitAt = 0;
+        let unblockTimer;
+        child.once('exit', () => {
+            exitAt = Date.now();
+            unblockTimer = setTimeout(() => { allowDrain = true; }, 220);
+            unblockTimer.unref?.();
+        });
+        const done = waitForChildClose(child, {
+            onDrainTimeout: () => {drained = true;},
+            canDrain: () => allowDrain,
+            drainMs: 80,
+        });
+        let sleeperPid = 0;
+        try {
+            for await (const message of readJsonLines(child.stdout, () => drained)) {
+                sleeperPid = message.pid;
+            }
+            const result = await done;
+            const finishedAt = Date.now();
+            assert.deepStrictEqual(result, {error: undefined, code: 0, signal: null});
+            assert.strictEqual(drained, true, 'The inherited pipe was closed explicitly');
+            assert.strictEqual(allowDrain, true, 'waitForChildClose must not resolve while canDrain() returns false');
+            assert.ok(exitAt > 0 && finishedAt - exitAt >= 200, 'waitForChildClose must defer drain until canDrain() returns true');
+            assert.ok(finishedAt - started < 5000, 'waitForChildClose must resolve promptly once canDrain() returns true');
+            assert.strictEqual(isAlive(sleeperPid), true, 'Detached sleeper should still be alive when waitForChildClose resolves');
+        } finally {
+            clearTimeout(unblockTimer);
+            allowDrain = true;
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            killPid(sleeperPid);
+            await done;
+        }
+    }
+}
+
 const tests = [
     ...require('./rc13-profile-tests'),
     ...require('./rc13-catalog-tests'),
@@ -1895,6 +2035,7 @@ const tests = [
     testPersonalDiscoveryUsesColdStartTaste,
     testPersonalDiscoveryUsesEngagementTopicsAndDismissals,
     testPersonalDiscoveryDiversifiesAuthorsAndSeries,
+    testChildProcessExitUnblocksLeakedStdioHandles,
 ];
 
 (async() => {

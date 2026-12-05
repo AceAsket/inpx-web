@@ -10,7 +10,7 @@ class SearchPage extends BasePage {
         this.title = 'Поиск';
     }
 
-    async searchBooks(term = '', genre = '', needed = Infinity) {
+    async searchBooks(term = '', genre = '', needed = Infinity, restriction = null) {
         const normalized = String(term || '').trim();
         if (!normalized)
             return [];
@@ -25,7 +25,7 @@ class SearchPage extends BasePage {
         const seen = new Set();
 
         for (const query of queries) {
-            const res = await this.webWorker.bookSearch(query);
+            const res = await this.webWorker.bookSearch(query, restriction);
             for (const book of (res.found || [])) {
                 if (!book || seen.has(book._uid))
                     continue;
@@ -42,6 +42,7 @@ class SearchPage extends BasePage {
 
     async body(req) {
         const result = {};
+        const restriction = await this.getRestriction(req);
 
         const query = {
             type: req.query.type || '',
@@ -59,11 +60,11 @@ class SearchPage extends BasePage {
                     const offset = (page - 1)*limit;
                     const end = offset + limit + 1;
                     const needed = offset >= 0 && Number.isSafeInteger(end) ? end : Infinity;
-                    let found = await this.searchBooks(query.term, query.genre, needed);
+                    let found = await this.searchBooks(query.term, query.genre, needed, restriction);
 
                     if (!found.length) {
                         const fallbackTerm = iconv.encode(query.term, 'ISO-8859-1').toString();
-                        found = await this.searchBooks(fallbackTerm, query.genre, needed);
+                        found = await this.searchBooks(fallbackTerm, query.genre, needed, restriction);
                     }
 
                     const pageItems = found.slice(offset, offset + limit);
@@ -112,11 +113,11 @@ class SearchPage extends BasePage {
                     const offset = (page - 1)*limit;
 
                     const searchQuery = {[from]: query.term, genre: query.genre, del: '0', offset, limit};
-                    let queryRes = await this.webWorker.search(from, searchQuery);
+                    let queryRes = await this.webWorker.search(from, searchQuery, restriction);
                     
                     if (queryRes.totalFound === 0) {
                         searchQuery[from] = iconv.encode(query.term, 'ISO-8859-1').toString();
-                        queryRes = await this.webWorker.search(from, searchQuery);
+                        queryRes = await this.webWorker.search(from, searchQuery, restriction);
                     }
 
                     const found = queryRes.found;

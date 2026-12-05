@@ -82,10 +82,11 @@ async function checkCatalogueUpdate(binary, directory) {
     const filter = path.join(directory,'filter.json');
     const config = {...require('../server/config/base'),dataDir:directory,inpxFilterFile:filter,
         librarySources:[{id:'fixture',name:'Fixture',type:'inpx',inpxFile:index,libDir:directory}]};
-    const template = (file,title,series = '',del = 0) =>
-        ['Иванов, Иван:Егоров:', 'prose:sf:',title,series,1,file,1234,file,del,'fb2','2026-10-01','ru',2,''].join('\x04');
-    const fixed = template('keep','Песни и ёлки','Первый'), remove = template('remove','Читать','',1);
-    const original = template('edit','Чужая книга'), changed = template('edit','Ёлка №１２ in cон'), added = template('new','Йота');
+    const template = (file,title,series = '',del = 0,ext = 'fb2') =>
+        ['Иванов, Иван:Егоров:', 'prose:sf:',title,series,1,file,1234,file,del,ext,'2026-10-01','ru',2,''].join('\x04');
+    const edit = title => template('edit',title,'',0,'бро');
+    const fixed = template('ke\u0085ep','Песни и ёлки','Первый'), remove = template('remove','Читать','',1);
+    const original = edit('Чужая книга'), changed = edit('Ёлка №１２ in cон'), added = template('new','Йота');
     const write = async rows => {
         const zip = new (require('yazl').ZipFile)();
         zip.addBuffer(Buffer.from(rows.join('\n')+'\n'),'one.inp');
@@ -115,7 +116,7 @@ async function checkCatalogueUpdate(binary, directory) {
         await buildIndexInWorker({...config,rustBookStoreEnabled:false},originalDirectory,null,()=>{});
         await fs.writeFile(filter,JSON.stringify({excludeAuthors:['запрет']}));
         let previous = originalDirectory;
-        for (const [step, rows] of [[1,[changed,added,fixed]],[2,[fixed,added,template('edit','Ещё одно изменение')]]]) {
+        for (const [step, rows] of [[1,[changed,added,fixed]],[2,[fixed,added,edit('Ещё одно изменение')]]]) {
             await write(rows);
             const reference = path.join(directory,`catalogue-reference-${step}`);
             const candidate = path.join(directory,`catalogue-native-${step}`);
@@ -196,6 +197,7 @@ async function checkCatalogueUpdate(binary, directory) {
         const uid = await run(initial,async (db,searcher)=>{
             const {found} = await searcher.bookSearch({title:'~^чужая',limit:5});
             assert.equal(found.length,1);
+            assert.equal(found[0].ext,'бро');
             return [found[0].id,found[0]._uid];
         });
         await write([changed,added,fixed]);
@@ -206,6 +208,7 @@ async function checkCatalogueUpdate(binary, directory) {
         await run(updated,async (db,searcher)=>{
             const [row] = await db.booksByUids([uid[1]]);
             assert.equal(row.id,uid[0]);
+            assert.equal(row.ext,'бро');
             assert.notEqual(row.title,'Чужая книга');
             assert.equal(searcher.dbConfig.indexUpdate.recordsRemoved,1);
             assert((await searcher.search('author',{author:'Иванов',del:'0',limit:10})).found.some(row=>row.author.includes('Иванов')));
@@ -515,7 +518,8 @@ async function checkDirectFolderCatalogue(binary,directory) {
             try {await searcher.close();} finally {await db.unlock();}
         }
 
-        await fs.writeFile(path.join(libDir,'legacy.fb2'),Buffer.from('<?xml version="1.0" encoding="ISO-8859-1"?>'+book('Café','0'),'latin1'));
+        const iconv = require('iconv-lite');
+        await fs.writeFile(path.join(libDir,'legacy.fb2'),iconv.encode('<?xml version="1.0" encoding="ISO-8859-2"?>'+book('Café','0'),'ISO-8859-2'));
         const fallback=path.join(dataDir,'fallback');
         const phases=[];
         await buildIndexInWorker(config,fallback,update,state=>phases.push(state));

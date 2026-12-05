@@ -6,7 +6,7 @@ const {createRequire} = require('module');
 
 const sessionKey = 'inpx-web-profile-session';
 function deferred() {let resolve, reject; const promise = new Promise((yes, no) => {resolve = yes; reject = no;}); return {promise, resolve, reject};}
-function api() {
+function api(fetch = globalThis.fetch) {
     const file = path.resolve(__dirname, '../client/components/Api/Api.vue');
     const source = parse(fs.readFileSync(file, 'utf8')).descriptor.script.content;
     const body = source.slice(source.indexOf('class Api {'), source.indexOf('export default'));
@@ -14,8 +14,8 @@ function api() {
     const localStorage = {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)};
     const calls = [];
     const socket = {send: async params => {calls.push(params); return params;}, message: async() => ({success: true})};
-    const Api = new Function('require', 'componentOptions', 'profileSessionStorageKey', 'profileLoginHistoryStorageKey', 'localStorage', 'wsc', 'packageJson', `${body};return Api;`)(
-        createRequire(file), {}, sessionKey, 'inpx-web-profile-login-history', localStorage, socket, require('../package.json'));
+    const Api = new Function('require', 'componentOptions', 'profileSessionStorageKey', 'profileLoginHistoryStorageKey', 'localStorage', 'wsc', 'webAppVersion', 'fetch', `${body};return Api;`)(
+        createRequire(file), {}, sessionKey, 'inpx-web-profile-login-history', localStorage, socket, require('../package.json').version, fetch);
     const value = new Api();
     value.$store = {state: {settings: {currentUserId: 'admin', profileAccessToken: 'admin-session'}, config: {
         profileAuthorized: true, currentUserId: 'admin', currentUserProfile: {id: 'admin', isAdmin: true}, userProfiles: [{id: 'admin'}],
@@ -44,13 +44,43 @@ async function testProfileLogoutClearsCredentialsAndStopsOldPageWrites() {
     assert.equal(calls.length, 1, 'A cached reader must not save private progress into the guest profile on page unload');
 }
 
+async function testReaderHttpRequestsAbortOnNavigationAndLogout() {
+    const signals = [];
+    const {value, calls} = api(async(url, {signal}) => {
+        assert.equal(url, '/reader-book?uid=book');
+        signals.push(signal);
+        return {ok: true, json: () => new Promise((resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), {once: true});
+        })};
+    });
+    value.$store.state.config.clientApi = {features: ['readerBookHttp']};
+    const controller = new AbortController();
+    const leaving = assert.rejects(value.getReaderBook('book', {signal: controller.signal}), /AbortError/);
+    await Promise.resolve();
+    controller.abort();
+    await leaving;
+    assert.equal(signals[0].aborted, true);
+    assert.equal(value.readerBookRequests.size, 0);
+
+    const signingOut = assert.rejects(value.getReaderBook('book'), /выход из профиля/);
+    await Promise.resolve();
+    await value.signOutProfile();
+    await signingOut;
+    assert.equal(signals[1].aborted, true);
+    assert.equal(value.readerBookRequests.size, 0);
+    assert.deepEqual(calls.map(call => call.action), ['logout-user-profile']);
+}
+
 async function testFailedLogoutRetainsSessionAndSsoCannotPretendToSignOut() {
     const {value, storage} = api();
     value.logoutUserProfile = async() => {throw new Error('Server unavailable');};
     await assert.rejects(value.signOutProfile(), /Server unavailable/);
     assert.equal(value.profileSigningOut, false);
     assert.equal(value.$store.state.config.profileAuthorized, true);
-    assert.equal(JSON.parse(storage.get(sessionKey)).profileAccessToken, 'admin-session');
+    assert.equal(value.profileAccessToken, 'admin-session');
+    assert.equal(value.$store.state.settings.profileAccessToken, 'admin-session');
+    assert.equal(JSON.parse(storage.get(sessionKey)).currentUserId, 'admin');
+    assert.equal(JSON.parse(storage.get(sessionKey)).profileAccessToken, undefined, 'Legacy bearer tokens are scrubbed from localStorage');
     value.$store.state.config.profileBoundId = 'admin';
     await assert.rejects(value.signOutProfile(), /SSO/);
     assert.equal(value.$store.state.config.profileAuthorized, true);
@@ -135,4 +165,5 @@ async function testReopeningGuestAccessDismissesActiveRequiredLogin() {
 }
 
 module.exports = [testInitialUiDefaultsWaitForConfigAndPreserveManualSettings, testReopeningGuestAccessDismissesActiveRequiredLogin, testProfileLogoutClearsCredentialsAndStopsOldPageWrites, testFailedLogoutRetainsSessionAndSsoCannotPretendToSignOut,
-    testLateConfigCannotRestoreAdminAfterLogout, testLogoutButtonWaitsForRevocationAndReportsFailure];
+    testLateConfigCannotRestoreAdminAfterLogout, testLogoutButtonWaitsForRevocationAndReportsFailure,
+    testReaderHttpRequestsAbortOnNavigationAndLogout];

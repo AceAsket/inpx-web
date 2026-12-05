@@ -34,7 +34,46 @@ const PATCH_FILE: &str = "books-patch.redb";
 const RECORDS: TableDefinition<u32, &[u8]> = TableDefinition::new("catalog_records_v1");
 const UIDS: TableDefinition<&str, u32> = TableDefinition::new("catalog_book_uids_v1");
 const BASE: &str = "base";
-const READ_CACHE_BYTES: usize = 96 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIN_READ_CACHE_BYTES: usize = 4 * MIB;
+const LOW_RAM_CACHE_BYTES: usize = 16 * MIB;
+const MID_RAM_CACHE_BYTES: usize = 64 * MIB;
+const READ_CACHE_BYTES: usize = 96 * MIB;
+const MAX_READ_CACHE_BYTES: usize = 1024 * MIB;
+
+#[cfg(target_os = "linux")]
+fn try_reflink(source: &Path, target: &Path) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    // Linux FS_IOC_FICLONE = _IOW(0x94, 9, int) = 0x40049409
+    const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
+
+    let src = fs::File::open(source)?;
+    let dst = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+    {
+        Ok(file) => file,
+        Err(_) => return Ok(false),
+    };
+    // SAFETY: `src` and `dst` are valid open file descriptors for the duration of the ioctl.
+    // `FICLONE` expects a single `c_int` source fd and performs a copy-on-write clone.
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) };
+    if rc == 0 {
+        dst.sync_all()?;
+        return Ok(true);
+    }
+    drop(dst);
+    let _ = fs::remove_file(target);
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_reflink(_source: &Path, _target: &Path) -> Result<bool> {
+    Ok(false)
+}
 
 pub(crate) fn stage_patch(directory: &Path, previous: &Path) -> Result<bool> {
     let base = previous.join(BASE_FILE);
@@ -69,7 +108,7 @@ pub(crate) fn stage_patch(directory: &Path, previous: &Path) -> Result<bool> {
     } else {
         false
     };
-    if !linked {
+    if !linked && !try_reflink(&base, &target)? {
         fs::copy(&base, &target)?;
         fs::OpenOptions::new()
             .write(true)
@@ -370,7 +409,7 @@ pub struct BookStore {
     base: ReadOnlyDatabase,
     patch: Option<ReadOnlyDatabase>,
     directory: PathBuf,
-    facets: [OnceCell<Option<Postings>>; Facet::Source as usize + 1],
+    facets: [OnceCell<Postings>; Facet::Source as usize + 1],
     active_books: OnceCell<SelectedBooks>,
     wide_order: Mutex<Option<(String, Arc<WideOrder>)>>,
     lookup: OnceCell<LookupIndex>,
@@ -778,7 +817,31 @@ impl BookStore {
         Self::open_with_cache(directory, REDUCED_CACHE_BYTES)
     }
 
-    fn open_with_cache(directory: &Path, cache_bytes: usize) -> Result<Self> {
+    pub fn recommended_read_cache_bytes(
+        low_memory: bool,
+        budget_mb: Option<u64>,
+        total_memory_bytes: Option<u64>,
+    ) -> usize {
+        if let Some(mb) = budget_mb.filter(|&mb| mb > 0) {
+            let requested = usize::try_from(mb.saturating_mul(MIB as u64)).unwrap_or(usize::MAX);
+            return requested.clamp(MIN_READ_CACHE_BYTES, MAX_READ_CACHE_BYTES);
+        }
+        if low_memory {
+            return match total_memory_bytes {
+                Some(bytes) if bytes < 2 * GIB => LOW_RAM_CACHE_BYTES,
+                _ => REDUCED_CACHE_BYTES,
+            };
+        }
+        match total_memory_bytes {
+            Some(bytes) if bytes <= 1536 * 1024 * 1024 => LOW_RAM_CACHE_BYTES,
+            Some(bytes) if bytes < 3 * GIB => REDUCED_CACHE_BYTES,
+            Some(bytes) if bytes < 4 * GIB => MID_RAM_CACHE_BYTES,
+            _ => READ_CACHE_BYTES,
+        }
+    }
+
+    pub fn open_with_cache(directory: &Path, cache_bytes: usize) -> Result<Self> {
+        let cache_bytes = cache_bytes.clamp(MIN_READ_CACHE_BYTES, MAX_READ_CACHE_BYTES);
         let patch = directory.join(PATCH_FILE);
         Ok(Self {
             base: open_read(&directory.join(BASE_FILE), cache_bytes)?,
@@ -885,9 +948,10 @@ impl BookStore {
         table: Facet,
         read: impl FnOnce(Option<&Postings>) -> Result<T>,
     ) -> Result<T> {
-        let index =
-            self.facets[table as usize].get_or_init(|| Postings::open(&self.directory, table).ok());
-        read(index.as_ref())
+        let index = self.facets[table as usize]
+            .get_or_try_init(|| Postings::open(&self.directory, table))
+            .ok();
+        read(index)
     }
 
     fn facet_selection(&self, groups: Vec<FacetRows>) -> Result<SelectedBooks> {
@@ -950,6 +1014,31 @@ impl BookStore {
                 Some(active),
             )))
         })
+    }
+
+    pub(crate) fn apply_genre_restriction<'a>(
+        &self,
+        base: Cow<'a, SelectedBooks>,
+        restriction: &crate::genre_filter::GenreFilter,
+    ) -> Result<Cow<'a, SelectedBooks>> {
+        if !restriction.is_active() {
+            return Ok(base);
+        }
+        match restriction.mode {
+            crate::genre_filter::GenreFilterMode::None => Ok(base),
+            crate::genre_filter::GenreFilterMode::Allow => {
+                let selected = self.select_facet(Facet::Genre, Some(base.as_ref()), |label| {
+                    matches!(label, Label::Text(genre) if restriction.contains_genre(genre))
+                })?;
+                Ok(Cow::Owned(selected))
+            }
+            crate::genre_filter::GenreFilterMode::Exclude => {
+                let excluded = self.select_facet(Facet::Genre, Some(base.as_ref()), |label| {
+                    matches!(label, Label::Text(genre) if restriction.contains_genre(genre))
+                })?;
+                Ok(Cow::Owned(base.without(&excluded)))
+            }
+        }
     }
 
     pub(crate) fn opds_genres(&self) -> Result<Vec<String>> {
@@ -1482,5 +1571,66 @@ impl BookStore {
                 StoreResponse::Matches(matches.into_values().collect())
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BookStore, GIB, MIB};
+
+    #[test]
+    fn read_cache_scales_with_memory_low_memory_and_budget() {
+        // >= 4 GiB or unknown host RAM preserves 96 MiB default.
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, None, None),
+            96 * MIB
+        );
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, None, Some(4 * GIB)),
+            96 * MIB
+        );
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, None, Some(16 * GIB)),
+            96 * MIB
+        );
+        // 3 GiB scales to 64 MiB; 2 GiB scales to 32 MiB; <= 1.5 GiB scales to 16 MiB.
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, None, Some(3 * GIB)),
+            64 * MIB
+        );
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, None, Some(2 * GIB)),
+            32 * MIB
+        );
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, None, Some(GIB)),
+            16 * MIB
+        );
+        // lowMemoryMode scales cleanly to 16-32 MiB.
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(true, None, Some(8 * GIB)),
+            32 * MIB
+        );
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(true, None, Some(GIB)),
+            16 * MIB
+        );
+        // Explicit dbCacheBudgetMb overrides automatic sizing and is clamped safely.
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, Some(24), Some(16 * GIB)),
+            24 * MIB
+        );
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, Some(1), Some(16 * GIB)),
+            4 * MIB
+        );
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, Some(4096), Some(16 * GIB)),
+            1024 * MIB
+        );
+        assert_eq!(
+            BookStore::recommended_read_cache_bytes(false, Some(0), Some(2 * GIB)),
+            32 * MIB
+        );
     }
 }

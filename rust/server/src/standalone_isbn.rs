@@ -55,13 +55,13 @@ pub(super) fn thread_setting(value: &Value) -> Result<Option<usize>> {
 fn with_workers(state: &State, mut status: Value) -> Value {
     let configured = state.settings.isbn_threads();
     let limits = state.resources.policy().selected.limits;
-    status["workers"] = configured.into();
-    status["workerLimit"] = configured
-        .unwrap_or(8)
-        .min(state.isbn_worker_capacity)
+    let capacity = state
+        .isbn_worker_capacity
         .min(limits.background)
-        .min(limits.total)
-        .into();
+        .min(limits.total);
+    status["workers"] = configured.into();
+    status["workerLimit"] = configured.unwrap_or(8).min(capacity).into();
+    status["workerCapacity"] = capacity.into();
     status
 }
 
@@ -153,7 +153,7 @@ fn run(
 ) -> Result<bool> {
     let sources = state.index.sources();
     let mut after = Some(build.last_id());
-    let mut reader = build.reader(super::isbn_limit(&state.settings.snapshot()));
+    let mut reader = build.reader();
     while !build.cancelled() {
         let enter = |stage, source: &str, archive: &str| {
             progress
@@ -183,6 +183,7 @@ fn run(
             catalogue.source_book_batch(after)?
         };
         build.record_batch(
+            &state.index.isbn,
             rows,
             &sources,
             &mut reader,

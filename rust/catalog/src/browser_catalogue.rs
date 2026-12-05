@@ -1,9 +1,9 @@
-use once_cell::sync::OnceCell;
-use std::collections::{BTreeMap, VecDeque};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use inpx_reader::{Record, js_whitespace};
+use once_cell::sync::OnceCell;
 use serde_json::{Map, Value, json};
 
 use crate::catalog_entity::{
@@ -13,6 +13,7 @@ use crate::catalog_entity::{
 use crate::catalog_query::Filter;
 use crate::catalog_text::{field, lower, number, shorter_search_roots, words};
 use crate::facets::{Facet, Label};
+use crate::genre_filter::{GenreFilter, GenreFilterMode};
 use crate::lookup::Table;
 use crate::lookup_discovery::{BrowseResults, SelectedBooks};
 use crate::opds_catalogue::NameQuery;
@@ -32,6 +33,7 @@ struct Search {
     hide_copies: bool,
     ratings: Option<(u64, u64)>,
     isbn: Option<String>,
+    restriction_key: String,
 }
 
 struct FacetSearch<'a> {
@@ -49,7 +51,11 @@ const DIRECT_ROW_LIMIT: usize = 65_536;
 const PREPARED_ORDER_MIN: usize = 4_096;
 
 impl Search {
-    fn new(query: &Map<String, Value>, except: &str) -> Result<Self> {
+    fn with_restriction(
+        query: &Map<String, Value>,
+        except: &str,
+        restriction: &GenreFilter,
+    ) -> Result<Self> {
         let mut filters = Vec::new();
         let mut comparisons = Vec::new();
         let ratings = query
@@ -86,18 +92,28 @@ impl Search {
             let expression = text.starts_with(['=', '*', '#', '~']);
             match key.as_str() {
                 "sz" | "size" | "serno" | "del" | "insno" | "librate" => {
+                    let field = if key == "sz" {
+                        "size".to_owned()
+                    } else {
+                        key.clone()
+                    };
                     if let Some((from, to)) = text.split_once("..") {
-                        let bound = |part: &str| {
+                        let parse_bound = |part: &str, open: f64| -> Result<f64> {
+                            let part = part.trim();
                             if part.is_empty() {
-                                Ok(0.0)
+                                Ok(open)
                             } else {
-                                part.parse::<f64>()
+                                let parsed = part.parse::<f64>()?;
+                                if !parsed.is_finite() {
+                                    return Err("Некорректный числовой фильтр".into());
+                                }
+                                Ok(parsed)
                             }
                         };
                         filters.push(Filter::NumberRange {
-                            field: key.clone(),
-                            from: bound(from)?,
-                            to: bound(to)?,
+                            field,
+                            from: parse_bound(from, f64::NEG_INFINITY)?,
+                            to: parse_bound(to, f64::INFINITY)?,
                         });
                     } else {
                         let values: Vec<f64> = text
@@ -107,10 +123,7 @@ impl Search {
                         if values.iter().any(|value| !value.is_finite()) {
                             return Err("Некорректный числовой фильтр".into());
                         }
-                        filters.push(Filter::NumberValues {
-                            field: key.clone(),
-                            values,
-                        });
+                        filters.push(Filter::NumberValues { field, values });
                     }
                 }
                 "genre" if !expression => filters.push(Filter::Genre {
@@ -149,6 +162,10 @@ impl Search {
                 _ => (),
             }
         }
+        let restriction_key = restriction.cache_key();
+        if restriction.is_active() {
+            filters.push(Filter::ProfileGenre(restriction.clone()));
+        }
         Ok(Self {
             filters,
             comparisons,
@@ -168,6 +185,7 @@ impl Search {
             hide_copies: query
                 .get("hideCopies")
                 .is_some_and(|value| value == true || value == "true" || value == "1"),
+            restriction_key,
         })
     }
 
@@ -199,6 +217,7 @@ impl Search {
 
 impl Catalogue {
     pub fn browser_author_name(&self, id: u32) -> Result<Option<String>> {
+        self.check_lease()?;
         self.lookup
             .browser_label(&self.lookup_generation, Table::Author, id)
     }
@@ -320,6 +339,7 @@ impl Catalogue {
     }
 
     pub fn browser_book(&self, uid: &str) -> Result<Option<Value>> {
+        self.check_lease()?;
         Ok(self.browser_books_by_uid([uid])?.pop())
     }
 
@@ -340,8 +360,12 @@ impl Catalogue {
             .map_err(Into::into)
     }
 
-    pub(crate) fn browser_shelf_uids(&self, query: &Map<String, Value>) -> Result<Vec<String>> {
-        let ids = self.filtered_shelf_ids(query)?;
+    pub(crate) fn browser_shelf_uids_restricted(
+        &self,
+        query: &Map<String, Value>,
+        restriction: &GenreFilter,
+    ) -> Result<Vec<String>> {
+        let ids = self.filtered_shelf_ids_restricted(query, restriction)?;
         let mut books = Vec::with_capacity(ids.len());
         for batch in ids.chunks(500) {
             books.extend(
@@ -357,8 +381,12 @@ impl Catalogue {
         Ok(books)
     }
 
-    pub(crate) fn filtered_shelf_ids(&self, query: &Map<String, Value>) -> Result<Vec<u32>> {
-        let search = Search::new(query, "")?;
+    pub(crate) fn filtered_shelf_ids_restricted(
+        &self,
+        query: &Map<String, Value>,
+        restriction: &GenreFilter,
+    ) -> Result<Vec<u32>> {
+        let search = Search::with_restriction(query, "", restriction)?;
         if let Some(ids) = self.prepared_order(&search) {
             return Ok(ids.to_vec());
         }
@@ -466,12 +494,16 @@ impl Catalogue {
         if search.isbn.is_some() || search.ratings.is_some() {
             return compute();
         }
-        let key = serde_json::to_string(
+        let mut key = serde_json::to_string(
             &query
                 .iter()
                 .filter(|(key, _)| !matches!(key.as_str(), "offset" | "limit" | "page"))
                 .collect::<BTreeMap<_, _>>(),
         )?;
+        if !search.restriction_key.is_empty() {
+            key.push_str("|genre=");
+            key.push_str(&search.restriction_key);
+        }
         if key.len() > 4096 {
             return compute();
         }
@@ -505,6 +537,54 @@ impl Catalogue {
             if matches!(filter, Filter::NumberValues { field, values } if field == "del" && values == &[0.0])
             {
                 plan.active_only = true;
+                continue;
+            }
+            if let Filter::ProfileGenre(restriction) = filter {
+                if indexed {
+                    match restriction.mode {
+                        GenreFilterMode::Allow => {
+                            if let Some(selected) = self.store.try_select_facet(
+                                Facet::Genre,
+                                plan.selected.as_ref(),
+                                |label| {
+                                    matches!(
+                                        label,
+                                        Label::Text(genre) if restriction.contains_genre(genre)
+                                    )
+                                },
+                            )? {
+                                plan.selected = Some(selected);
+                                continue;
+                            }
+                        }
+                        GenreFilterMode::Exclude => {
+                            let base = if let Some(selected) = plan.selected.as_ref() {
+                                Some(Cow::Borrowed(selected))
+                            } else if plan.active_only {
+                                Some(self.store.opds_books(&[])?)
+                            } else {
+                                None
+                            };
+                            if let Some(base) = base
+                                && let Some(excluded) = self.store.try_select_facet(
+                                    Facet::Genre,
+                                    Some(base.as_ref()),
+                                    |label| {
+                                        matches!(
+                                            label,
+                                            Label::Text(genre) if restriction.contains_genre(genre)
+                                        )
+                                    },
+                                )?
+                            {
+                                plan.selected = Some(base.without(&excluded));
+                                continue;
+                            }
+                        }
+                        GenreFilterMode::None => continue,
+                    }
+                }
+                plan.filters.push(filter);
                 continue;
             }
             if indexed
@@ -567,7 +647,16 @@ impl Catalogue {
     }
 
     pub fn browser_books(&self, query: &Map<String, Value>) -> Result<Value> {
-        let search = Search::new(query, "")?;
+        self.browser_books_restricted(query, &GenreFilter::none())
+    }
+
+    pub fn browser_books_restricted(
+        &self,
+        query: &Map<String, Value>,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
+        self.check_lease()?;
+        let search = Search::with_restriction(query, "", restriction)?;
         let ordered;
         let ids = match self.prepared_order(&search) {
             Some(ids) => ids,
@@ -588,6 +677,15 @@ impl Catalogue {
     }
 
     pub fn browser_browse(&self, options: &Value) -> Result<Value> {
+        self.browser_browse_restricted(options, &GenreFilter::none())
+    }
+
+    pub fn browser_browse_restricted(
+        &self,
+        options: &Value,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
+        self.check_lease()?;
         let kind = options["kind"].as_str().unwrap_or_default();
         let table = match kind {
             "author" => Table::Author,
@@ -602,7 +700,7 @@ impl Catalogue {
             })
             .ok_or("Некорректный префикс каталога")?;
         let prefix = lower(prefix);
-        let selected = self.browse_selection(&options["filters"])?;
+        let selected = self.browse_selection(&options["filters"], restriction)?;
         if prefix.is_empty()
             && selected.is_none()
             && let Some(prepared) = &self.prepared_browse
@@ -667,13 +765,33 @@ impl Catalogue {
         Ok((name, rows))
     }
 
-    pub fn batch_series(&self, name: &str) -> Result<Vec<String>> {
-        let (_, mut rows) = self.entity_books(Table::Series, name, None)?;
+    pub fn batch_series_restricted(
+        &self,
+        name: &str,
+        restriction: &GenreFilter,
+    ) -> Result<Vec<String>> {
+        self.check_lease()?;
+        let scoped = restriction
+            .is_active()
+            .then(|| {
+                let active = self.store.opds_books(&[])?;
+                self.store
+                    .apply_genre_restriction(active, restriction)
+                    .map(Cow::into_owned)
+            })
+            .transpose()?;
+        let (_, mut rows) = self.entity_books(Table::Series, name, scoped.as_ref())?;
         order_entity(&mut rows, false)?;
         Ok(rows.into_iter().map(|row| row.uid).collect())
     }
 
-    pub fn browser_entity(&self, options: &Value, reading: &CatalogueReading) -> Result<Value> {
+    pub fn browser_entity_restricted(
+        &self,
+        options: &Value,
+        reading: &CatalogueReading,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
+        self.check_lease()?;
         let kind = options["kind"].as_str().unwrap_or_default();
         let table = match kind {
             "author" => Table::Author,
@@ -686,7 +804,7 @@ impl Catalogue {
             0.0 => 40,
             value => value.clamp(1.0, 100.0) as usize,
         };
-        let scoped = self.browse_selection(&options["filters"])?;
+        let scoped = self.browse_selection(&options["filters"], restriction)?;
         let (name, mut rows) = self.entity_books(table, original, scoped.as_ref())?;
         let series = order_entity(&mut rows, table == Table::Author)?;
         let ordered: Vec<_> = rows.iter().map(|row| row.id).collect();
@@ -751,7 +869,13 @@ impl Catalogue {
         Ok(ids)
     }
 
-    pub(crate) fn follow_uids(&self, kind: &str, name: &str, limit: usize) -> Result<Vec<String>> {
+    pub(crate) fn follow_uids_restricted(
+        &self,
+        kind: &str,
+        name: &str,
+        limit: usize,
+        restriction: &GenreFilter,
+    ) -> Result<Vec<String>> {
         #[derive(serde::Deserialize)]
         struct BookUid {
             #[serde(rename = "_uid")]
@@ -764,7 +888,9 @@ impl Catalogue {
             _ => return Err("Укажите автора или серию (до 200 символов)".into()),
         };
         let mut ids = self.entity_candidates(table, name, name)?;
-        let active = self.store.opds_books(&[])?;
+        let active = self
+            .store
+            .apply_genre_restriction(self.store.opds_books(&[])?, restriction)?;
         ids.retain(|id| active.contains(*id));
         if ids.len() > limit {
             return Err("Слишком много книг для одной подписки (лимит 5000)".into());
@@ -785,17 +911,24 @@ impl Catalogue {
         Ok(uids)
     }
 
-    pub(crate) fn browser_series_through(
+    pub(crate) fn browser_series_through_restricted(
         &self,
         name: &str,
         normalized: &str,
         target: &str,
         overrides: &Value,
+        restriction: &GenreFilter,
     ) -> Result<SeriesVolumes> {
         let mut ids: Vec<_> = self
             .entity_candidates(Table::Series, name, normalized)?
             .into_iter()
             .collect();
+        if restriction.is_active() {
+            let active = self
+                .store
+                .apply_genre_restriction(self.store.opds_books(&[])?, restriction)?;
+            ids.retain(|id| active.contains(*id));
+        }
         ids.sort_unstable();
         let mut volumes = Vec::with_capacity(ids.len());
         self.store
@@ -813,8 +946,21 @@ impl Catalogue {
         }))
     }
 
-    fn browse_selection(&self, filters: &Value) -> Result<Option<SelectedBooks>> {
-        let mut selected = None;
+    fn browse_selection(
+        &self,
+        filters: &Value,
+        restriction: &GenreFilter,
+    ) -> Result<Option<SelectedBooks>> {
+        let mut selected = if restriction.is_active() {
+            let active = self.store.opds_books(&[])?;
+            Some(
+                self.store
+                    .apply_genre_restriction(active, restriction)?
+                    .into_owned(),
+            )
+        } else {
+            None
+        };
         for (field, facet, separators) in [
             ("lang", Facet::Lang, &[','][..]),
             ("ext", Facet::Ext, &[',', '|'][..]),
@@ -856,9 +1002,19 @@ impl Catalogue {
     }
 
     pub fn browser_names(&self, field: &str, query: &Map<String, Value>) -> Result<Value> {
+        self.browser_names_restricted(field, query, &GenreFilter::none())
+    }
+
+    pub fn browser_names_restricted(
+        &self,
+        field: &str,
+        query: &Map<String, Value>,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
+        self.check_lease()?;
         let table = name_table(field)?;
         let term = NameQuery::parse(query.get(field).and_then(Value::as_str).unwrap_or_default())?;
-        let search = Search::new(query, field)?;
+        let search = Search::with_restriction(query, field, restriction)?;
         let non_deleted = (search.source.is_empty()
             && search.ratings.is_none()
             && search.isbn.is_none()
@@ -966,7 +1122,18 @@ impl Catalogue {
         query: &Map<String, Value>,
         series: bool,
     ) -> Result<Value> {
-        let search = Search::new(query, "")?;
+        self.browser_author_restricted(id, query, series, &GenreFilter::none())
+    }
+
+    pub fn browser_author_restricted(
+        &self,
+        id: u32,
+        query: &Map<String, Value>,
+        series: bool,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
+        self.check_lease()?;
+        let search = Search::with_restriction(query, "", restriction)?;
         let mut groups =
             self.lookup
                 .postings(self.lookup_generation.clone(), Table::Author, vec![id])?;
@@ -986,21 +1153,31 @@ impl Catalogue {
         if !series {
             return Ok(json!({"author":row.name,"books":books}));
         }
-        let labels: HashSet<_> = books
-            .iter()
-            .filter_map(|book| {
-                let label = field(book, "series");
-                (!label.is_empty()).then(|| label.to_lowercase())
-            })
-            .collect();
+        let mut label_counts: HashMap<String, (usize, usize)> = HashMap::new();
+        for book in &books {
+            let label = field(book, "series");
+            if !label.is_empty() {
+                let entry = label_counts.entry(label.to_lowercase()).or_default();
+                if number(book, "del") == 0 {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+            }
+        }
         let mut volumes = Vec::new();
         self.lookup.visit_names(
             &self.lookup_generation,
             Table::Series,
-            |key| labels.contains(key),
-            |id, _, name, active, ids| {
-                volumes.push(json!({"id":id,"series":name,"bookCount":active,
-                    "bookDelCount":ids.len().saturating_sub(active as usize)}));
+            |key| label_counts.contains_key(key),
+            |id, key, name, active, ids| {
+                let (book_count, book_del_count) = if restriction.is_active() {
+                    label_counts.get(key).copied().unwrap_or((0, 0))
+                } else {
+                    (active as usize, ids.len().saturating_sub(active as usize))
+                };
+                volumes.push(json!({"id":id,"series":name,"bookCount":book_count,
+                    "bookDelCount":book_del_count}));
                 Ok(())
             },
         )?;
@@ -1008,7 +1185,17 @@ impl Catalogue {
     }
 
     pub fn browser_series(&self, name: &str, query: &Map<String, Value>) -> Result<Value> {
-        let search = Search::new(query, "")?;
+        self.browser_series_restricted(name, query, &GenreFilter::none())
+    }
+
+    pub fn browser_series_restricted(
+        &self,
+        name: &str,
+        query: &Map<String, Value>,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
+        self.check_lease()?;
+        let search = Search::with_restriction(query, "", restriction)?;
         let name = name.to_lowercase();
         let mut ids = Vec::new();
         if !name.is_empty() {
@@ -1032,6 +1219,7 @@ impl Catalogue {
     }
 
     pub fn browser_facets(&self) -> Result<(Vec<String>, Vec<String>)> {
+        self.check_lease()?;
         if let Some(prepared) = &self.prepared_browse {
             return Ok(prepared.facets.clone());
         }

@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::catalog_text::{field, lower, normalize_key, number, words};
 use crate::facets::{Facet, Label};
+use crate::genre_filter::GenreFilter;
 
 #[derive(Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +28,8 @@ pub(crate) enum Filter {
     Genre {
         values: Vec<String>,
     },
+    #[serde(skip)]
+    ProfileGenre(GenreFilter),
     TextValues {
         field: String,
         values: Vec<String>,
@@ -190,6 +193,7 @@ impl Filter {
                     .iter()
                     .any(|value| value == trimmed || (part.is_empty() && value == "?"))
             }),
+            Self::ProfileGenre(restriction) => restriction.allows_book_record(row),
             Self::TextValues {
                 field: key,
                 values,

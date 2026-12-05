@@ -37,7 +37,8 @@ import * as utils from '../../share/utils';
 import * as cryptoUtils from '../../share/cryptoUtils';
 import LockQueue from '../../../server/core/LockQueue';
 import {watchReaderEvents} from './readerEvents';
-import packageJson from '../../../package.json';
+
+const webAppVersion = (typeof __INPX_WEB_VERSION__ !== 'undefined' ? __INPX_WEB_VERSION__ : '');
 
 const rotor = '|/-\\';
 const profileSessionStorageKey = 'inpx-web-profile-session';
@@ -87,7 +88,9 @@ class Api {
     currentUserId = '';
     profileAccessToken = '';
     profileSigningOut = false;
+    readerBookRequests = new Set();
     profileLoginPromise = null;
+    _configFetchPromise = null;
     indexWaitMessage = '';
     ratingIndexWait = null;
 
@@ -136,16 +139,19 @@ class Api {
                 return {};
 
             const parsed = JSON.parse(raw);
-            return {
-                currentUserId: String(parsed.currentUserId || '').trim(),
-                profileAccessToken: String(parsed.profileAccessToken || '').trim(),
-            };
+            const currentUserId = String(parsed.currentUserId || '').trim();
+            if (parsed.profileAccessToken) {
+                // Scrub any legacy bearer token previously written to localStorage;
+                // browser sessions now rely on HttpOnly cookies.
+                this.writeStoredProfileSession(currentUserId);
+            }
+            return {currentUserId};
         } catch (e) {
             return {};
         }
     }
 
-    writeStoredProfileSession(currentUserId = '', profileAccessToken = '') {
+    writeStoredProfileSession(currentUserId = '') {
         try {
             if (!currentUserId) {
                 localStorage.removeItem(profileSessionStorageKey);
@@ -155,7 +161,6 @@ class Api {
             this.rememberStoredProfileLogin(currentUserId);
             localStorage.setItem(profileSessionStorageKey, JSON.stringify({
                 currentUserId: String(currentUserId || '').trim(),
-                profileAccessToken: String(profileAccessToken || '').trim(),
             }));
         } catch (e) {
             // ignore storage failures
@@ -212,6 +217,21 @@ class Api {
 
     async updateConfig(options = {}) {
         if (this.profileSigningOut) return;
+        let resolveConfigFetch = null;
+        let ownConfigFetchPromise = null;
+        if (!this._configFetchPromise) {
+            ownConfigFetchPromise = new Promise(resolve => {
+                resolveConfigFetch = resolve;
+            });
+            this._configFetchPromise = ownConfigFetchPromise;
+        }
+        const finishConfigFetch = () => {
+            if (resolveConfigFetch) {
+                const done = resolveConfigFetch;
+                resolveConfigFetch = null;
+                done();
+            }
+        };
         try {
             this.loadSettings();
             let config = await this.getConfig();
@@ -225,9 +245,10 @@ class Api {
                     if (this.profileSigningOut || this.settings.currentUserId || this.currentUserId) return;
                 }
             }
-            config.webAppVersion = packageJson.version;
+            config.webAppVersion = webAppVersion;
             const loginWasRequired = this.$store.state.config.profileLoginRequired;
             this.commit('setConfig', config);
+            finishConfigFetch();
             if (this.profileLoginPromise && loginWasRequired && !config.profileLoginRequired)
                 this.$root.stdDialog.dismissRequiredProfileLogin();
             if (config.profileLoginRequired && !config.profileAuthorized) {
@@ -259,6 +280,10 @@ class Api {
         } catch (e) {
             if (this.profileSigningOut) return;
             this.$root.stdDialog.alert(e.message, 'Ошибка');
+        } finally {
+            finishConfigFetch();
+            if (ownConfigFetchPromise && this._configFetchPromise === ownConfigFetchPromise && !this.$store.state.config?.clientApi)
+                this._configFetchPromise = null;
         }
     }
 
@@ -354,27 +379,30 @@ class Api {
 
     async request(params, timeoutSecs = 10, options = {}) {
         let errCount = 0;
+        let retryCount = 0;
+        const maxRetries = 5;
         while (1) {// eslint-disable-line
             if(options.signal?.aborted)throw options.signal.reason || new Error('Запрос отменён');
             if (this.profileSigningOut && params.action !== 'logout-user-profile')
                 throw new Error('Выполняется выход из профиля');
             try {
+                const payload = {...params};
                 const settings = this.settings;
                 const accessToken = settings.accessToken || this.accessToken;
                 const currentUserId = options.userId ?? (settings.currentUserId || this.currentUserId);
                 const csrfToken = this.$store.state.config.csrfToken;
 
                 if (accessToken)
-                    params.accessToken = accessToken;
+                    payload.accessToken = accessToken;
                 if (currentUserId)
-                    params.userId = currentUserId;
+                    payload.userId = currentUserId;
                 const profileAccessToken = settings.profileAccessToken || this.profileAccessToken;
                 if (profileAccessToken)
-                    params.profileAccessToken = profileAccessToken;
+                    payload.profileAccessToken = profileAccessToken;
                 if (csrfToken)
-                    params.csrfToken = csrfToken;
+                    payload.csrfToken = csrfToken;
 
-                const response = await wsc.message(await wsc.send(params), timeoutSecs, options.onProgress);
+                const response = await wsc.message(await wsc.send(payload), timeoutSecs, options.onProgress);
                 if(options.signal?.aborted)throw options.signal.reason || new Error('Запрос отменён');
                 if (this.profileSigningOut && params.action !== 'logout-user-profile')
                     throw new Error('Выполняется выход из профиля');
@@ -392,8 +420,12 @@ class Api {
                         throw new Error('need_profile_login');
                     await this.showProfileLoginDialog('', {required: !!this.$store.state.config.profileLoginRequired});
                 } else if (response && response.error == 'server_busy') {
+                    if (++retryCount > maxRetries)
+                        throw new Error('Сервер занят. Повторите запрос позже.');
                     await this.showBusyDialog();
                 } else if (response && response.error == 'bad_csrf_token') {
+                    if (++retryCount > maxRetries)
+                        throw new Error('Не удалось обновить токен безопасности. Обновите страницу.');
                     await this.updateConfig({skipProfileLogin: !!this.profileLoginPromise});
                 } else {
                     if (response.error) {
@@ -646,6 +678,70 @@ class Api {
         return this.request({action: 'preview-admin-backup', data}, 300);
     }
 
+    canUploadAdminBackupHttp() {
+        const config = this.$store.state.config || {};
+        return !!(config.clientApi?.features?.includes('adminBackupHttpUpload')
+            && typeof FormData !== 'undefined'
+            && typeof fetch === 'function');
+    }
+
+    async uploadAdminBackup(kind, {file, password = '', fingerprint = ''} = {}) {
+        if (kind !== 'preview' && kind !== 'restore')
+            throw new Error('Неизвестная операция резервной копии');
+        if (!file)
+            throw new Error('Выберите файл резервной копии');
+        const config = this.$store.state.config || {};
+        const settings = this.settings || {};
+        const base = String(config.rootPathStatic || '').replace(/\/+$/, '');
+        const headers = {};
+        if (config.csrfToken)
+            headers['x-inpx-csrf-token'] = config.csrfToken;
+        const profileAccessToken = settings.profileAccessToken || this.profileAccessToken;
+        if (profileAccessToken)
+            headers['x-inpx-profile-token'] = profileAccessToken;
+        const accessToken = settings.accessToken || this.accessToken;
+        if (accessToken)
+            headers['x-inpx-access-token'] = accessToken;
+
+        const form = new FormData();
+        if (password)
+            form.append('password', String(password));
+        if (kind === 'restore' && fingerprint)
+            form.append('fingerprint', String(fingerprint));
+        form.append('file', file, file.name || 'backup.zip');
+
+        const response = await fetch(`${base}/admin-backups/${kind}`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            redirect: 'error',
+            headers,
+            body: form,
+        });
+        const result = await response.json().catch(() => null);
+        if (response.ok) {
+            if (result && typeof result === 'object') {
+                if (result.error)
+                    throw new Error(result.error);
+                return result;
+            }
+            throw new Error('Некорректный ответ сервера при обработке резервной копии');
+        }
+        const fallbackByStatus = {
+            400: 'Некорректные данные резервной копии',
+            401: 'Войдите в профиль администратора',
+            403: 'Требуются права администратора и действующий токен CSRF',
+            408: 'Истекло время загрузки бэкапа',
+            409: 'Выполняется другая операция с резервными копиями',
+            413: 'Превышен размер бэкапа',
+            415: 'Ожидается multipart/form-data',
+        };
+        throw Object.assign(
+            new Error(result?.error || fallbackByStatus[response.status] || `Не удалось обработать резервную копию (HTTP ${response.status})`),
+            {status: response.status},
+        );
+    }
+
     async adminBackupVault(operation, options = {}) {
         return this.request({action: 'admin-backup-vault', operation, options}, 300);
     }
@@ -685,8 +781,112 @@ class Api {
         return await this.request({action: 'get-book-gallery', bookUid}, 300);
     }
 
-    async getReaderBook(bookUid) {
-        return await this.request({action: 'get-book-info', bookUid, readerOnly: true}, 300);
+    usesReaderBookHttp() {
+        const config = this.$store.state.config || {};
+        return !!(config.clientApi?.features?.includes('readerBookHttp')
+            && typeof fetch === 'function');
+    }
+
+    async getReaderBook(bookUid, options = {}) {
+        if (options.signal?.aborted)
+            throw options.signal.reason || new Error('Запрос отменён');
+        if (!this.$store.state.config?.clientApi && this._configFetchPromise)
+            await this._configFetchPromise;
+        if (options.signal?.aborted)
+            throw options.signal.reason || new Error('Запрос отменён');
+        if (!this.usesReaderBookHttp())
+            return await this.request({action: 'get-book-info', bookUid, readerOnly: true}, 300, options);
+
+        const controller = new AbortController();
+        const abort = () => controller.abort(options.signal.reason);
+        options.signal?.addEventListener('abort', abort, {once: true});
+        this.readerBookRequests.add(controller);
+        try {
+            return await this.requestReaderBookHttp(bookUid, {...options, signal: controller.signal});
+        } finally {
+            this.readerBookRequests.delete(controller);
+            options.signal?.removeEventListener('abort', abort);
+        }
+    }
+
+    async requestReaderBookHttp(bookUid, options) {
+        let retryCount = 0;
+        const maxRetries = 5;
+        for (;;) {
+            if (options.signal?.aborted)
+                throw options.signal.reason || new Error('Запрос отменён');
+            if (this.profileSigningOut)
+                throw new Error('Выполняется выход из профиля');
+
+            const config = this.$store.state.config || {};
+            const settings = this.settings || {};
+            const headers = {};
+            const accessToken = settings.accessToken || this.accessToken;
+            if (accessToken)
+                headers['x-inpx-access-token'] = accessToken;
+            const profileAccessToken = settings.profileAccessToken || this.profileAccessToken;
+            if (profileAccessToken)
+                headers['x-inpx-profile-token'] = profileAccessToken;
+            const currentUserId = String(options.userId ?? (settings.currentUserId || this.currentUserId) ?? '').trim();
+            if (currentUserId && /^[ -~]+$/.test(currentUserId))
+                headers['x-inpx-user-id'] = currentUserId;
+
+            const base = String(config.rootPathStatic || '').replace(/\/+$/, '');
+            const response = await fetch(`${base}/reader-book?uid=${encodeURIComponent(String(bookUid ?? ''))}`, {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                redirect: 'error',
+                headers,
+                signal: options.signal,
+            });
+            if (options.signal?.aborted)
+                throw options.signal.reason || new Error('Запрос отменён');
+            if (this.profileSigningOut)
+                throw new Error('Выполняется выход из профиля');
+
+            const result = await response.json().catch(() => null);
+            if (options.signal?.aborted)
+                throw options.signal.reason || new Error('Запрос отменён');
+            if (this.profileSigningOut)
+                throw new Error('Выполняется выход из профиля');
+            if (result?.error === 'need_access_token') {
+                if (options.suppressAccessLogin)
+                    throw new Error('need_access_token');
+                this.accessGranted = false;
+                await this.showPasswordDialog();
+                await this.updateConfig();
+                continue;
+            }
+            if (result?.error === 'need_profile_login') {
+                if (this.$store.state.config.profileLoginRequired)
+                    this.accessGranted = false;
+                if (options.suppressProfileLogin)
+                    throw new Error('need_profile_login');
+                await this.showProfileLoginDialog('', {required: !!this.$store.state.config.profileLoginRequired});
+                continue;
+            }
+            if (result?.error === 'server_busy') {
+                if (++retryCount > maxRetries)
+                    throw new Error('Сервер занят. Повторите запрос позже.');
+                await this.showBusyDialog();
+                continue;
+            }
+            if (response.status === 404 && !result?.error)
+                return await this.request({action: 'get-book-info', bookUid, readerOnly: true}, 300, options);
+            if (response.ok) {
+                if (result && typeof result === 'object') {
+                    if (result.error)
+                        throw Object.assign(new Error(result.error), {code: result.errorCode});
+                    return result;
+                }
+                throw new Error('Некорректный ответ сервера при загрузке книги.');
+            }
+            throw Object.assign(
+                new Error(result?.error || `Не удалось загрузить книгу (HTTP ${response.status})`),
+                {code: result?.errorCode, status: response.status},
+            );
+        }
     }
 
     async getReaderState(bookUid, options = {}) {
@@ -862,6 +1062,8 @@ class Api {
         if (this.$store.state.config.profileBoundId)
             throw new Error('Профиль выбран через SSO. Для выхода завершите сеанс SSO.');
         this.profileSigningOut = true;
+        for (const controller of this.readerBookRequests)
+            controller.abort(new Error('Выполняется выход из профиля'));
         try { await this.logoutUserProfile(); }
         catch (error) { this.profileSigningOut = false; throw error; }
         // Clear the stored credentials before settings watchers can restore them.
@@ -893,6 +1095,18 @@ class Api {
 
     async setUserProfileBlocked(targetUserId, blocked) {
         return this.request({action: 'set-user-profile-blocked', targetUserId, blocked}, 30, {suppressProfileLogin:true});
+    }
+
+    async setUserGenreFilter(targetUserId, genreFilter) {
+        return await this.request({action: 'set-user-genre-filter', targetUserId, genreFilter}, 120);
+    }
+
+    async saveGenreFilterPreset(preset) {
+        return await this.request({action: 'save-genre-filter-preset', preset}, 120);
+    }
+
+    async deleteGenreFilterPreset(presetId) {
+        return await this.request({action: 'delete-genre-filter-preset', presetId}, 120);
     }
 
     async getReadingList(listId, requestOptions = {}) {
@@ -990,7 +1204,11 @@ class Api {
             }
         }
         await this.request({action: 'logout'});
+        this.accessToken = '';
+        this.currentUserId = '';
+        this.profileAccessToken = '';
         this.commit('setSettings', {
+            accessToken: '',
             currentUserId: '',
             profileAccessToken: '',
         });

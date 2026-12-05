@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::{ReaderState, number, string};
 use crate::Result;
+use crate::genre_filter::GenreFilter;
 use crate::standalone_catalogue::Catalogue;
 
 impl ReaderState {
@@ -29,8 +30,13 @@ impl ReaderState {
             catalogue,
         )?;
         let mut listing = super::shelves::listing(data, user, owner, &Value::Null, catalogue)?;
-        let profile = json!({"id":owner,"name":user["name"],"login":string(&user["login"]),
-            "createdAt":user["createdAt"],"isAdmin":user["isAdmin"]==true});
+        let restriction =
+            GenreFilter::from_stored(&user["genreFilter"], super::profiles::is_admin(user));
+        let profile = json!({
+            "id":owner,"name":user["name"],"login":string(&user["login"]),
+            "createdAt":user["createdAt"],"isAdmin":user["isAdmin"]==true,
+            "genreFilter":restriction.to_value(),
+        });
         Ok(
             json!({"profile":profile,"reading":reading,"lists":listing["lists"].take(),"indexGeneration":generation}),
         )
@@ -111,15 +117,21 @@ pub(super) fn reading_library(
     } else {
         None
     };
+    let restriction =
+        GenreFilter::from_stored(&user["genreFilter"], super::profiles::is_admin(user));
     let mut items = Vec::new();
     for chunk in selected.chunks(500) {
         let mut books: HashMap<_, _> = catalogue
             .browser_books_by_uid(chunk.iter().map(|row| row.0))?
             .into_iter()
+            .filter(|row| restriction.allows_book_value(row))
             .map(|row| (string(&row["_uid"]).to_owned(), row))
             .collect();
         for &(uid, progress, status, percent) in chunk {
             let book = books.remove(uid);
+            if restriction.is_active() && book.is_none() {
+                continue;
+            }
             let unavailable = book.is_none();
             let mut metadata = book.unwrap_or(Value::Null);
             if let Some(override_) = data["metadataOverrides"][uid]

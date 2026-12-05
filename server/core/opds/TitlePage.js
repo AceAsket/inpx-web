@@ -27,10 +27,11 @@ class TitlePage extends BasePage {
             query.others = true;
         }
 
+        const restriction = await this.getRestriction(req);
         const entry = [];
         if (query.title && query.title[0] == '=') {
             //книги по названию
-            const res = await this.webWorker.search('title', query);
+            const res = await this.webWorker.search('title', query, restriction);
 
             if (res.found.length) {
                 const books = res.found[0].books || [];
@@ -64,7 +65,7 @@ class TitlePage extends BasePage {
             }
 
             //навигация по каталогу
-            const queryRes = await this.opdsQuery('title', query, '[Остальные названия]');
+            const queryRes = await this.opdsQuery('title', query, '[Остальные названия]', 0, restriction);
 
             for (const rec of queryRes) {
                 const e = {

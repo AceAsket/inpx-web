@@ -6,6 +6,14 @@ const mimeTypes = {
     mobi:'application/x-mobipocket-ebook', pdf:'application/pdf', kfx:'application/vnd.amazon.ebook', azw3:'application/vnd.amazon.ebook', azw8:'application/vnd.amazon.ebook',
 };
 
+function scoped(href, profile) {
+    return profile?.id ? `${href}&user=${encodeURIComponent(profile.id)}` : href;
+}
+
+function coverForBook(uid, config, profile) {
+    return scoped(`${config.rootPathStatic || ''}/cover/by-uid?uid=${encodeURIComponent(uid)}`, profile);
+}
+
 function forBook(book, config, profile = {}) {
     const ext = String(book.ext || '').toLowerCase();
     const base = `${config.bookPathStatic}/by-uid?uid=${encodeURIComponent(book._uid)}`;
@@ -15,15 +23,15 @@ function forBook(book, config, profile = {}) {
     offered.sort((a, b) => Number(b === selected) - Number(a === selected));
     const links = [];
     for (const format of offered) {
-        const href = `${base}&format=${format === ext ? 'raw' : format}`;
+        const href = scoped(`${base}&format=${format === ext ? 'raw' : format}`, profile);
         const title = `${format.toUpperCase()}${format === ext ? ' (исходный)' : ''}${format === selected && selected !== ext ? ' — предпочитаемый' : ''}`;
         const types = format === 'fb2' ? ['application/fb2+xml', 'application/x-fictionbook+xml']
             : [mimeTypes[format] || (/^[a-z0-9_-]+$/.test(format) ? `application/${format}` : 'application/octet-stream')];
         for (const type of types) links.push({href, type, title});
     }
     if (!['fb2', 'epub', 'mobi'].includes(ext))
-        links.push({href:`${base}&zip=1`, type:'application/zip', title:`ZIP (${ext.toUpperCase()})`});
+        links.push({href:scoped(`${base}&zip=1`, profile), type:'application/zip', title:`ZIP (${ext.toUpperCase()})`});
     return links;
 }
 
-module.exports = {forBook};
+module.exports = {forBook, coverForBook};

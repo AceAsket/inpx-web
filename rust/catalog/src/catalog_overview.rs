@@ -9,6 +9,7 @@ use time::{Date, OffsetDateTime, format_description::well_known::Iso8601};
 
 use crate::Result;
 use crate::facets::{Facet, Label};
+use crate::genre_filter::GenreFilter;
 use crate::reader_state::number;
 use crate::standalone_catalogue::Catalogue;
 
@@ -17,7 +18,7 @@ const TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 pub(crate) struct ShelfCache {
-    variants: HashMap<(usize, usize, Date), (Instant, Value)>,
+    variants: HashMap<(usize, usize, Date, String), (Instant, Value)>,
 }
 
 #[derive(Default, Deserialize)]
@@ -85,9 +86,20 @@ impl Catalogue {
         popular_limit: usize,
         scores: &HashMap<String, u64>,
     ) -> Result<Value> {
+        self.local_overview_restricted(newest_limit, popular_limit, scores, &GenreFilter::none())
+    }
+
+    pub fn local_overview_restricted(
+        &self,
+        newest_limit: usize,
+        popular_limit: usize,
+        scores: &HashMap<String, u64>,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
+        self.check_lease()?;
         let updated = crate::access_runtime::now_ms();
         let today = OffsetDateTime::from_unix_timestamp(updated / 1000)?.date();
-        let key = (newest_limit, popular_limit, today);
+        let key = (newest_limit, popular_limit, today, restriction.cache_key());
         let mut cache = self
             .overview_cache
             .lock()
@@ -103,7 +115,9 @@ impl Catalogue {
             .collect();
         let last = limits.last().expect("newest windows");
         let latest = today.to_string();
-        let active = self.store.opds_books(&[])?;
+        let active = self
+            .store
+            .apply_genre_restriction(self.store.opds_books(&[])?, restriction)?;
         let mut ids = Vec::new();
         self.store
             .select_facet(

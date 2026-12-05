@@ -56,11 +56,11 @@
             <p v-if="sleepChoice !== 'off'" class="reader-audio-hint" role="status">
                 {{ sleepTimer.kind === 'chapter' ? 'Остановится в конце главы' : `Таймер сна: ${Math.max(0, Math.ceil((sleepTimer.deadline - sleepNow) / 60000))} мин` }}
             </p>
-            <details class="reader-audio-tuning">
+            <details v-if="supportsOptions" class="reader-audio-tuning">
                 <summary>
-                    <i class="la la-sliders-h" aria-hidden="true" />
+                    <q-icon name="la la-sliders-h" aria-hidden="true" />
                     <span>Настроить озвучку</span>
-                    <i class="la la-angle-down reader-audio-tuning-arrow" aria-hidden="true" />
+                    <q-icon name="la la-angle-down" class="reader-audio-tuning-arrow" aria-hidden="true" />
                 </summary>
                 <fieldset :disabled="busy">
                     <label>Высота голоса
@@ -99,7 +99,7 @@
                     </p>
                 </fieldset>
             </details>
-            <q-btn v-if="!busy" :disabled="tuningDirty" class="reader-audio-preview" no-caps outline icon="la la-volume-up" label="Послушать пробу" @click="prepare(true, true)" />
+            <q-btn v-if="!busy" :disabled="supportsOptions && tuningDirty" class="reader-audio-preview" no-caps outline icon="la la-volume-up" label="Послушать пробу" @click="prepare(true, true)" />
             <p v-if="!src && !busy && !error" class="reader-audio-hint">
                 {{ mode === 'online' ? 'Начните с первого фрагмента — остальные готовятся по ходу чтения.' : mode === 'chapters' ? 'Выбранная глава готовится первой, затем следующая.' : 'Прослушивание начнётся после подготовки всей книги.' }}
             </p>
@@ -107,17 +107,17 @@
                 {{ planLoading ? 'Оцениваем время подготовки…' : estimateText }}
             </p>
             <div v-if="busy" class="reader-audio-status" role="status">
-                <q-spinner size="20px" /> {{ state === 'queued' ? `В очереди${queuePosition ? ' · место ' + queuePosition : ''}…` : phase === 'loading' ? 'Загружаем модель Silero…' : `Готовим ${isPreview ? 'пробу голоса' : mode === 'book' ? 'аудиокнигу' : 'фрагмент'} · ${Math.round(progress * 100)}%` }}
+                <q-spinner size="20px" /> {{ state === 'queued' ? `В очереди${queuePosition ? ' · место ' + queuePosition : ''}…` : phase === 'loading' ? (provider === 'openai' ? 'Подключаемся к сервису озвучки…' : 'Загружаем модель Silero…') : `Готовим ${isPreview ? 'пробу голоса' : mode === 'book' ? 'аудиокнигу' : 'фрагмент'} · ${Math.round(progress * 100)}%` }}
                 <span v-if="remainingSeconds !== null">Осталось примерно {{ formatTime(remainingSeconds) }}</span>
             </div>
             <progress v-if="busy && state !== 'queued'" :value="progress" max="1" aria-label="Прогресс создания аудио" />
             <p v-if="error" class="reader-audio-error" role="alert">
                 {{ error }}
             </p>
-            <q-btn v-if="(!src || isPreview) && !busy" class="reader-audio-start" :disabled="planLoading || tuningDirty" no-caps outline icon="la la-headphones" :label="error ? 'Повторить подготовку' : mode === 'book' ? 'Создать аудиокнигу' : 'Подготовить и слушать'" @click="prepare(false)" />
+            <q-btn v-if="(!src || isPreview) && !busy" class="reader-audio-start" :disabled="planLoading || (supportsOptions && tuningDirty)" no-caps outline icon="la la-headphones" :label="error ? 'Повторить подготовку' : mode === 'book' ? 'Создать аудиокнигу' : 'Подготовить и слушать'" @click="prepare(false)" />
             <audio
                 v-show="src" ref="audio" :src="src || undefined" controls preload="metadata"
-                @loadedmetadata="restorePosition" @play="onPlay" @playing="followCurrentClip" @pause="onPause"
+                @loadedmetadata="restorePosition" @play="onPlay" @playing="followCurrentClip(); goalClock?.sample()" @pause="onPause($event); goalClock?.stop()" @waiting="goalClock?.stop()"
                 @timeupdate="onTimeUpdate" @seeked="savePosition(true)" @ended="onEnded" @error="onAudioError"
             />
             <audio ref="preloadAudio" class="reader-audio-preload" :src="nextSrc || undefined" preload="auto" aria-hidden="true" />
@@ -130,11 +130,16 @@
 </template>
 
 <script>
+const {goalClock} = require('./readingGoalClock');
 const {defaultSpeechOptions, normalizeSpeechOptions, hasSpeechOptions} = require('../../../shared/speechOptions');
 const sleep = require('../../../shared/AudioSleepTimer');
 const speechFollow = require('./readerSpeechFollow');
 let mediaOwner = null;
 const mediaActions = ['play', 'pause', 'seekbackward', 'seekforward', 'seekto', 'stop'];
+const defaultSileroVoices = [
+    {id: 'xenia', name: 'Ксения (Xenia)'}, {id: 'kseniya', name: 'Ксения (Kseniya)'},
+    {id: 'baya', name: 'Бая'}, {id: 'aidar', name: 'Айдар'}, {id: 'eugene', name: 'Евгений'},
+];
 
 export default {
     name: 'ReaderAudio',
@@ -167,10 +172,8 @@ export default {
             chapters: [], chapterIndex: 0, activeChapter: 0, estimate: null, planLoading: false, planGeneration: 0, openAtGeneration: 0,
             isPreview: false, autoPlay: false, nextSrc: '', nextJob: null, nextTimer: null, nextError: '',
             progress: 0, remainingSeconds: null, queuePosition: 0, phase: '',
-            voices: [
-                {id: 'xenia', name: 'Ксения (Xenia)'}, {id: 'kseniya', name: 'Ксения (Kseniya)'},
-                {id: 'baya', name: 'Бая'}, {id: 'aidar', name: 'Айдар'}, {id: 'eugene', name: 'Евгений'},
-            ],
+            provider: 'silero', supportsOptions: true, syncingSpeaker: false,
+            voices: defaultSileroVoices.slice(),
         };
     },
     computed: {
@@ -192,7 +195,10 @@ export default {
     watch: {
         bookUid() { this.reset(); },
         profileIdentity() { this.reset(); },
-        speaker() { this.clearAudio(); this.loadPlan(); },
+        speaker() {
+            if (this.syncingSpeaker) { this.syncingSpeaker = false; return; }
+            this.clearAudio(); this.loadPlan();
+        },
         followReady(ready) {
             this.followedGeneration = null;
             if (ready) this.followCurrentClip();
@@ -200,16 +206,51 @@ export default {
         mode() { this.clearAudio(); this.chapters = []; this.chapterIndex = 0; this.loadPlan(); },
     },
     mounted() {
+        this.goalClock=goalClock(()=>{
+            const config=this.$store.state.config || {}, audio=this.$refs.audio;
+            return {owner:this.$store.state.settings?.currentUserId || config.currentUserId,uid:this.bookUid,
+                ready:!!(this.bookUid && config.profileAuthorized && config.clientApi?.features?.includes('readingGoals') && !this.isPreview && audio && !audio.paused && !audio.ended && audio.readyState>=3)};
+        },()=>this.$root.api,'audio');
         this.pageHideHandler = () => this.close();
         window.addEventListener('pagehide', this.pageHideHandler);
     },
     beforeUnmount() {
+        this.goalClock?.dispose();
         this.close();
         window.removeEventListener('pagehide', this.pageHideHandler);
     },
-    deactivated() { this.close(); },
+    deactivated() { this.goalClock?.stop(); this.close(); },
     methods: {
+        syncProviderConfig(source = null) {
+            const config = this.$store.state.config || {};
+            const provider = String(source?.provider || config.ttsProvider || this.provider || 'silero').trim().toLowerCase() || 'silero';
+            const rawVoices = Array.isArray(source?.voices) && source.voices.length
+                ? source.voices
+                : (Array.isArray(config.ttsVoices) && config.ttsVoices.length ? config.ttsVoices : defaultSileroVoices);
+            const voices = rawVoices
+                .map(voice => {
+                    if (typeof voice === 'string') return {id: voice, name: voice};
+                    if (!voice || !voice.id) return null;
+                    return {id: String(voice.id), name: String(voice.name || voice.id)};
+                })
+                .filter(Boolean);
+            const nextVoices = voices.length ? voices : defaultSileroVoices.slice();
+            const supportsOptions = typeof source?.supportsOptions === 'boolean'
+                ? source.supportsOptions
+                : (typeof config.ttsSupportsOptions === 'boolean' ? config.ttsSupportsOptions : provider !== 'openai');
+            this.provider = provider;
+            this.voices = nextVoices;
+            this.supportsOptions = supportsOptions;
+            if (!nextVoices.some(voice => voice.id === this.speaker)) {
+                this.syncingSpeaker = true;
+                this.speaker = nextVoices[0].id;
+            }
+        },
+        activeSpeechOptions() {
+            return this.supportsOptions ? this.speechOptions : undefined;
+        },
         open() {
+            this.syncProviderConfig();
             this.followSpeech = speechFollow.load();
             this.loadTuning();
             this.visible = true;
@@ -312,15 +353,16 @@ export default {
             const settings = this.$store.state.settings || {}, config = this.$store.state.config || {};
             const key = `inpx.audio.v2:${config.rootPathStatic || '/'}:${settings.currentUserId || config.currentUserId}:${this.bookUid}:${this.speaker}:${this.mode}`;
             const engineKey = this.engineId ? `${key}:engine-v1:${this.engineId}` : key;
-            return hasSpeechOptions(this.speechOptions) ? `${engineKey}:speech-v1:${JSON.stringify(this.speechOptions)}` : engineKey;
+            return this.supportsOptions && hasSpeechOptions(this.speechOptions) ? `${engineKey}:speech-v1:${JSON.stringify(this.speechOptions)}` : engineKey;
         },
-        audioVariant() { return JSON.stringify([this.engineId, this.speaker, this.mode, this.speechOptions]); },
+        audioVariant() { return JSON.stringify([this.engineId, this.speaker, this.mode, this.supportsOptions ? this.speechOptions : null]); },
         async loadPlan(anchor = null) {
             const generation = ++this.planGeneration;
             this.planLoading = true;
             try {
                 const result = await this.$root.api.getReaderAudioPlan(this.bookUid, this.mode, anchor);
                 if (generation !== this.planGeneration) return;
+                this.syncProviderConfig(result);
                 this.chapters = result.chapters; this.estimate = result.estimate;
                 this.engineId = result.engineId || '';
                 const variant = this.audioVariant();
@@ -381,12 +423,14 @@ export default {
             this.storageKey = preview ? '' : this.positionKey();
             this.state = 'requesting';
             try {
-                const result = preview ? await this.$root.api.previewReaderVoice(this.speaker, this.speechOptions, this.sampleText, consumerId)
-                    : await this.$root.api.prepareReaderAudio(this.bookUid, this.speaker, this.mode, this.activeChapter, this.speechOptions, consumerId);
+                const options = this.activeSpeechOptions();
+                const result = preview ? await this.$root.api.previewReaderVoice(this.speaker, options, this.sampleText, consumerId)
+                    : await this.$root.api.prepareReaderAudio(this.bookUid, this.speaker, this.mode, this.activeChapter, options, consumerId);
                 if (generation === this.generation && consumerId === this.consumerId) this.acceptStatus(result, generation);
             } catch (error) { if (generation === this.generation && consumerId === this.consumerId) this.fail(error); }
         },
         acceptStatus(result, generation) {
+            if (typeof result.provider === 'string' && result.provider) this.provider = result.provider.toLowerCase();
             if (typeof result.engineId === 'string' && result.engineId !== this.engineId) {
                 this.engineId = result.engineId;
                 this.positionVariant = ''; this.serverPosition = {};
@@ -414,7 +458,7 @@ export default {
             const consumerId = this.audioConsumer();
             this.nextJob = {state:'requesting'};
             try {
-                const next = await this.$root.api.prepareReaderAudio(this.bookUid, this.speaker, this.mode, this.activeChapter + 1, this.speechOptions, consumerId);
+                const next = await this.$root.api.prepareReaderAudio(this.bookUid, this.speaker, this.mode, this.activeChapter + 1, this.activeSpeechOptions(), consumerId);
                 if (generation === this.generation && consumerId === this.consumerId) this.acceptNext(next, generation, consumerId);
             } catch (error) {
                 if (generation === this.generation && consumerId === this.consumerId) {
@@ -496,7 +540,7 @@ export default {
             mediaOwner = this;
             const session = navigator.mediaSession;
             if (typeof MediaMetadata !== 'undefined') session.metadata = new MediaMetadata({
-                title: this.title, artist: this.author, album: 'Silero · INPX Web',
+                title: this.title, artist: this.author, album: this.provider === 'openai' ? 'TTS · INPX Web' : 'Silero · INPX Web',
                 artwork: this.cover ? [{src: new URL(this.cover, window.location.href).href}] : [],
             });
             const handlers = {

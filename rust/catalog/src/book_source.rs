@@ -44,13 +44,16 @@ impl Folder {
         open_within(&self.root, &self.path)
     }
 
+    pub(crate) fn loose_path(&self, name: &str) -> io::Result<PathBuf> {
+        existing(&self.root, &self.path.join(name))?
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "Book file not found"))
+    }
+
     pub(crate) fn open(&self, name: String) -> io::Result<Input> {
         let (path, member) = if self.archived {
             (self.path.clone(), Some(name))
         } else {
-            let path = existing(&self.root, &self.path.join(&name))?
-                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "Book file not found"))?;
-            (path, None)
+            (self.loose_path(&name)?, None)
         };
         let file = open_within(&self.root, &path)?;
         Ok(Input { file, path, member })

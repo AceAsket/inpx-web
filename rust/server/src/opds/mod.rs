@@ -205,6 +205,22 @@ impl Context {
         urls::scoped(&format!("{}{path}", self.root), &self.scope, parameter)
     }
 
+    fn asset_href(&self, mut href: String) -> String {
+        if !self.scope.is_empty() {
+            href.push_str("&user=");
+            href.push_str(&urls::component(&self.scope));
+        }
+        href
+    }
+
+    fn cover_link(&self, uid: &str) -> Link {
+        Link::new(
+            self.asset_href(format!("{}/cover/by-uid?uid={uid}", self.static_root)),
+            IMAGE,
+            "image/jpeg",
+        )
+    }
+
     fn contributor(&self, field: &str, name: String, position: Option<f64>) -> Contributor {
         let href = self.catalog(&format!("/{field}"), Some((field, &format!("={name}"))));
         Contributor {
@@ -275,7 +291,7 @@ pub(crate) fn render(model: Model) -> Option<Vec<u8>> {
     {
         search.href = context.catalog("/search", None);
         search.href.push_str(if context.template_scoped {
-            "{&query}"
+            "&query={query}"
         } else {
             "{?query}"
         });
@@ -396,11 +412,9 @@ fn publication(entry: Entry, context: &Context) -> Publication {
             }
         }
         if images.is_empty() && context.fallback_cover.unwrap_or(true) {
-            images.push(Link::new(
-                format!("{}/cover/by-uid?uid={uid}", context.static_root),
-                "",
-                "image/jpeg",
-            ));
+            let mut cover = context.cover_link(&uid);
+            cover.rel = None;
+            images.push(cover);
         }
         (!book.series.is_empty()).then(|| Collection {
             series: [context.contributor(
@@ -478,10 +492,10 @@ fn acquisition(context: &Context, uid: &str, extension: &str) -> Vec<Link> {
             } else {
                 ""
             };
-        let href = format!(
+        let href = context.asset_href(format!(
             "{base}&format={}",
             if format == extension { "raw" } else { format }
-        );
+        ));
         let mime = media_type(format);
         for kind in std::iter::once(mime.as_str())
             .chain((format == "fb2").then_some("application/x-fictionbook+xml"))
@@ -492,7 +506,11 @@ fn acquisition(context: &Context, uid: &str, extension: &str) -> Vec<Link> {
         }
     }
     if !matches!(extension, "fb2" | "epub" | "mobi") {
-        let mut link = Link::new(format!("{base}&zip=1"), ACQUISITION, "application/zip");
+        let mut link = Link::new(
+            context.asset_href(format!("{base}&zip=1")),
+            ACQUISITION,
+            "application/zip",
+        );
         link.title = Some(format!("ZIP ({})", extension.to_uppercase()));
         links.push(link);
     }

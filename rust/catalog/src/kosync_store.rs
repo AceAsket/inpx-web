@@ -447,6 +447,42 @@ impl Store {
         })
     }
 
+    pub fn has_accounts(&mut self, file: &Path) -> Result<bool> {
+        Ok(self
+            .load(file)?
+            .is_some_and(|state| !state.accounts.is_empty()))
+    }
+
+    pub fn compute_link(source: &Path) -> Result<(String, String)> {
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("Некорректное имя файла KOSync")?
+            .to_owned();
+        let document = fingerprint(&mut File::open(source)?)?;
+        Ok((document, name))
+    }
+
+    pub fn link_prepared(
+        &mut self,
+        file: &Path,
+        uid: &str,
+        ext: &str,
+        now: u64,
+        document: String,
+        cache_file: &str,
+    ) -> Result<()> {
+        if uid.is_empty() || !matches!(ext, "fb2" | "epub" | "pdf" | "djvu") {
+            return Ok(());
+        }
+        self.update(file, Missing::Skip, |state| {
+            if state.accounts.is_empty() {
+                return Ok(false);
+            }
+            update_link_prepared(&mut state.books, document, cache_file, uid, ext, now)
+        })
+    }
+
     pub fn link(
         &mut self,
         file: &Path,
@@ -462,7 +498,8 @@ impl Store {
             if state.accounts.is_empty() {
                 return Ok(false);
             }
-            update_link(&mut state.books, &source()?, uid, ext, now)
+            let (document, cache_file) = Self::compute_link(&source()?)?;
+            update_link_prepared(&mut state.books, document, &cache_file, uid, ext, now)
         })
     }
 }
@@ -474,8 +511,14 @@ struct LinkFields {
     updated_at: Option<i64>,
 }
 
-fn update_link(books: &mut RawMap, source: &Path, uid: &str, ext: &str, now: u64) -> Result<bool> {
-    let document = fingerprint(&mut File::open(source)?)?;
+fn update_link_prepared(
+    books: &mut RawMap,
+    document: String,
+    cache_file: &str,
+    uid: &str,
+    ext: &str,
+    now: u64,
+) -> Result<bool> {
     let value = match books.get(&document) {
         Some(row)
             if serde_json::from_str::<LinkFields>(row.get())
@@ -483,13 +526,7 @@ fn update_link(books: &mut RawMap, source: &Path, uid: &str, ext: &str, now: u64
         {
             json!({"ambiguous":true})
         }
-        _ => {
-            let name = source
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("Некорректное имя файла KOSync")?;
-            json!({"bookUid":uid,"ext":ext,"cacheFile":name,"updatedAt":now})
-        }
+        _ => json!({"bookUid":uid,"ext":ext,"cacheFile":cache_file,"updatedAt":now}),
     };
     let link = serde_json::value::to_raw_value(&value)?;
     if books.len() <= BOOK_LIMIT

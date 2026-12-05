@@ -60,7 +60,7 @@ async function checkCoverDownload(url, uid, jxlCover) {
     console.log(jxlCover ? 'ok packaged JPEG XL cover decoded over HTTP' : 'ok packaged embedded PNG cover over HTTP');
 }
 
-async function createFixture(dir, {nativeJxlCover = false, extendedJxlBox = false, disableDjxl = false, extraEpubs = [], defaultConversionFormats = false} = {}) {
+async function createFixture(dir, {nativeJxlCover = false, extendedJxlBox = false, disableDjxl = false, extraEpubs = [], defaultConversionFormats = false, includeEpubScript = true} = {}) {
     await fs.ensureDir(dir);
     const zip = new yazl.ZipFile();
     const output = fs.createWriteStream(path.join(dir, 'smoke.inpx'));
@@ -80,7 +80,8 @@ async function createFixture(dir, {nativeJxlCover = false, extendedJxlBox = fals
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
     books.addBuffer(Buffer.from('<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><book-title>Packaged smoke book</book-title><coverpage><image l:href="#cover"/></coverpage><lang>en</lang></title-info></description><body><section><p>Smoke text</p><p>Second paragraph for reader synchronization.</p><image l:href="#illustration"/></section></body><binary id="illustration" content-type="image/png">'+png+'</binary><binary id="cover" content-type="image/png">'+png+'</binary></FictionBook>'), '1.fb2');
     if (process.env.INPX_SMOKE_EPUB === 'true') {
-        const epubFile = path.join(dir, 'original.epub'); await require('./epub-fb2-tests').fixture(epubFile);
+        const epubFile = path.join(dir, 'original.epub');
+        await require('./epub-fb2-tests').fixture(epubFile, [], {}, {includeScript:includeEpubScript});
         const epubData = await fs.readFile(epubFile);
         books.addBuffer(epubData, '2.epub');
         const epubRow = [...row]; epubRow[2] = 'EPUB original'; epubRow[5] = '2'; epubRow[6] = String(epubData.length); epubRow[7] = '2'; epubRow[9] = 'epub'; epubRow[11] = 'ru';
@@ -318,6 +319,7 @@ async function main() {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-binary-smoke-'));
     const library = path.join(dir, 'library');
     const containerName = `inpx-smoke-${process.pid}-${Date.now()}`;
+    const dataVolume = rust && imageName ? `${containerName}-data` : null;
     let child;
     let exited;
     let output = '';
@@ -332,8 +334,15 @@ async function main() {
         let args;
         if (target === '--image') {
             command = 'docker';
+            const dataMount = dataVolume ? ['--mount', `type=volume,source=${dataVolume},target=/data`] : ['--tmpfs', '/data'];
+            if (dataVolume) {
+                // Keep the published Docker port working with listener settings saved by standalone.
+                await promisify(execFile)('docker', ['run', '--rm', ...dataMount, '--entrypoint', 'sh', imageName, '-ec',
+                    `printf '%s\\n' '{"server":{"host":"::","port":"12382","root":""}}' > /data/config.json`],
+                {windowsHide:true, timeout:30000});
+            }
             args = ['run', '--rm', '--name', containerName,
-                '-p', `127.0.0.1:${port}:12380`, '--tmpfs', '/data',
+                '-p', `127.0.0.1:${port}:12380`, ...dataMount,
                 '-e', 'INPX_OPDS_FEEDS_FILE=/library/opds-feeds.json',
                 '-e', 'INPX_ADMIN_PASSWORD=local-smoke-fixture',
                 '-e', 'INPX_KOSYNC_ENABLED=true',
@@ -392,22 +401,30 @@ async function main() {
             stream.on('data', data => { output = (output + data).slice(-16000); });
         const url = `http://127.0.0.1:${port}`;
         let ready = false;
+        let readiness = 'No response yet';
         const deadline = Date.now() + 60000;
         while (Date.now() < deadline && child.exitCode === null) {
             try {
                 const response = await fetch(`${url}/ready`, {signal: AbortSignal.timeout(2000)});
-                if (response.ok && (await response.json()).ready) {
+                const body = await response.text();
+                readiness = `HTTP ${response.status}: ${body.slice(0, 400)}`;
+                if (response.ok && JSON.parse(body).ready) {
                     ready = true;
                     break;
                 }
-            } catch (error) { /* Startup may not have bound the port yet. */ }
+            } catch (error) {
+                if (!(error instanceof SyntaxError)) readiness = error.cause?.message || error.message;
+            }
             await sleep(250);
         }
-        assert.ok(ready, `Packaged application did not index the fixture and become ready:\n${output}`);
+        assert.ok(ready, `Packaged application did not index the fixture and become ready (${readiness}):\n${output}`);
         if (rust) {
             assert.match(output,/^inpx-web v[^\s]+ listening on /m);
-            if (imageName) await promisify(execFile)('docker',['exec',containerName,'sh','-ec',
-                'if command -v node >/dev/null; then exit 1; fi; test -s /usr/local/bin/bin/public.json']);
+            if (imageName) await promisify(execFile)('docker',['exec',containerName,'sh','-ec',[
+                'if command -v node >/dev/null; then exit 1; fi',
+                'test -s /usr/local/bin/bin/public.json',
+                'if [ -x /usr/local/bin/docker-healthcheck.sh ]; then /usr/local/bin/docker-healthcheck.sh; fi',
+            ].join('\n')]);
         }
         if (requireRustCatalogue) {
             if (target === '--image') {
@@ -496,6 +513,8 @@ async function main() {
     } finally {
         if (target === '--image')
             await promisify(execFile)('docker', ['rm', '-f', containerName], {windowsHide: true, timeout: 15000}).catch(() => {});
+        if (dataVolume)
+            await promisify(execFile)('docker', ['volume', 'rm', dataVolume], {windowsHide:true, timeout:15000}).catch(() => {});
         if (child?.pid && child.exitCode === null && child.signalCode === null) {
             if (process.platform === 'win32' && target !== '--image') {
                 const taskkill = path.join(process.env.SystemRoot, 'System32', 'taskkill.exe');

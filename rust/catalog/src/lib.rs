@@ -53,6 +53,7 @@ pub mod folder_index;
 pub mod folder_inventory;
 mod folder_record;
 mod framed_protocol;
+pub mod genre_filter;
 mod gzip;
 mod index;
 mod inpx_filter;

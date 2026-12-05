@@ -6,6 +6,7 @@ const http = require('node:http');
 const net = require('node:net');
 const {tmpdir} = require('node:os');
 const {dirname,join,resolve} = require('node:path');
+const {gunzipSync} = require('node:zlib');
 const WebSocket = require('ws');
 const express = require('express');
 const Security = require('../server/core/Security');
@@ -836,7 +837,40 @@ async function verifyAssets(binary,folder) {
         const full = await assertSame(asset);
         assert.equal(native.requestCount(),0);
         assert.equal(full.headers['cache-control'],'public, max-age=2592000, immutable');
+        assert.equal(full.headers.vary,'Accept-Encoding');
+        assert.equal(full.headers['content-encoding'],undefined);
         assert.deepEqual(full.body,assetBytes);
+        const gzipped = await request(native,asset,agent,{'accept-encoding':'deflate, gzip'});
+        assert.equal(gzipped.status,200);
+        assert.equal(gzipped.headers['content-encoding'],'gzip');
+        assert.equal(gzipped.headers.vary,'Accept-Encoding');
+        assert.equal(gzipped.headers.etag,full.headers.etag.replace(/"$/,'-gz"'));
+        assert(gzipped.body.length < assetBytes.length,'gzipped JS asset must be smaller than raw');
+        assert.equal(Number(gzipped.headers['content-length']),gzipped.body.length);
+        assert.deepEqual(gunzipSync(gzipped.body),assetBytes);
+        const gzHead = await request(native,asset,agent,{'accept-encoding':'gzip'},'HEAD');
+        assert.equal(gzHead.status,200);
+        assert.equal(gzHead.headers['content-encoding'],'gzip');
+        assert.equal(gzHead.headers.etag,gzipped.headers.etag);
+        assert.equal(gzHead.headers['content-length'],gzipped.headers['content-length']);
+        assert.equal(gzHead.body.length,0);
+        const gzNotModified = await request(native,asset,agent,{'accept-encoding':'gzip','if-none-match':gzipped.headers.etag});
+        assert.equal(gzNotModified.status,304);
+        assert.equal(gzNotModified.headers.etag,gzipped.headers.etag);
+        assert.equal(gzNotModified.headers.vary,'Accept-Encoding');
+        const gzWrongEtag = await request(native,asset,agent,{'accept-encoding':'gzip','if-none-match':full.headers.etag});
+        assert.equal(gzWrongEtag.status,200);
+        assert.equal(gzWrongEtag.headers['content-encoding'],'gzip');
+        const gzDisabled = await request(native,asset,agent,{'accept-encoding':'gzip;q=0'});
+        assert.equal(gzDisabled.status,200);
+        assert.equal(gzDisabled.headers['content-encoding'],undefined);
+        assert.equal(gzDisabled.headers.vary,'Accept-Encoding');
+        assert.equal(gzDisabled.headers.etag,full.headers.etag);
+        assert.deepEqual(gzDisabled.body,assetBytes);
+        const gzRange = await request(native,asset,agent,{'accept-encoding':'gzip',range:'bytes=17-41'});
+        assert.equal(gzRange.status,206);
+        assert.equal(gzRange.headers['content-encoding'],undefined);
+        assert.deepEqual(gzRange.body,assetBytes.subarray(17,42));
         for (const headers of [
             {'if-none-match':full.headers.etag},{'if-none-match':full.headers.etag.slice(2)},
             {'if-modified-since':full.headers['last-modified']},{'if-none-match':'*','cache-control':'no-cache'},

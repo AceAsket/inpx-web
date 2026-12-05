@@ -29,7 +29,8 @@ async function testOpds2NativePublicationsPreserveProfileFormatsProgressAndMetad
     }
     const downloads = publication.links.filter(link => link.rel === 'http://opds-spec.org/acquisition');
     assert.equal(downloads[0].type,'application/x-mobipocket-ebook');assert(downloads[0].href.includes('format=mobi'));
-    assert(publication.images[0].href.startsWith('/library/cover/by-uid?uid=one'));
+    assert.equal(publication.images[0].href,'/library/cover/by-uid?uid=one&user=alice');
+    assert(downloads.every(link=>new URL(link.href,'http://test').searchParams.get('user')==='alice'));
     assert(!JSON.stringify(feed).includes('*ATTRS'));assert(!JSON.stringify(feed).includes('password'));
     assert.equal(book.title,'Книга & «Север»','Presentation does not mutate shared catalog records');
     const other = page.makeBody({entry:[entry(book)]},{...req,query:{user:'bob'},opdsUser:{id:'bob',readerProgress:{}}});
@@ -46,7 +47,7 @@ async function testOpds2SearchAndPaginationStayInJsonCatalogAndBoundPublicationW
         const link=feed.links.find(link => link.rel===rel);assert(link,rel);assert.equal(link.type,'application/opds+json');
         assert.equal(new URL(link.href,'http://test').searchParams.get('user'),'alice');
     }
-    const search=feed.links.find(link => link.rel==='search');assert.equal(search.templated,true);assert(search.href.endsWith('{&query}'));
+    const search=feed.links.find(link => link.rel==='search');assert.equal(search.templated,true);assert(search.href.endsWith('&query={query}'));
     assert(!feed.links.some(link => /opensearch/.test(link.href)));
     const empty=page.makeBody({entry:[]},req);assert.equal(empty.metadata.numberOfItems,0);assert.equal(empty.publications,undefined);
     assert(empty.navigation[0].href.startsWith(page.opdsRoot));

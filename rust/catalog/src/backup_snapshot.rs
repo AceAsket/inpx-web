@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Cursor, ErrorKind};
+use std::io::{BufReader, Cursor, ErrorKind, Seek};
 use std::path::{Path, PathBuf};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -159,6 +159,15 @@ impl Backup {
             return Err("Некорректный base64 бэкапа".into());
         }
         self.extract(Cursor::new(bytes.0.as_slice()), payload)
+    }
+
+    pub fn open_upload(&self) -> std::io::Result<File> {
+        tempfile::tempfile_in(&self.data)
+    }
+
+    pub fn upload_file(&self, mut file: File, payload: &Value) -> Result<Archive> {
+        file.rewind()?;
+        self.extract(file, payload)
     }
 
     pub fn stored(&self, payload: &Value) -> Result<Archive> {

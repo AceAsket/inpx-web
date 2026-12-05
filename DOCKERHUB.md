@@ -4,7 +4,7 @@ Self-hosted web catalog and FB2 reader for large `.inpx`, `.zip`, `.7z` and `fLi
 
 This image is built from the [`AceAsket/inpx-web`](https://github.com/AceAsket/inpx-web) fork and is aimed at Docker, Unraid, Proxmox LXC and home-server setups.
 
-`latest` runs Rust 2.0.2. Pin `1.8.3` to keep classic Node.js. Before upgrading from Node.js, stop the server and back up the data directory. [Migration and rollback](https://github.com/AceAsket/inpx-web/blob/v2.0.2/docs/upgrade-rollback.md)
+`latest` runs Rust 2.0.5. Pin `1.8.3` to keep classic Node.js. Before upgrading from Node.js, stop the server and back up the data directory. [Migration and rollback](https://github.com/AceAsket/inpx-web/blob/v2.0.5/docs/upgrade-rollback.md)
 
 ## What Is Included
 
@@ -24,10 +24,10 @@ We moved the server from Node.js to Rust to improve performance with large libra
 
 | Tag | Purpose |
 | --- | --- |
-| `2.0.2`, `latest` | Stable Rust server. |
+| `2.0.5`, `latest` | Stable Rust server. |
 | `1.8.3` | Stable classic Node.js server with JembaDB. |
 | `1.8.3-silero` | Speech service for Node.js 1.8.3. |
-| `2.0.2-silero` | Speech service for Rust 2.0.2. |
+| `2.0.5-silero` | Speech service for Rust 2.0.5. |
 
 The default image does not include Calibre. Calibre is available only when building the `runtime-calibre` target from the repository Dockerfile.
 
@@ -45,7 +45,7 @@ docker run -d \
   -e LIBDIR=/library \
   -e CACHE_DIR=/usr/local/bin/.inpx-web/cache \
   -e INPX_COVER_CACHE_SIZE_MB=512 \
-  -v /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web \
+  --mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web \
   -v /mnt/user/books/my-library:/library:ro \
   aceasket/inpx-web-7z:latest
 ```
@@ -75,7 +75,7 @@ docker run -d \
     {"id":"flibusta-rus-ec","name":"Flibusta lib.rus.ec","inpx":"/library/fb2.flibusta.lib.rus.ec.7z/fb2.flibusta.lib.rus.ec.7z.inpx","libDir":"/library/fb2.flibusta.lib.rus.ec.7z"},
     {"id":"flibusta-net","name":"Fb2.Flibusta.Net","inpx":"/library/fb2.Flibusta.Net/flibusta_fb2_local.inpx","libDir":"/library/fb2.Flibusta.Net"}
   ]' \
-  -v /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web \
+  --mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web \
   -v /mnt/user/Torrents:/library:ro \
   aceasket/inpx-web-7z:latest
 ```
@@ -99,7 +99,11 @@ services:
       CACHE_DIR: /usr/local/bin/.inpx-web/cache
       INPX_COVER_CACHE_SIZE_MB: "512"
     volumes:
-      - /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web
+      - type: bind
+        source: /path/to/inpx-web-data
+        target: /usr/local/bin/.inpx-web
+        bind:
+          create_host_path: false
       - /mnt/user/books/my-library:/library:ro
 ```
 
@@ -171,7 +175,7 @@ docker run -d \
   -e LIBDIR=/library \
   -e INPX_METRICS_ENABLED=true \
   -e INPX_METRICS_PATH=/metrics \
-  -v /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web \
+  --mount type=bind,source=/path/to/inpx-web-data,target=/usr/local/bin/.inpx-web \
   -v /mnt/user/books/my-library:/library:ro \
   aceasket/inpx-web-7z:latest
 ```

@@ -1,4 +1,3 @@
-const path = require('path');
 const _ = require('lodash');
 const dayjs = require('dayjs');
 
@@ -167,10 +166,16 @@ class BookPage extends BasePage {
         this.genreMap = await this.webWorker.getGenreMap();
         result.link = this.baseLinks(req, true);
 
+        const restriction = await this.getRestriction(req);
+        const profileGenreFilter = require('../../../shared/ProfileGenreFilter');
         const bookUid = req.query.uid;
         const entry = [];
         if (bookUid) {
             const record = await this.webWorker.getBookRecordByUid(bookUid);
+            if (record && !profileGenreFilter.allowsBook(restriction, record)) {
+                result.entry = entry;
+                return this.makeBody(result, req);
+            }
             const directDownload = record && String(record.ext).toLowerCase() !== 'fb2';
             let bookInfo;
             if (directDownload) {
@@ -179,7 +184,11 @@ class BookPage extends BasePage {
                 // loading reviews here can time out before Kindle gets a link.
                 bookInfo = {book: record, cover: '', fb2: false};
             } else if (record) {
-                ({bookInfo} = await this.webWorker.getBookCardInfo(bookUid, {lazyExtras:!this.webWorker.remoteLib}));
+                const cardOptions = {
+                    lazyExtras: !this.webWorker.remoteLib,
+                    ...(profileGenreFilter.isActive(restriction) ? {restriction} : {}),
+                };
+                ({bookInfo} = await this.webWorker.getBookCardInfo(bookUid, cardOptions));
             }
 
             if (bookInfo) {
@@ -311,20 +320,9 @@ class BookPage extends BasePage {
                         e.link.push(this.makeLink({href, rel, type: navigationType, title: this.escape(title)}));
                 }
 
-                let coverHref = bookInfo.cover || '';
-                let coverType = 'image/jpeg';
-                if (coverHref && path.extname(coverHref) == '.png')
-                    coverType = 'image/png';
-
-                if (!coverHref && bookUid) {
-                    coverHref = `${this.config.rootPathStatic || ''}/cover/by-uid?uid=${encodeURIComponent(bookUid)}`;
-                    coverType = 'image/png';
-                }
-
-                if (coverHref) {
-                    e.link.push(this.imgLink({href: coverHref, type: coverType}));
-                    e.link.push(this.imgLink({href: coverHref, type: coverType, thumb: true}));
-                }
+                const coverHref = acquisitionLinks.coverForBook(bookUid, this.config, req.opdsUser);
+                e.link.push(this.imgLink({href: coverHref}));
+                e.link.push(this.imgLink({href: coverHref, thumb: true}));
 
                 entry.push(e);
             }

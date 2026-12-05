@@ -26,9 +26,15 @@ class RustIsbnStore {
 
     load() {return this.request({op:'load'});}
 
-    save(state,reset) {
+    save(state,reset,clearCache = false) {
         const bytes = Buffer.from(JSON.stringify(state));
-        return this.request({op:'save',bytes:bytes.length,reset},[bytes]);
+        return this.request({op:'save',bytes:bytes.length,reset,clearCache},[bytes]);
+    }
+
+    lookupCache(queries) {
+        if (!queries.length) return Promise.resolve([]);
+        const bytes = Buffer.from(JSON.stringify(queries));
+        return this.request({op:'lookupCache',bytes:bytes.length},[bytes]);
     }
 
     select(state,value) {

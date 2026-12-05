@@ -1,19 +1,24 @@
+use std::io::{self, IoSlice};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use hyper::{Request, Response, StatusCode, body::Incoming, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{
     Semaphore,
     broadcast::{Receiver, error::RecvError},
     mpsc,
 };
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Sleep, timeout};
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::{
     CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode,
 };
@@ -30,10 +35,13 @@ use crate::standalone_access::{
 };
 use crate::standalone_library::Admission as LibraryAdmission;
 use inpx_catalog::book_preview;
+use inpx_catalog::genre_filter::{GenreFilter, GenreFilterMode, RESTRICTED_BOOK_ERROR};
 use inpx_catalog::reader_state::shared_discovery;
 use inpx_catalog::reader_state::{apply_metadata_override, apply_search_metadata};
 
 const IDLE: Duration = Duration::from_secs(5 * 60);
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SEND_DURATION: Duration = Duration::from_secs(600);
 const CONNECTION_REQUESTS: usize = 8;
 const MIB: usize = 1024 * 1024;
 
@@ -43,6 +51,7 @@ pub(super) struct Socket {
     web_config: Map<String, Value>,
     limits: std::sync::RwLock<TransportLimits>,
     jobs: Arc<Semaphore>,
+    large_requests: Arc<Semaphore>,
     pub(super) previews: Arc<super::resources::AdmissionSlots>,
     external: ExternalDiscovery,
 }
@@ -150,7 +159,7 @@ impl Socket {
         web_config.extend(json!({
             "name":NAME,"version":VERSION,"branch":"production","dbVersion":"15",
             "rootPathStatic":root,"freeAccess":free_access,
-            "clientApi":{"version":1,"features":["resumeSession","readerEvents","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","adminDashboard"]},
+            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","adminDashboard","adminBackupHttpUpload","readerBookHttp"]},
             "libraryProtocol":{"version":1,"features":["metadata","ratings"]},
             "opdsRoot":config["opds"]["root"].as_str().unwrap_or("/opds"),
             "extendedSearch":config["extendedSearch"]!=false,
@@ -169,6 +178,7 @@ impl Socket {
             web_config,
             limits: std::sync::RwLock::new(TransportLimits::new(config)),
             jobs: Arc::new(Semaphore::new(64)),
+            large_requests: Arc::new(Semaphore::new(2)),
             previews: super::resources::AdmissionSlots::new(archive_slots),
             external: ExternalDiscovery::new(data),
         }
@@ -201,6 +211,10 @@ impl Socket {
 
     pub(super) fn profile_login_route(&self, path: &str) -> bool {
         path.strip_prefix(&self.root) == Some("/api/profile/login")
+    }
+
+    pub(super) fn reader_book_route(&self, path: &str) -> bool {
+        path.strip_prefix(&self.root) == Some("/reader-book")
     }
 
     pub(super) fn root(&self) -> &str {
@@ -259,12 +273,20 @@ impl Socket {
         if let (Some(activity), Some(id)) = (&state.metrics.activity, connection) {
             activity.seen(id, None);
         }
-        match state
-            .access
-            .library
-            .admit(peer, text(&request, "accessToken"))
-        {
-            Ok(LibraryAdmission::Allowed) => (),
+        let explicit_token = request.get("accessToken").and_then(Value::as_str);
+        let effective_token = match explicit_token {
+            Some(token) => token.to_owned(),
+            None if request["action"].is_string() => state.access.sessions.ebook_access(browser),
+            None => String::new(),
+        };
+        match state.access.library.admit(peer, &effective_token) {
+            Ok(LibraryAdmission::Allowed) => {
+                if state.access.library.protected()
+                    && let Some(token) = explicit_token.filter(|token| !token.is_empty())
+                {
+                    state.access.sessions.set_ebook_access(browser, Some(token));
+                }
+            }
             Ok(LibraryAdmission::Challenge(salt)) => {
                 return json!({"error":"need_access_token","salt":salt});
             }
@@ -347,6 +369,9 @@ impl Socket {
                 | "set-profile-auth-policy"
                 | "create-user-profile"
                 | "update-user-profile"
+                | "set-user-genre-filter"
+                | "save-genre-filter-preset"
+                | "delete-genre-filter-preset"
                 | "set-user-profile-blocked"
                 | "delete-user-profile"
                 | "import-reading-lists"
@@ -355,6 +380,7 @@ impl Socket {
                 | "change-library-follow"
                 | "update-discovery-preferences"
                 | "record-discovery-events"
+                | "reading-goals"
                 | "update-shared-discovery-config"
                 | "update-book-metadata"
                 | "start-isbn-index"
@@ -415,6 +441,9 @@ impl Socket {
         if !access.bound && access.required && !bootstrap && !permitted_scope {
             return fault("need_profile_login");
         }
+        let restriction = select_content_profile(&access, requested)
+            .map(|profile| profile.genre_filter.clone())
+            .unwrap_or_default();
         let response = match action.as_str() {
             "test" => json!({"message":format!("{NAME} project is awesome")}),
             "get-config" => self.config(state, &access, requested, connection_access, &request),
@@ -425,7 +454,7 @@ impl Socket {
                     *subscription = Change::Subscribe(Subscription {
                         owner: access.owner.as_deref().unwrap_or_default().into(),
                         token: access.token.clone(),
-                        library_token: text(&request, "accessToken").into(),
+                        library_token: effective_token.clone(),
                     });
                     json!({"enabled":true})
                 } else {
@@ -442,7 +471,11 @@ impl Socket {
             }
             "get-inpx-file" => state
                 .exchange
-                .inpx(text(&request, "inpxFileHash"), &state.index.sources())
+                .inpx(
+                    text(&request, "inpxFileHash"),
+                    &state.index.sources(),
+                    &restriction,
+                )
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "get-author-info" => {
                 let id = request["authorId"]
@@ -456,7 +489,7 @@ impl Socket {
             }
             "get-book-reviews" => state
                 .exchange
-                .reviews(state, text(&request, "bookUid"))
+                .reviews(state, text(&request, "bookUid"), &restriction)
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "get-rating-index-status" => super::exchange::Exchange::rating_status(state),
             "prepare-batch-download" => state
@@ -565,7 +598,7 @@ impl Socket {
             }
             "get-library-metadata" => state
                 .exchange
-                .metadata(state, &request)
+                .metadata(state, &request, &restriction)
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "start-isbn-index" | "cancel-isbn-index" => {
                 if !permitted_scope {
@@ -594,7 +627,7 @@ impl Socket {
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
             "get-discovery-shelves" => self
-                .discovery(state, profile_request, &request, admin)
+                .discovery(state, profile_request, &request, admin, &restriction)
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "update-discovery-preferences"
             | "record-discovery-events"
@@ -622,7 +655,7 @@ impl Socket {
                     let catalogue = catalogue
                         .as_ref()
                         .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-                    catalogue.browser_entity(&request["options"], &reading)
+                    catalogue.browser_entity_restricted(&request["options"], &reading, &restriction)
                 };
                 read().unwrap_or_else(|failure| fault(&failure.to_string()))
             }
@@ -668,6 +701,9 @@ impl Socket {
             | "set-profile-auth-policy"
             | "create-user-profile"
             | "update-user-profile"
+            | "set-user-genre-filter"
+            | "save-genre-filter-preset"
+            | "delete-genre-filter-preset"
             | "set-user-profile-blocked"
             | "delete-user-profile" => state
                 .access
@@ -703,10 +739,14 @@ impl Socket {
             }
             "logout" => {
                 *subscription = Change::Clear;
-                state
-                    .access
-                    .library
-                    .logout(text(&request, "accessToken"))
+                let stored = state.access.sessions.ebook_access(browser);
+                state.access.sessions.set_ebook_access(browser, None);
+                let supplied = text(&request, "accessToken");
+                let mut outcome = state.access.library.logout(supplied);
+                if outcome.is_ok() && !stored.is_empty() && stored != supplied {
+                    outcome = state.access.library.logout(&stored);
+                }
+                outcome
                     .map(|()| json!({"success":true}))
                     .unwrap_or_else(|error| {
                         log::error!(target: "inpx::auth", "Не удалось отозвать сеанс доступа: {error}");
@@ -756,6 +796,23 @@ impl Socket {
                     Ok(owner) => owner,
                     Err(error) => return fault(&error.to_string()),
                 };
+                if restriction.is_active()
+                    && matches!(
+                        action.as_str(),
+                        "prepare-reader-audio" | "get-reader-audio-plan"
+                    )
+                {
+                    let uid = text(&request, "bookUid");
+                    if !uid.is_empty() {
+                        match crate::standalone_download::load_book(&state.index.catalogue, uid) {
+                            Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
+                                return fault(RESTRICTED_BOOK_ERROR);
+                            }
+                            Ok(_) => (),
+                            Err(failure) => return fault(&failure.to_string()),
+                        }
+                    }
+                }
                 state
                     .speech
                     .request(state, owner.as_str().unwrap_or_default(), &request)
@@ -788,9 +845,14 @@ impl Socket {
                 if title.is_empty() && author.is_empty() {
                     return fault("Укажите название или автора");
                 }
-                self.catalogue(state, "bookSearch", &json!({
-                    "query":{"title":title,"author":author,"ext":"fb2","del":"0","limit":20,"offset":0}
-                }))
+                self.catalogue(
+                    state,
+                    "bookSearch",
+                    &json!({
+                        "query":{"title":title,"author":author,"ext":"fb2","del":"0","limit":20,"offset":0}
+                    }),
+                    &restriction,
+                )
             }
             "relink-reader-book" => state
                 .access
@@ -804,10 +866,13 @@ impl Socket {
                     if catalogue.browser_book(source)?.is_some() {
                         return Err("Исходная книга доступна. Перенос не требуется".into());
                     }
-                    if !catalogue
-                        .browser_book(target)?
-                        .is_some_and(|row| text(&row, "ext").eq_ignore_ascii_case("fb2"))
-                    {
+                    let Some(row) = catalogue.browser_book(target)? else {
+                        return Err("Выберите доступную книгу в формате FB2".into());
+                    };
+                    if !restriction.allows_book_value(&row) {
+                        return Err(RESTRICTED_BOOK_ERROR.into());
+                    }
+                    if !text(&row, "ext").eq_ignore_ascii_case("fb2") {
                         return Err("Выберите доступную книгу в формате FB2".into());
                     }
                     store.relink_progress(owner, stamp, source, target, &request["baseRevision"])
@@ -853,6 +918,57 @@ impl Socket {
                     store.bookmark_request(owner, stamp, &action, &request)
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
+            "reading-goals" => {
+                let op = request["operation"].as_str().unwrap_or("get");
+                let fetched_years = if op == "get"
+                    && let Some(_permit) = self.previews.try_take()
+                {
+                    let mut candidates = Vec::new();
+                    let lookup = state.access.with_personal_profile(
+                        profile_request,
+                        |store, owner, stamp| {
+                            let catalogue = state.index.catalogue.read().expect("open catalogue");
+                            if let Some(catalogue) = catalogue.as_ref() {
+                                candidates =
+                                    store.reading_goals_year_candidates(owner, stamp, catalogue)?;
+                            }
+                            Ok(Value::Null)
+                        },
+                    );
+                    if let Err(failure) = lookup {
+                        return fault(&failure.to_string());
+                    }
+                    if candidates.is_empty() {
+                        Vec::new()
+                    } else {
+                        let sources = state.index.sources();
+                        candidates
+                            .into_iter()
+                            .map(|(uid, book)| {
+                                let preview = book_preview::read(&uid, Some(&book), &sources);
+                                let year = preview["bookPreview"]["publishedYear"].clone();
+                                (uid, year)
+                            })
+                            .collect()
+                    }
+                } else {
+                    Vec::new()
+                };
+                state
+                    .access
+                    .with_personal_profile(profile_request, |store, owner, stamp| {
+                        let catalogue = (!matches!(op, "activity" | "visit"))
+                            .then(|| state.index.catalogue.read().expect("open catalogue"));
+                        store.reading_goals(
+                            owner,
+                            stamp,
+                            &request,
+                            catalogue.as_deref().and_then(Option::as_ref),
+                            &fetched_years,
+                        )
+                    })
+                    .unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
             "get-library-follows" | "change-library-follow" => state
                 .access
                 .with_personal_profile(profile_request, |store, owner, stamp| {
@@ -890,6 +1006,9 @@ impl Socket {
                     Err(error) => return fault(&error.to_string()),
                 };
                 match crate::standalone_download::load_book(&state.index.catalogue, uid) {
+                    Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
+                        fault(RESTRICTED_BOOK_ERROR)
+                    }
                     Ok(book) => book_preview::read(uid, book.as_ref(), &state.index.sources()),
                     Err(failure) => fault(&failure.to_string()),
                 }
@@ -904,6 +1023,15 @@ impl Socket {
                 let uid = text(&request, "bookUid");
                 if uid.is_empty() {
                     return fault("bookUid is empty");
+                }
+                if restriction.is_active() {
+                    match crate::standalone_download::load_book(&state.index.catalogue, uid) {
+                        Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
+                            return fault(RESTRICTED_BOOK_ERROR);
+                        }
+                        Ok(_) => (),
+                        Err(failure) => return fault(&failure.to_string()),
+                    }
                 }
                 let Some(_permit) = state.download_slots.try_take() else {
                     return fault("server_busy");
@@ -957,7 +1085,7 @@ impl Socket {
                     }
                 }
             }
-            _ => self.catalogue(state, &action, &request),
+            _ => self.catalogue(state, &action, &request, &restriction),
         };
         if permitted_scope {
             state.diagnostics.log_action(state, &action, &response);
@@ -1039,7 +1167,13 @@ impl Socket {
             .and_then(|api| api["features"].as_array_mut())
         {
             features.extend(
-                ["profileTotp", "adminProfileTotpReset", "adminProfileBlock"].map(Value::from),
+                [
+                    "profileTotp",
+                    "adminProfileTotpReset",
+                    "adminProfileBlock",
+                    "profileGenreFilter",
+                ]
+                .map(Value::from),
             );
             if !binding {
                 features.extend(["adminProfileTotpPolicy", "profileAuthPolicy"].map(Value::from));
@@ -1065,6 +1199,7 @@ impl Socket {
                 "defaultDownloadFormat":"original","defaultOpdsFormat":if authorized && !profile.preferred_format.is_empty() { &profile.preferred_format } else { "original" },
                 "currentReading":[],"currentReadingCount":0,"readerPreferences":null,
                 "personalRecommendationsEnabled":authorized && profile.personal_recommendations_enabled,
+                "genreFilter":profile.genre_filter.to_value(),
             })),
             "userProfiles":if bare { Vec::new() } else { profile_rows(access) },
         }).as_object().expect("browser profile config").clone());
@@ -1096,6 +1231,18 @@ impl Socket {
             if !binding && profile.is_admin {
                 config.insert("profileAuthPolicy".into(), access.auth_policy.clone());
             }
+            if profile.is_admin {
+                config.insert(
+                    "genreFilterPresets".into(),
+                    Value::Array(
+                        access
+                            .genre_filter_presets
+                            .iter()
+                            .map(|preset| preset.to_value())
+                            .collect(),
+                    ),
+                );
+            }
         }
         let (telegram, email) = if authorized {
             config
@@ -1125,6 +1272,12 @@ impl Socket {
                 (online && state.downloads.remote().is_none()).into(),
             );
             config.insert("ttsEnabled".into(), state.speech.enabled().into());
+            config.insert("ttsProvider".into(), state.speech.provider_name().into());
+            config.insert("ttsVoices".into(), state.speech.voices_json());
+            config.insert(
+                "ttsSupportsOptions".into(),
+                state.speech.supports_options().into(),
+            );
             config.insert(
                 "opdsRoot".into(),
                 current["opds"]["root"].as_str().unwrap_or("/opds").into(),
@@ -1189,7 +1342,13 @@ impl Socket {
         Value::Object(config)
     }
 
-    fn catalogue(&self, state: &State, action: &str, request: &Value) -> Value {
+    fn catalogue(
+        &self,
+        state: &State,
+        action: &str,
+        request: &Value,
+        restriction: &GenreFilter,
+    ) -> Value {
         if !matches!(
             action,
             "search"
@@ -1233,24 +1392,37 @@ impl Socket {
         let returned = match action {
             "search" => match text(request, "from") {
                 "" => return fault("from is empty"),
-                table => catalogue.browser_names(table, query),
+                table => catalogue.browser_names_restricted(table, query, restriction),
             },
             "bookSearch" if !state.settings.extended_search() => {
                 return fault("config.extendedSearch disabled");
             }
-            "bookSearch" => catalogue.browser_books(query),
-            "catalog-browse" => catalogue.browser_browse(&request["options"]),
-            "catalog-suggest" => catalogue.browser_suggest(&request["options"]),
+            "bookSearch" => catalogue.browser_books_restricted(query, restriction),
+            "catalog-browse" => {
+                catalogue.browser_browse_restricted(&request["options"], restriction)
+            }
+            "catalog-suggest" => {
+                catalogue.browser_suggest_restricted(&request["options"], restriction)
+            }
             "get-author-book-list" | "get-author-series-list" => {
                 let id = request["authorId"]
                     .as_u64()
                     .and_then(|id| id.try_into().ok())
                     .or_else(|| request["authorId"].as_str().and_then(|id| id.parse().ok()))
                     .unwrap_or(0);
-                catalogue.browser_author(id, query, action == "get-author-series-list")
+                catalogue.browser_author_restricted(
+                    id,
+                    query,
+                    action == "get-author-series-list",
+                    restriction,
+                )
             }
-            "get-series-book-list" => catalogue.browser_series(text(request, "series"), query),
-            "get-genre-tree" => crate::opds::standalone::genre_tree(catalogue),
+            "get-series-book-list" => {
+                catalogue.browser_series_restricted(text(request, "series"), query, restriction)
+            }
+            "get-genre-tree" => {
+                crate::opds::standalone::genre_tree_restricted(catalogue, restriction)
+            }
             _ => unreachable!("catalogue action already selected"),
         };
         returned
@@ -1269,6 +1441,7 @@ impl Socket {
         profile: BrowserProfileRequest<'_>,
         request: &Value,
         admin: bool,
+        restriction: &GenreFilter,
     ) -> inpx_catalog::Result<Value> {
         let mut config = self.discovery_config(&state.access.shared_discovery_config()?);
         if config["enabled"] == false {
@@ -1301,13 +1474,21 @@ impl Socket {
         let mut result = if external_only {
             json!({"shelves":[]})
         } else {
-            self.local_discovery(state, profile, request, &config, recommendations_only)?
+            self.local_discovery(
+                state,
+                profile,
+                request,
+                &config,
+                recommendations_only,
+                restriction,
+            )?
         };
         if !recommendations_only
             && (external_only || request["includeExternal"] != false)
-            && let Some(options) = ExternalOptions::new(&config, request)
+            && restriction.mode != GenreFilterMode::Allow
+            && let Some(options) = ExternalOptions::new(&config, request, admin)
         {
-            let shelf = self
+            let mut shelf = self
                 .external
                 .feed(&options)
                 .and_then(|feed| {
@@ -1318,6 +1499,15 @@ impl Socket {
                     self.external.build_shelf(catalogue, &options, feed)
                 })
                 .unwrap_or_else(|error| options.error_shelf(&error));
+            if restriction.is_active()
+                && let Some(items) = shelf["items"].as_array_mut()
+            {
+                items.retain(|item| {
+                    item.get("genre")
+                        .and_then(Value::as_str)
+                        .is_none_or(|genre| restriction.allows_book_genres(genre))
+                });
+            }
             result["shelves"]
                 .as_array_mut()
                 .expect("discovery shelves")
@@ -1341,6 +1531,7 @@ impl Socket {
         request: &Value,
         config: &Value,
         recommendations_only: bool,
+        restriction: &GenreFilter,
     ) -> inpx_catalog::Result<Value> {
         let default = discovery_limit(&config["shelfLimit"], 8, 24);
         let personal_limit = discovery_limit(
@@ -1372,10 +1563,11 @@ impl Socket {
             .as_ref()
             .ok_or("Каталог недоступен. Перезапустите сервер.")?;
         let mut result = if let Some(scores) = scores {
-            catalogue.local_overview(
+            catalogue.local_overview_restricted(
                 discovery_limit(&request["newestLimit"], default, 24),
                 discovery_limit(&request["popularLimit"], default, 24),
                 &scores,
+                restriction,
             )?
         } else {
             json!({"shelves":[]})
@@ -1386,11 +1578,12 @@ impl Socket {
             } else {
                 (request["personalSimilarEnabled"] != false).then_some(personal_limit.max(16))
             };
-            let shelves = catalogue.personal_overview(
+            let shelves = catalogue.personal_overview_restricted(
                 &personal,
                 personal_limit,
                 similar_limit,
                 recommendations_only,
+                restriction,
             )?;
             result["shelves"]
                 .as_array_mut()
@@ -1408,8 +1601,98 @@ struct DispatchContext<'a> {
     limits: TransportLimits,
 }
 
+struct StalledWriteGuard<S> {
+    inner: S,
+    stall_timeout: Duration,
+    deadline: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> StalledWriteGuard<S> {
+    fn new(inner: S, stall_timeout: Duration) -> Self {
+        Self {
+            inner,
+            stall_timeout,
+            deadline: None,
+        }
+    }
+
+    fn poll_progress<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match result {
+            Poll::Ready(ready) => {
+                self.deadline = None;
+                Poll::Ready(ready)
+            }
+            Poll::Pending => {
+                let deadline = self
+                    .deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.stall_timeout)));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    self.deadline = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "websocket write stalled",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for StalledWriteGuard<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for StalledWriteGuard<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.poll_progress(cx, result)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.poll_progress(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_flush(cx);
+        this.poll_progress(cx, result)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_shutdown(cx);
+        this.poll_progress(cx, result)
+    }
+}
+
 async fn run(
-    client: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    client: impl AsyncRead + AsyncWrite + Unpin,
     state: Arc<State>,
     browser: String,
     connection_access: Arc<BrowserConnection>,
@@ -1420,8 +1703,21 @@ async fn run(
         .max_frame_size(Some(connection_limits.frame_size()))
         .read_buffer_size(16 * 1024)
         .write_buffer_size(0);
-    let mut socket = WebSocketStream::from_raw_socket(client, Role::Server, Some(settings)).await;
+    let mut socket = WebSocketStream::from_raw_socket(
+        StalledWriteGuard::new(client, WRITE_STALL_TIMEOUT),
+        Role::Server,
+        Some(settings),
+    )
+    .await;
     let mut policy = state.request_access.subscribe();
+    let mut lease_lost = state.lease_lost.subscribe();
+    if lease_lost.borrow_and_update().is_some()
+        || state.index.is_lease_lost()
+        || state.access.library.is_lease_lost()
+    {
+        close(&mut socket, CloseCode::Again, "Catalogue lease lost").await;
+        return;
+    }
     if !connection_access.valid(&policy.borrow_and_update()) {
         close(&mut socket, CloseCode::Policy, "Access policy changed").await;
         return;
@@ -1442,6 +1738,12 @@ async fn run(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            result = lease_lost.changed() => {
+                if result.is_err() || lease_lost.borrow_and_update().is_some() {
+                    close(&mut socket, CloseCode::Again, "Catalogue lease lost").await;
+                    return;
+                }
+            }
             result = policy.changed() => {
                 if result.is_err() || !connection_access.valid(&policy.borrow_and_update()) {
                     close(&mut socket, CloseCode::Policy, "Access policy changed").await;
@@ -1450,7 +1752,25 @@ async fn run(
                 if send(&mut socket, json!({"type":"client-event","kind":"access-policy"}), None).await.is_err() { return; }
             }
             _ = keepalive.tick(), if !running.is_empty() => {
-                if !matches!(timeout(Duration::from_secs(5), socket.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) { return; }
+                match timeout(Duration::from_secs(5), socket.send(Message::Ping(Default::default()))).await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(error)) => {
+                        super::logging::warn_limited(
+                            "inpx::ws",
+                            "websocket-keepalive-failed",
+                            format_args!("error={error}"),
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        super::logging::warn_limited(
+                            "inpx::ws",
+                            "websocket-keepalive-failed",
+                            format_args!("error=timeout"),
+                        );
+                        return;
+                    }
+                }
             }
             message = timeout(IDLE, socket.next()) => {
                 let frame = match message {
@@ -1464,29 +1784,64 @@ async fn run(
                     Ok(Some(Ok(_))) => continue,
                     Ok(Some(Err(Error::Capacity(_)))) => { close(&mut socket, CloseCode::Size, "").await; return; }
                     Ok(Some(Err(Error::Utf8(_)))) => { close(&mut socket, CloseCode::Invalid, "").await; return; }
-                    _ => return,
+                    Ok(Some(Err(
+                        Error::ConnectionClosed
+                        | Error::AlreadyClosed
+                        | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                    ))) => return,
+                    Ok(Some(Err(error))) => {
+                        super::logging::warn_limited(
+                            "inpx::ws",
+                            "websocket-read-failed",
+                            format_args!("error={error}"),
+                        );
+                        return;
+                    }
+                    Ok(None) | Err(_) => return,
                 };
-                let Ok(request) = serde_json::from_str::<Value>(&frame) else {
+                let limits = state.socket.limits().clamp_to(connection_limits);
+                let frame_len = frame.len();
+                let large_permit = if frame_len > limits.message {
+                    match state.socket.large_requests.clone().try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            let id = extract_request_id(&frame);
+                            if send(&mut socket, fault("server_busy"), id).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let parsed = if frame_len > 64 * 1024 {
+                    let raw = frame.to_string();
+                    tokio::task::spawn_blocking(move || serde_json::from_str::<Value>(&raw))
+                        .await
+                        .ok()
+                        .and_then(|res| res.ok())
+                } else {
+                    serde_json::from_str::<Value>(&frame).ok()
+                };
+                let Some(request) = parsed else {
                     if send(&mut socket, fault("Некорректный запрос WebSocket"), None).await.is_err() { return; }
                     continue;
                 };
-                let id = request.get("requestId").filter(|id| match id {
-                    Value::Null | Value::Bool(false) => false,
-                    Value::String(value) => !value.is_empty(),
-                    Value::Number(value) => value.as_f64() != Some(0.0),
-                    _ => true,
-                }).cloned();
+                let id = request
+                    .get("requestId")
+                    .filter(|id| valid_request_id(id))
+                    .cloned();
                 // The browser requests a fresh salt with an otherwise empty envelope.
                 let probe = state.access.library.protected() && request.as_object().is_some_and(|fields|
                     fields.len() == 1 && fields.contains_key("requestId"));
-                let limits = state.socket.limits().clamp_to(connection_limits);
                 let limit = match request["action"].as_str() {
                     Some("update-reader-preferences" | "update-user-profile") => limits.message.max(6 * MIB),
                     Some("import-reading-lists" | "import-admin-settings") => limits.import + 65536,
                     Some("preview-admin-backup" | "import-admin-backup") => limits.backup_request_size(),
                     _ => limits.message,
                 };
-                if (!probe && !request["action"].is_string()) || frame.len() > limit {
+                if (!probe && !request["action"].is_string()) || frame_len > limit {
                     let reason = if request["action"].is_string() { "Превышен размер запроса" } else { "Некорректный запрос WebSocket" };
                     if send(&mut socket, fault(reason), id).await.is_err() { return; }
                     continue;
@@ -1504,37 +1859,47 @@ async fn run(
                 let replies = replies.clone();
                 running.spawn(async move {
                     let _permit = permit;
+                    let _large_permit = large_permit;
                     let progress_replies = replies.clone();
                     let progress_id = id.clone();
-                    let (response, change) = tokio::task::spawn_blocking(move || {
+                    let reply_id = id.clone();
+                    let (payload, delay, change) = tokio::task::spawn_blocking(move || {
                         let mut change = Change::Unchanged;
+                        if state.index.is_lease_lost() || state.access.library.is_lease_lost() {
+                            return (
+                                encode_reply(fault("Catalogue lease lost"), reply_id),
+                                false,
+                                change,
+                            );
+                        }
                         if !connection_access.valid(&state.request_access.current()) {
-                            return (fault("access_policy_changed"), change);
+                            return (encode_reply(fault("access_policy_changed"), reply_id), false, change);
                         }
                         let enabled = request["wantProgress"] == true;
                         let last = std::cell::Cell::new(None::<Instant>);
                         let batch_progress = |done, total| {
                             if enabled && (done == total || last.get().is_none_or(|time| time.elapsed() >= Duration::from_millis(200))) {
                                 let update = json!({"_progress":true,"progress":{"done":done,"total":total}});
-                                if progress_replies.try_send((update, progress_id.clone(), Change::Unchanged)).is_ok() {
+                                if progress_replies.try_send((encode_reply(update, progress_id.clone()), Change::Unchanged)).is_ok() {
                                     last.set(Some(Instant::now()));
                                 }
                             }
                         };
                         let response = state.socket.dispatch(&state, &browser, &connection_access,
                             DispatchContext {connection, events_connection, batch_progress: &batch_progress, limits}, request, &mut change);
-                        (response, change)
-                    }).await.unwrap_or_else(|_| (fault("server_busy"), Change::Unchanged));
-                    if response["error"] == "need_access_token" {
+                        let delay = response["error"] == "need_access_token";
+                        (encode_reply(response, reply_id), delay, change)
+                    }).await.unwrap_or_else(|_| (encode_reply(fault("server_busy"), id), false, Change::Unchanged));
+                    if delay {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
-                    let _ = replies.send((response, id, change)).await;
+                    let _ = replies.send((payload, change)).await;
                 });
             }
             result = running.join_next(), if !running.is_empty() => {
                 if !matches!(result, Some(Ok(()))) { return; }
             }
-            Some((result,id,change)) = incoming.recv() => {
+            Some((payload, change)) = incoming.recv() => {
                 if !connection_access.valid(&state.request_access.current()) {
                     close(&mut socket, CloseCode::Policy, "Access policy changed").await;
                     return;
@@ -1546,7 +1911,7 @@ async fn run(
                         subscribed = Some((Arc::new(subscription), state.events.subscribe()));
                     }
                 }
-                if send(&mut socket,result,id).await.is_err() { return; }
+                if send_text(&mut socket, payload).await.is_err() { return; }
             }
             event = async { subscribed.as_mut().expect("event subscription").1.recv().await }, if subscribed.is_some() => {
                 match event {
@@ -1558,7 +1923,18 @@ async fn run(
                             close(&mut socket, CloseCode::Policy, "Session expired").await;
                             return;
                         }
-                        if !matches!(timeout(Duration::from_secs(5), send(&mut socket,event.message(),None)).await, Ok(Ok(()))) { return; }
+                        match timeout(Duration::from_secs(5), send(&mut socket, event.message(), None)).await {
+                            Ok(Ok(())) => (),
+                            Ok(Err(_)) => return,
+                            Err(_) => {
+                                super::logging::warn_limited(
+                                    "inpx::ws",
+                                    "websocket-event-write-failed",
+                                    format_args!("error=timeout"),
+                                );
+                                return;
+                            }
+                        }
                     }
                     Err(RecvError::Lagged(_)) => {
                         close(&mut socket, CloseCode::Again, "Resubscribe and refresh").await;
@@ -1571,7 +1947,7 @@ async fn run(
     }
 }
 
-async fn close<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+async fn close<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     code: CloseCode,
     reason: &'static str,
@@ -1586,15 +1962,64 @@ async fn close<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     .await;
 }
 
-async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    socket: &mut WebSocketStream<S>,
-    mut result: Value,
-    id: Option<Value>,
-) -> std::result::Result<(), Error> {
+fn encode_reply(mut result: Value, id: Option<Value>) -> String {
     if let Some(id) = id {
         result["requestId"] = id;
     }
-    socket.send(Message::Text(result.to_string().into())).await
+    result.to_string()
+}
+
+async fn send_text<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    text: String,
+) -> std::result::Result<(), Error> {
+    let bytes = text.len();
+    let started = Instant::now();
+    let result = match timeout(MAX_SEND_DURATION, socket.send(Message::Text(text.into()))).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "websocket write timed out",
+        ))),
+    };
+    if let Err(error) = &result {
+        super::logging::warn_limited(
+            "inpx::ws",
+            "websocket-write-failed",
+            format_args!(
+                "bytes={bytes} elapsed_ms={} error={error}",
+                started.elapsed().as_millis()
+            ),
+        );
+    }
+    result
+}
+
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    result: Value,
+    id: Option<Value>,
+) -> std::result::Result<(), Error> {
+    send_text(socket, encode_reply(result, id)).await
+}
+
+fn select_content_profile<'a>(
+    access: &'a BrowserAccess,
+    requested: &str,
+) -> Option<&'a inpx_catalog::profile_login::BrowserProfile> {
+    if let Some(owner) = &access.owner {
+        return access.users.iter().find(|profile| &profile.id == owner);
+    }
+    access
+        .users
+        .iter()
+        .find(|profile| {
+            profile.id == requested
+                && !profile.is_admin
+                && !profile.requires_login
+                && !profile.otp_required
+        })
+        .or_else(|| access.users.iter().find(|profile| profile.id == "default"))
 }
 
 fn select_profile<'a>(
@@ -1631,7 +2056,8 @@ fn profile_rows(access: &BrowserAccess) -> Vec<Value> {
     users.into_iter().map(|user| {
         let mut row = json!({"id":user.id,"name":user.name,"login":user.login,
         "requiresLogin":user.requires_login && Some(user.id.as_str()) != owner,"anonymousProfile":user.anonymous_profile,"isAdmin":user.is_admin,
-        "opdsEnabled":user.opds_enabled,"opdsAuthEnabled":user.opds_auth_enabled,"currentReadingCount":0});
+        "opdsEnabled":user.opds_enabled,"opdsAuthEnabled":user.opds_auth_enabled,"currentReadingCount":0,
+        "genreFilter":user.genre_filter.to_value()});
         if admin {
             row["otpEnabled"] = user.otp_enabled.into();
             row["otpRequired"] = user.otp_required_individual.into();
@@ -1642,7 +2068,21 @@ fn profile_rows(access: &BrowserAccess) -> Vec<Value> {
 }
 
 fn profiles(access: &BrowserAccess, requested: &str) -> Value {
-    json!({"users":profile_rows(access),"currentUserId":select_profile(access,requested).map_or("",|user| user.id.as_str())})
+    let admin = access
+        .users
+        .iter()
+        .any(|user| user.is_admin && Some(user.id.as_str()) == access.owner.as_deref());
+    let mut reply = json!({"users":profile_rows(access),"currentUserId":select_profile(access,requested).map_or("",|user| user.id.as_str())});
+    if admin {
+        reply["genreFilterPresets"] = Value::Array(
+            access
+                .genre_filter_presets
+                .iter()
+                .map(|preset| preset.to_value())
+                .collect(),
+        );
+    }
+    reply
 }
 
 fn worker_state(state: &State, access: &BrowserAccess, worker: &str) -> Value {
@@ -1802,4 +2242,271 @@ pub(super) fn megabytes(value: &Value, default: usize, max: usize) -> usize {
         .filter(|value| value.is_finite() && *value >= 1.0)
         .map_or(default, |value| (value as usize).min(max))
         * MIB
+}
+
+fn valid_request_id(id: &Value) -> bool {
+    match id {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(value) => !value.is_empty(),
+        Value::Number(value) => value.as_f64() != Some(0.0),
+        _ => true,
+    }
+}
+
+fn extract_request_id(frame: &str) -> Option<Value> {
+    const WINDOW: usize = 4096;
+    let prefix = &frame[..frame.floor_char_boundary(frame.len().min(WINDOW))];
+    if let Some(id) = extract_request_id_prefix(prefix) {
+        return Some(id);
+    }
+    if frame.len() > WINDOW {
+        let start = frame.ceil_char_boundary(frame.len().saturating_sub(WINDOW));
+        return extract_request_id_suffix(&frame[start..]);
+    }
+    None
+}
+
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    match first {
+        b'"' => scan_json_string(bytes, start),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = start;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => i = scan_json_string(bytes, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            (i > start && i < bytes.len()).then_some(i)
+        }
+    }
+}
+
+fn parse_request_id_token(text: &str, start: usize) -> Option<(Value, usize)> {
+    const MAX_ID_BYTES: usize = 256;
+    let bytes = text.as_bytes();
+    let end = scan_json_value(bytes, start)?;
+    if end - start > MAX_ID_BYTES {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(&text[start..end]).ok()?;
+    valid_request_id(&value).then_some((value, end))
+}
+
+fn extract_request_id_prefix(prefix: &str) -> Option<Value> {
+    let bytes = prefix.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = skip_json_ws(bytes, i);
+        if bytes.get(i) == Some(&b'}') {
+            return None;
+        }
+        let key_end = scan_json_string(bytes, i)?;
+        let key = &prefix[i + 1..key_end - 1];
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        if key == "requestId" {
+            return parse_request_id_token(prefix, i).map(|(value, _)| value);
+        }
+        i = scan_json_value(bytes, i)?;
+        i = skip_json_ws(bytes, i);
+        match bytes.get(i) {
+            Some(&b',') => i += 1,
+            _ => return None,
+        }
+    }
+}
+
+fn extract_request_id_suffix(suffix: &str) -> Option<Value> {
+    let bytes = suffix.as_bytes();
+    let needle = "\"requestId\"";
+    let mut end_limit = suffix.len();
+    while let Some(pos) = suffix[..end_limit].rfind(needle) {
+        end_limit = pos;
+        let prev = suffix[..pos].trim_end();
+        if prev.ends_with('\\') || !prev.ends_with([',', '{']) {
+            continue;
+        }
+        let mut i = skip_json_ws(bytes, pos + needle.len());
+        if bytes.get(i) != Some(&b':') {
+            continue;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        let Some((value, val_end)) = parse_request_id_token(suffix, i) else {
+            continue;
+        };
+        let after = skip_json_ws(bytes, val_end);
+        if matches!(bytes.get(after), Some(b',' | b'}')) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    #[test]
+    fn extract_request_id_reads_prefix_and_suffix_without_full_parse() {
+        let padding = "x".repeat(32 * 1024);
+        let prefix_frame =
+            format!(r#"{{"action":"import-admin-backup","requestId":42,"data":"{padding}"}}"#);
+        assert_eq!(extract_request_id(&prefix_frame), Some(json!(42)));
+
+        let suffix_frame = format!(
+            r#"{{"action":"import-admin-backup","data":"{padding}","requestId":"req-99"}}"#
+        );
+        assert_eq!(extract_request_id(&suffix_frame), Some(json!("req-99")));
+
+        let nested_frame = format!(
+            r#"{{"action":"import-admin-backup","data":"{padding}\"requestId\":1","requestId":77}}"#
+        );
+        assert_eq!(extract_request_id(&nested_frame), Some(json!(77)));
+
+        let zero_frame = format!(r#"{{"requestId":0,"data":"{padding}"}}"#);
+        assert_eq!(extract_request_id(&zero_frame), None);
+
+        let empty_frame = format!(r#"{{"requestId":"","data":"{padding}"}}"#);
+        assert_eq!(extract_request_id(&empty_frame), None);
+
+        assert_eq!(extract_request_id("not json"), None);
+    }
+
+    struct SlowWriter {
+        chunk_size: usize,
+        delay: Duration,
+        sleep: Option<Pin<Box<Sleep>>>,
+        written: Vec<u8>,
+    }
+
+    impl AsyncWrite for SlowWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let sleep = this
+                .sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(this.delay)));
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.sleep = None;
+            let count = buf.len().min(this.chunk_size);
+            this.written.extend_from_slice(&buf[..count]);
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct HungWriter;
+
+    impl AsyncWrite for HungWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_write_guard_allows_slow_progress_past_stall_timeout() {
+        let writer = SlowWriter {
+            chunk_size: 16,
+            delay: Duration::from_millis(25),
+            sleep: None,
+            written: Vec::new(),
+        };
+        let mut guard = StalledWriteGuard::new(writer, Duration::from_millis(180));
+        let payload = vec![b'a'; 16 * 10];
+        guard
+            .write_all(&payload)
+            .await
+            .expect("slow progressing writes succeed past stall timeout");
+        guard.flush().await.expect("flush succeeds");
+        assert_eq!(guard.inner.written, payload);
+    }
+
+    #[tokio::test]
+    async fn stalled_write_guard_aborts_when_zero_progress() {
+        let mut guard = StalledWriteGuard::new(HungWriter, Duration::from_millis(60));
+        let error = guard
+            .write_all(b"stalled payload")
+            .await
+            .expect_err("stalled write must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("stalled"));
+    }
 }

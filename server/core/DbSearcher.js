@@ -4,6 +4,7 @@ const utils = require('./utils');
 const {RustLookupIndex} = require('./RustLookupIndex');
 const {compareBooks, compareBookFields, bookScore, normalizeKeyPart, physicalBookKey} = require('./BookSearchProjection');
 const {words, root} = require('../../shared/CatalogSearch');
+const profileGenreFilter = require('../../shared/ProfileGenreFilter');
 const nameRanges = require('./CatalogueNameRanges');
 
 const maxLimit = 1000;
@@ -16,6 +17,7 @@ const enruArr = (ruAlphabet + enAlphabet).split('');
 const titleSearchLeadingChars = ['«', '"', "'", '„', '“', '”', '‘', '’', '`', '(', '[', '{'];
 const copyDedupeVersion = 'copy-dedupe-v5-catalog-words';
 const ratingSelection = Symbol('ratingSelection');
+const profileGenreFilterKey = Symbol('profileGenreFilter');
 const orderedScanThreshold = 8192;
 const reorderedIndexFields = ['author', 'series', 'title', 'genre', 'date', 'librate'];
 const earlyPageSize = 256;
@@ -98,6 +100,7 @@ class DbSearcher {
         result.push(copyDedupeVersion);
         result.push(String(q.ratingCount || '').trim(), q[ratingSelection]?.signature || '');
         result.push(String(q.isbn || '').trim());
+        result.push(profileGenreFilter.cacheKey(q[profileGenreFilterKey]));
 
         return JSON.stringify(result);
     }
@@ -457,7 +460,16 @@ class DbSearcher {
             }
         }
 
+        const genreRestriction = profileGenreFilter.isActive(query[profileGenreFilterKey])
+            ? query[profileGenreFilterKey]
+            : null;
+        if (genreRestriction && genreRestriction.mode === 'allow') {
+            const key = `book-ids-pgf-${profileGenreFilter.cacheKey(genreRestriction)}`;
+            idsArr.push(await facetBookIds('genre', key, genreRestriction.genres.map(value => [value, value])));
+        }
+
         if (query[ratingSelection]) idsArr.push(query[ratingSelection].ids);
+        let resultIds = false;
         if (idsArr.length > 1) {
             //ищем пересечение множеств
             let proc = 0;
@@ -480,12 +492,35 @@ class DbSearcher {
                 inter = newInter;
             }
 
-            return new Uint32Array(inter);
+            resultIds = new Uint32Array(inter);
         } else if (idsArr.length == 1) {            
-            return idsArr[0];
-        } else {
-            return false;
+            resultIds = idsArr[0];
         }
+
+        if (genreRestriction && genreRestriction.mode === 'exclude') {
+            const exKey = `book-ids-pgf-${profileGenreFilter.cacheKey(genreRestriction)}`;
+            const excludedIds = await facetBookIds('genre', exKey, genreRestriction.genres.map(value => [value, value]));
+            if (excludedIds.length) {
+                if (resultIds === false) {
+                    let allIds = await this.getCached('book-ids-all');
+                    if (allIds === null) {
+                        const [{rawResult}] = await db.select({table: 'book', rawResult: true, where: 'return new Uint32Array(@all());'});
+                        allIds = rawResult;
+                        await this.putCached('book-ids-all', allIds);
+                    }
+                    resultIds = allIds;
+                }
+                const excluded = new Set(excludedIds);
+                const filtered = [];
+                for (const id of resultIds) {
+                    if (!excluded.has(id))
+                        filtered.push(id);
+                }
+                resultIds = new Uint32Array(filtered);
+            }
+        }
+
+        return resultIds;
     }
 
     async fillDbConfig() {
@@ -1191,8 +1226,24 @@ class DbSearcher {
             }
         }
 
+        const genreRestriction = profileGenreFilter.isActive(query[profileGenreFilterKey])
+            ? query[profileGenreFilterKey]
+            : null;
+        if (genreRestriction) {
+            const name = `predicate${predicates.length}`;
+            predicates.push(`const ${name} = new Set(${db.esc(genreRestriction.genres)});`);
+            if (genreRestriction.mode === 'allow') {
+                checks.push(`String(row.genre || '').toLowerCase().split(',').some(value => ${name}.has(value.trim()))`);
+            } else {
+                checks.push(`!String(row.genre || '').toLowerCase().split(',').some(value => ${name}.has(value.trim()))`);
+            }
+            if (native)
+                native.supported = false;
+        }
+
         const hideCopies = query.hideCopies === true || query.hideCopies === 'true' || query.hideCopies === '1';
         const hasNarrowingFilter = !!String(query.sourceId || '').trim()
+            || !!genreRestriction
             || this.recStruct.some(f => f.field !== 'del' && !!query[f.field]);
         // The indexed catalogue uses | for formats; direct book predicates also accept commas.
         // Explicit expressions stay in checkBook rather than becoming literal index keys.
@@ -1223,12 +1274,15 @@ class DbSearcher {
                 ? value.toLowerCase().split(field === 'ext' ? /[,|]/ : ',').map(part => part.trim()).join(field === 'ext' ? '|' : ',') : value;
         }
         if (query.sourceId && await hasTable('source')) indexedQuery.sourceId = query.sourceId;
+        if (genreRestriction && await hasTable('genre')) indexedQuery[profileGenreFilterKey] = genreRestriction;
         const rankPhysicalCopiesFirst = hideCopies && hasNarrowingFilter;
         const cachedPhysicalIds = rankPhysicalCopiesFirst
             ? await this.getCached(this.bookSearchKey({...query, hideCopies:false}))
             : null;
         let candidateIds = cachedPhysicalIds
-            ?? (Object.keys(indexedQuery).length ? await this.selectBookIds(indexedQuery,{bookPredicates:true}) : null);
+            ?? ((Object.keys(indexedQuery).length || indexedQuery[profileGenreFilterKey])
+                ? await this.selectBookIds(indexedQuery,{bookPredicates:true})
+                : null);
         if (query[ratingSelection] && !cachedPhysicalIds) {
             const selected = new Set(query[ratingSelection].ids);
             candidateIds = candidateIds ? candidateIds.filter(id => selected.has(id)) : query[ratingSelection].ids;
@@ -1237,7 +1291,7 @@ class DbSearcher {
             const copies = hideCopies ? rankPhysicalCopiesFirst && !cachedPhysicalIds ? 'ranked' : 'merge' : 'physical';
             const result = await this.nativeBookSearch(query,candidateIds,prefixLimit,native,copies);
             if (result) return result;
-        } else if (db.bookStore && candidateIds && !hideCopies && !query[ratingSelection]
+        } else if (db.bookStore && candidateIds && !hideCopies && !query[ratingSelection] && !genreRestriction
             && candidateIds.length <= 16384
             && ['author','series','title'].some(field => fields.has(field) && query[field])
             && this.recStruct.every(({field}) => !query[field] || ['author','series','title','del'].includes(field))) {
@@ -1834,4 +1888,5 @@ class DbSearcher {
     }
 }
 
+DbSearcher.profileGenreFilterKey = profileGenreFilterKey;
 module.exports = DbSearcher;

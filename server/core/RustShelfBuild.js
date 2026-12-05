@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const {basename,dirname,join} = require('node:path');
 const {Readable} = require('node:stream');
 const {pipeline} = require('node:stream/promises');
+const {waitForChildClose} = require('./ChildProcessExit');
 const {copyKey,rowQuality} = require('./DiscoverySelection');
 
 const fields = ['id','_uid','date','author','title','series','ext','librate','size','libid','sourceId','folder','file','insno','serno','del'];
@@ -87,10 +88,9 @@ async function write(binary,path,input,signal) {
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data',chunk => {stdout += chunk;});
     child.stderr.setEncoding('utf8').on('data',chunk => {stderr = (stderr + chunk).slice(-2048);});
-    const finished = new Promise(resolve => {
-        let failure;
-        child.once('error',error => {failure = error;});
-        child.once('close',(code,signal) => resolve(failure || (code === 0 ? null : new Error(stderr.trim() || `Rust shelf build exited (${signal || code})`))));
+    const finished = waitForChildClose(child).then(({error, code, signal: exitSignal}) => {
+        if (error) return error;
+        return code === 0 ? null : new Error(stderr.trim() || `Rust shelf build exited (${exitSignal || code})`);
     });
     const [transfer,exited] = await Promise.allSettled([pipeline(Readable.from(input),child.stdin,{signal}),finished]);
     if (exited.value) throw exited.value;

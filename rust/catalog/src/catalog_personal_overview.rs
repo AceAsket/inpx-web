@@ -13,6 +13,7 @@ use time::{
 use crate::Result;
 use crate::access_runtime::now_ms;
 use crate::facets::{Facet, Label};
+use crate::genre_filter::{GenreFilter, GenreFilterMode};
 use crate::lookup::Table;
 use crate::reader_state::number;
 use crate::standalone_catalogue::Catalogue;
@@ -61,10 +62,11 @@ struct Reading<'a> {
     prefs: &'a Value,
     hidden: HashSet<&'a str>,
     read: HashSet<&'a str>,
+    restriction: &'a GenreFilter,
 }
 
 impl<'a> Reading<'a> {
-    fn new(profile: &'a Value) -> Self {
+    fn new(profile: &'a Value, restriction: &'a GenreFilter) -> Self {
         let progress = &profile["progress"];
         let lists = items(&profile["lists"]);
         let prefs = &profile["preferences"];
@@ -92,6 +94,7 @@ impl<'a> Reading<'a> {
             prefs,
             hidden,
             read,
+            restriction,
         }
     }
 }
@@ -104,7 +107,25 @@ impl Catalogue {
         similar_limit: Option<usize>,
         recommendations_only: bool,
     ) -> Result<Vec<Value>> {
-        let reading = Reading::new(profile);
+        self.personal_overview_restricted(
+            profile,
+            limit,
+            similar_limit,
+            recommendations_only,
+            &GenreFilter::none(),
+        )
+    }
+
+    pub fn personal_overview_restricted(
+        &self,
+        profile: &Value,
+        limit: usize,
+        similar_limit: Option<usize>,
+        recommendations_only: bool,
+        restriction: &GenreFilter,
+    ) -> Result<Vec<Value>> {
+        self.check_lease()?;
+        let reading = Reading::new(profile, restriction);
         let now = now_ms();
         let mut shelves = Vec::new();
         if !recommendations_only {
@@ -123,6 +144,7 @@ impl Catalogue {
             let continued = self.personal_books(
                 progress.iter().map(|(uid, _)| uid.as_str()),
                 limit,
+                reading.restriction,
                 |book| {
                     let uid = text(book, "_uid");
                     let percent =
@@ -157,11 +179,15 @@ impl Catalogue {
                     .then_with(|| b.1.cmp(a.1))
                     .then_with(|| a.2.cmp(&b.2))
             });
-            let from_lists =
-                self.personal_books(entries.iter().map(|entry| entry.3), limit, |book| {
+            let from_lists = self.personal_books(
+                entries.iter().map(|entry| entry.3),
+                limit,
+                reading.restriction,
+                |book| {
                     book["discoveryRead"] = reading.read.contains(text(book, "_uid")).into();
                     book["discoveryReason"] = "На основе вашей библиотеки".into();
-                })?;
+                },
+            )?;
             shelves.push(shelf(
                 "from-your-lists",
                 "Из ваших списков",
@@ -193,6 +219,7 @@ impl Catalogue {
                     .rev()
                     .filter_map(Value::as_str),
                 limit,
+                reading.restriction,
                 |book| {
                     book["discoveryRead"] = reading.read.contains(text(book, "_uid")).into();
                     book["discoveryReason"] = "Скрыто из персональных витрин".into();
@@ -213,6 +240,7 @@ impl Catalogue {
         &self,
         ids: impl Iterator<Item = &'a str>,
         limit: usize,
+        restriction: &GenreFilter,
         decorate: impl Fn(&mut Value),
     ) -> Result<Vec<Value>> {
         let mut seen = HashSet::new();
@@ -223,7 +251,7 @@ impl Catalogue {
             if batch.is_empty() {
                 break;
             }
-            let mut books = self.books_by_uid(&batch)?;
+            let mut books = self.books_by_uid(&batch, restriction)?;
             result.extend(
                 batch
                     .into_iter()
@@ -238,11 +266,15 @@ impl Catalogue {
         Ok(result)
     }
 
-    fn books_by_uid(&self, input: &[&str]) -> Result<HashMap<String, Value>> {
+    fn books_by_uid(
+        &self,
+        input: &[&str],
+        restriction: &GenreFilter,
+    ) -> Result<HashMap<String, Value>> {
         let mut result = HashMap::new();
         for batch in input.chunks(500) {
             for book in self.browser_books_by_uid(batch.iter().copied())? {
-                if number(&book["del"]) == 0.0 {
+                if number(&book["del"]) == 0.0 && restriction.allows_book_value(&book) {
                     result.insert(text(&book, "_uid").into(), book);
                 }
             }
@@ -266,7 +298,10 @@ impl Catalogue {
                 *date = (*date).max(list_date(list));
             }
         }
-        let books = self.books_by_uid(&touched.keys().copied().collect::<Vec<_>>())?;
+        let books = self.books_by_uid(
+            &touched.keys().copied().collect::<Vec<_>>(),
+            reading.restriction,
+        )?;
         let mut series = HashMap::new();
         for (uid, book) in &books {
             let name = text(book, "series");
@@ -290,7 +325,7 @@ impl Catalogue {
         let query = Map::from_iter([("del".into(), "0".into())]);
         let mut result = Vec::new();
         for (name, volume, _, title) in ranked {
-            let mut response = self.browser_series(name, &query)?;
+            let mut response = self.browser_series_restricted(name, &query, reading.restriction)?;
             let mut books = response["books"].take();
             let Some(next) = books
                 .as_array_mut()
@@ -326,7 +361,14 @@ impl Catalogue {
         limit: usize,
         now: i64,
     ) -> Result<Value> {
-        let digest = Sha256::digest(serde_json::to_vec(profile)?).into();
+        let mut hasher = Sha256::new();
+        hasher.update(serde_json::to_vec(profile)?);
+        let restriction_key = reading.restriction.cache_key();
+        if !restriction_key.is_empty() {
+            hasher.update([0]);
+            hasher.update(restriction_key.as_bytes());
+        }
+        let digest = hasher.finalize().into();
         let cache_key = (digest, limit, now / DAY);
         if let Some((saved, value)) = self
             .recommendation_cache
@@ -353,6 +395,7 @@ impl Catalogue {
                 .iter()
                 .map(|row| row.book.uid.as_str())
                 .collect::<Vec<_>>(),
+            reading.restriction,
         )?;
         let mut books_on_shelf = Vec::new();
         for row in candidates {
@@ -490,7 +533,10 @@ impl Catalogue {
                 taste.known.insert(uid);
             }
         }
-        for (uid, book) in self.books_by_uid(&signals.keys().copied().collect::<Vec<_>>())? {
+        for (uid, book) in self.books_by_uid(
+            &signals.keys().copied().collect::<Vec<_>>(),
+            reading.restriction,
+        )? {
             let (weight, stamp) = signals[uid.as_str()];
             let multiplier = match age(now, stamp) {
                 Some(0..=7) => 1.45,
@@ -534,7 +580,10 @@ impl Catalogue {
                 rejected.insert(uid, rejection("not_interested").expect("known feedback"));
             }
         }
-        for (uid, book) in self.books_by_uid(&rejected.keys().copied().collect::<Vec<_>>())? {
+        for (uid, book) in self.books_by_uid(
+            &rejected.keys().copied().collect::<Vec<_>>(),
+            reading.restriction,
+        )? {
             let book: Candidate = serde_json::from_value(book)?;
             add_weights(&mut taste.rejected, book.features(), rejected[uid.as_str()]);
         }
@@ -563,8 +612,13 @@ impl Catalogue {
                 .then_with(|| ru.compare(&a.book.title, &b.book.title))
                 .then_with(|| a.id.cmp(&b.id))
         };
-        let candidates =
-            self.recommendation_candidates(taste, limit + 1, seed.unsigned_abs() as usize, now)?;
+        let candidates = self.recommendation_candidates(
+            taste,
+            limit + 1,
+            seed.unsigned_abs() as usize,
+            now,
+            reading.restriction,
+        )?;
         self.store
             .visit_search_rows(&self.generation, Some(&candidates), |id, bytes| {
                 let book: Candidate = serde_json::from_slice(bytes)?;
@@ -572,6 +626,7 @@ impl Catalogue {
                     || book.uid.is_empty()
                     || book.title.is_empty()
                     || taste.known.contains(book.uid.as_str())
+                    || !reading.restriction.allows_book_genres(&book.genre)
                 {
                     return Ok(());
                 }
@@ -608,6 +663,7 @@ impl Catalogue {
         limit: usize,
         seed: usize,
         now: i64,
+        restriction: &GenreFilter,
     ) -> Result<Vec<u32>> {
         let mut ids = HashSet::new();
         for (i, maximum, budget) in [
@@ -725,6 +781,22 @@ impl Catalogue {
             }
             Ok(())
         })?;
+        if restriction.mode == GenreFilterMode::Allow && restriction.is_active() {
+            self.store.facet(Facet::Genre, |index| {
+                let lists = index.ok_or("missing recommendation facet")?.matching(|label| {
+                    matches!(label, Label::Text(genre) if restriction.contains_genre(genre))
+                });
+                if !lists.is_empty() {
+                    let per_list = (limit * 24).div_ceil(lists.len());
+                    for list in &lists {
+                        sample(list, per_list, seed + 7, |id| {
+                            ids.insert(*id);
+                        });
+                    }
+                }
+                Ok(())
+            })?;
+        }
         let mut result: Vec<_> = ids.into_iter().collect();
         result.sort_unstable();
         Ok(result)

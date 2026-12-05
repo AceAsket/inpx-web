@@ -1,4 +1,5 @@
 const {spawn} = require('node:child_process');
+const {waitForChildClose} = require('./ChildProcessExit');
 const readJsonLines = require('./readJsonLines');
 const InpxParser = require('./InpxParser');
 
@@ -6,30 +7,39 @@ const infoFiles = ['collection.info', 'structure.info', 'version.info'];
 
 async function parse(binary, file, onFile, onBooks) {
     const child = spawn(binary, ['--stream', file], {windowsHide:true, stdio:['ignore','pipe','pipe']});
-    let stderr = '';
+    let stderr = '', busy = false, drained = false;
     child.stderr.setEncoding('utf8').on('data', data => {stderr = (stderr + data).slice(-2048);});
-    const done = new Promise(resolve => {
-        child.once('error', resolve);
-        child.once('close', (code, signal) => resolve(code === 0 ? null :
-            new Error(stderr.trim() || `Rust INPX reader exited (${signal || code})`)));
+    const done = waitForChildClose(child, {
+        canDrain: () => !busy,
+        onDrainTimeout: () => {drained = true;},
+    }).then(({error, code, signal}) => {
+        if (error) return error;
+        return code === 0 ? null : new Error(stderr.trim() || `Rust INPX reader exited (${signal || code})`);
     });
+    const runBusy = async fn => {
+        busy = true;
+        try { return await fn(); }
+        finally { busy = false; }
+    };
     let metadata, totalFiles, current = 0, batch = [];
     try {
-        for await (const frame of readJsonLines(child.stdout)) {
+        for await (const frame of readJsonLines(child.stdout, () => drained)) {
             if (!metadata) {
                 if (!Array.isArray(frame.info?.recStruct) || !Number.isSafeInteger(frame.totalFiles) || frame.totalFiles < 3)
                     throw new Error('Invalid Rust INPX header');
                 metadata = frame.info;
                 totalFiles = frame.totalFiles;
-                await onFile({totalFiles});
-                for (const fileName of infoFiles) await onFile({fileName, current:++current});
+                await runBusy(async() => {
+                    await onFile({totalFiles});
+                    for (const fileName of infoFiles) await onFile({fileName, current:++current});
+                });
             } else if (typeof frame.file === 'string') {
-                await onFile({fileName:frame.file, current:++current});
+                await runBusy(() => onFile({fileName:frame.file, current:++current}));
             } else if (Array.isArray(frame.records) && frame.records.length > 0 && frame.records.length <= 512) {
                 const remaining = 10000 - batch.length;
                 batch.push(...frame.records.slice(0, remaining));
                 if (batch.length === 10000) {
-                    await onBooks(batch);
+                    await runBusy(() => onBooks(batch));
                     batch = frame.records.slice(remaining);
                 }
             } else {

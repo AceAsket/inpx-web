@@ -1,5 +1,6 @@
 const {spawn} = require('node:child_process');
 const {createInterface} = require('node:readline');
+const {waitForChildClose} = require('./ChildProcessExit');
 const compareIndexKeys = new Intl.Collator('en').compare;
 
 class RustTableBuilder {
@@ -46,10 +47,9 @@ class RustTableBuilder {
         this.child.stderr.setEncoding('utf8').on('data', data => {stderr = (stderr + data).slice(-2048);});
         this.child.stdin.on('error', () => {});
         this.ready = new Promise(resolve => this.lines.once('line', resolve));
-        this.done = new Promise(resolve => {
-            this.child.once('error', resolve);
-            this.child.once('close', (code, signal) => resolve(code === 0 ? null :
-                new Error(stderr.trim() || `Rust table writer exited (${signal || code})`)));
+        this.done = waitForChildClose(this.child, {onDrainTimeout: () => this.lines.close()}).then(({error, code, signal}) => {
+            if (error) return error;
+            return code === 0 ? null : new Error(stderr.trim() || `Rust table writer exited (${signal || code})`);
         });
     }
 

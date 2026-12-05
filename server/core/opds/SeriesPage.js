@@ -39,10 +39,11 @@ class SeriesPage extends BasePage {
             query.others = true;
         }
 
+        const restriction = await this.getRestriction(req);
         const entry = [];
         if (query.series && query.series[0] == '=') {
             //книги по серии
-            const bookList = await this.webWorker.getSeriesBookList(query.series.substring(1));
+            const bookList = await this.webWorker.getSeriesBookList(query.series.substring(1), {}, restriction);
 
             if (bookList.books) {
                 let books = bookList.books;
@@ -90,7 +91,7 @@ class SeriesPage extends BasePage {
             }
 
             //навигация по каталогу
-            const queryRes = await this.opdsQuery('series', query, '[Остальные серии]');
+            const queryRes = await this.opdsQuery('series', query, '[Остальные серии]', 0, restriction);
 
             for (const rec of queryRes) {
                 const e = {

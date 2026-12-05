@@ -59,7 +59,7 @@
                     style="margin-left: 100px"
                 >
                     <div v-if="item.showAllBooks && item.showMoreAll" class="row items-center q-mr-md">
-                        <i class="las la-ellipsis-h text-red" style="font-size: 40px"></i>
+                        <q-icon name="las la-ellipsis-h" class="text-red" size="40px" />
                         <q-btn class="q-ml-md" color="red" style="width: 200px" dense rounded no-caps @click="showMoreAll(item)">
                             Показать еще (~{{ showMoreCount }})
                         </q-btn>
@@ -69,18 +69,18 @@
                     </div>
 
                     <div v-if="item.showAllBooks" class="row items-center clickable2 text-blue-10" @click="item.showAllBooks = false">
-                        <q-icon class="la la-long-arrow-alt-up" size="28px" />
+                        <q-icon name="la la-long-arrow-alt-up" size="28px" />
                         Только найденные книги
                     </div>
                     <div v-else class="row items-center clickable2 text-red" @click="item.showAllBooks = true">
-                        <q-icon class="la la-long-arrow-alt-down" size="28px" />
+                        <q-icon name="la la-long-arrow-alt-down" size="28px" />
                         Все книги серии
                     </div>
                 </div>
             </div>
 
             <div v-if="isExpandedSeries(item) && item.showMore" class="row items-center book-row q-mb-sm">
-                <i class="las la-ellipsis-h text-blue-10" style="font-size: 40px"></i>
+                <q-icon name="las la-ellipsis-h" class="text-blue-10" size="40px" />
                 <q-btn class="q-ml-md" color="primary" style="width: 200px" dense rounded no-caps @click="showMore(item)">
                     Показать еще (~{{ showMoreCount }})
                 </q-btn>
@@ -92,7 +92,7 @@
         <!-- Формирование списка конец ------------------------------------------------------------------>
 
         <div v-if="!refreshing && (!tableData.length || error)" class="row items-center q-ml-md" style="font-size: 120%">
-            <q-icon class="la la-meh q-mr-xs" size="28px" />
+            <q-icon name="la la-meh" class="q-mr-xs" size="28px" />
             {{ (error ? error : 'Поиск не дал результатов') }}
         </div>
     </div>
@@ -250,6 +250,8 @@ export default vueComponent(SeriesList);
 .series-group {
     padding: 8px 0 16px;
     border-bottom: 1px solid var(--app-border);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 60px;
 }
 
 .series-read-actions {

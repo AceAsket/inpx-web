@@ -6,7 +6,12 @@
             <LoadingMessage :message="loadingMessage2" />
             <h1 v-if="embedded" class="book-actions-title">{{ book.title || 'Без названия' }}</h1>
             <div :ref="observeSummary" class="book-actions-summary">
-                <BookCover :book="book" />
+                <button
+                    type="button" class="book-actions-cover" aria-label="Открыть обложку"
+                    :title="loadedCover ? 'Открыть обложку' : undefined" :disabled="!loadedCover" @click="coverDialogVisible = true"
+                >
+                    <BookCover :book="book" @load="loadedCover = $event" @error="clearCover" />
+                </button>
                 <div class="book-actions-information">
                     <span v-if="book.author" class="book-actions-author"><template v-for="(author,index) in authorLinks" :key="index"><span v-if="index">, </span><RouterLink :to="author.target" @click="dialogVisible = false">{{ author.label }}</RouterLink></template></span>
                     <p class="book-actions-meta">{{ sourceFormat }}<template v-if="languageLabel"> · {{ languageLabel }}</template></p>
@@ -59,6 +64,7 @@
             </div>
             <p v-else-if="!bookAvailable" class="book-actions-unavailable">Книга сейчас недоступна в каталоге.</p>
         </div>
+        <BookImageDialog v-model="coverDialogVisible" :src="loadedCover" label="Обложка" />
     </DialogSurface>
 </template>
 
@@ -71,9 +77,10 @@ import BookQuickMenu from './BookQuickMenu.vue';
 import BookSendButton from './BookSendButton.vue';
 import LoadingMessage from '../Search/LoadingMessage/LoadingMessage.vue';
 import DialogSurface from '../share/DialogSurface.vue';
+import BookImageDialog from '../share/BookImageDialog.vue';
 import LoadingState from '../share/LoadingState.vue';
 import {QMenu, QList, QItem, QItemSection} from 'quasar';
-import {readable, ebookReaderUrl, progress} from './libraryModel';
+import {coverUrl, readable, ebookReaderUrl, progress} from './libraryModel';
 import {catalogTarget, effectiveCatalogScope} from './catalogSearchModel';
 const bookFormats = require('../../../shared/BookFormats');
 const previewMetadata = require('../../../shared/BookPreview');
@@ -83,17 +90,27 @@ const previewMetadata = require('../../../shared/BookPreview');
 class BookActionsDialog extends BaseList {
     _props = {modelValue: Boolean, book: Object, genreMap: Object, embedded: Boolean};
     _options = {
-        components: {DialogSurface, BookCover, BookActionIcon, BookQuickMenu, BookSendButton, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
+        components: {DialogSurface, BookImageDialog, BookCover, BookActionIcon, BookQuickMenu, BookSendButton, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
         emits: ['update:modelValue', 'listEvent', 'navigate', 'details', 'updated'],
         watch: {
             modelValue(value) {this.dialogVisible = value;},
-            dialogVisible(value) {this.$emit('update:modelValue', value);if(value)this.loadAnnotation();else this.invalidateAnnotation();},
+            dialogVisible(value) {
+                this.$emit('update:modelValue', value);
+                if (value) this.loadAnnotation();
+                else {
+                    this.clearCover();
+                    this.invalidateAnnotation();
+                }
+            },
+            coverSource() {this.clearCover();},
             annotationIdentity() {this.invalidateAnnotation();this.readOverride=null;
                 this.downloadFormat=bookFormats.resolve(this.book.ext,this.config,bookFormats.profilePreference(this.config)) || 'raw';this.loadAnnotation();},
             settings() {this.loadSettings();},
         },
     };
     dialogVisible = false;
+    coverDialogVisible = false;
+    loadedCover = '';
     list = {liberamaReady: false};
     downloadFormat = 'raw';
     readOverride = null;
@@ -163,6 +180,16 @@ class BookActionsDialog extends BaseList {
             observer.disconnect();
             cancelAnimationFrame(frame);
         };
+    }
+
+    get coverSource() {
+        const {rootPathStatic, dbConfig} = this.config;
+        return coverUrl(this.book, rootPathStatic, dbConfig?.indexUpdate?.updatedAt || dbConfig?.inpxHash);
+    }
+
+    clearCover() {
+        this.coverDialogVisible = false;
+        this.loadedCover = '';
     }
 
     get previewScope() {return effectiveCatalogScope(this.$route?.query || {},this.settings,this.config);}
@@ -293,7 +320,9 @@ export default vueComponent(BookActionsDialog);
 <style scoped>
 .library-book-actions {position: relative; padding: 0;}
 .book-actions-summary {--book-cover-base-width: 112px; --book-cover-max-width: 140px; display: flex; align-items: flex-start; gap: 20px; padding-top: 4px;}
-.book-actions-summary > :deep(.book-cover) {width: var(--book-cover-width, var(--book-cover-base-width)); flex: 0 0 auto;}
+.book-actions-cover {width: var(--book-cover-width, var(--book-cover-base-width)); flex: 0 0 auto; display: block; border: 0; padding: 0; border-radius: 9px; background: transparent;}
+.book-actions-cover:enabled {cursor: zoom-in;}
+.book-actions-cover:disabled {opacity: 1 !important;}
 .book-actions-information {flex: 1; min-width: 0; padding-top: 10px;}
 .book-actions-meta {display: flex; gap: 10px; flex-wrap: wrap; color: var(--app-muted); font-size: 12px; margin: 2px 0 10px;}
 h2 {font-size: 23px; font-weight: 550; line-height: 1.35; margin: 0 0 10px; overflow-wrap: anywhere;}

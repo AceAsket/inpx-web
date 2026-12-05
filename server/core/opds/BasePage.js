@@ -214,9 +214,22 @@ class BasePage {
     }
 
     // -- stuff -------------------------------------------
-    async search(from, query) {
+    async getRestriction(req) {
+        const profileGenreFilter = require('../../../shared/ProfileGenreFilter');
+        let user = req?.opdsUser || req?.profileAccessIdentity?.user || null;
+        if (!user && this.webWorker?.readingListStore) {
+            try {
+                user = await this.webWorker.readingListStore.getUser('default');
+            } catch (e) {
+                user = null;
+            }
+        }
+        return profileGenreFilter.normalizeFilter(user?.genreFilter, {isAdmin: !!user?.isAdmin});
+    }
+
+    async search(from, query, restriction = null) {
         const result = [];
-        const queryRes = await this.webWorker.search(from, query);
+        const queryRes = await this.webWorker.search(from, query, restriction);
 
         for (const row of queryRes.found) {
             const rec = {
@@ -232,8 +245,8 @@ class BasePage {
         return result;
     }
 
-    async opdsQuery(from, query, otherTitle = '[Другие]', prevLen = 0) {
-        const queryRes = await this.webWorker.opdsQuery(from, query);
+    async opdsQuery(from, query, otherTitle = '[Другие]', prevLen = 0, restriction = null) {
+        const queryRes = await this.webWorker.opdsQuery(from, query, restriction);
         let count = 0;
         for (const row of queryRes.found)
             count += row.count;
@@ -242,7 +255,7 @@ class BasePage {
         let result = [];
         if (count <= 50) {
             //конец навигации
-            return await this.search(from, query);
+            return await this.search(from, query, restriction);
         } else {
             let len = 0;
             const enResult = [];
@@ -421,7 +434,8 @@ class BasePage {
         return '';
     }
 
-    async getGenres() {
+    async getGenres(restriction = null) {
+        const profileGenreFilter = require('../../../shared/ProfileGenreFilter');
         let result;
         if (!this.genres) {
             const res = await this.webWorker.getGenreTree();
@@ -442,6 +456,22 @@ class BasePage {
             this.genres = result;
         } else {
             result = this.genres;
+        }
+
+        if (profileGenreFilter.isActive(restriction)) {
+            const filteredTree = profileGenreFilter.filterGenreTree(restriction, result.genreTree);
+            const filteredSection = new Map();
+            const filteredMap = new Map();
+            for (const section of filteredTree) {
+                filteredSection.set(section.name, section.value);
+                for (const g of section.value)
+                    filteredMap.set(g.value, g.name);
+            }
+            return {
+                genreTree: filteredTree,
+                genreMap: filteredMap,
+                genreSection: filteredSection,
+            };
         }
 
         return result;

@@ -74,7 +74,7 @@
         </div>
 
         <div v-if="!refreshing && (!tableData.length || error)" class="row items-center q-ml-md" style="font-size: 120%">
-            <q-icon class="la la-meh q-mr-xs" size="28px" />
+            <q-icon name="la la-meh" class="q-mr-xs" size="28px" />
             {{ (error ? error : 'Список книг пуст') }}
         </div>
     </div>

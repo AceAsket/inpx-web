@@ -3,6 +3,7 @@ const {readFile} = require('node:fs/promises');
 const {dirname,join} = require('node:path');
 const {Readable} = require('node:stream');
 const {pipeline} = require('node:stream/promises');
+const {waitForChildClose} = require('./ChildProcessExit');
 const isEmptySeries = value => value.localeCompare('?', 'en') === 0;
 
 async function* encode({generation, count, rows, bookMaps, ordered, lowMemory}) {
@@ -25,10 +26,9 @@ async function writeLookup(binary, command, path, data, signal) {
     const child = spawn(binary, [command, path], {windowsHide:true, stdio:['pipe','ignore','pipe'], signal});
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', data => {stderr = (stderr + data).slice(-2048);});
-    const done = new Promise(resolve => {
-        child.once('error', resolve);
-        child.once('close', (code, signal) => resolve(code === 0 ? null :
-            new Error(stderr.trim() || `Rust lookup build exited (${signal || code})`)));
+    const done = waitForChildClose(child).then(({error, code, signal: exitSignal}) => {
+        if (error) return error;
+        return code === 0 ? null : new Error(stderr.trim() || `Rust lookup build exited (${exitSignal || code})`);
     });
     const [input, exit] = await Promise.allSettled([pipeline(Readable.from(data), child.stdin), done]);
     signal?.throwIfAborted();

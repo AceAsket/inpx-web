@@ -71,7 +71,7 @@ impl Drop for Reservation {
         self.service
             .bot
             .lock()
-            .expect("Telegram deliveries")
+            .unwrap_or_else(|e| e.into_inner())
             .deliveries
             .remove(&self.chat);
     }
@@ -329,6 +329,7 @@ async fn dispatch(
     let (bot, chat, owner) = (ctx.bot.clone(), ctx.chat.clone(), ctx.owner.clone());
     let action_read = action.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let restriction = state_read.access.profile_genre_filter(&owner);
         state_read.access.telegram(|store, stamp| {
             if store.telegram_chat(stamp, &bot, &chat)?["id"] != owner {
                 return Err("Привязка Telegram отключена".into());
@@ -339,14 +340,23 @@ async fn dispatch(
                 Action::Search(term, field, page) => {
                     let mut query = json!({"limit":PAGE,"offset":page.saturating_mul(PAGE),"del":"0"});
                     query[*field] = term.as_str().into();
-                    catalogue.browser_books(query.as_object().expect("book query"))?
+                    catalogue.browser_books_restricted(
+                        query.as_object().expect("book query"),
+                        &restriction,
+                    )?
                 }
                 Action::Lists(page) => store.telegram_shelves(&owner, stamp, page.saturating_mul(PAGE), PAGE)?,
                 Action::Shelf(id, page) => store.telegram_shelf_page(&owner, stamp, id, page.saturating_mul(PAGE), PAGE, catalogue)?,
                 Action::Reading(page) => store.reading_library(&owner, stamp, &json!({"state":"reading","limit":(page+1).saturating_mul(PAGE)+1}), catalogue)?,
                 Action::Favorites(page) | Action::Following(page) => store.library_follows(&owner, stamp, "get-library-follows",
                     &json!({"options":{"limit":PAGE,"offset":page.saturating_mul(PAGE),"autoRefresh":true}}), catalogue)?,
-                Action::Book(uid) => catalogue.browser_book(uid)?.ok_or("Книга не найдена")?,
+                Action::Book(uid) => {
+                    let book = catalogue.browser_book(uid)?.ok_or("Книга не найдена")?;
+                    if !restriction.allows_book_value(&book) {
+                        return Err(inpx_catalog::genre_filter::RESTRICTED_BOOK_ERROR.into());
+                    }
+                    book
+                }
                 Action::Send(..) => unreachable!("send handled before catalogue work"),
             };
             Ok(value)

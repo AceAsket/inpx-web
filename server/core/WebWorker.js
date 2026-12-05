@@ -26,6 +26,7 @@ const {withFileTransaction, writeFileAtomic} = require('./FilePersistence');
 const profilePassword = require('./ProfilePassword');
 const profileTotp = require('./ProfileTotp');
 const profileAuthPolicy = require('./ProfileAuthPolicy');
+const profileGenreFilter = require('../../shared/ProfileGenreFilter');
 const trustedDevices = require('./ProfileTrustedDevices');
 const SecretStore = require('./SecretStore');
 const ProfileSessions = require('./ProfileSessions');
@@ -686,7 +687,7 @@ function getAuthorArchiveEntryHash(entryName = '') {
 let instance = null;
 
 class WebWorker {
-    constructor(config, readingListStore) {
+    constructor(config, readingListStore, options = {}) {
         if (!instance) {
             this.config = config;
             this.workerState = new WorkerState();
@@ -729,18 +730,20 @@ class WebWorker {
                 await this.closeDb();
             });
 
-            this.indexBootController = new AbortController();
-            this.indexBoot = this.loadOrCreateDb(false, 0, this.indexBootController.signal).finally(() => {
-                this.indexBootController = null;
-                this.indexBoot = null;
-            });
+            this.indexBootController = null;
+            this.indexBoot = null;
+            this.indexBootStarted = false;
+            this.getBackupVault();
+            asyncExit.add(() => this.backupVault?.stop());
+            if (options.deferIndexBoot)
+                this.setMyState(ssDbLoading);
+            else
+                this.startIndexBoot();
             this.periodicLogServerStats();//no await
 
             this.periodicCleanDir();//no await
             this.periodicCheckInpx();//no await
             this.periodicCheckNewRelease();//no await
-            this.getBackupVault().start();
-            asyncExit.add(() => this.backupVault.stop());
             this.getTelegramBot().configure();
             asyncExit.add(async() => {this.telegramBot.stop(); await this.telegramBot.idle();});
 
@@ -748,6 +751,19 @@ class WebWorker {
         }
 
         return instance;
+    }
+
+    startIndexBoot() {
+        this.getBackupVault().start();
+        if (this.indexBoot || this.indexBootStarted || this.indexRefresh)
+            return this.indexBoot || this.indexRefresh;
+        this.indexBootStarted = true;
+        this.indexBootController = new AbortController();
+        this.indexBoot = this.loadOrCreateDb(false, 0, this.indexBootController.signal).finally(() => {
+            this.indexBootController = null;
+            this.indexBoot = null;
+        });
+        return this.indexBoot;
     }
 
     checkMyState() {
@@ -1007,6 +1023,8 @@ class WebWorker {
     recreateDb() {
         if (this.indexBoot && this.myState !== ssNormal) return this.indexBoot;
         if (this.indexRefresh) return this.indexRefresh;
+        this.indexBootStarted = true;
+        this.backupVault?.start();
 
         const controller = new AbortController();
         this.indexRefreshController = controller;
@@ -1165,10 +1183,46 @@ class WebWorker {
         return this.getTelegramBot().account(user, operation, options);
     }
 
-    async search(from, query) {
+    async resolveGenreFilter(userId = '', profileAccessToken = '', profileProof = undefined) {
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        if (!this.readingListStore || typeof this.readingListStore.getUser !== 'function')
+            return profileGenreFilter.emptyFilter();
+        const owner = await this.getProfileSessionUser(profileAccessToken, profileProof);
+        let user = await this.readingListStore.getUser(owner || userId);
+        if (!owner && (user?.id !== userId || user?.isAdmin || user?.passwordHash || user?.profileTotp || user?.otpRequired))
+            user = null;
+        if (!user || user.blocked) {
+            try {
+                user = await this.readingListStore.getUser('default');
+            } catch (e) {
+                user = null;
+            }
+        }
+        return profileGenreFilter.normalizeFilter(user?.genreFilter, {isAdmin: !!user?.isAdmin});
+    }
+
+    withGenreRestriction(query = {}, restriction = null) {
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        if (!profileGenreFilter.isActive(restriction))
+            return query;
+        const copy = Object.assign({}, query);
+        copy[DbSearcher.profileGenreFilterKey] = restriction;
+        return copy;
+    }
+
+    async assertBookAllowedForFilter(bookUid, restriction = null) {
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        if (!profileGenreFilter.isActive(restriction))
+            return;
+        const book = await this.getBookRecordByUid(bookUid);
+        if (book && !profileGenreFilter.allowsBook(restriction, book))
+            throw new Error(profileGenreFilter.RESTRICTED_BOOK_ERROR);
+    }
+
+    async search(from, query, restriction = null) {
         this.checkMyState();
 
-        const result = await this.dbSearcher.search(from, query);
+        const result = await this.dbSearcher.search(from, this.withGenreRestriction(query, restriction));
         await this.applyMetadataOverridesToSearchResult(result);
 
         const config = await this.dbConfig();
@@ -1177,10 +1231,10 @@ class WebWorker {
         return result;
     }
 
-    async bookSearch(query) {
+    async bookSearch(query, restriction = null) {
         this.checkMyState();
 
-        const result = await this.dbSearcher.bookSearch(query);
+        const result = await this.dbSearcher.bookSearch(this.withGenreRestriction(query, restriction));
         await this.applyMetadataOverridesToSearchResult(result);
 
         const config = await this.dbConfig();
@@ -1189,35 +1243,39 @@ class WebWorker {
         return result;
     }
 
-    async opdsQuery(from, query) {
+    async opdsQuery(from, query, restriction = null) {
         this.checkMyState();
 
-        return await this.dbSearcher.opdsQuery(from, query);
+        return await this.dbSearcher.opdsQuery(from, this.withGenreRestriction(query, restriction));
     }
 
-    async getAuthorBookList(authorId, author, query = {}) {
+    async getAuthorBookList(authorId, author, query = {}, restriction = null) {
         this.checkMyState();
-
-        const result = await this.dbSearcher.getAuthorBookList(authorId, author, query);
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        const result = await this.dbSearcher.getAuthorBookList(authorId, author, this.withGenreRestriction(query, restriction));
+        if (profileGenreFilter.isActive(restriction) && Array.isArray(result?.books))
+            result.books = result.books.filter(book => profileGenreFilter.allowsBook(restriction, book));
         await this.applyMetadataOverridesToSearchResult(result);
         return result;
     }
 
-    async getAuthorSeriesList(authorId, query = {}) {
+    async getAuthorSeriesList(authorId, query = {}, restriction = null) {
         this.checkMyState();
 
-        return await this.dbSearcher.getAuthorSeriesList(authorId, query);
+        return await this.dbSearcher.getAuthorSeriesList(authorId, this.withGenreRestriction(query, restriction));
     }
 
-    async getSeriesBookList(series, query = {}) {
+    async getSeriesBookList(series, query = {}, restriction = null) {
         this.checkMyState();
-
-        const result = await this.dbSearcher.getSeriesBookList(series, query);
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        const result = await this.dbSearcher.getSeriesBookList(series, this.withGenreRestriction(query, restriction));
+        if (profileGenreFilter.isActive(restriction) && Array.isArray(result?.books))
+            result.books = result.books.filter(book => profileGenreFilter.allowsBook(restriction, book));
         await this.applyMetadataOverridesToSearchResult(result);
         return result;
     }
 
-    async getGenreTree() {
+    async getGenreTree(restriction = null) {
         this.checkMyState();
 
         const config = await this.dbConfig();
@@ -1273,6 +1331,14 @@ class WebWorker {
             db.wwCache.genreTree = result;
         } else {
             result = db.wwCache.genreTree;
+        }
+
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        if (profileGenreFilter.isActive(restriction)) {
+            return {
+                ...result,
+                genreTree: profileGenreFilter.filterGenreTree(restriction, result.genreTree),
+            };
         }
 
         return result;
@@ -2396,11 +2462,26 @@ class WebWorker {
             return {shelves: []};
         const db = this.db, generation = this.libraryAssetGeneration;
 
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        const restriction = await this.resolveGenreFilter(options.userId, options.profileAccessToken);
+        const filterShelfItems = (shelf) => {
+            if (!shelf || !profileGenreFilter.isActive(restriction) || !Array.isArray(shelf.items))
+                return shelf;
+            return {
+                ...shelf,
+                items: shelf.items.filter(item => {
+                    if (item && typeof item.genre === 'string')
+                        return profileGenreFilter.allowsBook(restriction, item);
+                    return restriction.mode !== 'allow';
+                }),
+            };
+        };
+
         if (options.recommendationsOnly === true) {
             const user = await this.requireAuthorizedUser(options.userId, options.profileAccessToken);
             if (user.personalRecommendationsEnabled === false) return {shelves:[]};
             const limit = Math.max(1, Math.min(parseInt(options.personalLimit,10) || 12,24));
-            const shelf = await this.buildSimilarBooksShelfV2(user,limit);
+            const shelf = filterShelfItems(await this.buildSimilarBooksShelfV2(user,limit));
             this.checkLibraryAssetState(generation, db);
             return {shelves:shelf?.items?.length ? [shelf] : []};
         }
@@ -2413,7 +2494,9 @@ class WebWorker {
         const dbConfig = await this.dbConfig();
         const inpxHash = String(dbConfig.inpxHash || '').trim();
         if (options.externalOnly === true) {
-            const shelf = await this.getExternalDiscoveryShelf(inpxHash, discovery, options);
+            if (restriction.mode === 'allow' && profileGenreFilter.isActive(restriction))
+                return {shelves: []};
+            const shelf = filterShelfItems(await this.getExternalDiscoveryShelf(inpxHash, discovery, options));
             this.checkLibraryAssetState(generation, db);
             return {shelves: shelf ? [shelf] : []};
         }
@@ -2455,13 +2538,13 @@ class WebWorker {
                 shelves.push(shelf);
         }
 
-        if (options.includeExternal !== false) {
+        if (options.includeExternal !== false && !(restriction.mode === 'allow' && profileGenreFilter.isActive(restriction))) {
             const shelf = await this.getExternalDiscoveryShelf(inpxHash, discovery, options);
             if (shelf) shelves.push(shelf);
         }
 
         this.checkLibraryAssetState(generation, db);
-        return {shelves};
+        return {shelves: profileGenreFilter.isActive(restriction) ? shelves.map(filterShelfItems) : shelves};
     }
 
     async getExternalDiscoveryShelf(inpxHash, discovery, options) {
@@ -3619,6 +3702,8 @@ class WebWorker {
         const {users, currentUser} = await this.readingListStore.getUsers(currentUserId);
         const sessionUserId = profileAccessToken && await this.getProfileSessionUser(profileAccessToken,profileProof);
         const includeAdminDetails = includeTotpStatus || !!sessionUserId && users.some(user => user.id === sessionUserId && user.isAdmin && !user.blocked);
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        const genreFilterPresets = includeAdminDetails ? await this.readingListStore.getGenreFilterPresets() : undefined;
         return {
             users: users
                 .filter(item => includeAdminDetails || !item.blocked)
@@ -3632,12 +3717,14 @@ class WebWorker {
                     isAdmin: !!item.isAdmin,
                     opdsEnabled: item.opdsEnabled !== false,
                     opdsAuthEnabled: item.opdsAuthEnabled === true,
+                    genreFilter: profileGenreFilter.normalizeFilter(item.genreFilter, {isAdmin: !!item.isAdmin}),
                     currentReadingCount: Object.values(item.readerProgress || {}).filter(isReadingInProgress).length,
                     createdAt: item.createdAt,
                     updatedAt: item.updatedAt,
                 }))
                 .sort((a, b) => a.name.localeCompare(b.name, 'ru')),
             currentUserId: (currentUser && (includeAdminDetails || !currentUser.blocked) ? currentUser.id : ''),
+            ...(includeAdminDetails ? {genreFilterPresets} : {}),
         };
     }
 
@@ -3806,6 +3893,7 @@ class WebWorker {
                 personalRecommendationsEnabled: user.personalRecommendationsEnabled !== false,
                 opdsEnabled: user.opdsEnabled !== false,
                 opdsAuthEnabled: user.opdsAuthEnabled === true,
+                genreFilter: require('../../shared/ProfileGenreFilter').normalizeFilter(user.genreFilter, {isAdmin: !!user.isAdmin}),
                 overviewShelfLayout: profileAuthorized ? user.overviewShelfLayout || [] : [],
                 readerPreferences: (profileAuthorized ? this.readingListStore.normalizeReaderPreferences(user.readerPreferences) : null),
                 currentReading: readingSummary.items,
@@ -4101,16 +4189,41 @@ class WebWorker {
         return {user:_.omit(user, ['passwordHash', 'profileTotp', 'opdsAppPasswordHash', 'profileTrustedDevices'])};
     }
 
-    async updateUserProfile(userId, patch = {}) {
+    async updateUserProfile(userId, patch = {}, options = {}) {
         this.checkMyState();
         return withFileTransaction(this.readingListStore.file, async() => {
             const previous = await this.readingListStore.getUser(userId);
-            const user = await this.readingListStore.updateUser(userId, patch);
+            const user = await this.readingListStore.updateUser(userId, patch, options);
             if(previous.telegramChatId!==user.telegramChatId)this.telegramBot?.cancelDeliveries(userId);
             if (previous.passwordHash !== user.passwordHash || previous.login !== user.login)
                 await this.revokeUserSessions(userId);
             return {user:_.omit(user, ['passwordHash', 'profileTotp', 'opdsAppPasswordHash', 'profileTrustedDevices'])};
         });
+    }
+
+    async setUserGenreFilter(userId, profileAccessToken, targetUserId, genreFilter) {
+        this.checkMyState();
+        const admin = await this.requireAdmin(userId, profileAccessToken);
+        return withFileTransaction(this.readingListStore.file, async() => {
+            const user = await this.readingListStore.setUserGenreFilter(admin.id, targetUserId, genreFilter);
+            return {user:_.omit(user, ['passwordHash', 'profileTotp', 'opdsAppPasswordHash', 'profileTrustedDevices'])};
+        });
+    }
+
+    async saveGenreFilterPreset(userId, profileAccessToken, preset) {
+        this.checkMyState();
+        const admin = await this.requireAdmin(userId, profileAccessToken);
+        return withFileTransaction(this.readingListStore.file, async() =>
+            this.readingListStore.saveGenreFilterPreset(admin.id, preset)
+        );
+    }
+
+    async deleteGenreFilterPreset(userId, profileAccessToken, presetId) {
+        this.checkMyState();
+        const admin = await this.requireAdmin(userId, profileAccessToken);
+        return withFileTransaction(this.readingListStore.file, async() =>
+            this.readingListStore.deleteGenreFilterPreset(admin.id, presetId)
+        );
     }
 
     async deleteUserProfile(userId) {
@@ -6504,7 +6617,9 @@ class WebWorker {
 
     //одновременные запросы одной книги (карточка в фоне, «Читать», «Скачать»)
     //ждут одну подготовку
-    async getBookLink(bookUid) {
+    async getBookLink(bookUid, restriction = null) {
+        if (profileGenreFilter.isActive(restriction))
+            await this.assertBookAllowedForFilter(bookUid, restriction);
         return await this.runForeground(async() => {
             this.checkMyState();
             const generation = this.libraryAssetGeneration;
@@ -7186,6 +7301,8 @@ class WebWorker {
     }
 
     async getBookInfo(bookUid, options = {}) {
+        if (profileGenreFilter.isActive(options.restriction))
+            await this.assertBookAllowedForFilter(bookUid, options.restriction);
         return this.runForeground(() => this.shareBookJob('info', [bookUid, options.readerOnly === true], () => this.buildBookInfo(bookUid, options)));
     }
 
@@ -7354,7 +7471,9 @@ class WebWorker {
 
     //Карточке книги нужны описание FB2, содержание и отзывы. Иллюстрации и обложку
     //не извлекаем: обложку клиент берёт из /cover/by-uid, иллюстрации - из getBookGallery
-    async getBookCardInfo(bookUid, {lazyExtras = false} = {}) {
+    async getBookCardInfo(bookUid, {lazyExtras = false, restriction = null} = {}) {
+        if (profileGenreFilter.isActive(restriction))
+            await this.assertBookAllowedForFilter(bookUid, restriction);
         return await this.runForeground(() => this.shareBookJob('card', [bookUid, lazyExtras], () => this.buildBookCard(bookUid, {lazyExtras})));
     }
 
@@ -7527,12 +7646,16 @@ class WebWorker {
     }
 
     // Ограниченное превью без полной подготовки документа для читалки.
-    async getBookPreview(bookUid) {
+    async getBookPreview(bookUid, restriction = null) {
+        if (profileGenreFilter.isActive(restriction))
+            await this.assertBookAllowedForFilter(bookUid, restriction);
         if(!this.bookPreview)this.bookPreview=new (require('./BookPreview'))(this);
         return await this.bookPreview.read(bookUid);
     }
 
-    async getBookGallery(bookUid) {
+    async getBookGallery(bookUid, restriction = null) {
+        if (profileGenreFilter.isActive(restriction))
+            await this.assertBookAllowedForFilter(bookUid, restriction);
         if (!this.bookGallery) this.bookGallery = new (require('./BookGallery'))(this);
         return await this.bookGallery.read(bookUid);
     }

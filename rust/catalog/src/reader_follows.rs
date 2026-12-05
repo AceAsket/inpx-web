@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{ReaderState, now, number, string};
+use crate::genre_filter::GenreFilter;
 use crate::standalone_catalogue::Catalogue;
 use crate::{Result, crypto_support};
 
@@ -56,6 +57,8 @@ impl ReaderState {
             .flatten()
             .find(|user| user["id"] == owner)
             .ok_or("need_profile_login")?;
+        let restriction =
+            GenreFilter::from_stored(&user["genreFilter"], super::profiles::is_admin(user));
         let mut follows = normalize_follows(&user["libraryFollows"]);
         let options = if action == "get-library-follows" {
             &request["options"]
@@ -77,13 +80,14 @@ impl ReaderState {
                 string(&request["operation"]),
                 options,
                 catalogue,
+                &restriction,
             )?
         } else if refresh {
-            refresh_follows(&mut follows, catalogue)?
+            refresh_follows(&mut follows, catalogue, &restriction)?
         } else {
             false
         };
-        let reply = list(&follows, options, catalogue)?;
+        let reply = list(&follows, options, catalogue, &restriction)?;
         if changed {
             user["libraryFollows"] = serde_json::to_value(follows)?;
             user["updatedAt"] = now().into();
@@ -180,6 +184,7 @@ fn change(
     operation: &str,
     options: &Value,
     catalogue: &Catalogue,
+    restriction: &GenreFilter,
 ) -> Result<bool> {
     match operation {
         "add" => {
@@ -198,7 +203,8 @@ fn change(
             if follows.len() >= MAX_FOLLOWS {
                 return Err("Можно добавить до 20 авторов и серий".into());
             }
-            let known_uids = catalogue.follow_uids(kind, &value, MAX_MATCHES)?;
+            let known_uids =
+                catalogue.follow_uids_restricted(kind, &value, MAX_MATCHES, restriction)?;
             follows.push(Follow {
                 id: crypto_support::hex(&crypto_support::random::<8>()?),
                 kind: kind.into(),
@@ -246,10 +252,19 @@ fn change(
     Ok(true)
 }
 
-fn refresh_follows(follows: &mut [Follow], catalogue: &Catalogue) -> Result<bool> {
+fn refresh_follows(
+    follows: &mut [Follow],
+    catalogue: &Catalogue,
+    restriction: &GenreFilter,
+) -> Result<bool> {
     let mut changed = false;
     for follow in follows {
-        let current = catalogue.follow_uids(&follow.kind, &follow.value, MAX_MATCHES)?;
+        let current = catalogue.follow_uids_restricted(
+            &follow.kind,
+            &follow.value,
+            MAX_MATCHES,
+            restriction,
+        )?;
         let fresh: Vec<_> = current
             .iter()
             .filter(|uid| {
@@ -268,7 +283,12 @@ fn refresh_follows(follows: &mut [Follow], catalogue: &Catalogue) -> Result<bool
     Ok(changed)
 }
 
-fn list(follows: &[Follow], options: &Value, catalogue: &Catalogue) -> Result<Value> {
+fn list(
+    follows: &[Follow],
+    options: &Value,
+    catalogue: &Catalogue,
+    restriction: &GenreFilter,
+) -> Result<Value> {
     let offset = options["offset"].as_u64().unwrap_or(0).min((1 << 53) - 1);
     let size = options["limit"]
         .as_u64()
@@ -282,7 +302,7 @@ fn list(follows: &[Follow], options: &Value, catalogue: &Catalogue) -> Result<Va
     let mut books: Vec<NewsBook> = Vec::new();
     for batch in wanted.chunks(1000) {
         for book in catalogue.browser_books_by_uid(batch.iter().copied())? {
-            if number(&book["del"]) == 0.0 {
+            if number(&book["del"]) == 0.0 && restriction.allows_book_value(&book) {
                 books.push(serde_json::from_value(book)?);
             }
         }

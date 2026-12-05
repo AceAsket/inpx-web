@@ -1,14 +1,15 @@
 const assert = require('node:assert/strict');
 const {sessionCookieHeader} = require('./test-session-cookie');
 const {spawn,spawnSync,execFileSync} = require('node:child_process');
-const {createHash} = require('node:crypto');
+const {createHash,randomBytes} = require('node:crypto');
 const fs = require('node:fs/promises');
-const {createServer} = require('node:http');
+const {createServer,request:httpRequest} = require('node:http');
 const {createServer:createTcpServer,createConnection} = require('node:net');
 const {once} = require('node:events');
 const {tmpdir} = require('node:os');
 const {dirname,join,resolve} = require('node:path');
 const {setTimeout:sleep} = require('node:timers/promises');
+const {gunzipSync} = require('node:zlib');
 const {ZipFile} = require('yazl');
 const WebSocket = require('ws');
 const {createFixture,unusedPort} = require('./binary-smoke-test');
@@ -46,7 +47,7 @@ async function bundle(file) {
 function environment() {
     const env = {...process.env};
     for (const name of Object.keys(env))
-        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
+        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*|TTS_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
             delete env[name];
     return {...env,PATH:'',INPX_BOOK_FILENAME_TEMPLATE:'[${TITLE}] Тест.${EXT}'};
 }
@@ -74,7 +75,7 @@ async function start(binary,args,environmentOverrides,readinessHeaders,host='127
                 const ready = await response.json();
                 assert.equal(ready.ready,true);
                 assert.equal(ready.version,VERSION);
-                return {url,ready,stop};
+                return {url,ready,stop,child,settled,output:()=>output};
             }
             await sleep(200);
         }
@@ -931,7 +932,7 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         assert.match(response.headers.get('vary'),/Authorization.*Cookie/i);
         const payload = await response.json();
         for (const link of [...payload.links,...payload.navigation]) {
-            assert.equal(new URL(link.href.replace('{&query}',''),server.url).searchParams.get('user'),id);
+            assert.equal(new URL(link.href,server.url).searchParams.get('user'),id);
         }
         return payload;
     };
@@ -943,7 +944,7 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         await check(regular,jsonRoot+'?user=blocked-fixture',404);
         await check(regular,feed,401);
         const privatePage = await privateFeed(regular,feed,scoped.id,alice);
-        assert.match(privatePage.links.find(link=>link.rel==='search').href,/\{&query\}$/);
+        assert(privatePage.links.find(link=>link.rel==='search').href.endsWith('&query={query}'));
         const listPath = jsonRoot+'/reading-lists/list?id=published-fixture';
         const identity = await (await check(regular,jsonRoot+'/reading-profiles',200)).json();
         assert(identity.navigation.some(link=>link.title==='Protected fixture' && new URL(link.href,regular.url).searchParams.get('user')===scoped.login));
@@ -1097,6 +1098,23 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         await check(shared,jsonRoot,401,{headers:wrong});
         await check(shared,jsonRoot,200,{headers:sharedHeaders});
         await check(shared,root,200,{headers:unpadded});
+        // LuaSocket sends this Connection option even without a TE field.
+        const luaSocketFeed = headers => new Promise((resolve, reject) => {
+            httpRequest(shared.url + root, {headers, signal: AbortSignal.timeout(5000)}, async response => {
+                try {
+                    response.setEncoding('utf8');
+                    let body = '';
+                    for await (const chunk of response) body += chunk;
+                    resolve({status:response.statusCode, body});
+                } catch (error) { reject(error); }
+            }).on('error', reject).end();
+        });
+        for (const extra of [{connection:'close'}, {connection:'close, TE'}, {connection:'close, te', te:'trailers'}]) {
+            const reply = await luaSocketFeed({...sharedHeaders, ...extra, accept:'application/atom+xml'});
+            assert.equal(reply.status, 200, JSON.stringify(extra));
+            assert.match(reply.body, /<feed[\s>]/);
+        }
+        assert.equal((await luaSocketFeed({connection:'close, TE'})).status, 401);
         await privateFeed(shared,feed,scoped.id,sharedHeaders);
         await check(shared,otpFeed,401,{headers:sharedHeaders});
         await privateFeed(shared,otpFeed,otp.id,app);
@@ -1492,15 +1510,16 @@ async function verifyLibraryPassword(binary, root) {
         try {
             for (const token of [imported,issued])
                 assert.equal((await ws.request({action:'test',accessToken:token})).message,'inpx-web project is awesome');
-            for (let i=0;i<2;i++)
-                assert.equal((await ws.request({action:'test',accessToken:hash('wrong-'+i)})).error,'need_access_token');
-            const limited = await ws.request({action:'test',accessToken:hash('wrong-limit')});
-            assert.equal(limited.errorCode,'INPX_LOGIN_RATE_LIMIT');
-            assert(limited.retryAfterMs>0);
             const config = await ws.request({action:'get-config',accessToken:issued});
             assert.equal(config.freeAccess,false);
             assert.equal((await ws.request({action:'logout',accessToken:issued,csrfToken:config.csrfToken})).success,true);
             assert.equal((await ws.request({action:'test',accessToken:issued})).error,'need_access_token');
+            assert.equal((await ws.request({action:'test',accessToken:hash('wrong-0')})).error,'need_access_token');
+            const limited = await ws.request({action:'test',accessToken:hash('wrong-limit')});
+            assert.equal(limited.errorCode,'INPX_LOGIN_RATE_LIMIT');
+            assert(limited.retryAfterMs>0);
+            assert.equal((await ws.request({action:'test',accessToken:imported})).message,'inpx-web project is awesome');
+            assert.equal((await ws.request({action:'test',accessToken:hash('wrong-after-durable')})).errorCode,'INPX_LOGIN_RATE_LIMIT');
         } finally { ws.close(); }
     } finally { await next.stop(); }
 
@@ -1668,7 +1687,9 @@ async function verifyServiceRoutes(binary, root) {
         await check(exempt,metrics,401);
         await check(exempt,metrics,200,{headers:metricsHeaders});
         const disabled = await check(exempt,abs,404,{headers:proxy});
-        assert.equal((await disabled.json()).configuration.enabled,false);
+        const disabledBody = await disabled.json();
+        assert.equal(disabledBody.error,'Metadata provider is disabled');
+        assert.equal(disabledBody.configuration,undefined);
     } finally { await exempt.stop(); }
     console.log('ok standalone scoped service tokens, Prometheus samples and activity, Audiobookshelf metadata, embedded and signed sidecar covers');
 }
@@ -2885,6 +2906,7 @@ async function verifyResourceProfiles(binary, root) {
                     const status = await threadStatus(client,identity);
                     assert.equal(status.workers,workers);
                     assert(status.workerLimit >= 1 && status.workerLimit <= Math.min(workers ?? 8,2));
+                    assert(status.workerCapacity >= status.workerLimit && status.workerCapacity <= 2);
                 }
                 assert((await set(33)).error);
                 assert.equal((await threadStatus(client,identity)).workers,16);
@@ -3205,9 +3227,10 @@ async function verifyOverview(binary, root) {
         assert(profileAccessToken);
         return (action,options={})=>ws.request({action,...options,userId:'admin',profileAccessToken,csrfToken});
     };
+    const discoveryEnv = {INPX_DISCOVERY_ALLOW_PRIVATE:'true'};
     let server;
     try {
-        server = await start(binary,args);
+        server = await start(binary,args,discoveryEnv);
         let send = await session(server);
         const {found} = await send('bookSearch',{query:{del:'0'}});
         const uid = title=>found.find(row=>row.title===title)._uid;
@@ -3256,7 +3279,7 @@ async function verifyOverview(binary, root) {
         assert.equal((await slow).shelves?.[0]?.id,'external-source');
         ws.close();
         await server.stop();
-        server = await start(binary,args);
+        server = await start(binary,args,discoveryEnv);
         send = await session(server);
         const saved = await send('update-discovery-preferences',{preferences:{}});
         assert.equal(saved.preferences.events[second].impressionCount,3);
@@ -3419,10 +3442,850 @@ async function verifyJembaUpgrade(binary, root) {
     console.log('ok standalone JembaDB upgrade reuses a complete index after a lock and preserves IDs, shelves, bookmarks and progress');
 }
 
+async function verifyLeaseLoss(binary, root) {
+    const data = join(root,'data'), library = join(root,'library');
+    const config = join(root,'config.json'), web = join(root,'web.json');
+    await createFixture(library);
+    await bundle(web);
+    const settings = {
+        server:{host:'127.0.0.1',root:'/reader'},
+        librarySources:[{id:'fixture',inpx:join(library,'smoke.inpx')}],
+        inpxCheckInterval:0,
+    };
+    await fs.writeFile(config,JSON.stringify(settings));
+    const args = ['--standalone','--data-dir='+data,'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
+    const dbMarker = join(data,'db','__softlock');
+
+    // Case 1: __softlock replaced while server is serving with an open WebSocket.
+    const first = await start(binary,args);
+    let ws;
+    try {
+        ws = await wsClient(first.url,await browserCookie(first.url));
+        const search = await ws.request({action:'bookSearch',query:{title:'=Packaged smoke book'}});
+        assert.equal(search.found?.length,1,search.error);
+        const wsClosed = once(ws.socket,'close',{signal:AbortSignal.timeout(5000)});
+        await fs.unlink(dbMarker);
+        await fs.writeFile(dbMarker,'different owner');
+        await wsClosed;
+        const exited = await Promise.race([first.settled.then(()=>true),sleep(5000,false,{ref:false})]);
+        assert.equal(exited,true,'Server must exit promptly when catalogue lease is lost');
+        assert.equal(first.child.signalCode,null);
+        assert.notEqual(first.child.exitCode,0,'Server must exit with non-zero code on lease loss');
+        assert.match(first.output(),/catalogue lease lost/i);
+        assert.equal(await fs.readFile(dbMarker,'utf8'),'different owner','Exiting server must not delete the replacement marker');
+        const unreachable = await fetch(first.url+'/ready',{signal:AbortSignal.timeout(1000)}).catch(()=>null);
+        assert.equal(unreachable,null,'Stopped server must no longer accept requests');
+    } finally {
+        ws?.close();
+        await first.stop();
+        await fs.rm(dbMarker,{force:true});
+    }
+
+    // Case 2: Fresh server reopens cleanly (stores were closed) and exits non-zero when __softlock is removed.
+    const second = await start(binary,args);
+    try {
+        await fs.unlink(dbMarker);
+        const exited = await Promise.race([second.settled.then(()=>true),sleep(5000,false,{ref:false})]);
+        assert.equal(exited,true,'Server must exit promptly when __softlock is removed');
+        assert.equal(second.child.signalCode,null);
+        assert.notEqual(second.child.exitCode,0);
+    } finally {
+        await second.stop();
+        await fs.rm(dbMarker,{force:true});
+    }
+
+    // Case 3: Losing the web-access lease also stops the server and exits non-zero.
+    await fs.writeFile(config,JSON.stringify({...settings,accessPassword:'lease-loss-pass'}));
+    const webAccessMarker = join(data,'web-access','__softlock');
+    const third = await start(binary,args);
+    try {
+        await fs.unlink(webAccessMarker);
+        await fs.writeFile(webAccessMarker,'other auth owner');
+        const exited = await Promise.race([third.settled.then(()=>true),sleep(5000,false,{ref:false})]);
+        assert.equal(exited,true,'Server must exit promptly when web-access lease is lost');
+        assert.equal(third.child.signalCode,null);
+        assert.notEqual(third.child.exitCode,0);
+        assert.equal(await fs.readFile(webAccessMarker,'utf8'),'other auth owner');
+    } finally {
+        await third.stop();
+        await fs.rm(webAccessMarker,{force:true});
+    }
+    console.log('ok standalone server closes stores and exits non-zero on catalogue or web-access lease loss');
+}
+
+async function verifyOpenAiSpeech(binary, root) {
+    const library = join(root,'library'), data = join(root,'data');
+    const config = join(root,'config.json'), web = join(root,'web.json');
+    await fs.mkdir(library,{recursive:true});
+    const sentence1 = 'The rain tapped softly against the observatory glass while the navigator charted a fresh constellation across the northern sky.';
+    const sentence2 = 'Every chapter brought a new horizon, carrying quiet lanterns across distant harbors and winding coastal paths.';
+    const fb2 = `<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+        <description><title-info><book-title>OpenAI Speech Fixture</book-title><lang>en</lang></title-info></description>
+        <body>
+            <section><title><p>Chapter One</p></title>
+                <p>${Array(24).fill(sentence1).join(' ')}</p>
+                <p>***</p>
+            </section>
+            <section><title><p>Chapter Two</p></title>
+                <p>${Array(24).fill(sentence2).join(' ')}</p>
+            </section>
+        </body></FictionBook>`;
+    const inpx = join(library,'openai-speech.inpx');
+    const row = ['Tester,OpenAI:','sf:','OpenAI Speech Fixture','','0','1',String(Buffer.byteLength(fb2)),'1','0','fb2','2026-11-28','en','0',''].join('\x04');
+    await fs.writeFile(inpx,await zip([['collection.info','OpenAI TTS fixture\n'],['openai-speech.inp',row+'\n']]));
+    await fs.writeFile(join(library,'openai-speech.zip'),await zip([['1.fb2',fb2]]));
+    await bundle(web);
+    await fs.writeFile(config,JSON.stringify({
+        server:{host:'127.0.0.1',root:'/reader'},
+        librarySources:[{id:'speech',inpx}],
+        inpxCheckInterval:0,
+    }));
+    const args = ['--standalone','--data-dir='+data,'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
+
+    // SSRF protection must reject cloud metadata URLs for OpenAI TTS too.
+    const ssrf = spawnSync(binary,[...args,'--port=0'],{
+        env:{...environment(),INPX_TTS_ENABLED:'true',INPX_TTS_PROVIDER:'openai',INPX_TTS_URL:'http://169.254.169.254'},
+        encoding:'utf8',timeout:10000,windowsHide:true,
+    });
+    assert.notEqual(ssrf.status,0,'OpenAI TTS must reject cloud metadata URLs');
+    assert.match(ssrf.stderr,/метаданных/i);
+
+    const makeMp3Chunk = (fillByte, label) => {
+        const tagPayload = Buffer.from(label,'ascii');
+        const size = tagPayload.length;
+        const id3 = Buffer.concat([
+            Buffer.from([0x49,0x44,0x33,0x03,0x00,0x00,
+                (size >> 21) & 0x7f,(size >> 14) & 0x7f,(size >> 7) & 0x7f,size & 0x7f]),
+            tagPayload,
+        ]);
+        const frame = Buffer.alloc(417,fillByte);
+        frame[0] = 0xff; frame[1] = 0xfb; frame[2] = 0x90; frame[3] = 0x00;
+        return {full:Buffer.concat([id3,frame]),frame};
+    };
+
+    const unexpectedPaths = [];
+    const requests = [];
+    const voiceChunks = new Map();
+    const gates = new Map();
+    const armGate = key => {
+        let onHit, release;
+        const hit = new Promise(resolve=>{onHit = resolve;});
+        const wait = new Promise(resolve=>{release = resolve;});
+        gates.set(key,{hit,onHit,wait,release});
+        return {hit,release};
+    };
+
+    const mock = createServer(async(req,res)=>{
+        if (req.method !== 'POST' || req.url !== '/v1/audio/speech') {
+            unexpectedPaths.push(`${req.method} ${req.url}`);
+            res.writeHead(404,{'content-type':'application/json'}).end('{"error":"not found"}');
+            return;
+        }
+        if (req.headers.authorization !== 'Bearer openai-fixture-secret') {
+            res.writeHead(401,{'content-type':'application/json'}).end('{"error":"unauthorized"}');
+            return;
+        }
+        const raw = [];
+        for await (const part of req) raw.push(part);
+        const body = JSON.parse(Buffer.concat(raw).toString('utf8'));
+        const list = voiceChunks.get(body.voice) || [];
+        const chunkIndex = list.length;
+        const chunk = makeMp3Chunk(0x10 + (chunkIndex % 200),`CHUNK-${body.voice}-${chunkIndex}`);
+        list.push({body,chunk});
+        voiceChunks.set(body.voice,list);
+        requests.push({auth:req.headers.authorization,body,chunkIndex});
+
+        const gate = gates.get(`${body.voice}:${chunkIndex}`);
+        if (gate) {
+            gate.onHit();
+            await gate.wait;
+        }
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200,{'content-type':'audio/mpeg','content-length':String(chunk.full.length)});
+        res.end(chunk.full);
+    });
+    mock.listen(0,'127.0.0.1');
+    await once(mock,'listening');
+    const mockUrl = 'http://127.0.0.1:'+mock.address().port;
+
+    const env = {
+        INPX_TTS_ENABLED:'true',
+        INPX_TTS_PROVIDER:'openai',
+        INPX_TTS_URL:mockUrl,
+        INPX_TTS_MODEL:'kokoro-test',
+        INPX_TTS_API_KEY:'openai-fixture-secret',
+        INPX_TTS_VOICES:'af_heart, alloy , custom-ru',
+    };
+    const server = await start(binary,args,env);
+    let ws;
+    const waitStatus = async (send, jobId, predicate, label) => {
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+            const status = await send('get-reader-audio-status',{jobId});
+            if (predicate(status)) return status;
+            await sleep(30);
+        }
+        assert.fail(`Timed out waiting for ${label}`);
+    };
+    try {
+        const cookie = await browserCookie(server.url);
+        ws = await wsClient(server.url,cookie);
+        const configReply = await ws.request({action:'get-config'});
+        assert.equal(configReply.ttsEnabled,true);
+        assert.equal(configReply.ttsProvider,'openai');
+        assert.equal(configReply.ttsSupportsOptions,false);
+        const expectedVoices = [
+            {id:'af_heart',name:'af_heart'},
+            {id:'alloy',name:'Alloy'},
+            {id:'custom-ru',name:'custom-ru'},
+        ];
+        assert.deepEqual(configReply.ttsVoices,expectedVoices);
+
+        const login = await ws.request({action:'login-user-profile',login:'admin',password:'fixture-admin',csrfToken:configReply.csrfToken});
+        assert(login.profileAccessToken,login.error);
+        const send = (action, fields = {}) => ws.request({
+            action,userId:login.userId,profileAccessToken:login.profileAccessToken,csrfToken:configReply.csrfToken,...fields,
+        });
+        const bookUid = (await send('bookSearch',{query:{title:'=OpenAI Speech Fixture'}})).found[0]._uid;
+
+        const plan = await send('get-reader-audio-plan',{bookUid,mode:'book'});
+        assert.equal(plan.error,undefined);
+        assert.equal(plan.provider,'openai');
+        assert.equal(plan.supportsOptions,false);
+        assert.equal(plan.engineId,'openai:kokoro-test');
+        assert.deepEqual(plan.voices,expectedVoices);
+        assert.equal(plan.estimate.charactersPerSecond,60);
+        assert.equal(plan.estimate.measured,false);
+        assert.equal(plan.estimate.warmupSeconds,0);
+        assert(plan.estimate.totalSeconds > 0);
+        assert.deepEqual(unexpectedPaths,[],'OpenAI provider must not require Silero /health or /estimate');
+
+        const badVoice = await send('preview-reader-voice',{speaker:'xenia',sampleText:'English preview text.'});
+        assert.match(badVoice.error,/Неизвестный голос/);
+
+        const previewStart = await send('preview-reader-voice',{sampleText:'Hello world from OpenAI TTS preview.'});
+        assert.equal(previewStart.error,'');
+        assert.equal(previewStart.speaker,'af_heart');
+        assert.equal(previewStart.provider,'openai');
+        assert.equal(previewStart.engineId,'openai:kokoro-test');
+        const previewReady = await waitStatus(send,previewStart.id,s=>s.state==='ready','OpenAI English preview');
+        assert(previewReady.url);
+        const previewAudio = await fetch(server.url+previewReady.url);
+        assert.equal(previewAudio.status,200);
+        assert.equal(previewAudio.headers.get('content-type'),'audio/mpeg');
+        assert.equal(previewAudio.headers.get('cache-control'),'private, no-store');
+        assert.deepEqual(await bytes(previewAudio),voiceChunks.get('af_heart')[0].chunk.full);
+        assert.equal((await fetch(server.url+previewReady.url.split('?')[0])).status,404);
+        assert.equal(requests[0].body.model,'kokoro-test');
+        assert.equal(requests[0].body.voice,'af_heart');
+        assert.equal(requests[0].body.response_format,'mp3');
+        assert.equal(requests[0].body.input,'Hello world from OpenAI TTS preview.');
+
+        // Multi-chunk synthesis: verify chunking, progress, ID3v2 stripping on chunks 1..N, playback, and speed measurement.
+        const progressGate = armGate('alloy:1');
+        const synth = await send('prepare-reader-audio',{
+            bookUid,mode:'book',chapterIndex:0,speaker:'alloy',consumerId:'openai-multi-chunk-consumer',
+        });
+        assert.equal(synth.error,'');
+        assert.equal(synth.provider,'openai');
+        try {
+            await Promise.race([progressGate.hit,sleep(10000).then(()=>{throw new Error('Chunk 2 did not start');})]);
+            const mid = await waitStatus(send,synth.id,s=>s.state==='generating' && s.progress > 0 && s.progress < 1,'chunk progress update');
+            assert.equal(mid.provider,'openai');
+            assert(mid.remainingSeconds !== null && mid.remainingSeconds >= 0);
+        } finally {
+            progressGate.release();
+        }
+        const synthReady = await waitStatus(send,synth.id,s=>s.state==='ready','OpenAI multi-chunk completion');
+        const alloyParts = voiceChunks.get('alloy') || [];
+        assert(alloyParts.length >= 3,`Expected >= 3 chunks, got ${alloyParts.length}`);
+        for (const entry of alloyParts) {
+            assert.equal(entry.body.model,'kokoro-test');
+            assert.equal(entry.body.voice,'alloy');
+            assert.equal(entry.body.response_format,'mp3');
+            assert(entry.body.input.length > 0 && entry.body.input.length <= 2500);
+            assert(!entry.body.input.includes('***'));
+        }
+        const expectedMp3 = Buffer.concat([
+            alloyParts[0].chunk.full,
+            ...alloyParts.slice(1).map(entry=>entry.chunk.frame),
+        ]);
+        const downloaded = await fetch(server.url+synthReady.url);
+        assert.equal(downloaded.status,200);
+        assert.deepEqual(await bytes(downloaded),expectedMp3,'Subsequent chunks must strip leading ID3v2 tags before concatenation');
+        const range = await fetch(server.url+synthReady.url,{headers:{range:'bytes=0-63'}});
+        assert.equal(range.status,206);
+        assert.deepEqual(await bytes(range),expectedMp3.subarray(0,64));
+
+        const planAfter = await send('get-reader-audio-plan',{bookUid,mode:'book'});
+        assert.equal(planAfter.estimate.measured,true);
+        assert(planAfter.estimate.charactersPerSecond > 0);
+
+        const requestsBeforeCache = requests.length;
+        const cached = await send('prepare-reader-audio',{bookUid,mode:'book',chapterIndex:0,speaker:'alloy'});
+        assert.equal(cached.state,'ready');
+        assert.equal(cached.id,synth.id);
+        assert.equal(requests.length,requestsBeforeCache,'Cached OpenAI MP3 must not call provider again');
+
+        // Mid-synthesis cancellation must abort the in-flight chunk and skip remaining chunks.
+        const cancelGate = armGate('custom-ru:1');
+        const cancelConsumer = 'openai-cancel-test-consumer';
+        const cancelling = await send('prepare-reader-audio',{
+            bookUid,mode:'book',chapterIndex:0,speaker:'custom-ru',consumerId:cancelConsumer,
+        });
+        assert.equal(cancelling.error,'');
+        try {
+            await Promise.race([cancelGate.hit,sleep(10000).then(()=>{throw new Error('Cancel chunk 2 did not start');})]);
+            const cancelled = await send('cancel-reader-audio',{consumerId:cancelConsumer});
+            assert.equal(cancelled.state,'cancelled');
+            const afterCancel = await send('get-reader-audio-status',{jobId:cancelling.id});
+            assert.equal(afterCancel.state,'cancelled');
+            assert.equal(afterCancel.url,undefined);
+        } finally {
+            cancelGate.release();
+        }
+        const cleanupDeadline = Date.now() + 2000;
+        let speechFiles = [];
+        while (Date.now() < cleanupDeadline) {
+            speechFiles = await fs.readdir(join(data,'speech'));
+            if (!speechFiles.some(name=>name.endsWith('.partial'))) break;
+            await sleep(50);
+        }
+        assert.equal((voiceChunks.get('custom-ru') || []).length,2,'Cancelled synthesis must not request chunk 3');
+        assert(!speechFiles.some(name=>name.endsWith('.partial')),'Partial file must be cleaned up after cancellation');
+        assert(!speechFiles.includes(cancelling.id+'.mp3'),'Cancelled audio must not be published');
+        assert.deepEqual(unexpectedPaths,[]);
+        console.log('ok OpenAI-compatible TTS provider (multilingual chunking, auth, progress, ID3v2 stripping, playback, cache, cancel, SSRF)');
+    } finally {
+        for (const gate of gates.values()) gate.release();
+        ws?.close();
+        await server.stop();
+        mock.closeAllConnections?.();
+        await new Promise(resolve=>mock.close(resolve));
+    }
+}
+
+async function verifyAdminBackupHttpUpload(binary, root) {
+    const {connect, signIn} = require('./rust-events-tests');
+    const library = join(root, 'library'), data = join(root, 'data'), web = join(root, 'web.json');
+    const config = join(root, 'config.json');
+    const password = 'backup-upload-fixture';
+    const archivePassword = 'Пароль архива';
+    await createFixture(library);
+    await bundle(web);
+    await fs.writeFile(config, JSON.stringify({server:{host:'127.0.0.1',root:'/reader'}}));
+    const server = await start(binary, [
+        '--standalone', '--config='+config, '--data-dir='+data,
+        '--lib-dir='+library, '--web-bundle='+web, '--admin-password='+password,
+    ], {INPX_WS_MESSAGE_LIMIT_MB:'2'});
+    let admin, reader;
+    try {
+        admin = await connect(server.url, '/reader');
+        assert(admin.config.clientApi.features.includes('adminBackupHttpUpload'));
+        const identity = await signIn(admin, 'admin', password);
+        const send = async (action, fields) => {
+            const result = await admin.send(action, {...identity,...fields});
+            assert(!result.error, result.error);
+            return result;
+        };
+        const adminHeaders = {
+            cookie:admin.cookie,
+            'x-inpx-csrf-token':admin.config.csrfToken,
+            'x-inpx-profile-token':identity.profileAccessToken,
+        };
+        const makeBackup = async () => {
+            const {link} = await send('create-admin-backup');
+            const response = await fetch(server.url+link, {headers:{cookie:admin.cookie}});
+            assert.equal(response.status, 200);
+            return bytes(response);
+        };
+        const plain = await makeBackup();
+        const legacy = await send('preview-admin-backup', {data:{contentBase64:plain.toString('base64')}});
+        assert.equal(legacy.fingerprint, createHash('sha256').update(plain).digest('hex'));
+        await send('create-user-profile', {profile:{login:'reader',name:'Reader',password}});
+        reader = await connect(server.url, '/reader');
+        await signIn(reader, 'reader', password);
+        await send('admin-backup-vault', {operation:'update',options:{password:archivePassword}});
+        await fs.writeFile(join(data,'discovery-cache.json'), JSON.stringify({
+            fixture:randomBytes(13*1024*1024).toString('base64'),
+        }));
+        const encrypted = await makeBackup();
+        assert(encrypted.length > 13*1024*1024);
+        const base = server.url+'/reader/admin-backups/';
+        const upload = async (operation, archive, headers, fields = {}, streamed = false) => {
+            const form = new FormData();
+            for (const [name,value] of Object.entries(fields)) form.append(name,value);
+            form.append('file', new Blob([archive]), 'backup.zip');
+            try {
+                if (!streamed) return await fetch(base+operation, {method:'POST',headers,body:form});
+                const encoded = new Request(base+operation, {method:'POST',body:form});
+                return await fetch(base+operation, {
+                    method:'POST', headers:{...headers,'content-type':encoded.headers.get('content-type')},
+                    body:encoded.body, duplex:'half',
+                });
+            } catch (error) {
+                throw new Error(`Backup ${operation} with ${archive.length} bytes (streamed=${streamed})`, {cause:error});
+            }
+        };
+        const rejectedUpload = (headers, size = plain.length+1024, type = 'multipart/form-data; boundary=fixture') => new Promise((resolve, reject) => {
+            const request = httpRequest(base+'preview', {
+                method:'POST',
+                signal:AbortSignal.timeout(10000),
+                headers:{...headers,expect:'100-continue','content-type':type,'content-length':size},
+            }, response => {
+                response.resume();
+                resolve(response.statusCode);
+                request.destroy();
+            });
+            request.on('error',reject);
+            request.flushHeaders();
+        });
+        assert.equal(await rejectedUpload({}), 401);
+        assert.equal(await rejectedUpload({cookie:admin.cookie}), 403);
+        assert.equal(await rejectedUpload({
+            cookie:reader.cookie, 'x-inpx-csrf-token':reader.config.csrfToken,
+        }), 403);
+        assert.equal(await rejectedUpload(adminHeaders, 7, 'text/plain'), 415);
+        const plainResponse = await upload('preview', plain, adminHeaders);
+        assert.equal(plainResponse.status, 200);
+        assert.equal((await plainResponse.json()).fingerprint, legacy.fingerprint);
+        await send('update-admin-runtime', {settings:{backupUploadLimitMb:12}});
+        assert.equal(await rejectedUpload(adminHeaders, encrypted.length+1024), 413);
+        const overLimit = encrypted.subarray(0, 12*1024*1024+1);
+        assert.equal((await upload('preview', overLimit, adminHeaders, {password:archivePassword}, true)).status, 413);
+        await send('update-admin-runtime', {settings:{backupUploadLimitMb:32}});
+        const preview = await upload('preview', encrypted, adminHeaders, {password:archivePassword}, true);
+        assert.equal(preview.status, 200, preview.status === 200 ? '' : await preview.text());
+        assert.match(preview.headers.get('cache-control'),/private, no-store/);
+        const metadata = await preview.json();
+        assert.equal(metadata.encrypted, true);
+        assert.equal(metadata.fingerprint, createHash('sha256').update(encrypted).digest('hex'));
+        assert.equal((await upload('restore', encrypted, adminHeaders, {password:archivePassword})).status, 400);
+        const wrong = await upload('restore', encrypted, adminHeaders, {password:archivePassword,fingerprint:'0'.repeat(64)});
+        assert.equal(wrong.status, 400);
+        assert.match((await wrong.json()).error,/изменился/);
+        const restored = await upload('restore', encrypted, adminHeaders, {
+            password:archivePassword, fingerprint:metadata.fingerprint,
+        });
+        assert.equal(restored.status, 200, restored.status === 200 ? '' : await restored.text());
+        assert.equal((await restored.json()).success, true);
+        assert.equal(await rejectedUpload(adminHeaders), 403);
+        const sizeMiB = (encrypted.length / (1024 * 1024)).toFixed(1);
+        console.log(`ok ${sizeMiB} MiB multipart backup preview and restore, WebSocket compatibility, permissions, CSRF, and upload limits`);
+    } finally {
+        admin?.close();
+        reader?.close();
+        await server.stop();
+    }
+}
+
+async function verifyReaderBookHttp(binary, root) {
+    const {connect} = require('./rust-events-tests');
+    const library = join(root, 'library'), data = join(root, 'data'), web = join(root, 'web.json');
+    const config = join(root, 'config.json');
+    const adminPassword = 'reader-http-admin-fixture';
+    const libPassword = 'reader-http-library-secret';
+    await createFixture(library);
+    await bundle(web);
+
+    const rawGet = (url, headers = {}) => new Promise((resolve, reject) => {
+        const req = httpRequest(url, {
+            method: 'GET',
+            headers,
+            signal: AbortSignal.timeout(10000),
+        }, res => {
+            const chunks = [];
+            res.on('data', chunk => chunks.push(chunk));
+            res.on('end', () => resolve({
+                status: res.statusCode,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+            }));
+            res.on('error', reject);
+        });
+        req.on('error', reject);
+        req.end();
+    });
+
+    await fs.writeFile(config, JSON.stringify({server: {host: '127.0.0.1', root: '/reader'}}));
+    const args = [
+        '--standalone', '--config=' + config, '--data-dir=' + data,
+        '--lib-dir=' + library, '--web-bundle=' + web, '--admin-password=' + adminPassword,
+    ];
+
+    let uid = '';
+    const server = await start(binary, args);
+    let client;
+    try {
+        client = await connect(server.url, '/reader');
+        assert(client.config.clientApi.features.includes('readerBookHttp'));
+        const found = await client.send('bookSearch', {query: {title: '=Packaged smoke book', del: '0'}});
+        assert.equal(found.found.length, 1, found.error);
+        uid = found.found[0]._uid;
+
+        const wsBook = await client.send('get-book-info', {bookUid: uid, readerOnly: true});
+        assert(!wsBook.error, wsBook.error);
+        assert.equal(wsBook.bookInfo.book._uid, uid);
+
+        const endpoint = `${server.url}/reader/reader-book?uid=${encodeURIComponent(uid)}`;
+        const gz = await rawGet(endpoint, {cookie: client.cookie, 'accept-encoding': 'gzip'});
+        assert.equal(gz.status, 200, gz.body.toString('utf8'));
+        assert.equal(gz.headers['content-encoding'], 'gzip');
+        assert.match(String(gz.headers['content-type'] || ''), /application\/json/i);
+        assert.match(String(gz.headers['cache-control'] || ''), /private, no-store/);
+        assert.match(String(gz.headers['vary'] || ''), /accept-encoding/i);
+        const gzBook = JSON.parse(gunzipSync(gz.body).toString('utf8'));
+        assert.equal(gzBook.bookInfo.book._uid, uid);
+        assert.equal(gzBook.bookInfo.book.title, wsBook.bookInfo.book.title);
+        assert.deepEqual(gzBook.bookInfo.fb2, wsBook.bookInfo.fb2);
+
+        const raw = await rawGet(endpoint, {cookie: client.cookie, 'accept-encoding': 'identity'});
+        assert.equal(raw.status, 200, raw.body.toString('utf8'));
+        assert.equal(raw.headers['content-encoding'], undefined);
+        assert.match(String(raw.headers['cache-control'] || ''), /private, no-store/);
+        assert.match(String(raw.headers['vary'] || ''), /accept-encoding/i);
+        const rawBook = JSON.parse(raw.body.toString('utf8'));
+        assert.equal(rawBook.bookInfo.book._uid, uid);
+        assert.equal(rawBook.bookInfo.book.title, wsBook.bookInfo.book.title);
+        assert.deepEqual(rawBook.bookInfo.fb2, wsBook.bookInfo.fb2);
+
+        const missing = await rawGet(`${server.url}/reader/reader-book`, {
+            cookie: client.cookie, 'accept-encoding': 'identity',
+        });
+        assert.equal(missing.status, 400);
+        assert.ok(JSON.parse(missing.body.toString('utf8')).error);
+
+        const unknown = await rawGet(`${server.url}/reader/reader-book?uid=nonexistent-reader-book-uid`, {
+            cookie: client.cookie, 'accept-encoding': 'identity',
+        });
+        assert.equal(unknown.status, 404);
+        assert.ok(JSON.parse(unknown.body.toString('utf8')).error);
+    } finally {
+        client?.close();
+        await server.stop();
+    }
+
+    await fs.writeFile(config, JSON.stringify({
+        server: {host: '127.0.0.1', root: '/reader'},
+        requireAuth: true,
+        authMode: 'local',
+        allowAnonymousAccess: false,
+        accessPassword: libPassword,
+    }));
+    const protectedServer = await start(binary, args);
+    let ws;
+    try {
+        const endpoint = `${protectedServer.url}/reader/reader-book?uid=${encodeURIComponent(uid)}`;
+        const noAccess = await rawGet(endpoint, {'accept-encoding': 'identity'});
+        assert.equal(noAccess.status, 401);
+        assert.equal(JSON.parse(noAccess.body.toString('utf8')).error, 'need_access_token');
+
+        const cookie = await browserCookie(protectedServer.url);
+        ws = await wsClient(protectedServer.url, cookie);
+        const probe = await ws.request({});
+        assert.equal(probe.error, 'need_access_token');
+        const accessToken = createHash('sha256').update(libPassword + probe.salt).digest('hex');
+        const cfg = await ws.request({action: 'get-config', accessToken});
+        assert.equal(cfg.profileLoginRequired, true);
+
+        const noProfile = await rawGet(endpoint, {
+            cookie, 'x-inpx-access-token': accessToken, 'accept-encoding': 'identity',
+        });
+        assert.equal(noProfile.status, 401);
+        assert.equal(JSON.parse(noProfile.body.toString('utf8')).error, 'need_profile_login');
+
+        const login = await ws.request({
+            action: 'login-user-profile',
+            csrfToken: cfg.csrfToken,
+            accessToken,
+            login: 'admin',
+            password: adminPassword,
+        });
+        assert.equal(login.userId, 'admin', login.error);
+
+        const authorized = await rawGet(endpoint, {
+            cookie,
+            'x-inpx-access-token': accessToken,
+            'x-inpx-profile-token': login.profileAccessToken,
+            'accept-encoding': 'gzip',
+        });
+        assert.equal(authorized.status, 200, authorized.body.toString('utf8'));
+        assert.equal(authorized.headers['content-encoding'], 'gzip');
+        const authorizedBook = JSON.parse(gunzipSync(authorized.body).toString('utf8'));
+        assert.equal(authorizedBook.bookInfo.book._uid, uid);
+    } finally {
+        ws?.close();
+        await protectedServer.stop();
+    }
+    console.log('ok streaming gzip/identity /reader-book HTTP endpoint, error codes, library password and profile auth');
+}
+
+async function verifyProfileGenreFilters(binary, root) {
+    const {connect} = require('./rust-events-tests');
+    const library = join(root, 'library'), data = join(root, 'data'), web = join(root, 'web.json');
+    const config = join(root, 'config.json');
+    const adminPassword = 'genre-filter-admin-fixture';
+    await fs.mkdir(library, {recursive: true});
+    await bundle(web);
+
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const makeFb2 = title =>
+        '<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">'
+        + `<description><title-info><book-title>${title}</book-title><coverpage><image l:href="#cover"/></coverpage><lang>ru</lang></title-info></description>`
+        + `<body><section><p>Текст книги ${title}</p></section></body><binary id="cover" content-type="image/png">${png}</binary></FictionBook>`;
+    const books = [
+        {id: '1', author: 'Сказочник,Иван:', genre: 'child_tale:', title: 'Книга сказок', body: makeFb2('Книга сказок')},
+        {id: '2', author: 'Фантаст,Пётр:', genre: 'sf:', title: 'Книга звёзд', body: makeFb2('Книга звёзд')},
+        {id: '3', author: 'Романист,Олег:', genre: 'love_erotica:', title: 'Книга страсти', body: makeFb2('Книга страсти')},
+    ];
+    const rows = books.map(book => [
+        book.author, book.genre, book.title, '', '0', book.id, String(Buffer.byteLength(book.body)),
+        book.id, '0', 'fb2', '2026-10-10', 'ru', '0', '',
+    ].join('\x04')).join('\n') + '\n';
+    await fs.writeFile(join(library, 'genres.inpx'), await zip([
+        ['collection.info', 'Жанровый фильтр\n'],
+        ['version.info', '20261010'],
+        ['genres.inp', rows],
+    ]));
+    await fs.writeFile(join(library, 'genres.zip'), await zip(books.map(book => [`${book.id}.fb2`, book.body])));
+    await fs.writeFile(config, JSON.stringify({
+        server: {host: '127.0.0.1', root: '/reader'},
+        opds: {enabled: true, root: '/opds', auth: {enabled: false}},
+        allowRemoteLib: true,
+    }));
+
+    const args = [
+        '--standalone', '--config=' + config, '--data-dir=' + data,
+        '--lib-dir=' + library, '--web-bundle=' + web, '--admin-password=' + adminPassword,
+    ];
+    const server = await start(binary, args);
+    let adminClient, kidClient, teenClient;
+    try {
+        adminClient = await connect(server.url, '/reader');
+        assert(adminClient.config.clientApi.features.includes('profileGenreFilter'));
+        const adminLogin = await adminClient.send('login-user-profile', {login: 'admin', password: adminPassword});
+        assert.equal(adminLogin.userId, 'admin', adminLogin.error);
+        const adminAuth = {userId: 'admin', profileAccessToken: adminLogin.profileAccessToken};
+
+        const allBooks = await adminClient.send('bookSearch', {query: {del: '0'}, ...adminAuth});
+        assert.equal(allBooks.found.length, 3, allBooks.error);
+        const byTitle = Object.fromEntries(allBooks.found.map(book => [book.title, book._uid]));
+        const childUid = byTitle['Книга сказок'];
+        const eroticaUid = byTitle['Книга страсти'];
+        assert(childUid && eroticaUid);
+
+        const savedPreset = await adminClient.send('save-genre-filter-preset', {
+            preset: {name: 'Без 18+ тест', mode: 'exclude', genres: ['love_erotica'], child: false},
+            ...adminAuth,
+        });
+        assert(!savedPreset.error, savedPreset.error);
+        assert.equal(savedPreset.genreFilterPresets.length, 1);
+
+        const dupPreset = await adminClient.send('save-genre-filter-preset', {
+            preset: {name: 'без 18+ тест', mode: 'exclude', genres: ['love_erotica'], child: false},
+            ...adminAuth,
+        });
+        assert.match(String(dupPreset.error || ''), /уже существует/i);
+
+        const adminCfg = await adminClient.send('get-config', adminAuth);
+        assert.equal(adminCfg.genreFilterPresets.length, 1);
+
+        const adminRestrict = await adminClient.send('set-user-genre-filter', {
+            targetUserId: 'admin',
+            genreFilter: {mode: 'exclude', genres: ['love_erotica'], child: false},
+            ...adminAuth,
+        });
+        assert.match(String(adminRestrict.error || ''), /администратора/i);
+
+        const kidCreated = await adminClient.send('create-user-profile', {
+            profile: {
+                name: 'Ребёнок', login: 'kid', password: 'kid-password-1',
+                opdsEnabled: true, opdsAuthEnabled: true,
+                genreFilter: {mode: 'allow', genres: ['child_tale'], child: true},
+            },
+            ...adminAuth,
+        });
+        assert(!kidCreated.error, kidCreated.error);
+        const kidId = kidCreated.user.id;
+        assert.equal(kidCreated.user.genreFilter.mode, 'allow');
+        assert.equal(kidCreated.user.genreFilter.child, true);
+
+        const teenCreated = await adminClient.send('create-user-profile', {
+            profile: {
+                name: 'Подросток', login: 'teen', password: 'teen-password-1',
+                opdsEnabled: true, opdsAuthEnabled: true,
+                genreFilter: {mode: 'exclude', genres: ['love_erotica'], child: false},
+            },
+            ...adminAuth,
+        });
+        assert(!teenCreated.error, teenCreated.error);
+
+        kidClient = await connect(server.url, '/reader');
+        const kidLogin = await kidClient.send('login-user-profile', {login: 'kid', password: 'kid-password-1'});
+        assert.equal(kidLogin.userId, kidId, kidLogin.error);
+        const kidAuth = {userId: kidId, profileAccessToken: kidLogin.profileAccessToken};
+
+        const kidCfg = await kidClient.send('get-config', kidAuth);
+        assert.equal(kidCfg.currentUserProfile.genreFilter.mode, 'allow');
+        assert.equal(kidCfg.currentUserProfile.genreFilter.child, true);
+        assert.equal(kidCfg.genreFilterPresets, undefined);
+
+        const kidSearch = await kidClient.send('bookSearch', {query: {del: '0'}, ...kidAuth});
+        assert.deepEqual(kidSearch.found.map(book => book.title), ['Книга сказок']);
+
+        const kidBrowse = await kidClient.send('catalog-browse', {options: {kind: 'author'}, ...kidAuth});
+        assert(!kidBrowse.error, kidBrowse.error);
+        const browseItems = Array.isArray(kidBrowse.items) ? kidBrowse.items : (kidBrowse.groups || []).flatMap(g => g.items || []);
+        assert.equal(browseItems.length, 1, JSON.stringify(kidBrowse));
+
+        const kidSuggest = await kidClient.send('catalog-suggest', {options: {query: 'Книга'}, ...kidAuth});
+        assert(!kidSuggest.error, kidSuggest.error);
+        const titleGroup = (kidSuggest.groups || []).find(group => group.kind === 'title');
+        assert.deepEqual((titleGroup?.items || []).map(item => item.book?.title || item.value), ['Книга сказок']);
+
+        const kidGenres = await kidClient.send('get-genre-tree', kidAuth);
+        const kidGenreCodes = kidGenres.genreTree.flatMap(sec => sec.value.map(item => item.value));
+        assert.deepEqual(kidGenreCodes, ['child_tale']);
+
+        const allowedInfo = await kidClient.send('get-book-info', {bookUid: childUid, readerOnly: true, ...kidAuth});
+        assert(!allowedInfo.error, allowedInfo.error);
+        const blockedInfo = await kidClient.send('get-book-info', {bookUid: eroticaUid, readerOnly: true, ...kidAuth});
+        assert.match(String(blockedInfo.error || ''), /ограничений профиля/i);
+        const blockedLink = await kidClient.send('get-book-link', {bookUid: eroticaUid, ...kidAuth});
+        assert.match(String(blockedLink.error || ''), /ограничений профиля/i);
+        const blockedReview = await kidClient.send('get-book-reviews', {bookUid: eroticaUid, ...kidAuth});
+        assert.match(String(blockedReview.error || ''), /ограничений профиля/i);
+        for (const kind of ['reviews', 'rating']) {
+            const blocked = await kidClient.send('get-library-metadata', {kind, bookUid: eroticaUid, ...kidAuth});
+            assert.match(String(blocked.error || ''), /ограничений профиля/i);
+            const allowed = await kidClient.send('get-library-metadata', {kind, bookUid: childUid, ...kidAuth});
+            assert(!allowed.error, allowed.error);
+        }
+        const blockedRatings = await kidClient.send('get-library-metadata', {kind: 'ratings', ...kidAuth});
+        assert.match(String(blockedRatings.error || ''), /Экспорт полного каталога недоступен/);
+        const blockedExport = await kidClient.send('get-inpx-file', kidAuth);
+        assert.match(String(blockedExport.error || ''), /Экспорт полного каталога недоступен/);
+        const adminExport = await adminClient.send('get-inpx-file', adminAuth);
+        assert(adminExport.data, adminExport.error);
+
+        const kidHttpHeaders = {cookie: kidClient.cookie, 'x-inpx-profile-token': kidLogin.profileAccessToken};
+        assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
+        assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
+        assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
+        assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
+        assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
+        assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
+
+        const kidOpdsAuth = {authorization: 'Basic ' + Buffer.from('kid:kid-password-1').toString('base64')};
+        const opdsSearch = await fetch(`${server.url}/opds/v2/search?type=title&term=${encodeURIComponent('Книга')}&user=kid`, {headers: kidOpdsAuth});
+        assert.equal(opdsSearch.status, 200);
+        const opdsSearchBody = await opdsSearch.json();
+        assert.equal(opdsSearchBody.publications.length, 1);
+        assert.match(opdsSearchBody.publications[0].metadata.title, /Книга сказок/);
+        const opdsBlocked = await fetch(`${server.url}/opds/v2/book?uid=${encodeURIComponent(eroticaUid)}&user=kid`, {headers: kidOpdsAuth});
+        assert.equal(opdsBlocked.status, 404);
+        const guestRule = await adminClient.send('set-user-genre-filter', {
+            targetUserId: 'default',
+            genreFilter: {mode: 'exclude', genres: ['love_erotica','child_tale']},
+            ...adminAuth,
+        });
+        assert(!guestRule.error, guestRule.error);
+        const guest = await connect(server.url, '/reader');
+        try {
+            const found = await guest.send('bookSearch', {userId: 'admin', query: {del: '0'}});
+            assert.deepEqual(found.found.map(book => book.title), ['Книга звёзд']);
+        } finally {
+            guest.close();
+        }
+        for (const path of ['book', 'cover']) {
+            const asset = `${server.url}/reader/${path}/by-uid?uid=${encodeURIComponent(eroticaUid)}`;
+            assert.equal((await fetch(asset)).status, 403);
+            assert([401, 404].includes((await fetch(`${asset}&user=admin`)).status));
+            const allowed = `${server.url}/reader/${path}/by-uid?uid=${encodeURIComponent(childUid)}&user=kid`;
+            assert.equal((await fetch(allowed)).status, 401);
+            assert.equal((await fetch(allowed, {headers: kidOpdsAuth})).status, 200);
+        }
+        assert.equal((await fetch(`${server.url}/reader/cover/3`)).status, 403);
+        const kidRoot = await (await fetch(server.url+'/opds/v2?user=kid',{headers:kidOpdsAuth})).json();
+        const template = kidRoot.links.find(link=>link.rel==='search').href;
+        assert(template.endsWith('&query={query}'));
+        const searchPath = template.replace('{query}',encodeURIComponent('Книга'));
+        const searched = await fetch(server.url+searchPath,{headers:kidOpdsAuth});
+        assert.equal(searched.status,200);
+        const [publication] = (await searched.json()).publications;
+        const atom = await fetch(server.url+'/opds/book?'+new URLSearchParams({uid:childUid,user:'kid'}),{headers:kidOpdsAuth});
+        assert.equal(atom.status,200);
+        const atomLinks=[];
+        const parser=require('sax').parser(true);
+        parser.onopentag=node=>{if(node.name==='link')atomLinks.push(node.attributes);};
+        parser.write(await atom.text()).close();
+        for (const [downloads, cover] of [[publication.links, publication.images[0]], [atomLinks, atomLinks.find(link=>link.rel==='http://opds-spec.org/image')]]) {
+            const download=downloads.find(link=>link.rel==='http://opds-spec.org/acquisition' && link.type==='application/fb2+xml');
+            const asset=new URL(download.href,server.url);
+            assert.equal(asset.searchParams.get('user'),kidId);
+            const redirect=await fetch(asset,{headers:kidOpdsAuth,redirect:'manual'});
+            assert.equal(redirect.status,302);
+            const location=new URL(redirect.headers.get('location'),server.url);
+            assert.equal(location.searchParams.get('user'),kidId);
+            const received=await fetch(location,{headers:{...kidOpdsAuth,range:'bytes=0-31'}});
+            assert.equal(received.status,206);
+            assert.equal((await received.arrayBuffer()).byteLength,32);
+            const imageUrl=new URL(cover.href,server.url);
+            assert.equal(imageUrl.searchParams.get('user'),kidId);
+            const image=await fetch(imageUrl,{headers:kidOpdsAuth});
+            assert.equal(image.status,200);
+            assert.equal(image.headers.get('content-type'),'image/png');
+        }
+
+        const kidTrySelfStrip = await kidClient.send('update-user-profile', {
+            targetUserId: kidId,
+            profile: {name: 'Ребёнок', genreFilter: {mode: 'none', genres: [], child: false}},
+            ...kidAuth,
+        });
+        assert.match(String(kidTrySelfStrip.error || ''), /администратор/i);
+        const kidTryPreset = await kidClient.send('save-genre-filter-preset', {
+            preset: {name: 'Взлом', mode: 'exclude', genres: ['sf'], child: false},
+            ...kidAuth,
+        });
+        assert.match(String(kidTryPreset.error || ''), /администратор/i);
+
+        teenClient = await connect(server.url, '/reader');
+        const teenLogin = await teenClient.send('login-user-profile', {login: 'teen', password: 'teen-password-1'});
+        const teenAuth = {userId: teenLogin.userId, profileAccessToken: teenLogin.profileAccessToken};
+        const teenSearch = await teenClient.send('bookSearch', {query: {del: '0'}, ...teenAuth});
+        assert.deepEqual(teenSearch.found.map(book => book.title).sort(), ['Книга звёзд', 'Книга сказок']);
+
+        const cleared = await adminClient.send('set-user-genre-filter', {
+            targetUserId: kidId,
+            genreFilter: {mode: 'none', genres: [], child: false},
+            ...adminAuth,
+        });
+        assert(!cleared.error, cleared.error);
+        const kidAfterClear = await kidClient.send('bookSearch', {query: {del: '0'}, ...kidAuth});
+        assert.equal(kidAfterClear.found.length, 3);
+
+        const deletedPreset = await adminClient.send('delete-genre-filter-preset', {
+            presetId: savedPreset.preset.id,
+            ...adminAuth,
+        });
+        assert(!deletedPreset.error, deletedPreset.error);
+        assert.equal(deletedPreset.genreFilterPresets.length, 0);
+    } finally {
+        kidClient?.close();
+        teenClient?.close();
+        adminClient?.close();
+        await server.stop();
+    }
+    console.log('ok per-profile genre filters (allow/exclude, presets, WS, HTTP, OPDS, admin-only enforcement)');
+}
+
 (async()=>{
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        await verifyProfileGenreFilters(binary,join(root,'genre-filters'));
+        await verifyAdminBackupHttpUpload(binary,join(root,'backup-upload'));
+        await verifyReaderBookHttp(binary,join(root,'reader-book-http'));
         await verifyStandaloneIpv6(binary,join(root,'ipv6'));
         await verifyDirectAdmin(binary,join(root,'direct-admin'));
         await verify(binary,root);
@@ -3443,7 +4306,9 @@ async function verifyJembaUpgrade(binary, root) {
         await verifyRuntimeSettings(binary,join(root,'runtime-settings'));
         await verifyResourceProfiles(binary,join(root,'resource-profiles'));
         await verifyMobileEvents(binary,join(root,'mobile-events'));
+        await verifyOpenAiSpeech(binary,join(root,'openai-speech'));
         await verifyJembaUpgrade(binary,join(root,'jemba-upgrade'));
+        await verifyLeaseLoss(binary,join(root,'lease-loss'));
     }
     finally { await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:200}); }
 })().catch(error=>{console.error(error);process.exitCode=1;});

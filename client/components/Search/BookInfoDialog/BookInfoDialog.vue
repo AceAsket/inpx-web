@@ -237,10 +237,7 @@
             </q-btn>
         </template>
 
-        <DialogSurface v-model="imageDialogVisible" variant="book-image">
-            <template #header>{{ viewedImage?.label }}</template>
-            <img v-if="viewedImage" :src="viewedImage.src" :alt="viewedImage.label" class="book-info-viewed-image" />
-        </DialogSurface>
+        <BookImageDialog v-model="imageDialogVisible" :src="viewedImage?.src" :label="viewedImage?.label" />
 
         <q-dialog v-model="metadataDialogVisible">
             <q-card class="metadata-edit-card">
@@ -276,16 +273,19 @@
 import vueComponent from '../../vueComponent.js';
 
 import DialogSurface from '../../share/DialogSurface.vue';
+import BookImageDialog from '../../share/BookImageDialog.vue';
 import BookCover from '../../Library/BookCover.vue';
 import {ebookReaderUrl} from '../../Library/libraryModel';
 import LoadingState from '../../share/LoadingState.vue';
 import Fb2Parser from '../../../../server/core/fb2/Fb2Parser';
 const {escapeHtml, safeHtml} = require('../../../../shared/safeHtml');
 import * as utils from '../../../share/utils';
-import _ from 'lodash';
+import cloneDeep from 'lodash/cloneDeep';
+const _ = {cloneDeep};
 
 const componentOptions = {
     components: {
+        BookImageDialog,
         DialogSurface,
         BookCover,
         LoadingState,
@@ -480,10 +480,6 @@ class BookInfoDialog {
         } finally {
             this.metadataSaving = false;
         }
-    }
-
-    get config() {
-        return this.$store.state.config;
     }
 
     get lightReaderUrl() {return ebookReaderUrl(this.book, this.config);}
@@ -831,7 +827,7 @@ class BookInfoDialog {
         return safeHtml(marked)
             .replace(/\uE000(\d+)\uE001/g, (match, index) => {
                 const src = imageMap.get(String(ids[index]));
-                return (src && /^data:image\/[\w.+-]+;base64,[\w+/=\s]+$/.test(src) ? `<img src="${src}" class="fb2-inline-image" alt="">` : '');
+                return (src && /^data:image\/(?:png|jpe?g|gif|webp);base64,[\w+/=\s]+$/i.test(src) ? `<img src="${src}" class="fb2-inline-image" alt="">` : '');
             })
             .replace(/<p>/g, `<p class="${paragraphClass}">`);
     }
@@ -982,7 +978,7 @@ class BookInfoDialog {
 
         const walk = (sections, level = 0) => {
             for (const section of sections) {
-                const titleNode = section.$$('\/title/');
+                const titleNode = section.$$('/title/');
                 let title = '';
                 if (titleNode && titleNode.count)
                     title = getNodeText(titleNode);
@@ -1172,14 +1168,6 @@ export default vueComponent(BookInfoDialog);
     border-radius: 12px;
     background: var(--app-surface-2);
     box-shadow: 0 6px 18px rgba(23, 32, 38, 0.10);
-}
-
-.book-info-viewed-image {
-    display: block;
-    width: 100%;
-    max-height: calc(100vh - 140px);
-    max-height: calc(100dvh - 140px);
-    object-fit: contain;
 }
 
 .annotation-meta,

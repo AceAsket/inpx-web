@@ -108,6 +108,13 @@ async function verifyProfileCommands(base, options = {}) {
         const localIdentity = credentials(await local.send('login-user-profile',{login:'alice',password:originalPassword}));
         const otherIdentity = credentials(await other.send('login-user-profile',{login:'alice',password:originalPassword}));
         const asAlice = (action,fields)=>local.send(action,{...localIdentity,...fields});
+        assert(cfg.clientApi.features.includes('readingGoals'));
+        const readGoals = (fields={})=>asAlice('reading-goals',fields);
+        assert.equal((await readGoals({operation:'save',id:'year-test',goal:{kind:'annual',target:12}})).error,undefined);
+        assert.equal((await readGoals()).goals[0].target,12);
+        assert.equal((await admin('reading-goals')).goals.length,0);
+        assert.equal((await readGoals({operation:'remove',id:'year-test',csrfToken:''})).error,'bad_csrf_token');
+        assert.equal((await readGoals({operation:'remove',id:'year-test'})).goals.length,0);
         assert.match((await asAlice('create-user-profile',{profile:{name:'Denied'}})).error,/Только администратор/);
         assert.match((await asAlice('update-user-profile',{targetUserId:bobId,profile:{name:'Denied'}})).error,/Только администратор/);
         assert.match((await asAlice('reset-user-profile-totp',{targetUserId:bobId,password:originalPassword})).error,/Только администратор/);

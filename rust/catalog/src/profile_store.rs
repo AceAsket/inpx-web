@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap}
 use serde_json::value::RawValue;
 
 use crate::file_stamp::stamp;
+use crate::genre_filter::{GenreFilter, GenreFilterPreset};
 use crate::{Result, atomic_file, profile_decode, profile_snapshot, profile_totp, trusted_devices};
 
 pub(crate) const CHANGED: &str = "Файл профилей изменился, повторите операцию";
@@ -40,6 +41,8 @@ pub(crate) struct Account {
     pub(crate) reader_progress_generation: u64,
     #[serde(default = "crate::profile_decode::default_enabled")]
     pub(crate) personal_recommendations_enabled: bool,
+    #[serde(default)]
+    pub(crate) genre_filter: GenreFilter,
 }
 
 impl Account {
@@ -71,6 +74,7 @@ pub(crate) struct Policy {
 pub(crate) struct Document {
     pub(crate) users: Vec<(usize, Account)>,
     pub(crate) policy: Policy,
+    pub(crate) genre_filter_presets: Vec<GenreFilterPreset>,
 }
 
 #[derive(Default, Deserialize, Serialize)]

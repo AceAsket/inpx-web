@@ -13,7 +13,9 @@ RUN apk add --no-cache build-base nasm
 # version requirement in the standalone Linux and Synology packages.
 ADD --checksum=sha256:6b85364aa51c041c2920fade89f2695a3037bda607bb71051df0ca5f25e9d0b3 https://codeload.github.com/ciscoriordan/kindling/tar.gz/refs/tags/v0.45.6 /tmp/kindling.tar.gz
 WORKDIR /kindling
-RUN tar -xzf /tmp/kindling.tar.gz --strip-components=1 \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    tar -xzf /tmp/kindling.tar.gz --strip-components=1 \
     && cargo build --locked --release \
     && strip target/release/kindling-cli \
     && mkdir /out \
@@ -30,13 +32,19 @@ COPY rust/ ./rust/
 COPY package.json ./
 COPY server/core/genres/genresText.js ./server/core/genres/
 COPY shared/ebook.css shared/app-reset.html ./shared/
-RUN cargo build --manifest-path rust/Cargo.toml --locked --release -p inpx-server
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    cargo build --manifest-path rust/Cargo.toml --locked --release -p inpx-server
 
 FROM rust-server-build AS rust-build
-RUN cargo build --manifest-path rust/Cargo.toml --locked --release -p inpx-catalog -p inpx-reader
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    cargo build --manifest-path rust/Cargo.toml --locked --release -p inpx-catalog -p inpx-reader
 
 FROM rust-build AS rust-auth-build
-RUN rustup target add wasm32-unknown-unknown \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    rustup target add wasm32-unknown-unknown \
     && cargo build --manifest-path rust/Cargo.toml --locked --release --target wasm32-unknown-unknown -p inpx-auth-state
 
 FROM scratch AS rust-linux-programs
@@ -85,20 +93,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 COPY build/linux-djxl.js /tools/linux-djxl.js
 RUN node /tools/linux-djxl.js /out
 
-FROM ${NODE_IMAGE} AS webp-tools
-
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update \
-    && apt-get install -y --no-install-recommends webp \
-    && mkdir -p /webp-runtime/bin /webp-runtime/lib \
-    && cp /usr/bin/dwebp /webp-runtime/bin/dwebp \
-    && ldd /usr/bin/dwebp \
-        | awk '{ if ($(NF-1) ~ /^\//) print $(NF-1) }' \
-        | sort -u \
-        | xargs -I{} cp -L {} /webp-runtime/lib/ \
-    && rm -rf /var/lib/apt/lists/*
-
 FROM ${NODE_IMAGE} AS fb2cng-tools
 
 ARG FB2CNG_VERSION
@@ -108,36 +102,46 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates unzip wget \
+    && case "${FB2CNG_VERSION}:${FB2CNG_ARCH}" in \
+        v2.1.1:linux-amd64) FB2CNG_SHA256="d366b672866a052c87f5b86604969b84da84830ef187b22fb836494762f5c6b8" ;; \
+        v2.1.1:linux-arm64) FB2CNG_SHA256="6c2d565aee583402179a3434fd605acaefad2925b0ba57d96dc85cc3f68f44bc" ;; \
+        *) echo "Unsupported FB2CNG_VERSION/ARCH: ${FB2CNG_VERSION}:${FB2CNG_ARCH}" >&2; exit 1 ;; \
+    esac \
     && wget -O /tmp/fbc.zip "https://github.com/rupor-github/fb2cng/releases/download/${FB2CNG_VERSION}/fbc-${FB2CNG_ARCH}.zip" \
+    && echo "${FB2CNG_SHA256}  /tmp/fbc.zip" | sha256sum -c - \
     && unzip /tmp/fbc.zip -d /fb2cng-runtime \
     && chmod +x /fb2cng-runtime/fbc \
     && rm -rf /tmp/fbc.zip /var/lib/apt/lists/*
 
 FROM ${RUNTIME_IMAGE} AS runtime-base
 
-ENV LD_LIBRARY_PATH=/usr/local/lib
 WORKDIR /app
+ENV INPX_DOCKER_IMAGE=1
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates p7zip-full libjxl-tools tini \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends ca-certificates jq libjxl-tools p7zip-full webp tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /usr/local/bin/.inpx-web --shell /usr/sbin/nologin inpx \
+    && mkdir -p /usr/local/bin/.inpx-web /library \
+    && chown inpx:inpx /usr/local/bin/.inpx-web
 
-COPY --from=webp-tools /webp-runtime/bin/dwebp /usr/local/bin/dwebp
-COPY --from=webp-tools /webp-runtime/lib/ /usr/local/lib/
-COPY --from=djxl-tools /out/djxl /usr/bin/djxl
+COPY --chmod=0755 --from=djxl-tools /out/djxl /usr/bin/djxl
 COPY --from=djxl-tools /out/djxl-licenses/ /usr/local/share/licenses/djxl/
-COPY --from=build-app /app/dist/linux/inpx-web /usr/local/bin/inpx-web
+COPY --chmod=0755 --from=build-app /app/dist/linux/inpx-web /usr/local/bin/inpx-web
 COPY --from=build-app /app/dist/linux/bin/ /usr/local/bin/bin/
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY --chmod=0755 docker-healthcheck.sh /usr/local/bin/docker-healthcheck.sh
 
-RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
-    && chmod +x /usr/local/bin/inpx-web \
-    && chmod +x /usr/local/bin/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-healthcheck.sh \
+    && chmod +x /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-healthcheck.sh
 
 EXPOSE 12380
 VOLUME ["/usr/local/bin/.inpx-web", "/library"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/usr/local/bin/docker-healthcheck.sh"]
 
 ENTRYPOINT ["tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 

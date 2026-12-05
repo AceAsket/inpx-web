@@ -110,10 +110,14 @@
                         flat
                         dense
                         round
-                        :icon="fullscreenActive ? 'la la-compress-arrows-alt' : 'la la-expand-arrows-alt'"
                         class="reader-icon-btn"
                         @click="toggleFullscreen"
-                    />
+                    >
+                        <q-icon
+                            :name="fullscreenActive ? 'la la-compress-arrows-alt' : 'la la-expand-arrows-alt'"
+                            :class="fullscreenActive ? 'la-compress-arrows-alt' : 'la-expand-arrows-alt'"
+                        />
+                    </q-btn>
                     <q-btn
                         flat
                         dense
@@ -133,11 +137,12 @@
                         flat
                         dense
                         round
-                        icon="la la-sliders-h"
                         class="reader-icon-btn"
                         :class="{'is-active': controlsOpen}"
                         @click="toggleControls"
-                    />
+                    >
+                        <q-icon name="la la-sliders-h" class="la-sliders-h" />
+                    </q-btn>
                     <q-btn
                         v-if="hasNextSection"
                         flat
@@ -581,7 +586,7 @@
         </div>
 
         <div v-if="loading" class="reader-loading">
-            <q-icon class="la la-spinner icon-rotate text-green-8" size="28px" />
+            <q-icon name="la la-spinner" class="icon-rotate text-green-8" size="28px" />
             <div class="q-ml-sm">{{ loadingMessage || uiText.loadingBook }}</div>
         </div>
 
@@ -618,7 +623,7 @@
                 </div>
 
                 <div v-if="readerHomeLoading" class="reader-home-state">
-                    <q-icon class="la la-spinner icon-rotate" size="22px" />
+                    <q-icon name="la la-spinner" class="icon-rotate" size="22px" />
                     <span>{{ uiText.loadingBook }}</span>
                 </div>
 
@@ -862,7 +867,7 @@
                                 <div class="reader-progress-bar-fill" :style="{width: `${displayProgressPercent}%`}"></div>
                             </div>
 
-                            <div ref="readerHtml" class="reader-html" v-html="readerHtml"></div>
+                            <div ref="readerHtml" class="reader-html" v-html="readerRenderedHtml"></div>
                         </template>
 
                         <template v-else>
@@ -874,7 +879,7 @@
                                         :class="{'reader-page-sheet--dual': isDualPagedSpread}"
                                     >
                                         <div class="reader-page-placeholder">
-                                            <q-icon class="la la-spinner icon-rotate" size="26px" />
+                                            <q-icon name="la la-spinner" class="icon-rotate" size="26px" />
                                             <div class="reader-page-placeholder-title">{{ uiText.loadingPagedPage }}</div>
                                             <div class="reader-page-placeholder-text">{{ pagedPreparingText }}</div>
                                         </div>
@@ -924,7 +929,7 @@
                     :class="{'reader-reflow-indicator--compact': isCompactChromeLayoutRefresh}"
                 >
                     <div class="reader-reflow-card" :class="{'reader-reflow-card--compact': isCompactChromeLayoutRefresh}">
-                        <q-icon class="la la-spinner icon-rotate" size="22px" />
+                        <q-icon name="la la-spinner" class="icon-rotate" size="22px" />
                         <span>{{ uiText.refreshingLayout }}</span>
                     </div>
                 </div>
@@ -933,7 +938,7 @@
             <transition name="reader-reflow-fade" :css="isCompactLayout">
                 <div v-if="bookPreparing && !desktopPagesStreaming" class="reader-reflow-indicator reader-reflow-indicator--strong">
                     <div class="reader-reflow-card reader-reflow-card--loading">
-                        <q-icon class="la la-spinner icon-rotate" size="24px" />
+                        <q-icon name="la la-spinner" class="icon-rotate" size="24px" />
                         <span>{{ loadingMessage || uiText.loadingBook }}</span>
                     </div>
                 </div>
@@ -986,7 +991,8 @@
             >
                 <q-icon
                     v-if="showCompactPagedBuildIndicator"
-                    class="la la-spinner icon-rotate reader-status-bar-spinner"
+                    name="la la-spinner"
+                    class="icon-rotate reader-status-bar-spinner"
                     size="14px"
                 />
                 <span class="reader-status-main">
@@ -1060,7 +1066,7 @@
             :class="{'reader-compact-build-overlay--above-chrome': !compactChromeHidden}"
         >
             <div class="reader-status-bar" :class="statusBarClass" :style="statusBarStyle">
-                <q-icon class="la la-spinner icon-rotate reader-status-bar-spinner" size="14px" />
+                <q-icon name="la la-spinner" class="icon-rotate reader-status-bar-spinner" size="14px" />
                 <span class="reader-status-main">{{ compactStatusBarBuildText }}</span>
             </div>
         </div>
@@ -1071,7 +1077,7 @@
             :class="{'reader-desktop-footer--edge': activePreferences.statusBarAlign === 'edge'}"
         >
             <div class="reader-status-bar reader-status-bar--desktop" :class="statusBarClass" :style="statusBarStyle">
-                <q-icon v-if="showDesktopPagedBuildIndicator" class="la la-spinner icon-rotate reader-status-bar-spinner" size="14px" />
+                <q-icon v-if="showDesktopPagedBuildIndicator" name="la la-spinner" class="icon-rotate reader-status-bar-spinner" size="14px" />
                 <span class="reader-status-main">{{ showDesktopPagedBuildIndicator ? compactStatusBarBuildText : desktopStatusBarText }}</span>
                 <span v-if="activePreferences.statusBarClock" class="reader-status-clock">{{ statusClockText }}</span>
                 <div v-if="activePreferences.statusBarProgressBar" class="reader-status-progress">
@@ -1267,7 +1273,7 @@
                     :aria-label="uiText.searchTitle"
                     :placeholder="uiText.searchPlaceholder"
                     @update:model-value="handleSearchInput"
-                    @keyup.enter="jumpToNextSearchResult"
+                    @keyup.enter="handleSearchEnter"
                 />
                 <div class="reader-search-toolbar">
                     <q-btn
@@ -1293,7 +1299,7 @@
                 </div>
                 <div class="reader-search-meta">
                     <span v-if="hasSearchResults">{{ searchResultsLabel }}</span>
-                    <span v-else-if="searchQuery.trim()">{{ uiText.searchEmpty }}</span>
+                    <span v-else-if="String(searchQuery || '').trim() && !searchInputTimer">{{ uiText.searchEmpty }}</span>
                     <span v-else>{{ uiText.searchHint }}</span>
                 </div>
             </div>
@@ -1493,7 +1499,7 @@
                         :aria-label="uiText.searchTitle"
                         :placeholder="uiText.searchPlaceholder"
                         @update:model-value="handleSearchInput"
-                        @keyup.enter="jumpToNextSearchResult"
+                        @keyup.enter="handleSearchEnter"
                     />
                     <div class="reader-search-toolbar">
                         <q-btn
@@ -1519,7 +1525,7 @@
                     </div>
                     <div class="reader-search-meta">
                         <span v-if="hasSearchResults">{{ searchResultsLabel }}</span>
-                        <span v-else-if="searchQuery.trim()">{{ uiText.searchEmpty }}</span>
+                        <span v-else-if="String(searchQuery || '').trim() && !searchInputTimer">{{ uiText.searchEmpty }}</span>
                         <span v-else>{{ uiText.searchHint }}</span>
                     </div>
                 </div>
@@ -1537,6 +1543,7 @@
             v-if="(bookUid || isStandaloneMode) && browserSpeechSupported"
             ref="browserAudio" :html="readerHtml" :source-key="readerSourceKey" :title="title" :language="readerLanguage"
             :scope-key="`${currentUserId}:${!!config.profileAuthorized}`" :silero-enabled="serverSpeechAvailable"
+            :server-tts-label="config.ttsProvider === 'openai' ? 'TTS · MP3' : 'Silero · MP3'"
             @listen-here="listenFromReader" @use-silero="useSileroAudio" @follow-anchor="followReaderAudio"
         />
 
@@ -1605,17 +1612,23 @@
 import vueComponent from '../vueComponent.js';
 import Fb2Parser from '../../../server/core/fb2/Fb2Parser';
 import readerContent from '../../../server/core/fb2/ReaderContent';
-import _ from 'lodash';
+import cloneDeep from 'lodash/cloneDeep';
+import debounce from 'lodash/debounce';
+import isEqual from 'lodash/isEqual';
+const _ = {cloneDeep, debounce, isEqual};
 import he from 'he';
 import ReaderAudio from './ReaderAudio.vue';
 import ReaderBrowserSpeech from './ReaderBrowserSpeech.vue';
+import {goalClock} from './readingGoalClock';
 import readerPreferencesStorage from './readerPreferencesStorage';
 import {clearStoredReaderProgress, readerProgressStorageKey} from './readerProgressStorage';
 import * as pageCache from './readerPageCache';
-import {createLocator} from '../../../shared/SpeechAnchor';
-import {findTextRect} from '../../../shared/VisibleTextAnchor';
+import * as readerTextUtils from './readerTextUtils';
+import * as readerSearchUtils from './readerSearchUtils';
+import * as readerPaginationUtils from './readerPaginationUtils';
+import * as readerProgressUtils from './readerProgressUtils';
+import * as readerSpeechUtils from './readerSpeechUtils';
 
-const speechPageLocations = new WeakMap();
 const readerPreferencesVersion = 3;
 const readerDeviceProfileKeys = ['regularProfile', 'compactProfile'];
 const readerDeviceScopedPreferenceKeys = new Set([
@@ -1691,6 +1704,8 @@ class Reader {
     coverIntrinsicHeight = 0;
     coverIntrinsicLoadId = 0;
     readerHtml = '';
+    readerImageSources = [];
+    readerImageProbeCancels = new Set();
     readerLanguage = 'ru';
     useBrowserSpeech = false;
     readerAnnotationHtml = '';
@@ -1719,6 +1734,7 @@ class Reader {
     searchQuery = '';
     searchResults = [];
     currentSearchResultIndex = -1;
+    searchInputTimer = null;
     readerHomeLoading = false;
     readerHomeResetting = false;
     readerHomeBooks = [];
@@ -1850,6 +1866,7 @@ class Reader {
     readerProgressGeneration = 0;
     readerProgressRevision = 0;
     readerLoadJobId = 0;
+    readerRequestController = null;
     readerBackgroundMaxBytes = 4 * 1024 * 1024;
     statusClockText = '';
     statusClockTimer = null;
@@ -2028,6 +2045,8 @@ class Reader {
     }
 
     mounted() {
+        this.goalClock = goalClock(()=>({owner:this.currentUserId,uid:this.bookUid,index:this.currentSectionIndex,
+            ready:!!(this.currentUserId && this.config.profileAuthorized && this.config.clientApi?.features?.includes('readingGoals') && this.readerActive && !this.loading && !this.isStandaloneMode && this.bookUid)}),()=>this.$root.api,'text');
         window.addEventListener('beforeunload', this.handleBeforeUnload);
         document.addEventListener('fullscreenchange', this.handleFullscreenChange);
         window.addEventListener('resize', this.handleWindowResize);
@@ -2048,12 +2067,14 @@ class Reader {
         this.$nextTick(() => {
             this.attachScrollerObserver();
             this.updateScrollerViewport();
+            this.bindReaderLinkDelegation();
             this.bindReaderImageListeners();
         });
     }
 
     updated() {
-        this.bindReaderImageListeners();
+        this.bindReaderLinkDelegation();
+        this.scheduleBindReaderImageListeners();
     }
 
     activated() {
@@ -2062,17 +2083,20 @@ class Reader {
     }
 
     deactivated() {
+        this.goalClock?.stop();
         this.readerActive = false;
         this.cancelReaderLoad();
         this.flushProgress();
         this.clearSnapTimer();
         this.clearSpacingReflowTimer();
+        this.clearSearchInputTimer();
         clearTimeout(this.pageTurnTimer);
         if (this.savePreferencesDebounced && this.savePreferencesDebounced.flush)
             this.savePreferencesDebounced.flush();
     }
 
     beforeUnmount() {
+        this.goalClock?.dispose();
         this.readerActive = false;
         this.cancelReaderLoad();
         window.removeEventListener('beforeunload', this.handleBeforeUnload);
@@ -2091,6 +2115,7 @@ class Reader {
         this.detachScrollerObserver();
         this.clearSnapTimer();
         this.clearSpacingReflowTimer();
+        this.clearSearchInputTimer();
         this.clearReaderReflowAnchorHighlight();
         if (this.pagePaddingPreviewTimer) {
             clearTimeout(this.pagePaddingPreviewTimer);
@@ -2131,10 +2156,26 @@ class Reader {
             clearTimeout(this.layoutRefreshTimer);
             this.layoutRefreshTimer = null;
         }
+        this.clearPagedOrientation();
         if (this.compactChromeStatusHoldTimer) {
             clearTimeout(this.compactChromeStatusHoldTimer);
             this.compactChromeStatusHoldTimer = null;
         }
+        if (this.compactChromeBuildSettleTimer) {
+            clearTimeout(this.compactChromeBuildSettleTimer);
+            this.compactChromeBuildSettleTimer = null;
+        }
+        if (this.restoreProgressFrame) {
+            cancelAnimationFrame(this.restoreProgressFrame);
+            this.restoreProgressFrame = 0;
+        }
+        if (this.bindImageListenersFrame) {
+            cancelAnimationFrame(this.bindImageListenersFrame);
+            this.bindImageListenersFrame = 0;
+        }
+        this.unbindReaderLinkDelegation();
+        if (this.htmlSearchTextCache)
+            this.htmlSearchTextCache.clear();
         this.flushProgress();
         if (this.savePreferencesDebounced && this.savePreferencesDebounced.flush)
             this.savePreferencesDebounced.flush();
@@ -2390,31 +2431,7 @@ class Reader {
     }
 
     layoutSignatureForPreferences(prefs = {}) {
-        const preferenceValue = (key, fallback) => (prefs[key] != null ? prefs[key] : fallback);
-        const verticalPadding = preferenceValue('pageVerticalPadding', 18);
-        const horizontalPadding = preferenceValue('pageHorizontalPadding', 18);
-        const outerGap = preferenceValue('pageOuterGap', 28);
-        const outerInlineGap = this.isCompactLayout ? 6 : 18;
-        return [
-            prefs.readMode || 'scroll',
-            prefs.pagedDirection || 'vertical',
-            prefs.showPageFootnotes !== false,
-            prefs.fontFamily || 'serif',
-            prefs.fontSize || 18,
-            prefs.contentWidth || 1040,
-            prefs.contentWidthMode || 'viewport',
-            prefs.pagedSpreadMode || 'single',
-            prefs.dualPageGap || 28,
-            preferenceValue('pagePaddingTop', verticalPadding),
-            preferenceValue('pagePaddingBottom', verticalPadding),
-            preferenceValue('pagePaddingLeft', horizontalPadding),
-            preferenceValue('pagePaddingRight', horizontalPadding),
-            preferenceValue('pageOuterGapTop', outerGap),
-            preferenceValue('pageOuterGapBottom', outerGap),
-            preferenceValue('pageOuterGapLeft', outerInlineGap),
-            preferenceValue('pageOuterGapRight', outerInlineGap),
-            prefs.lineHeight || 1.7,
-        ].join('|');
+        return readerProgressUtils.layoutSignatureForPreferences(prefs, this.isCompactLayout);
     }
 
     updateStatusClock() {
@@ -2440,8 +2457,7 @@ class Reader {
     }
 
     normalizeFontFamily(value = '') {
-        const normalized = String(value || '').trim().toLowerCase();
-        return ['serif', 'sans', 'mono', 'system'].includes(normalized) ? normalized : 'serif';
+        return readerProgressUtils.normalizeFontFamily(value);
     }
 
     get selectedFontFamily() {
@@ -3148,10 +3164,7 @@ class Reader {
     }
 
     normalizePageSpacingValue(value, fallback = 0, max = 160) {
-        const fallbackNumber = Number(fallback);
-        const safeFallback = Math.max(0, Math.min(max, Math.round(Number.isFinite(fallbackNumber) ? fallbackNumber : 0)));
-        const number = value != null ? Number(value) : safeFallback;
-        return Math.max(0, Math.min(max, Math.round(Number.isFinite(number) ? number : safeFallback)));
+        return readerProgressUtils.normalizePageSpacingValue(value, fallback, max);
     }
 
     get activePagedSpread() {
@@ -3260,6 +3273,10 @@ class Reader {
         return this.renderPagedPageHtml(page, this.currentPageIndex);
     }
 
+    get readerRenderedHtml() {
+        return this.hydrateReaderImages(this.readerHtml);
+    }
+
     renderPagedPageHtml(page = null, pageIndex = 0) {
         if (!page)
             return '';
@@ -3269,7 +3286,7 @@ class Reader {
         if (this.searchQuery.trim() && activeResult?.pageIndex === pageIndex)
             html = this.highlightHtmlMatches(html, this.searchQuery);
 
-        return this.wrapPagedFootnotes(html, page.footnotesHtml);
+        return this.hydrateReaderImages(this.wrapPagedFootnotes(html, page.footnotesHtml));
     }
 
     renderReflowPageStartOverride(page = null, pageIndex = 0) {
@@ -3284,21 +3301,11 @@ class Reader {
     }
 
     pageHtmlContainsReaderSnippet(html = '', textSnippet = '') {
-        const safeSnippet = this.normalizeReaderSearchText(textSnippet).toLowerCase();
-        if (!safeSnippet || safeSnippet.length < 24)
-            return false;
-
-        const needles = [
-            safeSnippet.slice(0, 160),
-            safeSnippet.slice(0, 120),
-            safeSnippet.slice(0, 80),
-            safeSnippet.slice(0, 48),
-            safeSnippet.slice(0, 24),
-        ].filter(value => value.length >= 24);
-        if (!needles.length)
-            return false;
-
-        return needles.some(needle => this.getHtmlReaderSearchText(html).includes(needle));
+        return readerTextUtils.pageHtmlContainsReaderSnippet(
+            html,
+            textSnippet,
+            (value) => this.getHtmlReaderSearchText(value),
+        );
     }
 
     get hasSearchResults() {
@@ -3505,6 +3512,12 @@ class Reader {
         const fallbackHeight = Math.max((this.isCompactLayout ? 120 : 180), scrollerHeight - (this.isCompactLayout ? 16 : 44));
         const pageHeight = Math.max((this.isCompactLayout ? 120 : 180), this.pageMinHeight || fallbackHeight);
         const pageColumnWidth = Math.max(180, this.pageMeasureFrameWidth - pagePaddingX - 2);
+        const imageMargins = 2 * Math.max(18, this.activePreferences.fontSize * 1.1);
+        // Reserve both page borders and the same 12px inset used when checking page overflow.
+        const mediaHeight = Math.min(
+            pageHeight - (this.isCompactLayout ? 48 : 84),
+            pageHeight - this.pagePaddingTop - this.pagePaddingBottom - imageMargins - 14,
+        );
         return {
             '--reader-font-size': `${this.activePreferences.fontSize}px`,
             '--reader-font-family': this.readerFontFamilyCss,
@@ -3521,7 +3534,7 @@ class Reader {
             '--reader-page-padding-right': `${this.pagePaddingRight}px`,
             '--reader-page-padding-bottom': `${this.pagePaddingBottom}px`,
             '--reader-page-padding-left': `${this.pagePaddingLeft}px`,
-            '--reader-page-media-max-height': `${Math.max(120, pageHeight - (this.isCompactLayout ? 48 : 84))}px`,
+            '--reader-page-media-max-height': `${Math.max(1, Math.floor(mediaHeight))}px`,
             '--reader-page-transition-duration': `${this.pageAnimationDurationMs}ms`,
             '--reader-page-shift-x': `${this.pageAnimationShiftPx}px`,
             '--reader-page-shift-y': `${Math.max(0, Math.round(this.pageAnimationShiftPx * 0.72))}px`,
@@ -3917,6 +3930,7 @@ class Reader {
         this.loading = false;
         this.bookPreparing = false;
         this.readerHtml = '';
+        this.readerImageSources = [];
         this.readerAnnotationHtml = '';
         this.readerNotesAnchorId = '';
         this.readerPageFootnotes.clear();
@@ -4083,7 +4097,7 @@ class Reader {
             return;
 
         const profile = this.currentSelectedProfile || {};
-        const profileName = he.encode(String(profile.name || profile.login || this.uiText.profile).trim());
+        const profileName = String(profile.name || profile.login || this.uiText.profile).trim();
         const confirmed = await this.$root.stdDialog.confirm(
             this.uiText.resetReaderProgressConfirm.replace('{profile}', profileName),
             this.uiText.resetReaderProgress,
@@ -5583,18 +5597,57 @@ class Reader {
         this.completeCompactChromeCalibration();
     }
 
+    bindReaderLinkDelegation() {
+        const page = this.$refs && this.$refs.page;
+        if (!page || this._delegatedReaderPage === page)
+            return;
+        this.unbindReaderLinkDelegation();
+        this._delegatedReaderPage = page;
+        this._handleDelegatedReaderClick = (event) => {
+            const target = event.target && event.target.closest
+                ? event.target.closest('a[href], .reader-note-link')
+                : null;
+            if (!target || !page.contains(target) || target.closest('.reader-annotation-html'))
+                return;
+            if (!this.getReaderLinkTarget(target))
+                return;
+            event.preventDefault();
+            event.stopPropagation();
+            this.followReaderLink(target);
+        };
+        page.addEventListener('click', this._handleDelegatedReaderClick);
+    }
+
+    unbindReaderLinkDelegation() {
+        if (this._delegatedReaderPage && this._handleDelegatedReaderClick) {
+            this._delegatedReaderPage.removeEventListener('click', this._handleDelegatedReaderClick);
+        }
+        this._delegatedReaderPage = null;
+        this._handleDelegatedReaderClick = null;
+    }
+
+    scheduleBindReaderImageListeners() {
+        if (this.bindImageListenersFrame || typeof requestAnimationFrame !== 'function')
+            return;
+        this.bindImageListenersFrame = requestAnimationFrame(() => {
+            this.bindImageListenersFrame = 0;
+            this.bindReaderImageListeners();
+        });
+    }
+
     bindReaderImageListeners() {
         if (typeof window === 'undefined' || !this.$refs || !this.$refs.page)
             return;
 
-        const images = Array.from(this.$refs.page.querySelectorAll('img'))
-            .filter((img) => !img.closest('.reader-annotation-html'));
-        for (const img of images) {
-            if (this.boundReaderImages.has(img))
+        const images = this.$refs.page.getElementsByTagName('img');
+        for (let i = 0; i < images.length; i++) {
+            const img = images[i];
+            if (this.boundReaderImages.has(img) || img.closest('.reader-annotation-html'))
                 continue;
 
             this.boundReaderImages.add(img);
-            if (img.complete)
+            if (img.complete || img.hasAttribute('data-reader-image-sized')
+                || (this.isPagedMode && img.hasAttribute('data-reader-image-pending')))
                 continue;
 
             const handleImageReady = () => {
@@ -5604,34 +5657,14 @@ class Reader {
             img.addEventListener('load', handleImageReady, {once: true});
             img.addEventListener('error', handleImageReady, {once: true});
         }
-
-        const links = Array.from(this.$refs.page.querySelectorAll('a[href], .reader-note-link'))
-            .filter((link) => !link.closest('.reader-annotation-html'))
-            .filter((link) => this.getReaderLinkTarget(link));
-        for (const link of links) {
-            if (this.boundReaderLinks.has(link))
-                continue;
-
-            this.boundReaderLinks.add(link);
-            link.addEventListener('click', (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                this.followReaderLink(link);
-            });
-        }
     }
 
     escapeRegExp(value = '') {
-        return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return readerTextUtils.escapeRegExp(value);
     }
 
     stripHtml(html = '') {
-        if (typeof document === 'undefined')
-            return String(html || '');
-
-        const host = document.createElement('div');
-        host.innerHTML = String(html || '');
-        return String(host.textContent || host.innerText || '');
+        return readerTextUtils.stripHtml(html);
     }
 
     getReaderDocumentSearchText() {
@@ -5643,61 +5676,18 @@ class Reader {
     }
 
     isBlankPagedPageUnits(units = []) {
-        const html = (Array.isArray(units) ? units : []).join('');
-        if (!String(html || '').trim())
-            return true;
-
-        if (/<img\b/i.test(html))
-            return false;
-
-        return !this.stripHtml(html).replace(/\s+/g, '').trim();
+        return readerPaginationUtils.isBlankPagedPageUnits(units);
     }
 
     highlightHtmlMatches(html = '', query = '') {
-        const safeQuery = String(query || '').trim();
-        if (!safeQuery || typeof document === 'undefined')
-            return html;
+        return readerSearchUtils.highlightHtmlMatches(html, query);
+    }
 
-        const host = document.createElement('div');
-        host.innerHTML = String(html || '');
-        const pattern = new RegExp(this.escapeRegExp(safeQuery), 'gi');
-        const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-        const textNodes = [];
-
-        while (walker.nextNode())
-            textNodes.push(walker.currentNode);
-
-        for (const textNode of textNodes) {
-            const value = String(textNode.nodeValue || '');
-            if (!value.trim() || !pattern.test(value))
-                continue;
-
-            pattern.lastIndex = 0;
-            const fragment = document.createDocumentFragment();
-            let lastIndex = 0;
-            let match = pattern.exec(value);
-            while (match) {
-                const matchText = match[0];
-                const matchIndex = match.index;
-                if (matchIndex > lastIndex)
-                    fragment.appendChild(document.createTextNode(value.slice(lastIndex, matchIndex)));
-
-                const mark = document.createElement('mark');
-                mark.className = 'reader-search-hit';
-                mark.textContent = matchText;
-                fragment.appendChild(mark);
-                lastIndex = matchIndex + matchText.length;
-                match = pattern.exec(value);
-            }
-
-            if (lastIndex < value.length)
-                fragment.appendChild(document.createTextNode(value.slice(lastIndex)));
-
-            if (textNode.parentNode)
-                textNode.parentNode.replaceChild(fragment, textNode);
+    clearSearchInputTimer() {
+        if (this.searchInputTimer !== null) {
+            clearTimeout(this.searchInputTimer);
+            this.searchInputTimer = null;
         }
-
-        return host.innerHTML;
     }
 
     rebuildSearchResults(resetIndex = false) {
@@ -5708,14 +5698,7 @@ class Reader {
             return;
         }
 
-        const results = [];
-        for (let index = 0; index < this.pagedPages.length; index += 1) {
-            const page = this.pagedPages[index] || {};
-            const text = this.stripHtml(page.html || '').toLowerCase();
-            if (text.includes(query))
-                results.push({pageIndex: index});
-        }
-
+        const results = readerSearchUtils.findPagedSearchMatches(this.pagedPages, query);
         this.searchResults = results;
         if (!results.length) {
             this.currentSearchResultIndex = -1;
@@ -5733,10 +5716,33 @@ class Reader {
         this.currentSearchResultIndex = (nextCurrentIndex >= 0 ? nextCurrentIndex : 0);
     }
 
-    handleSearchInput() {
+    runSearchInputNow() {
+        this.clearSearchInputTimer();
         this.rebuildSearchResults(true);
         if (this.hasSearchResults)
             this.goToSearchResult(this.currentSearchResultIndex, false);
+    }
+
+    handleSearchInput(value) {
+        if (value === null)
+            this.searchQuery = '';
+        this.clearSearchInputTimer();
+        if (!String(this.searchQuery || '').trim()) {
+            this.runSearchInputNow();
+            return;
+        }
+        this.searchInputTimer = setTimeout(() => {
+            this.searchInputTimer = null;
+            this.runSearchInputNow();
+        }, 180);
+    }
+
+    handleSearchEnter() {
+        if (this.searchInputTimer !== null) {
+            this.runSearchInputNow();
+            return;
+        }
+        this.jumpToNextSearchResult();
     }
 
     goToSearchResult(index = 0, save = true) {
@@ -5753,6 +5759,10 @@ class Reader {
     }
 
     jumpToNextSearchResult() {
+        if (this.searchInputTimer !== null) {
+            this.runSearchInputNow();
+            return;
+        }
         if (!this.hasSearchResults)
             return;
 
@@ -5761,6 +5771,10 @@ class Reader {
     }
 
     jumpToPrevSearchResult() {
+        if (this.searchInputTimer !== null) {
+            this.runSearchInputNow();
+            return;
+        }
         if (!this.hasSearchResults)
             return;
 
@@ -5884,122 +5898,15 @@ class Reader {
     }
 
     findTopLeftReaderTextPosition(root = null) {
-        if (!root || typeof document === 'undefined' || typeof window === 'undefined' || typeof document.createTreeWalker !== 'function')
-            return null;
-
-        const rootRect = (typeof root.getBoundingClientRect === 'function' ? root.getBoundingClientRect() : null);
-        if (!rootRect || rootRect.width <= 0 || rootRect.height <= 0)
-            return null;
-
-        const walker = document.createTreeWalker(
-            root,
-            NodeFilter.SHOW_TEXT,
-            {
-                acceptNode: (node) => (
-                    this.normalizeReaderSearchText(node.nodeValue || '').length
-                        ? NodeFilter.FILTER_ACCEPT
-                        : NodeFilter.FILTER_REJECT
-                ),
-            },
-        );
-        let bestRect = null;
-        let current = walker.nextNode();
-
-        while (current) {
-            const range = document.createRange();
-            range.selectNodeContents(current);
-            const rects = Array.from(range.getClientRects());
-            if (typeof range.detach === 'function')
-                range.detach();
-
-            for (const rect of rects) {
-                if (!rect || rect.width <= 0 || rect.height <= 0)
-                    continue;
-                if (rect.bottom < rootRect.top || rect.top > rootRect.bottom)
-                    continue;
-                if (rect.right < rootRect.left || rect.left > rootRect.right)
-                    continue;
-
-                if (!bestRect || rect.top < bestRect.top || (Math.round(rect.top) === Math.round(bestRect.top) && rect.left < bestRect.left))
-                    bestRect = rect;
-            }
-
-            current = walker.nextNode();
-        }
-
-        if (!bestRect)
-            return null;
-
-        const points = [
-            {x: bestRect.left + 1, y: bestRect.top + (bestRect.height / 2)},
-            {x: bestRect.left + Math.min(12, Math.max(2, bestRect.width / 4)), y: bestRect.top + (bestRect.height / 2)},
-            {x: rootRect.left + 2, y: bestRect.top + (bestRect.height / 2)},
-        ];
-
-        for (const point of points) {
-            const position = this.getReaderTextPositionFromPoint(point.x, point.y);
-            if (position && position.node && root.contains(position.node))
-                return position;
-        }
-
-        return null;
+        return readerTextUtils.findTopLeftReaderTextPosition(root);
     }
 
     getReaderTextPositionFromPoint(x = 0, y = 0) {
-        if (typeof document === 'undefined')
-            return null;
-
-        if (typeof document.caretPositionFromPoint === 'function') {
-            const position = document.caretPositionFromPoint(x, y);
-            if (position && position.offsetNode)
-                return {
-                    node: position.offsetNode,
-                    offset: Math.max(0, Math.round(Number(position.offset || 0) || 0)),
-                };
-        }
-
-        if (typeof document.caretRangeFromPoint === 'function') {
-            const range = document.caretRangeFromPoint(x, y);
-            if (range && range.startContainer)
-                return {
-                    node: range.startContainer,
-                    offset: Math.max(0, Math.round(Number(range.startOffset || 0) || 0)),
-                };
-        }
-
-        return null;
+        return readerTextUtils.getReaderTextPositionFromPoint(x, y);
     }
 
     getReaderTextSnippetFromPosition(root = null, node = null, offset = 0) {
-        if (!root || !node || node.nodeType !== Node.TEXT_NODE || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function')
-            return '';
-
-        let text = String(node.nodeValue || '').slice(Math.max(0, Math.min(String(node.nodeValue || '').length, Math.round(Number(offset || 0) || 0))));
-        const walker = document.createTreeWalker(
-            root,
-            NodeFilter.SHOW_TEXT,
-            {
-                acceptNode: (candidate) => (
-                    this.normalizeReaderSearchText(candidate.nodeValue || '').length
-                        ? NodeFilter.FILTER_ACCEPT
-                        : NodeFilter.FILTER_REJECT
-                ),
-            },
-        );
-
-        let found = false;
-        let current = walker.nextNode();
-        while (current && text.length < 260) {
-            if (current === node) {
-                found = true;
-            } else if (found) {
-                text += ` ${String(current.nodeValue || '')}`;
-            }
-            current = walker.nextNode();
-        }
-
-        const normalized = this.normalizeReaderSearchText(text);
-        return normalized.length >= 12 ? normalized.slice(0, 180) : '';
+        return readerTextUtils.getReaderTextSnippetFromPosition(root, node, offset);
     }
 
     captureScrollReflowAnchor() {
@@ -6022,90 +5929,23 @@ class Reader {
     }
 
     findTopLeftReaderContentNode(root = null) {
-        if (!root || typeof root.querySelectorAll !== 'function' || typeof window === 'undefined')
-            return null;
-
-        const nodes = [root].concat(Array.from(root.querySelectorAll('*')));
-        let bestNode = null;
-        let bestTop = Infinity;
-        let bestLeft = Infinity;
-
-        for (const node of nodes) {
-            if (!node || typeof node.getBoundingClientRect !== 'function')
-                continue;
-            if (node === root)
-                continue;
-            if (this.isReaderHighlightContainerNode(node))
-                continue;
-
-            const rect = node.getBoundingClientRect();
-            if (!rect || rect.width <= 0 || rect.height <= 0)
-                continue;
-
-            const hasId = !!this.getReaderNodeAnchorId(node);
-            const text = this.normalizeReaderSearchText(node.textContent || '');
-            const hasReadableText = text.length >= 12;
-            const hasImage = !!(typeof node.querySelector === 'function' && node.querySelector('img'));
-            if (!hasId && !hasReadableText && !hasImage)
-                continue;
-
-            const top = Math.round(rect.top);
-            const left = Math.round(rect.left);
-            if (top < bestTop || (top === bestTop && left < bestLeft)) {
-                bestNode = node;
-                bestTop = top;
-                bestLeft = left;
-            }
-        }
-
-        return bestNode;
+        return readerTextUtils.findTopLeftReaderContentNode(root);
     }
 
     getReaderNodeAnchorId(node = null) {
-        if (!node || typeof node.getAttribute !== 'function')
-            return '';
-
-        return String(node.getAttribute('id') || node.getAttribute('name') || '').trim();
+        return readerTextUtils.getReaderNodeAnchorId(node);
     }
 
     getReaderNodeTextSnippet(node = null) {
-        if (!node)
-            return '';
-
-        const text = this.normalizeReaderSearchText(node.textContent || '');
-        if (!text)
-            return '';
-
-        return text.slice(0, 180);
+        return readerTextUtils.getReaderNodeTextSnippet(node);
     }
 
     normalizeReaderImageAnchor(src = '') {
-        const safeSrc = String(src || '').trim();
-        if (!safeSrc)
-            return '';
-
-        let normalized = safeSrc;
-        try {
-            const url = new URL(safeSrc, window.location.href);
-            normalized = `${url.pathname}${url.search || ''}`;
-        } catch(e) {
-            normalized = safeSrc;
-        }
-
-        return `image:${normalized}`.slice(0, 220);
+        return readerTextUtils.normalizeReaderImageAnchor(src);
     }
 
     getReaderNodeImageAnchor(node = null) {
-        if (!node || typeof node.querySelector !== 'function')
-            return '';
-
-        const image = (String(node.tagName || '').toLowerCase() === 'img')
-            ? node
-            : node.querySelector('img');
-        if (!image)
-            return '';
-
-        return this.normalizeReaderImageAnchor(image.getAttribute('src') || image.currentSrc || image.src || '');
+        return readerTextUtils.getReaderNodeImageAnchor(node);
     }
 
     getPagedVisibleTextSnippet(sheet = null) {
@@ -6135,7 +5975,7 @@ class Reader {
         if (!image)
             return '';
 
-        return this.normalizeReaderImageAnchor(image.getAttribute('src') || image.currentSrc || image.src || '');
+        return this.getReaderNodeImageAnchor(image);
     }
 
     restorePendingReflowAnchor() {
@@ -6230,216 +6070,27 @@ class Reader {
     }
 
     trimPagedPageHtmlBeforeSnippet(html = '', textSnippet = '') {
-        const safeHtml = String(html || '');
-        const safeSnippet = this.normalizeReaderSearchText(textSnippet).toLowerCase();
-        if (!safeHtml || safeSnippet.length < 24 || typeof document === 'undefined')
-            return '';
-
-        const host = document.createElement('div');
-        host.innerHTML = safeHtml;
-        const target = this.findReaderNodeByTextSnippet(host, safeSnippet);
-        const textPosition = this.findReaderTextPositionBySnippet(host, safeSnippet)
-            || this.findReaderTextPositionByDocumentSnippet(host, safeSnippet);
-        if (!target && !textPosition)
-            return '';
-
-        const trimNode = (textPosition && textPosition.node) || target;
-        if (textPosition && textPosition.node) {
-            textPosition.node.nodeValue = String(textPosition.node.nodeValue || '').slice(textPosition.offset);
-        } else {
-            this.trimReaderNodeTextBeforeSnippet(target, safeSnippet);
-        }
-        this.removeReaderContentBeforeNode(host, trimNode);
-        return host.innerHTML || '';
+        return readerTextUtils.trimPagedPageHtmlBeforeSnippet(html, textSnippet);
     }
 
     findReaderTextPositionBySnippet(root = null, textSnippet = '') {
-        if (!root || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function')
-            return null;
-
-        const safeSnippet = this.normalizeReaderSearchText(textSnippet).toLowerCase();
-        const needles = [
-            safeSnippet.slice(0, 120),
-            safeSnippet.slice(0, 80),
-            safeSnippet.slice(0, 48),
-            safeSnippet.slice(0, 24),
-        ].filter(value => value.length >= 24);
-        if (!needles.length)
-            return null;
-
-        const walker = document.createTreeWalker(
-            root,
-            NodeFilter.SHOW_TEXT,
-            {
-                acceptNode: (node) => (
-                    this.normalizeReaderSearchText(node.nodeValue || '').length
-                        ? NodeFilter.FILTER_ACCEPT
-                        : NodeFilter.FILTER_REJECT
-                ),
-            },
-        );
-        let current = walker.nextNode();
-        while (current) {
-            const rawText = String(current.nodeValue || '');
-            const normalized = this.normalizeReaderSearchText(rawText).toLowerCase();
-            if (normalized) {
-                for (const needle of needles) {
-                    const normalizedIndex = normalized.indexOf(needle);
-                    if (normalizedIndex < 0)
-                        continue;
-
-                    const offset = this.mapNormalizedTextIndexToRawOffset(rawText, normalizedIndex);
-                    return {node: current, offset};
-                }
-            }
-            current = walker.nextNode();
-        }
-
-        return null;
+        return readerTextUtils.findReaderTextPositionBySnippet(root, textSnippet);
     }
 
     findReaderTextPositionByDocumentSnippet(root = null, textSnippet = '') {
-        if (!root || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function')
-            return null;
-
-        const safeSnippet = this.normalizeReaderSearchText(textSnippet).toLowerCase();
-        const needles = [
-            safeSnippet.slice(0, 160),
-            safeSnippet.slice(0, 120),
-            safeSnippet.slice(0, 80),
-            safeSnippet.slice(0, 48),
-            safeSnippet.slice(0, 24),
-        ].filter(value => value.length >= 24);
-        if (!needles.length)
-            return null;
-
-        const fullText = this.getReaderRootSearchText(root);
-        const needle = needles.find(value => fullText.includes(value));
-        if (!needle)
-            return null;
-
-        const targetIndex = fullText.indexOf(needle);
-        if (targetIndex < 0)
-            return null;
-
-        const walker = document.createTreeWalker(
-            root,
-            NodeFilter.SHOW_TEXT,
-            {
-                acceptNode: (node) => (
-                    this.normalizeReaderSearchText(node.nodeValue || '').length
-                        ? NodeFilter.FILTER_ACCEPT
-                        : NodeFilter.FILTER_REJECT
-                ),
-            },
-        );
-        let normalizedOffset = 0;
-        let current = walker.nextNode();
-
-        while (current) {
-            const rawText = String(current.nodeValue || '');
-            const nodeText = this.normalizeReaderSearchText(rawText).toLowerCase();
-            if (!nodeText) {
-                current = walker.nextNode();
-                continue;
-            }
-
-            const nodeStart = normalizedOffset;
-            const nodeEnd = nodeStart + nodeText.length;
-            if (targetIndex <= nodeEnd) {
-                const localIndex = Math.max(0, targetIndex - nodeStart);
-                return {
-                    node: current,
-                    offset: this.mapNormalizedTextIndexToRawOffset(rawText, localIndex),
-                };
-            }
-
-            normalizedOffset = nodeEnd + 1;
-            current = walker.nextNode();
-        }
-
-        return null;
+        return readerTextUtils.findReaderTextPositionByDocumentSnippet(root, textSnippet);
     }
 
     mapNormalizedTextIndexToRawOffset(rawText = '', normalizedIndex = 0) {
-        const raw = String(rawText || '');
-        const targetIndex = Math.max(0, Math.round(Number(normalizedIndex || 0) || 0));
-        let normalizedCount = 0;
-        let inWhitespace = true;
-
-        for (let index = 0; index < raw.length; index += 1) {
-            const char = raw[index];
-            if (/\s/.test(char)) {
-                if (!inWhitespace) {
-                    if (normalizedCount >= targetIndex)
-                        return index;
-                    normalizedCount += 1;
-                    inWhitespace = true;
-                }
-                continue;
-            }
-
-            if (normalizedCount >= targetIndex)
-                return index;
-
-            normalizedCount += 1;
-            inWhitespace = false;
-        }
-
-        return raw.length;
+        return readerTextUtils.mapNormalizedTextIndexToRawOffset(rawText, normalizedIndex);
     }
 
     trimReaderNodeTextBeforeSnippet(node = null, textSnippet = '') {
-        if (!node)
-            return;
-
-        const needles = [
-            String(textSnippet || '').slice(0, 120),
-            String(textSnippet || '').slice(0, 80),
-            String(textSnippet || '').slice(0, 48),
-            String(textSnippet || '').slice(0, 24),
-        ].filter(value => value.length >= 24);
-        if (!needles.length)
-            return;
-
-        const rawText = String(node.textContent || '');
-        const normalizedRaw = this.normalizeReaderSearchText(rawText).toLowerCase();
-        const needle = needles.find(value => normalizedRaw.includes(value));
-        if (!needle)
-            return;
-
-        const rawNeedle = String(needle || '').slice(0, 24);
-        const directIndex = rawText.toLowerCase().indexOf(rawNeedle);
-        if (directIndex >= 0) {
-            node.textContent = rawText.slice(directIndex);
-            return;
-        }
-
-        const words = rawNeedle.split(/\s+/).filter(Boolean);
-        const firstWord = words[0] || '';
-        if (!firstWord)
-            return;
-
-        const wordIndex = rawText.toLowerCase().indexOf(firstWord);
-        if (wordIndex >= 0)
-            node.textContent = rawText.slice(wordIndex);
+        return readerTextUtils.trimReaderNodeTextBeforeSnippet(node, textSnippet);
     }
 
     removeReaderContentBeforeNode(root = null, target = null) {
-        if (!root || !target)
-            return;
-
-        let node = target;
-        while (node && node !== root) {
-            let sibling = node.previousSibling;
-            while (sibling) {
-                const previous = sibling.previousSibling;
-                if (sibling.parentNode)
-                    sibling.parentNode.removeChild(sibling);
-                sibling = previous;
-            }
-            node = node.parentNode;
-        }
+        return readerTextUtils.removeReaderContentBeforeNode(root, target);
     }
 
     async scheduleReaderReflowAnchorHighlight(anchor = null) {
@@ -6516,19 +6167,7 @@ class Reader {
     }
 
     findReaderNodeByImageAnchor(root = null, imageAnchor = '') {
-        if (!root || typeof root.querySelectorAll !== 'function')
-            return null;
-
-        const safeAnchor = String(imageAnchor || '').trim();
-        if (!safeAnchor)
-            return null;
-
-        const images = Array.from(root.querySelectorAll('img'));
-        const image = images.find((node) => this.normalizeReaderImageAnchor(node.getAttribute('src') || node.currentSrc || node.src || '') === safeAnchor);
-        if (!image)
-            return null;
-
-        return image.closest('.reader-image-block, .reader-page-content, p, div') || image;
+        return readerTextUtils.findReaderNodeByImageAnchor(root, imageAnchor);
     }
 
     reflowReaderLayout() {
@@ -6759,97 +6398,11 @@ class Reader {
     }
 
     measureElementContentInnerHeight(contentNode) {
-        if (!contentNode || typeof window === 'undefined' || !window.getComputedStyle)
-            return 0;
-
-        const rootRect = contentNode.getBoundingClientRect();
-        let maxBottom = Math.max(
-            rootRect.top,
-            rootRect.top + (contentNode.scrollHeight || 0),
-            rootRect.top + (contentNode.offsetHeight || 0),
-            rootRect.top + (contentNode.clientHeight || 0),
-        );
-
-        for (const node of Array.from(contentNode.querySelectorAll('*'))) {
-            if (!node || typeof node.getBoundingClientRect !== 'function')
-                continue;
-
-            const rect = node.getBoundingClientRect();
-            if (!rect || rect.height <= 0)
-                continue;
-
-            maxBottom = Math.max(maxBottom, rect.bottom);
-        }
-
-        const lastElement = this.getDeepestLastElement(contentNode);
-        if (lastElement && typeof lastElement.getBoundingClientRect === 'function') {
-            const lastRect = lastElement.getBoundingClientRect();
-            if (lastRect && lastRect.height > 0) {
-                const lastStyle = window.getComputedStyle(lastElement);
-                const marginBottom = parseFloat(lastStyle.marginBottom || '0') || 0;
-                maxBottom = Math.max(maxBottom, lastRect.bottom + Math.max(0, marginBottom));
-            }
-        }
-
-        return Math.max(0, Math.ceil(maxBottom - rootRect.top));
+        return readerPaginationUtils.measureElementContentInnerHeight(contentNode, (node) => this.getDeepestLastElement(node));
     }
 
     measureContentInnerHeight(contentNode) {
-        if (!contentNode || typeof window === 'undefined' || !window.getComputedStyle || typeof document.createRange !== 'function')
-            return 0;
-
-        const isMeasureNode = !!(contentNode.closest && contentNode.closest('.reader-page-sheet--measure'));
-        if (isMeasureNode)
-            return this.measureElementContentInnerHeight(contentNode);
-
-        const rootRect = contentNode.getBoundingClientRect();
-        let maxBottom = rootRect.top;
-
-        const walker = document.createTreeWalker(
-            contentNode,
-            NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
-            {
-                acceptNode: (node) => {
-                    if (node.nodeType === Node.TEXT_NODE)
-                        return (String(node.nodeValue || '').trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT);
-                    return NodeFilter.FILTER_ACCEPT;
-                },
-            },
-        );
-
-        let current = walker.currentNode;
-        while (current) {
-            let rects = [];
-            if (current.nodeType === Node.TEXT_NODE) {
-                const range = document.createRange();
-                range.selectNodeContents(current);
-                rects = Array.from(range.getClientRects());
-                if (typeof range.detach === 'function')
-                    range.detach();
-            } else if (typeof current.getClientRects === 'function') {
-                rects = Array.from(current.getClientRects());
-            }
-
-            for (const rect of rects) {
-                if (!rect || rect.height <= 0)
-                    continue;
-                maxBottom = Math.max(maxBottom, rect.bottom);
-            }
-
-            current = walker.nextNode();
-        }
-
-        const lastElement = this.getDeepestLastElement(contentNode);
-        if (lastElement && typeof lastElement.getBoundingClientRect === 'function') {
-            const lastRect = lastElement.getBoundingClientRect();
-            if (lastRect && lastRect.height > 0) {
-                const lastStyle = window.getComputedStyle(lastElement);
-                const marginBottom = parseFloat(lastStyle.marginBottom || '0') || 0;
-                maxBottom = Math.max(maxBottom, lastRect.bottom + Math.max(0, marginBottom));
-            }
-        }
-
-        return Math.max(0, Math.ceil(maxBottom - rootRect.top));
+        return readerPaginationUtils.measureContentInnerHeight(contentNode, (node) => this.getDeepestLastElement(node));
     }
 
     doesPagedMeasureOverflow(measureHost, measureHtml = null, fitFootnotes = false, measuredHeightLimit) {
@@ -7059,10 +6612,7 @@ class Reader {
     }
 
     normalizeBinaryType(type = '') {
-        let result = String(type || '').trim().toLowerCase();
-        if (result === 'image/jpg' || result === 'application/octet-stream')
-            result = 'image/jpeg';
-        return result;
+        return readerPaginationUtils.normalizeBinaryType(type);
     }
 
     sanitizeContents(list = []) {
@@ -7087,7 +6637,7 @@ class Reader {
         };
         const walk = (sections, level = 0) => {
             for (const section of sections) {
-                const titleNode = section.$$('\/title/');
+                const titleNode = section.$$('/title/');
                 const title = (titleNode && titleNode.count) ? getNodeText(titleNode) : '';
                 if (title)
                     result.push({title, level});
@@ -7118,56 +6668,23 @@ class Reader {
     }
 
     wrapPagedContentHtml(parts) {
-        return `
-            <div class="reader-page-content">
-                ${parts.join('')}
-                <div class="reader-page-spacer" aria-hidden="true"></div>
-            </div>
-        `;
+        return readerPaginationUtils.wrapPagedContentHtml(parts);
     }
 
     indexReaderPageFootnotes(root) {
-        const references = new Map();
-        for (const link of root.querySelectorAll('a[data-reader-target]')) {
-            const id = link.dataset.readerTarget;
-            references.set(id, references.get(id) || link.hasAttribute('data-reader-note'));
-        }
-
-        const notes = new Map();
-        for (const target of root.querySelectorAll('[id]')) {
-            const id = target.id;
-            if (notes.has(id) || !references.has(id))
-                continue;
-            if (!references.get(id) && !target.closest('.reader-notes, [data-reader-comments]'))
-                continue;
-
-            const note = target.cloneNode(true);
-            note.removeAttribute('id');
-            for (const child of note.querySelectorAll('[id]'))
-                child.removeAttribute('id');
-            notes.set(id, `<div class="reader-page-footnote" data-reader-footnote="${this.escapeHtml(id)}" tabindex="-1">${note.outerHTML}</div>`);
-        }
-        this.readerPageFootnotes = notes;
+        this.readerPageFootnotes = readerPaginationUtils.indexReaderPageFootnotes(root);
     }
 
     buildPagedFootnotesHtml(parts) {
-        if (!this.showPageFootnotes || !this.readerPageFootnotes.size)
-            return '';
-
-        const notes = new Set();
-        for (const part of parts) {
-            for (const match of part.matchAll(/<a\b[^>]*\sdata-reader-target="([^"]+)"/g)) {
-                const id = match[1].includes('&') ? he.decode(match[1], {isAttributeValue: true}) : match[1];
-                const note = this.readerPageFootnotes.get(id);
-                if (note)
-                    notes.add(note);
-            }
-        }
-        return notes.size ? `<aside class="reader-page-footnotes" aria-label="${this.uiText.pageFootnotes}">${Array.from(notes).join('')}</aside>` : '';
+        return readerPaginationUtils.buildPagedFootnotesHtml(parts, {
+            showPageFootnotes: this.showPageFootnotes,
+            readerPageFootnotes: this.readerPageFootnotes,
+            ariaLabel: this.uiText.pageFootnotes,
+        });
     }
 
     wrapPagedFootnotes(html, footnotesHtml) {
-        return footnotesHtml ? `<div class="reader-page-layout">${html}${footnotesHtml}</div>` : html;
+        return readerPaginationUtils.wrapPagedFootnotes(html, footnotesHtml);
     }
 
     wrapPagedMeasureHtml(parts = []) {
@@ -7186,16 +6703,7 @@ class Reader {
     }
 
     extractPagedContentUnits(html = '') {
-        if (typeof(document) === 'undefined')
-            return [];
-
-        const host = document.createElement('div');
-        host.innerHTML = String(html || '');
-        const content = host.querySelector('.reader-page-content') || host;
-        return Array.from(content.children || [])
-            .filter((child) => !child.classList || !child.classList.contains('reader-page-spacer'))
-            .map((child) => child.outerHTML || '')
-            .filter((item) => String(item || '').trim());
+        return readerPaginationUtils.extractPagedContentUnits(html);
     }
 
     compactMobilePagedPages(pages = [], measureHost = null, measureHtml = null) {
@@ -7324,90 +6832,11 @@ class Reader {
     }
 
     collectPagedAnchorIdsFromUnits(units = [], sectionId = '') {
-        const ids = new Set();
-        const addId = (value = '') => {
-            const id = String(value || '').trim();
-            if (id)
-                ids.add(id);
-        };
-
-        addId(sectionId);
-
-        if (typeof document === 'undefined')
-            return Array.from(ids);
-
-        const host = document.createElement('div');
-        host.innerHTML = (Array.isArray(units) ? units : []).join('');
-        for (const node of Array.from(host.querySelectorAll('[id], a[name]'))) {
-            addId(node.getAttribute('id'));
-            addId(node.getAttribute('name'));
-        }
-        for (const image of Array.from(host.querySelectorAll('img')))
-            addId(this.normalizeReaderImageAnchor(image.getAttribute('src') || ''));
-
-        return Array.from(ids);
+        return readerPaginationUtils.collectPagedAnchorIdsFromUnits(units, sectionId);
     }
 
     splitTextIntoReadableChunks(text = '', targetLength = 420, minChunkLength = 140) {
-        const source = String(text || '').replace(/\s+/g, ' ').trim();
-        if (!source)
-            return [];
-
-        const sentenceParts = source.match(/[^.!?…]+(?:[.!?…]+|$)/g) || [source];
-        const chunks = [];
-        let current = '';
-
-        const pushCurrent = () => {
-            const value = String(current || '').trim();
-            if (value)
-                chunks.push(value);
-            current = '';
-        };
-
-        const pushWords = (sentence = '') => {
-            const words = String(sentence || '').trim().split(/\s+/).filter(Boolean);
-            if (!words.length)
-                return;
-
-            let part = '';
-            for (const word of words) {
-                const candidate = (part ? `${part} ${word}` : word);
-                if (part && candidate.length > targetLength) {
-                    chunks.push(part);
-                    part = word;
-                } else {
-                    part = candidate;
-                }
-            }
-
-            if (part)
-                chunks.push(part);
-        };
-
-        for (const sentence of sentenceParts.map((item) => String(item || '').trim()).filter(Boolean)) {
-            const candidate = (current ? `${current} ${sentence}` : sentence);
-            if (!current || candidate.length <= targetLength) {
-                current = candidate;
-                continue;
-            }
-
-            if (current.length >= minChunkLength) {
-                pushCurrent();
-            }
-
-            if (sentence.length > targetLength) {
-                if (current)
-                    pushCurrent();
-                pushWords(sentence);
-            } else {
-                current = sentence;
-            }
-        }
-
-        if (current)
-            pushCurrent();
-
-        return chunks.filter(Boolean);
+        return readerPaginationUtils.splitTextIntoReadableChunks(text, targetLength, minChunkLength);
     }
 
     splitOversizedTextElement(root, unit = {}, options = {}) {
@@ -7511,41 +6940,11 @@ class Reader {
     }
 
     wrapSplitTextChunks(root, unit = {}, chunks = []) {
-        const safeChunks = (Array.isArray(chunks) ? chunks : []).map((item) => String(item || '').trim()).filter(Boolean);
-        if (safeChunks.length <= 1)
-            return [];
-
-        let first = true;
-        return safeChunks.map((chunk) => {
-            const clone = root.cloneNode(false);
-            clone.textContent = chunk;
-            const result = {
-                html: clone.outerHTML,
-                breakBefore: (first ? !!unit.breakBefore : false),
-                sectionId: (first ? String(unit.sectionId || root.id || '').trim() : ''),
-            };
-            first = false;
-            return result;
-        }).filter((item) => String(item.html || '').trim());
+        return readerPaginationUtils.wrapSplitTextChunks(root, unit, chunks);
     }
 
     wrapSplitHtmlChunks(root, unit = {}, chunks = []) {
-        const safeChunks = (Array.isArray(chunks) ? chunks : []).map((item) => String(item || '').trim()).filter(Boolean);
-        if (safeChunks.length <= 1)
-            return [];
-
-        let first = true;
-        return safeChunks.map((chunk) => {
-            const clone = root.cloneNode(false);
-            clone.innerHTML = chunk;
-            const result = {
-                html: clone.outerHTML,
-                breakBefore: (first ? !!unit.breakBefore : false),
-                sectionId: (first ? String(unit.sectionId || root.id || '').trim() : ''),
-            };
-            first = false;
-            return result;
-        }).filter((item) => String(item.html || '').trim());
+        return readerPaginationUtils.wrapSplitHtmlChunks(root, unit, chunks);
     }
 
     getPagedTextMeasureContext() {
@@ -7562,27 +6961,17 @@ class Reader {
     }
 
     getPagedMeasureTextFont(root = null) {
-        const fontSize = Math.max(12, Number(this.activePreferences.fontSize || 18) || 18);
-        const family = this.readerFontFamilyCss || 'serif';
-        const tagName = String((root && root.tagName) || '').toLowerCase();
-        const className = String((root && root.className) || '');
-        const isHeading = /^h[1-6]$/.test(tagName) || className.includes('reader-section-heading') || className.includes('reader-subtitle');
-        const isTitle = tagName === 'h1';
-        const weight = (isHeading || isTitle ? '700' : '400');
-        const size = isTitle
-            ? Math.max(fontSize * 2.3, fontSize + 18)
-            : (isHeading ? Math.max(fontSize * 1.75, fontSize + 8) : fontSize);
-        return `${weight} ${Math.round(size)}px ${family}`;
+        return readerPaginationUtils.getPagedMeasureTextFont(root, {
+            fontSize: this.activePreferences.fontSize,
+            fontFamilyCss: this.readerFontFamilyCss,
+        });
     }
 
     getPagedInlineTextFont(root = null, token = {}) {
-        const baseFont = this.getPagedMeasureTextFont(root);
-        const parts = baseFont.split(/\s+/);
-        const familyStart = Math.max(0, parts.findIndex((item) => /px$/.test(item)));
-        const sizeAndFamily = familyStart >= 0 ? parts.slice(familyStart).join(' ') : baseFont;
-        const style = token.italic ? 'italic' : 'normal';
-        const weight = token.bold ? '700' : (/^700\s/.test(baseFont) ? '700' : '400');
-        return `${style} ${weight} ${sizeAndFamily}`;
+        return readerPaginationUtils.getPagedInlineTextFont(root, token, {
+            fontSize: this.activePreferences.fontSize,
+            fontFamilyCss: this.readerFontFamilyCss,
+        });
     }
 
     getFastPagedLineBudget(measureHost = null) {
@@ -7599,255 +6988,59 @@ class Reader {
         return Math.max(120, this.pageMeasureFrameWidth - paddingX - 2);
     }
 
+    getFastPagedMeasureContextOptions() {
+        return {
+            isCompactLayout: this.isCompactLayout,
+            isPagedMode: this.isPagedMode,
+            fontOptions: {
+                fontSize: this.activePreferences.fontSize,
+                fontFamilyCss: this.readerFontFamilyCss,
+            },
+            getLineBudget: () => this.getFastPagedLineBudget(),
+            getMeasureContext: () => this.getPagedTextMeasureContext(),
+            getColumnWidth: () => this.getFastPagedColumnWidth(),
+        };
+    }
+
     getFastPagedRootMarginLines(root = null) {
-        const tagName = String((root && root.tagName) || '').toLowerCase();
-        const className = String((root && root.className) || '');
-        if (/^h[1-6]$/.test(tagName) || className.includes('reader-section-heading') || className.includes('reader-subtitle'))
-            return 1.3;
-        if (className.includes('reader-epigraph') || className.includes('reader-cite') || tagName === 'blockquote')
-            return 0.8;
-        if (className.includes('reader-poem') || className.includes('reader-stanza') || className.includes('reader-image-block'))
-            return 0.65;
-        if (className.includes('reader-epigraph-author'))
-            return 0.35;
-        return (this.isPagedMode ? 0.45 : 1);
+        return readerPaginationUtils.getFastPagedRootMarginLines(root, this.isPagedMode);
     }
 
     canFastMeasurePagedRoot(root = null) {
-        if (!root || root.nodeType !== Node.ELEMENT_NODE)
-            return false;
-
-        const tagName = String(root.tagName || '').toLowerCase();
-        const className = String(root.className || '');
-        if (className.includes('reader-image-block') || className.includes('reader-empty-line'))
-            return true;
-
-        if (root.querySelector && root.querySelector('table, pre, code, svg, video, audio'))
-            return false;
-
-        if (root.querySelector && root.querySelector('img'))
-            return className.includes('reader-image-block');
-
-        return (
-            tagName === 'p'
-            || tagName === 'blockquote'
-            || tagName === 'div'
-            || /^h[1-6]$/.test(tagName)
-            || className.includes('reader-paragraph')
-            || className.includes('reader-epigraph')
-            || className.includes('reader-cite')
-            || className.includes('reader-section-heading')
-            || className.includes('reader-subtitle')
-            || className.includes('reader-epigraph-author')
-            || className.includes('reader-poem')
-            || className.includes('reader-stanza')
-            || className.includes('reader-opening-title')
-        );
+        return readerPaginationUtils.canFastMeasurePagedRoot(root);
     }
 
     isFastPagedContainerRoot(root = null) {
-        if (!root || root.nodeType !== Node.ELEMENT_NODE)
-            return false;
-
-        const className = String(root.className || '');
-        return (
-            className.includes('reader-poem')
-            || className.includes('reader-stanza')
-            || className.includes('reader-epigraph')
-            || className.includes('reader-cite')
-        );
+        return readerPaginationUtils.isFastPagedContainerRoot(root);
     }
 
     getFastPagedChildElements(root = null) {
-        if (!root || root.nodeType !== Node.ELEMENT_NODE)
-            return [];
-
-        return Array.from(root.childNodes || [])
-            .map((child) => {
-                if (child.nodeType === Node.ELEMENT_NODE)
-                    return child;
-                if (child.nodeType === Node.TEXT_NODE && String(child.textContent || '').trim()) {
-                    const p = document.createElement('p');
-                    p.className = 'reader-paragraph';
-                    p.textContent = String(child.textContent || '').trim();
-                    return p;
-                }
-                return null;
-            })
-            .filter(Boolean);
+        return readerPaginationUtils.getFastPagedChildElements(root);
     }
 
     inlineWrapperForElement(element = null) {
-        if (!element || element.nodeType !== Node.ELEMENT_NODE)
-            return null;
-
-        const tagName = String(element.tagName || '').toLowerCase();
-        const className = String(element.className || '').trim();
-        if (tagName === 'strong' || tagName === 'b')
-            return {open: '<strong>', close: '</strong>', bold: true};
-        if (tagName === 'em' || tagName === 'i')
-            return {open: '<em>', close: '</em>', italic: true};
-        if (tagName === 'a' && element.classList.contains('reader-inline-link')) {
-            const href = element.getAttribute('href') || '#';
-            const target = element.getAttribute('data-reader-target') || '';
-            const targetAttr = target ? ` data-reader-target="${this.escapeHtml(target)}"` : '';
-            const className = String(element.className || 'reader-inline-link').trim();
-            return {
-                open: `<a class="${this.escapeHtml(className)}" href="${this.escapeHtml(href)}"${targetAttr}>`,
-                close: '</a>',
-            };
-        }
-        if (tagName === 'span' && className === 'reader-inline-link')
-            return {open: '<span class="reader-inline-link">', close: '</span>'};
-        if (tagName === 'span')
-            return {open: '<span>', close: '</span>'};
-
-        return null;
+        return readerPaginationUtils.inlineWrapperForElement(element);
     }
 
     buildPagedInlineTokens(root = null) {
-        if (!root || root.nodeType !== Node.ELEMENT_NODE)
-            return [];
-
-        const tokens = [];
-        const walk = (node, state = {}) => {
-            if (!node)
-                return;
-
-            if (node.nodeType === Node.TEXT_NODE) {
-                const parts = String(node.textContent || '').split(/(\s+)/).filter((item) => item.length);
-                for (const part of parts) {
-                    if (!part.trim())
-                        continue;
-                    tokens.push({
-                        text: part,
-                        html: `${state.open || ''}${this.escapeHtml(part)}${state.close || ''}`,
-                        bold: !!state.bold,
-                        italic: !!state.italic,
-                        breakLine: false,
-                    });
-                }
-                return;
-            }
-
-            if (node.nodeType !== Node.ELEMENT_NODE)
-                return;
-
-            const tagName = String(node.tagName || '').toLowerCase();
-            if (tagName === 'br') {
-                tokens.push({text: '', html: '<br>', breakLine: true});
-                return;
-            }
-
-            const wrapper = this.inlineWrapperForElement(node);
-            const nextState = wrapper
-                ? {
-                    open: `${state.open || ''}${wrapper.open}`,
-                    close: `${wrapper.close}${state.close || ''}`,
-                    bold: !!(state.bold || wrapper.bold),
-                    italic: !!(state.italic || wrapper.italic),
-                }
-                : state;
-
-            for (const child of Array.from(node.childNodes || []))
-                walk(child, nextState);
-        };
-
-        for (const child of Array.from(root.childNodes || []))
-            walk(child, {});
-
-        return tokens;
+        return readerPaginationUtils.buildPagedInlineTokens(root);
     }
 
     estimatePagedTextLinesForRoot(root = null) {
-        if (!this.canFastMeasurePagedRoot(root))
-            return 0;
-
-        const className = String(root.className || '');
-        if (className.includes('reader-empty-line'))
-            return 1;
-
-        if (className.includes('reader-image-block'))
-            return Math.max(6, Math.round(this.getFastPagedLineBudget() * (this.isCompactLayout ? 0.42 : 0.52)));
-
-        if (this.isFastPagedContainerRoot(root)) {
-            const childLines = this.getFastPagedChildElements(root)
-                .reduce((acc, child) => acc + Math.max(1, this.estimatePagedTextLinesForRoot(child) || 1), 0);
-            const frameLines = className.includes('reader-epigraph') || className.includes('reader-cite') ? 1 : 0;
-            return Math.max(1, childLines + frameLines);
-        }
-
-        const text = String(root.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!text)
-            return 1;
-
-        const context = this.getPagedTextMeasureContext();
-        const width = this.getFastPagedColumnWidth();
-        if (!context || !width)
-            return Math.max(1, Math.ceil(text.length / (this.isCompactLayout ? 28 : 72)));
-
-        const inlineTokens = this.buildPagedInlineTokens(root);
-        const words = inlineTokens.length ? inlineTokens : text.split(/\s+/).filter(Boolean).map((word) => ({text: word}));
-        let lines = 1;
-        let currentWidth = 0;
-        const spaceWidth = Math.max(3, context.measureText(' ').width || 4);
-
-        for (const word of words) {
-            if (word.breakLine) {
-                lines += 1;
-                currentWidth = 0;
-                continue;
-            }
-
-            context.font = this.getPagedInlineTextFont(root, word);
-            const wordWidth = Math.max(1, context.measureText(word.text || '').width || 1);
-            if (currentWidth > 0 && currentWidth + spaceWidth + wordWidth > width) {
-                lines += 1;
-                currentWidth = wordWidth;
-            } else {
-                currentWidth += (currentWidth > 0 ? spaceWidth : 0) + wordWidth;
-            }
-        }
-
-        const tagName = String(root.tagName || '').toLowerCase();
-        const marginLines = this.getFastPagedRootMarginLines(root);
-        return Math.max(1, lines + marginLines);
+        return readerPaginationUtils.estimatePagedTextLinesForRoot(root, this.getFastPagedMeasureContextOptions());
     }
 
     getPagedUnitRoot(unit = {}) {
-        if (!unit || typeof document === 'undefined')
-            return null;
-
-        const html = String(unit.html || '').trim();
-        if (!html)
-            return null;
-
-        const host = document.createElement('div');
-        host.innerHTML = html;
-        if (host.childNodes.length !== 1 || !host.firstChild || host.firstChild.nodeType !== Node.ELEMENT_NODE)
-            return null;
-
-        return host.firstChild;
+        return readerPaginationUtils.getPagedUnitRoot(unit);
     }
 
     describePagedUnitRoot(root = null) {
-        if (!root || root.nodeType !== Node.ELEMENT_NODE)
-            return 'unknown';
-
-        const tagName = String(root.tagName || 'node').toLowerCase();
-        const classNames = String(root.className || '')
-            .split(/\s+/)
-            .filter((name) => /^reader-/.test(name))
-            .slice(0, 2);
-        return [tagName].concat(classNames).join('.');
+        return readerPaginationUtils.describePagedUnitRoot(root);
     }
 
     getFastPagedUnitInfo(unit = {}) {
         const root = this.getPagedUnitRoot(unit);
-        if (!root)
-            return null;
-
-        if (!this.canFastMeasurePagedRoot(root))
+        if (!root || !this.canFastMeasurePagedRoot(root))
             return null;
 
         return {
@@ -7857,120 +7050,15 @@ class Reader {
     }
 
     splitTextRootByLineBudget(root = null, unit = {}, maxLines = 1) {
-        if (!root || maxLines <= 1)
-            return [];
-
-        const context = this.getPagedTextMeasureContext();
-        const width = this.getFastPagedColumnWidth();
-        const text = String(root.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!context || !width || !text)
-            return [];
-
-        const inlineTokens = this.buildPagedInlineTokens(root);
-        const words = inlineTokens.length
-            ? inlineTokens
-            : text.split(/\s+/).filter(Boolean).map((word) => ({text: word, html: this.escapeHtml(word)}));
-        const chunks = [];
-        const marginLines = this.getFastPagedRootMarginLines(root);
-        const usableLines = Math.max(1, maxLines - marginLines);
-        let current = [];
-        let currentWidth = 0;
-        let currentLines = 1;
-        const spaceWidth = Math.max(3, context.measureText(' ').width || 4);
-
-        const pushCurrent = () => {
-            const value = current.map((token) => token.html || this.escapeHtml(token.text || '')).join(' ').trim();
-            if (value)
-                chunks.push(value);
-            current = [];
-            currentWidth = 0;
-            currentLines = 1;
-        };
-
-        for (const word of words) {
-            if (word.breakLine) {
-                pushCurrent();
-                continue;
-            }
-
-            context.font = this.getPagedInlineTextFont(root, word);
-            const wordWidth = Math.max(1, context.measureText(word.text || '').width || 1);
-            const wraps = currentWidth > 0 && currentWidth + spaceWidth + wordWidth > width;
-            if (wraps && currentLines >= usableLines && current.length)
-                pushCurrent();
-
-            if (currentWidth > 0 && currentWidth + spaceWidth + wordWidth > width) {
-                currentLines += 1;
-                currentWidth = wordWidth;
-            } else {
-                currentWidth += (currentWidth > 0 ? spaceWidth : 0) + wordWidth;
-            }
-
-            current.push(word);
-        }
-
-        pushCurrent();
-        return this.wrapSplitHtmlChunks(root, unit, chunks);
+        return readerPaginationUtils.splitTextRootByLineBudget(root, unit, maxLines, this.getFastPagedMeasureContextOptions());
     }
 
     splitFastRootByLineBudget(root = null, unit = {}, maxLines = 1) {
-        if (!root || maxLines <= 1)
-            return [];
-
-        if (this.isFastPagedContainerRoot(root))
-            return this.splitContainerRootByLineBudget(root, unit, maxLines);
-
-        return this.splitTextRootByLineBudget(root, unit, maxLines);
+        return readerPaginationUtils.splitFastRootByLineBudget(root, unit, maxLines, this.getFastPagedMeasureContextOptions());
     }
 
     splitContainerRootByLineBudget(root = null, unit = {}, maxLines = 1) {
-        if (!root || maxLines <= 1)
-            return [];
-
-        const children = this.getFastPagedChildElements(root);
-        if (children.length <= 1)
-            return this.splitTextRootByLineBudget(root, unit, maxLines);
-
-        const chunks = [];
-        let currentHtml = [];
-        let currentLines = 0;
-        const frameLines = String(root.className || '').includes('reader-epigraph') || String(root.className || '').includes('reader-cite') ? 1 : 0;
-        const usableLines = Math.max(1, maxLines - frameLines);
-
-        const pushCurrent = () => {
-            if (currentHtml.length)
-                chunks.push(currentHtml.join(''));
-            currentHtml = [];
-            currentLines = 0;
-        };
-
-        for (const child of children) {
-            const childLines = Math.max(1, this.estimatePagedTextLinesForRoot(child) || 1);
-            if (currentHtml.length && currentLines + childLines > usableLines)
-                pushCurrent();
-
-            if (childLines > usableLines) {
-                const splitChild = this.splitFastRootByLineBudget(child, {
-                    html: child.outerHTML,
-                    breakBefore: false,
-                    sectionId: '',
-                }, usableLines);
-                if (splitChild.length) {
-                    for (const part of splitChild) {
-                        if (currentHtml.length)
-                            pushCurrent();
-                        chunks.push(part.html);
-                    }
-                    continue;
-                }
-            }
-
-            currentHtml.push(child.outerHTML);
-            currentLines += childLines;
-        }
-
-        pushCurrent();
-        return this.wrapSplitHtmlChunks(root, unit, chunks);
+        return readerPaginationUtils.splitContainerRootByLineBudget(root, unit, maxLines, this.getFastPagedMeasureContextOptions());
     }
 
     splitOversizedUnit(unit = {}) {
@@ -7995,28 +7083,7 @@ class Reader {
         if (childNodes.length <= 1)
             return this.splitOversizedTextElement(root, unit);
 
-        let first = true;
-        const childSplit = childNodes.map((child) => {
-            let childHtml = '';
-            if (child.nodeType === Node.TEXT_NODE) {
-                childHtml = `<p class="reader-paragraph">${this.escapeHtml(String(child.textContent || '').trim())}</p>`;
-            } else if (child.nodeType === Node.ELEMENT_NODE) {
-                childHtml = child.outerHTML;
-            }
-
-            const childSectionId = (child.nodeType === Node.ELEMENT_NODE
-                ? (child.id || ((child.querySelector && child.querySelector('[id]')) || {}).id || '')
-                : '');
-
-            const result = {
-                html: childHtml,
-                breakBefore: (first ? !!unit.breakBefore : false),
-                sectionId: (childSectionId || (first ? String(unit.sectionId || '').trim() : '')),
-            };
-            first = false;
-            return result;
-        }).filter((item) => String(item.html || '').trim());
-
+        const childSplit = readerPaginationUtils.splitPagedElementChildren(childNodes, unit);
         return (childSplit.length ? childSplit : this.splitOversizedTextElement(root, unit));
     }
 
@@ -8046,35 +7113,11 @@ class Reader {
             });
         }
 
-        let first = true;
-        const childSplit = childNodes.map((child) => {
-            let childHtml = '';
-            if (child.nodeType === Node.TEXT_NODE) {
-                childHtml = `<p class="reader-paragraph">${this.escapeHtml(String(child.textContent || '').trim())}</p>`;
-            } else if (child.nodeType === Node.ELEMENT_NODE) {
-                childHtml = child.outerHTML;
-            }
-
-            const childSectionId = (child.nodeType === Node.ELEMENT_NODE
-                ? (child.id || ((child.querySelector && child.querySelector('[id]')) || {}).id || '')
-                : '');
-
-            const result = {
-                html: childHtml,
-                breakBefore: (first ? !!unit.breakBefore : false),
-                sectionId: (childSectionId || (first ? String(unit.sectionId || '').trim() : '')),
-            };
-            first = false;
-            return result;
-        }).filter((item) => String(item.html || '').trim());
-
-        return childSplit;
+        return readerPaginationUtils.splitPagedElementChildren(childNodes, unit);
     }
 
     isPagedFootnoteParagraph(root) {
-        return this.readerPageFootnotes.size > 0 && root.matches('p, blockquote')
-            && (root.hasAttribute('data-reader-note-anchor')
-                || Array.from(root.querySelectorAll('a[data-reader-target]')).some(link => this.readerPageFootnotes.has(link.dataset.readerTarget)));
+        return readerPaginationUtils.isPagedFootnoteParagraph(root, this.readerPageFootnotes);
     }
 
     splitPagedFootnoteParagraph(root, unit, currentUnits) {
@@ -8263,43 +7306,9 @@ class Reader {
         let currentUnits = [];
         let activeSectionId = '';
         let currentPageSectionId = '';
-        let currentEstimatedLines = 0;
-        const fastLineBudget = this.getFastPagedLineBudget(measureHost);
-        const buildStartedAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-        const fallbackRoots = new Map();
-        const stats = {
-            status: 'building',
-            totalUnits: queue.length,
-            fastUnits: 0,
-            domUnits: 0,
-            fastSplits: 0,
-            domSplits: 0,
-            generatedFastSplitUnits: 0,
-            generatedDomSplitUnits: 0,
-            pages: 0,
-            durationMs: 0,
-            fallbackRoots: [],
-        };
 
         const applyUnits = (list) => {
             measureHtml.innerHTML = this.wrapPagedMeasureHtml(list);
-        };
-        const publishStats = (status = stats.status) => {
-            stats.status = status;
-            stats.durationMs = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - buildStartedAt));
-            stats.fallbackRoots = Array.from(fallbackRoots.entries())
-                .sort((a, b) => b[1] - a[1])
-                .slice(0, 5)
-                .map(([label, count]) => `${label}:${count}`);
-            this.readerDebug = Object.assign({}, this.readerDebug, {
-                paginationStats: Object.assign({}, stats),
-            });
-        };
-        const recordFallbackRoot = (unit) => {
-            if (!this.readerDebugEnabled)
-                return;
-            const label = this.describePagedUnitRoot(this.getPagedUnitRoot(unit));
-            fallbackRoots.set(label, (fallbackRoots.get(label) || 0) + 1);
         };
         const finalizePage = () => {
             if (!currentUnits.length)
@@ -8307,10 +7316,8 @@ class Reader {
             if (!this.isBlankPagedPageUnits(currentUnits)) {
                 pages.push(this.createPagedPage(currentUnits, currentPageSectionId || activeSectionId || '', measureHost, measureHtml));
             }
-            stats.pages = pages.length;
             currentUnits = [];
             currentPageSectionId = activeSectionId || '';
-            currentEstimatedLines = 0;
             applyUnits([]);
         };
 
@@ -8855,9 +7862,97 @@ class Reader {
             if (!id || !src)
                 continue;
 
-            result.set(String(id), src);
+            const index = result.get(String(id))?.index ?? result.size;
+            result.set(String(id), {index, src, width: 0, height: 0});
         }
         return result;
+    }
+
+    async prepareReaderImages(imageMap, loadJobId = this.readerLoadJobId) {
+        const images = Array.from(imageMap.values());
+        if (!images.length || loadJobId !== this.readerLoadJobId)
+            return;
+
+        const useHeaderParser = readerTextUtils.canUseReaderImageHeaderParser();
+        const fallback = [];
+        for (const image of images) {
+            if (useHeaderParser) {
+                const parsed = readerTextUtils.parseDataUrlImageDimensions(image.src);
+                if (parsed && parsed.width > 0 && parsed.height > 0) {
+                    image.width = parsed.width;
+                    image.height = parsed.height;
+                    image.pending = false;
+                    continue;
+                }
+            }
+            fallback.push(image);
+        }
+
+        if (!fallback.length || typeof Image === 'undefined' || loadJobId !== this.readerLoadJobId)
+            return;
+
+        if (!this.readerImageProbeCancels)
+            this.readerImageProbeCancels = new Set();
+        const cancels = this.readerImageProbeCancels;
+        let cursor = 0;
+        const workerCount = Math.min(6, fallback.length);
+        const probeImage = (image) => new Promise((resolve) => {
+            if (loadJobId !== this.readerLoadJobId) {
+                resolve();
+                return;
+            }
+            const probe = new Image();
+            let settled = false;
+            let timer = null;
+            const finish = (timedOut = false, cancelled = false) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                probe.onload = probe.onerror = null;
+                cancels.delete(cancel);
+                if (!cancelled && loadJobId === this.readerLoadJobId) {
+                    image.width = probe.naturalWidth;
+                    image.height = probe.naturalHeight;
+                    image.pending = timedOut && (!image.width || !image.height);
+                }
+                resolve();
+            };
+            const cancel = () => finish(false, true);
+            cancels.add(cancel);
+            timer = setTimeout(() => finish(true), 3000);
+            probe.onload = probe.onerror = () => finish();
+            probe.src = image.src;
+            if (probe.complete)
+                finish();
+        });
+
+        await Promise.all(Array.from({length: workerCount}, async() => {
+            while (cursor < fallback.length && loadJobId === this.readerLoadJobId) {
+                const image = fallback[cursor++];
+                await probeImage(image);
+            }
+        }));
+    }
+
+    createReaderImageHtml(image) {
+        if (!image) return '';
+        const {index, src, width, height, pending} = image;
+        const anchor = this.normalizeReaderImageAnchor(src.slice(0, 225));
+        // Page layouts store the size and image reference. The visible page supplies the source.
+        const dimensions = width && height
+            ? ` data-reader-image-sized style="--reader-image-width:${width}px;--reader-image-ratio:${width / height}"`
+            : (pending ? ' data-reader-image-pending' : '');
+        return `<img data-reader-image="${index}" data-reader-image-anchor="${this.escapeHtml(anchor)}"${dimensions} class="reader-inline-image" alt="fb2-image">`;
+    }
+
+    hydrateReaderImages(html) {
+        if (!this.readerImageSources.length) return html;
+        return html.replace(/<img data-reader-image="(\d+)"/g, (tag, index) => {
+            // The image source was validated while reading the FB2 binary.
+            const src = this.readerImageSources[index];
+            return src ? `${tag} src="${src}"` : tag;
+        });
     }
 
     decodeReaderText(value = '') {
@@ -8877,13 +7972,13 @@ class Reader {
             .replace(/'/g, '&#39;');
     }
 
-    resolveImageSrc(attrs = {}, imageMap) {
+    resolveReaderImage(attrs = {}, imageMap) {
         const href = attrs.href || attrs['l:href'] || attrs['xlink:href'] || '';
         const id = String(href || '').replace(/^#/, '').trim();
         if (!id)
-            return '';
+            return null;
 
-        return imageMap.get(id) || '';
+        return imageMap.get(id) || null;
     }
 
     resolveInternalReaderTarget(attrs = {}) {
@@ -8938,9 +8033,8 @@ class Reader {
                     parts.push(`<span${idAttr} class="reader-inline-link">${html}</span>`);
                 }
             } else if (name === 'image') {
-                const src = this.resolveImageSrc(attrs, imageMap);
-                if (src)
-                    parts.push(`<img src="${this.escapeHtml(src)}" class="reader-inline-image" alt="fb2-image">`);
+                const image = this.createReaderImageHtml(this.resolveReaderImage(attrs, imageMap));
+                if (image) parts.push(image);
             } else if (name === 'empty-line') {
                 parts.push('<br>');
             } else {
@@ -9042,9 +8136,8 @@ class Reader {
             } else if (name === 'cite') {
                 parts.push(`<blockquote${this.readerNodeIdAttribute(attrs)} class="reader-cite">${this.renderBlockNodes(children, imageMap, context)}</blockquote>`);
             } else if (name === 'image') {
-                const src = this.resolveImageSrc(attrs, imageMap);
-                if (src)
-                    parts.push(`<div class="reader-image-block"><img src="${this.escapeHtml(src)}" class="reader-inline-image" alt="fb2-image"></div>`);
+                const image = this.createReaderImageHtml(this.resolveReaderImage(attrs, imageMap));
+                if (image) parts.push(`<div class="reader-image-block">${image}</div>`);
             } else if (name === 'empty-line') {
                 parts.push('<div class="reader-empty-line"></div>');
             } else {
@@ -9057,11 +8150,11 @@ class Reader {
         return parts.join('');
     }
 
-    buildReaderAnnotationHtml(parser, annotationNodes = []) {
+    buildReaderAnnotationHtml(imageMap, annotationNodes = []) {
         if (!Array.isArray(annotationNodes) || !annotationNodes.length)
             return '';
 
-        return this.renderBlockNodes(annotationNodes, this.extractImageMap(parser), {
+        return this.renderBlockNodes(annotationNodes, imageMap, {
             state: {sectionIndex: 0},
             depth: 0,
             inSection: false,
@@ -9091,9 +8184,8 @@ class Reader {
         return anchorId;
     }
 
-    buildReaderHtml(parser) {
+    buildReaderHtml(parser, imageMap = this.extractImageMap(parser)) {
         const parts = [];
-        const imageMap = this.extractImageMap(parser);
         const state = {sectionIndex: 0};
         const notesAnchorId = this.createReaderNotesAnchorId(parser);
         let notesAnchorAdded = false;
@@ -9155,6 +8247,7 @@ class Reader {
         cover = '',
         stateResponse = {},
     } = {}) {
+        const loadJobId = this.readerLoadJobId;
         const parser = this.createFb2Parser(fb2);
         const fb2Info = parser.bookInfo();
         this.readerLanguage = String(book.lang || fb2Info.titleInfo?.lang || 'ru');
@@ -9167,14 +8260,16 @@ class Reader {
             this.applyReaderPreferences(stateResponse.preferences || {}, {persistLocal: true});
         this.coverSrc = cover || '';
         const coverSizePromise = this.loadCoverIntrinsicSize(this.coverSrc);
-        if (this.isPagedMode)
-            await coverSizePromise;
-        this.readerAnnotationHtml = this.buildReaderAnnotationHtml(
-            parser,
+        const imageMap = this.extractImageMap(parser);
+        await Promise.all([this.prepareReaderImages(imageMap, loadJobId), this.isPagedMode ? coverSizePromise : null]);
+        if (loadJobId !== this.readerLoadJobId) return;
+        this.readerImageSources = Array.from(imageMap.values(), image => image.src);
+        this.readerAnnotationHtml = this.hydrateReaderImages(this.buildReaderAnnotationHtml(
+            imageMap,
             (fb2Info.titleInfo && fb2Info.titleInfo.annotation) || []
-        );
+        ));
         this.contents = this.sanitizeContents(this.extractReaderContents(parser));
-        this.readerHtml = this.buildReaderHtml(parser);
+        this.readerHtml = this.buildReaderHtml(parser, imageMap);
         this.pagedDocumentDigest = null;
         this.readerSearchText = this.normalizeReaderSearchText(this.stripHtml(this.readerHtml || '')).toLowerCase();
 
@@ -9236,6 +8331,13 @@ class Reader {
     cancelReaderLoad() {
         this.clearPagedOrientation();
         this.readerLoadJobId++;
+        this.readerRequestController?.abort();
+        this.readerRequestController = null;
+        if (this.readerImageProbeCancels) {
+            for (const cancel of Array.from(this.readerImageProbeCancels))
+                cancel();
+            this.readerImageProbeCancels.clear();
+        }
         this.pagedBuildJobId++;
         this.pagedBuildNeedsRefresh = false;
         this.loading = false;
@@ -9247,6 +8349,13 @@ class Reader {
         if (!this.readerSourceKey) return;
         this.clearPagedOrientation();
         const loadJobId = ++this.readerLoadJobId;
+        this.readerRequestController?.abort();
+        this.readerRequestController = null;
+        if (this.readerImageProbeCancels) {
+            for (const cancel of Array.from(this.readerImageProbeCancels))
+                cancel();
+            this.readerImageProbeCancels.clear();
+        }
         const bookUid = this.bookUid;
         // Invalidate queued/in-flight pagination from the previous source before
         // replacing readerHtml and the shared measurement DOM.
@@ -9306,6 +8415,7 @@ class Reader {
         this.bookPreparing = false;
         this.error = '';
         this.readerHtml = '';
+        this.readerImageSources = [];
         this.readerAnnotationHtml = '';
         this.readerNotesAnchorId = '';
         this.readerPageFootnotes.clear();
@@ -9360,10 +8470,20 @@ class Reader {
                     stateResponse: (source.stateResponse || {}),
                 });
             } else {
-                const [bookResponse, stateResponseRaw] = await Promise.all([
-                    api.getReaderBook(bookUid),
-                    api.getReaderState(bookUid, {suppressProfileLogin: true}).catch(() => ({preferences: {}, progress: {}})),
-                ]);
+                const controller = new AbortController();
+                this.readerRequestController = controller;
+                const {signal} = controller;
+                let bookResponse, stateResponseRaw;
+                try {
+                    [bookResponse, stateResponseRaw] = await Promise.all([
+                        api.getReaderBook(bookUid, {signal}),
+                        api.getReaderState(bookUid, {signal, suppressProfileLogin: true}).catch(() => null),
+                    ]);
+                } finally {
+                    if (this.readerRequestController === controller)
+                        this.readerRequestController = null;
+                    controller.abort();
+                }
                 if (loadJobId !== this.readerLoadJobId) return;
                 const stateResponse = (stateResponseRaw || {preferences: {}, progress: {}});
 
@@ -10253,39 +9373,13 @@ class Reader {
     }
 
     getHtmlReaderSearchText(html = '') {
-        if (typeof document === 'undefined')
-            return this.normalizeReaderSearchText(this.stripHtml(html || '')).toLowerCase();
-
-        const host = document.createElement('div');
-        host.innerHTML = String(html || '');
-        return this.getReaderRootSearchText(host);
+        if (!this.htmlSearchTextCache)
+            this.htmlSearchTextCache = new Map();
+        return readerTextUtils.getHtmlReaderSearchText(html, this.htmlSearchTextCache);
     }
 
     getReaderRootSearchText(root = null) {
-        if (!root || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function')
-            return this.normalizeReaderSearchText(root && root.textContent ? root.textContent : '').toLowerCase();
-
-        const parts = [];
-        const walker = document.createTreeWalker(
-            root,
-            NodeFilter.SHOW_TEXT,
-            {
-                acceptNode: (node) => (
-                    this.normalizeReaderSearchText(node.nodeValue || '').length
-                        ? NodeFilter.FILTER_ACCEPT
-                        : NodeFilter.FILTER_REJECT
-                ),
-            },
-        );
-        let current = walker.nextNode();
-        while (current) {
-            const text = this.normalizeReaderSearchText(current.nodeValue || '');
-            if (text)
-                parts.push(text);
-            current = walker.nextNode();
-        }
-
-        return this.normalizeReaderSearchText(parts.join(' ')).toLowerCase();
+        return readerTextUtils.getReaderRootSearchText(root);
     }
 
     getPagedSpreadSearchText(index = 0) {
@@ -10298,233 +9392,61 @@ class Reader {
     }
 
     getPagedTextOffsetForSnippet(textSnippet = '', pageIndex = 0) {
-        const safeSnippet = this.normalizeReaderSearchText(textSnippet).toLowerCase();
-        if (!safeSnippet || !this.pagedPages.length)
-            return -1;
-
-        const safePageIndex = Math.max(0, Math.min(this.pagedPages.length - 1, Math.round(Number(pageIndex || 0) || 0)));
-        const needles = [
-            safeSnippet.slice(0, 180),
-            safeSnippet.slice(0, 120),
-            safeSnippet.slice(0, 80),
-            safeSnippet.slice(0, 48),
-            safeSnippet.slice(0, 24),
-        ].filter((value) => value.length >= 12);
-        if (!needles.length)
-            return -1;
-
-        const documentText = this.getReaderDocumentSearchText();
-        for (const needle of needles) {
-            const documentOffset = documentText.indexOf(needle);
-            if (documentOffset >= 0)
-                return documentOffset;
-        }
-
-        let offset = 0;
-        for (let index = 0; index < safePageIndex; index += 1)
-            offset += this.getPagedPageSearchText(index).length + 1;
-
-        const pageText = this.getPagedPageSearchText(safePageIndex);
-        for (const needle of needles) {
-            const localOffset = pageText.indexOf(needle);
-            if (localOffset >= 0)
-                return offset + localOffset;
-        }
-
-        return offset;
+        return readerSearchUtils.getPagedTextOffsetForSnippet({
+            textSnippet,
+            pageIndex,
+            pagedPages: this.pagedPages,
+            getDocumentSearchText: () => this.getReaderDocumentSearchText(),
+            getPageSearchText: (idx) => this.getPagedPageSearchText(idx),
+        });
     }
 
     findPagedPageIndexByTextOffset(textOffset = -1) {
-        const targetOffset = Math.max(0, Math.round(Number(textOffset)));
-        if (!Number.isFinite(targetOffset) || !this.pagedPages.length)
-            return -1;
-
-        const documentText = this.getReaderDocumentSearchText();
-        if (documentText) {
-            const targetSnippet = documentText.slice(targetOffset, targetOffset + 80);
-            const pageIndex = this.findPagedPageIndexByTextSnippet(targetSnippet);
-            if (pageIndex >= 0)
-                return pageIndex;
-        }
-
-        let offset = 0;
-        for (let index = 0; index < this.pagedPages.length; index += 1) {
-            const pageText = this.getPagedPageSearchText(index);
-            const nextOffset = offset + pageText.length + 1;
-            if (targetOffset < nextOffset)
-                return index;
-            offset = nextOffset;
-        }
-
-        return this.pagedPages.length - 1;
+        return readerSearchUtils.findPagedPageIndexByTextOffset({
+            textOffset,
+            pagedPages: this.pagedPages,
+            getDocumentSearchText: () => this.getReaderDocumentSearchText(),
+            getPageSearchText: (idx) => this.getPagedPageSearchText(idx),
+            findByTextSnippet: (snippet) => this.findPagedPageIndexByTextSnippet(snippet),
+        });
     }
 
     findPagedPageIndexByPageStartOffset(textOffset = -1) {
-        const targetOffset = Math.max(0, Math.round(Number(textOffset)));
-        if (!Number.isFinite(targetOffset) || !this.pagedPages.length)
-            return -1;
-
-        const pageStarts = this.getPagedPageDocumentStartOffsets();
-        if (pageStarts.length) {
-            let bestIndex = 0;
-            let bestDistance = Infinity;
-            for (let index = 0; index < pageStarts.length; index += 1) {
-                const start = Number(pageStarts[index]);
-                if (!Number.isFinite(start) || start < 0)
-                    continue;
-
-                const distance = Math.abs(targetOffset - start);
-                if (distance < bestDistance) {
-                    bestIndex = index;
-                    bestDistance = distance;
-                }
-
-                if (start > targetOffset && distance > bestDistance)
-                    break;
-            }
-            return bestIndex;
-        }
-
-        let offset = 0;
-        let bestIndex = 0;
-        let bestDistance = Math.abs(targetOffset);
-
-        for (let index = 0; index < this.pagedPages.length; index += 1) {
-            const pageText = this.getPagedPageSearchText(index);
-            const distance = Math.abs(targetOffset - offset);
-            if (offset <= targetOffset && distance <= bestDistance) {
-                bestIndex = index;
-                bestDistance = distance;
-            }
-
-            const nextOffset = offset + pageText.length + 1;
-            if (nextOffset > targetOffset)
-                break;
-            offset = nextOffset;
-        }
-
-        return bestIndex;
+        return readerSearchUtils.findPagedPageIndexByPageStartOffset({
+            textOffset,
+            pagedPages: this.pagedPages,
+            getDocumentSearchText: () => this.getReaderDocumentSearchText(),
+            getPageSearchText: (idx) => this.getPagedPageSearchText(idx),
+        });
     }
 
     getPagedPageDocumentStartOffsets() {
-        const documentText = this.getReaderDocumentSearchText();
-        if (!documentText || !this.pagedPages.length)
-            return [];
-
-        const starts = [];
-        let searchFrom = 0;
-        let estimatedOffset = 0;
-        for (let index = 0; index < this.pagedPages.length; index += 1) {
-            const pageText = this.getPagedPageSearchText(index);
-            if (!pageText) {
-                starts.push(starts.length ? starts[starts.length - 1] : estimatedOffset);
-                continue;
-            }
-
-            const needles = [
-                pageText.slice(0, 160),
-                pageText.slice(0, 100),
-                pageText.slice(0, 60),
-                pageText.slice(0, 32),
-            ].filter(value => value.length >= 12);
-
-            let foundAt = -1;
-            for (const needle of needles) {
-                foundAt = documentText.indexOf(needle, Math.max(0, searchFrom - 12));
-                if (foundAt >= 0)
-                    break;
-            }
-
-            if (foundAt < 0)
-                foundAt = Math.max(searchFrom, estimatedOffset);
-
-            starts.push(foundAt);
-            searchFrom = foundAt + 1;
-            estimatedOffset = Math.max(estimatedOffset, foundAt + pageText.length + 1);
-        }
-
-        return starts;
+        return readerSearchUtils.getPagedPageDocumentStartOffsets({
+            pagedPages: this.pagedPages,
+            getDocumentSearchText: () => this.getReaderDocumentSearchText(),
+            getPageSearchText: (idx) => this.getPagedPageSearchText(idx),
+        });
     }
 
     findReaderNodeByTextSnippet(root = null, textSnippet = '') {
-        if (!root || typeof root.querySelectorAll !== 'function')
-            return null;
-
-        const safeSnippet = this.normalizeReaderSearchText(textSnippet).toLowerCase();
-        if (!safeSnippet)
-            return null;
-
-        const needles = [
-            safeSnippet.slice(0, 180),
-            safeSnippet.slice(0, 120),
-            safeSnippet.slice(0, 80),
-            safeSnippet.slice(0, 48),
-        ].filter((value) => value.length >= 24);
-        if (!needles.length)
-            return null;
-
-        const nodes = Array.from(root.querySelectorAll('*')).reverse();
-        for (const node of nodes) {
-            if (node === root || this.isReaderHighlightContainerNode(node))
-                continue;
-
-            const text = this.normalizeReaderSearchText(node.textContent || '').toLowerCase();
-            if (text && needles.some((needle) => text.includes(needle)))
-                return node;
-        }
-
-        return null;
+        return readerTextUtils.findReaderNodeByTextSnippet(root, textSnippet);
     }
 
     isReaderHighlightContainerNode(node = null) {
-        if (!node || !node.classList)
-            return false;
-
-        return [
-            'reader-html',
-            'reader-page-content',
-            'reader-page-sheet',
-            'reader-page-column-sheet',
-        ].some(className => node.classList.contains(className));
+        return readerTextUtils.isReaderHighlightContainerNode(node);
     }
 
     normalizeReaderSearchText(text = '') {
-        return String(text || '').replace(/\s+/g, ' ').trim();
+        return readerTextUtils.normalizeReaderSearchText(text);
     }
 
     findPagedPageIndexByAnchorText(id = '') {
-        const safeId = String(id || '').trim();
-        if (!safeId || typeof document === 'undefined')
-            return -1;
-
-        const sourceHost = document.createElement('div');
-        sourceHost.innerHTML = this.readerHtml || '';
-        const target = sourceHost.querySelector(`#${this.escapeCssId(safeId)}`)
-            || Array.from(sourceHost.querySelectorAll('[name]')).find((node) => node.getAttribute('name') === safeId);
-        if (!target)
-            return -1;
-
-        const targetText = this.normalizeReaderSearchText(target.textContent || '');
-        if (!targetText)
-            return -1;
-
-        const textNeedles = [
-            targetText.slice(0, 180),
-            targetText.slice(0, 120),
-            targetText.slice(0, 80),
-        ].map((value) => String(value || '').trim()).filter((value) => value.length >= 24);
-        if (!textNeedles.length)
-            return -1;
-
-        const pageHost = document.createElement('div');
-        for (let index = 0; index < this.pagedPages.length; index += 1) {
-            pageHost.innerHTML = String((this.pagedPages[index] && this.pagedPages[index].html) || '');
-            const pageText = this.normalizeReaderSearchText(pageHost.textContent || '');
-            if (textNeedles.some((needle) => pageText.includes(needle)))
-                return index;
-        }
-
-        return -1;
+        return readerSearchUtils.findPagedPageIndexByAnchorText({
+            id,
+            readerHtml: this.readerHtml,
+            pagedPages: this.pagedPages,
+            escapeCssId: (value) => this.escapeCssId(value),
+        });
     }
 
     jumpToAdjacentSection(delta = 0) {
@@ -10641,6 +9563,8 @@ class Reader {
     }
 
     jumpToBookmark(bookmark = {}) {
+        if(bookmark.note && this.bookUid && this.config.profileAuthorized && this.config.clientApi?.features?.includes('readingGoals'))
+            this.$root.api.request({action:'reading-goals',operation:'visit',bookUid:this.bookUid,markId:bookmark.id},15,{suppressProfileLogin:true}).catch(()=>{});
         this.clearPendingReaderNavigationRestore({clearNoteReturn: true});
         this.bookmarksDialogOpen = false;
         this.chromeHidden = false;
@@ -10690,15 +9614,7 @@ class Reader {
     }
 
     formatBookmarkDate(value = '') {
-        const date = new Date(value);
-        if (Number.isNaN(date.getTime()))
-            return '';
-        return date.toLocaleString('ru-RU', {
-            day: '2-digit',
-            month: '2-digit',
-            hour: '2-digit',
-            minute: '2-digit',
-        });
+        return readerProgressUtils.formatBookmarkDate(value);
     }
 
     handleReaderProgressGenerationResponse(rawResponseProgress = {}) {
@@ -10976,12 +9892,7 @@ class Reader {
     }
 
     mergeReaderDeviceProfiles(target = {}, base = {}, incoming = {}) {
-        for (const key of readerDeviceProfileKeys) {
-            if (!incoming[key] || typeof incoming[key] !== 'object')
-                continue;
-
-            target[key] = Object.assign({}, base[key] || {}, incoming[key] || {});
-        }
+        return readerProgressUtils.mergeReaderDeviceProfiles(target, base, incoming, readerDeviceProfileKeys);
     }
 
     applyReaderPreferences(preferences = {}, options = {}) {
@@ -11000,7 +9911,7 @@ class Reader {
     }
 
     isReaderBackgroundPath(image) {
-        return /^\/(?!\/)(?:[^\\?#\x00-\x20]*\/)?reader-background\/[^/\\?#\x00-\x20]+\/[a-f0-9]{64}\.(?:png|jpg|gif|webp)$/.test(image);
+        return readerProgressUtils.isReaderBackgroundPath(image);
     }
 
     async cacheReaderBackground() {
@@ -11062,20 +9973,7 @@ class Reader {
     }
 
     readerProgressAfterReset(progress = null, resetAt = '', generation = 0) {
-        if (!progress || typeof progress !== 'object')
-            return null;
-
-        const expectedGeneration = Math.max(0, parseInt(generation, 10) || 0);
-        const progressGeneration = Math.max(0, parseInt(progress.generation, 10) || 0);
-        if (expectedGeneration > 0)
-            return (progressGeneration === expectedGeneration) ? progress : null;
-
-        const resetTime = Date.parse(String(resetAt || '').trim());
-        if (!Number.isFinite(resetTime))
-            return progress;
-
-        const progressTime = Date.parse(String(progress.updatedAt || '').trim());
-        return (Number.isFinite(progressTime) && progressTime > resetTime) ? progress : null;
+        return readerProgressUtils.readerProgressAfterReset(progress, resetAt, generation);
     }
 
     clearStoredReaderProgress(bookUid = '', options = {}) {
@@ -11139,110 +10037,19 @@ class Reader {
     }
 
     normalizeReaderProgress(progress = {}) {
-        const percent = Number(progress && progress.percent);
-        const sectionId = String((progress && progress.sectionId) || '').trim();
-        const pageIndex = Number(progress && progress.pageIndex);
-        const textOffset = Number(progress && progress.textOffset);
-        const textSnippet = String((progress && progress.textSnippet) || '').trim().slice(0, 240);
-        const updatedAt = String((progress && progress.updatedAt) || '').trim();
-        const generation = Number(progress && progress.generation);
-        return {
-            percent: Number.isFinite(percent) ? Math.max(0, Math.min(1, percent)) : 0,
-            sectionId,
-            pageIndex: Number.isFinite(pageIndex) ? Math.max(0, Math.round(pageIndex)) : 0,
-            textOffset: Number.isFinite(textOffset) ? Math.max(-1, Math.round(textOffset)) : -1,
-            textSnippet,
-            updatedAt,
-            revision: Math.max(0, Math.floor(Number(progress && progress.revision) || 0)),
-            generation: Number.isFinite(generation)
-                ? Math.max(0, Math.round(generation))
-                : Math.max(0, Math.round(Number(this.readerProgressGeneration || 0) || 0)),
-        };
+        return readerProgressUtils.normalizeReaderProgress(progress, this.readerProgressGeneration);
     }
 
     mergeReaderProgress(primary = {}, secondary = {}, options = {}) {
-        const first = this.normalizeReaderProgress(primary || {});
-        const second = this.normalizeReaderProgress(secondary || {});
-        const firstHasPlace = this.hasReaderProgressPlace(first);
-        const secondHasPlace = this.hasReaderProgressPlace(second);
-        if (secondHasPlace && !firstHasPlace)
-            return second;
-        if (firstHasPlace && !secondHasPlace)
-            return first;
-
-        const firstTime = Date.parse(first.updatedAt || '');
-        const secondTime = Date.parse(second.updatedAt || '');
-        if (
-            options.preferSecondaryRecentForward
-            && Number.isFinite(firstTime)
-            && Number.isFinite(secondTime)
-            && firstTime > secondTime
-            && firstTime - secondTime < 120000
-            && (
-                second.pageIndex > first.pageIndex
-                || second.percent > first.percent + 0.0001
-            )
-        )
-            return second;
-
-        if (Number.isFinite(firstTime) && Number.isFinite(secondTime) && firstTime !== secondTime)
-            return (secondTime > firstTime ? second : first);
-
-        if (Number.isFinite(secondTime) && !Number.isFinite(firstTime))
-            return second;
-        if (Number.isFinite(firstTime) && !Number.isFinite(secondTime))
-            return first;
-
-        if (Math.abs((second.percent || 0) - (first.percent || 0)) > 0.0001)
-            return (second.percent > first.percent ? second : first);
-
-        if (second.sectionId && !first.sectionId)
-            return second;
-
-        return first;
+        return readerProgressUtils.mergeReaderProgress(primary, secondary, options, this.readerProgressGeneration);
     }
 
     shouldUploadRestoredReaderProgress(serverProgress = {}, restoredProgress = {}) {
-        const server = this.normalizeReaderProgress(serverProgress || {});
-        const restored = this.normalizeReaderProgress(restoredProgress || {});
-        if (!this.hasReaderProgressPlace(restored))
-            return false;
-
-        const differs = (
-            server.pageIndex !== restored.pageIndex
-            || server.textOffset !== restored.textOffset
-            || String(server.textSnippet || '') !== String(restored.textSnippet || '')
-            || Math.abs((server.percent || 0) - (restored.percent || 0)) > 0.0001
-            || String(server.sectionId || '') !== String(restored.sectionId || '')
-        );
-        if (!differs)
-            return false;
-
-        if (!this.hasReaderProgressPlace(server))
-            return true;
-
-        const serverTime = Date.parse(server.updatedAt || '');
-        const restoredTime = Date.parse(restored.updatedAt || '');
-        if (Number.isFinite(restoredTime) && Number.isFinite(serverTime))
-            return restoredTime >= serverTime;
-        if (Number.isFinite(restoredTime) && !Number.isFinite(serverTime))
-            return true;
-        if (Number.isFinite(serverTime) && !Number.isFinite(restoredTime))
-            return false;
-
-        return (
-            restored.pageIndex > server.pageIndex
-            || restored.percent > server.percent + 0.0001
-        );
+        return readerProgressUtils.shouldUploadRestoredReaderProgress(serverProgress, restoredProgress, this.readerProgressGeneration);
     }
 
     hasReaderProgressPlace(progress = {}) {
-        const normalized = this.normalizeReaderProgress(progress || {});
-        return !!(
-            normalized.pageIndex > 0
-            || normalized.percent > 0.0001
-            || normalized.sectionId
-        );
+        return readerProgressUtils.hasReaderProgressPlace(progress, this.readerProgressGeneration);
     }
 
     async promptReaderProfileLogin() {
@@ -11311,30 +10118,40 @@ class Reader {
     async listenFromReader() {
         const browserSpeech = this.browserSpeechSupported && (this.useBrowserSpeech || !this.serverSpeechAvailable);
         if (!browserSpeech && !await this.ensureReaderProfileReady()) return;
-        let anchor;
-        if (this.isPagedMode) {
-            anchor = this.capturePagedReflowAnchor();
-            const {key} = require('../../../shared/SpeechAnchor');
-            anchor.sourceOffset = this.pagedPages.slice(0,anchor.pageIndex)
-                .reduce((sum,page,index) => sum + key(this.getPagedPageSearchText(index)).length,0);
-        } else anchor = require('../../../shared/VisibleTextAnchor').capture(this.$refs.scroller);
+        const anchor = readerSpeechUtils.captureSpeechListenAnchor({
+            isPagedMode: this.isPagedMode,
+            capturePagedAnchor: () => this.capturePagedReflowAnchor(),
+            pagedPages: this.pagedPages,
+            getPageSearchText: (index) => this.getPagedPageSearchText(index),
+            scroller: this.$refs.scroller,
+        });
         if (!anchor) {this.$root.stdDialog.alert('Не удалось определить место в тексте'); return;}
-        await this.$refs[browserSpeech ? 'browserAudio' : 'audioPlayer']?.openAt({...anchor,percent:this.progress.percent});
+        await this.$refs[browserSpeech ? 'browserAudio' : 'audioPlayer']?.openAt({...anchor, percent: this.progress.percent});
     }
 
     readFromAudio(anchor) {
         if (!anchor?.textSnippet) return;
         if (!this.isPagedMode) {
-            const scroller = this.$refs.scroller, target = require('../../../shared/VisibleTextAnchor').find(scroller,anchor);
-            if (!target) {this.$root.stdDialog.alert('Фрагмент не найден в тексте книги'); return;}
-            scroller.scrollTop = Math.max(0,scroller.scrollTop + target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8);
-            this.updateCurrentSectionFromScroll(); this.queuePersistProgress();
+            if (!readerSpeechUtils.scrollScrollerToSpeechAnchor(this.$refs.scroller, anchor)) {
+                this.$root.stdDialog.alert('Фрагмент не найден в тексте книги');
+                return;
+            }
+            this.updateCurrentSectionFromScroll();
+            this.queuePersistProgress();
             return;
         }
         let pageIndex;
-        try {pageIndex = require('../../../shared/SpeechAnchor').locate(this.pagedPages.map((page,index) => ({text:this.getPagedPageSearchText(index)})),anchor);}
-        catch {this.$root.stdDialog.alert('Фрагмент не найден в тексте книги'); return;}
-        const restored = this.restoreReaderReflowAnchor({...anchor,mode:'paged',pageIndex});
+        try {
+            pageIndex = readerSpeechUtils.locateSpeechPageForRead({
+                pagedPages: this.pagedPages,
+                getPageSearchText: (index) => this.getPagedPageSearchText(index),
+                anchor,
+            });
+        } catch {
+            this.$root.stdDialog.alert('Фрагмент не найден в тексте книги');
+            return;
+        }
+        const restored = this.restoreReaderReflowAnchor({...anchor, mode: 'paged', pageIndex});
         if (restored) {this.scheduleReaderReflowAnchorHighlight(anchor); this.queuePersistProgress();}
     }
 
@@ -11342,24 +10159,23 @@ class Reader {
         if (!anchor?.textSnippet || !this.readerHtml) return;
         if (this.isPagedMode) {
             if (this.isPagedBuildPending || !this.pagedPages.length) return;
-            let locate = speechPageLocations.get(this.pagedPages);
-            if (!locate) {
-                locate = createLocator(this.pagedPages.map((_page, index) => ({text:this.getPagedPageSearchText(index)})));
-                speechPageLocations.set(this.pagedPages, locate);
-            }
             let pageIndex;
-            try {pageIndex = locate(anchor).index;} catch {return;}
+            try {
+                pageIndex = readerSpeechUtils.locateSpeechPageCached({
+                    pagedPages: this.pagedPages,
+                    getPageSearchText: (index) => this.getPagedPageSearchText(index),
+                    anchor,
+                });
+            } catch {
+                return;
+            }
             const visiblePages = this.isDualPagedSpread ? 2 : 1;
             if (pageIndex < this.currentPageIndex || pageIndex >= this.currentPageIndex + visiblePages)
                 this.setCurrentPagedPage(pageIndex, true);
             return;
         }
-        const scroller = this.$refs.scroller;
-        const phrase = findTextRect(scroller, anchor);
-        if (!phrase) return;
-        const bounds = scroller.getBoundingClientRect();
-        if (phrase.top >= bounds.top + 4 && phrase.bottom <= bounds.bottom - 4) return;
-        scroller.scrollTop = Math.max(0, scroller.scrollTop + phrase.top - bounds.top - 24);
+        if (!readerSpeechUtils.followSpeechInScrollViewport(this.$refs.scroller, anchor))
+            return;
         this.updateCurrentSectionFromScroll();
         this.queuePersistProgress();
     }
@@ -13103,6 +11919,21 @@ export default vueComponent(Reader);
     max-width: 100%;
     max-height: var(--reader-page-media-max-height);
     object-fit: contain;
+}
+
+.reader-html :deep(img[data-reader-image-sized]) {
+    width: min(var(--reader-image-width), 100%, 680px);
+    aspect-ratio: var(--reader-image-ratio);
+}
+
+.reader-body--paged .reader-html :deep(img[data-reader-image-sized]) {
+    width: min(var(--reader-image-width), 100%, calc(var(--reader-page-media-max-height) * var(--reader-image-ratio)));
+}
+
+.reader-body--paged .reader-html :deep(img[data-reader-image-pending]) {
+    /* Keep the same box before and after a late decode. */
+    width: 100%;
+    height: var(--reader-page-media-max-height);
 }
 
 .reader-notes {

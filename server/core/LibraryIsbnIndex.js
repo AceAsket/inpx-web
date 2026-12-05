@@ -13,6 +13,7 @@ class LibraryIsbnIndex {
         this.native = require('./RustIsbnStore').open(this.file);
         this.recentSelections = new Map();
         this.loading = null; this.state = null; this.job = null;
+        this.pendingCache = [];
         this.lookup = new Map(); this.deleted = new Set();
         this.idleMs = idleMs; this.cacheBytes = cacheBytes; this.users = 0; this.retainedBytes = 0;
     }
@@ -20,6 +21,7 @@ class LibraryIsbnIndex {
         clearTimeout(this.idleTimer);
         const closing = this.loading && this.native?.release();
         this.recentSelections.clear();
+        this.pendingCache = [];
         this.state = null; this.loading = null; this.lookup = new Map(); this.deleted = new Set(); this.retainedBytes = 0;
         return closing?.catch(()=>{});
     }
@@ -37,11 +39,13 @@ class LibraryIsbnIndex {
     async close() {
         this.cancel(); await this.pending; await this.release();
     }
-    async signature() {
+    bookLimit() {return this.worker.config.isbnMaxBookBytes || 64 * 1024 * 1024;}
+    async signature(limit = this.bookLimit()) {
         const db = this.worker.db;
         const rows = db.nativeCatalogue ? ['inpxHash','indexUpdate'].map(id=>({id,value:db.nativeCatalogue[id]}))
             : await db.select({table:'config',where:"@@id(['inpxHash','indexUpdate'])"});
-        return crypto.createHash('sha256').update(JSON.stringify(rows.map(row => [row.id,row.value]).sort((a,b) => a[0].localeCompare(b[0])))).digest('hex');
+        return crypto.createHash('sha256').update(`isbn-v2:${limit}:`)
+            .update(JSON.stringify(rows.map(row => [row.id,row.value]).sort((a,b) => a[0].localeCompare(b[0])))).digest('hex');
     }
     async load() {
         if (!this.loading) this.loading = (async() => {
@@ -87,11 +91,12 @@ class LibraryIsbnIndex {
         return {state:running ? 'running' : current && complete ? 'ready' : current ? 'paused' : 'empty',
             checked,total,found,errors,skipped,updatedAt,error:this.loadError || this.job?.error || '',remote:!!this.worker.remoteLib};
     }
-    async save(reset = false) {
+    async save(reset = false, clearCache = false) {
         this.state.updatedAt = Date.now();
         if (this.native) {
-            await this.native.save(this.state,reset);
+            await this.native.save({...this.state, cacheEntries: this.pendingCache}, reset, clearCache);
             this.state.entries.length = 0;
+            this.pendingCache.length = 0;
             return;
         }
         await writeFileAtomic(this.file,JSON.stringify(this.state));
@@ -105,12 +110,14 @@ class LibraryIsbnIndex {
         if (this.job && !this.job.finishedAt) throw new Error('Подготовка ISBN уже выполняется');
         if (this.worker.remoteLib) throw new Error('Индекс ISBN подготавливается на сервере с исходными книгами');
         await this.load();
-        const signature = await this.signature();
+        const max = this.bookLimit();
+        const signature = await this.signature(max);
         if (this.loadError && !options.force) throw new Error(this.loadError);
         if (options.force || this.state?.signature !== signature) {
             const previous = this.state;
+            this.pendingCache = [];
             this.state = {version:1,signature,revision:crypto.randomBytes(12).toString('hex'),lastId:0,checked:0,total:0,found:0,errors:0,skipped:0,complete:false,entries:[]};
-            try {await this.save(true);}
+            try {await this.save(true, !!options.force);}
             catch (error) {this.state = previous; throw error;}
             this.loadError = '';
             this.recentSelections.clear();
@@ -118,7 +125,7 @@ class LibraryIsbnIndex {
         }
         if (this.state.complete) return this.status();
         const job = this.job = {id:tasks.start('isbn','Индекс ISBN'),controller:new AbortController()};
-        this.pending = runtime.withSignal(job.controller.signal,() => runtime.withTask(job.id,() => this.run(job)))
+        this.pending = runtime.withSignal(job.controller.signal,() => runtime.withTask(job.id,() => this.run(job,max)))
             .then(() => tasks.finish(job.id)).catch(error => {
                 job.error = job.controller.signal.aborted ? 'Подготовка ISBN отменена' : error.message;
                 tasks.finish(job.id,job.controller.signal.aborted ? null : error);
@@ -130,7 +137,7 @@ class LibraryIsbnIndex {
         return this.status();
     }
     cancel() {this.job?.controller.abort();}
-    async run(job) {
+    async run(job,max) {
         const worker = this.worker, db = worker.db, generation = worker.libraryAssetGeneration;
         const signal = job.controller.signal, cache = new Map();
         let checkpointAt = Date.now();
@@ -147,20 +154,60 @@ class LibraryIsbnIndex {
                 guard();
                 const next = ids.slice(offset,offset + 250).filter(id => id > this.state.lastId);
                 if (!next.length) continue;
-                const books = await byIds(db,next);
-                for (const book of books.sort((a,b) => a.id - b.id)) {
+                const books = (await byIds(db,next)).sort((a,b) => a.id - b.id);
+                const bookData = require('./LibraryBookData');
+                const resolved = new Map();
+                const cachedHits = new Map();
+                if (this.native) {
+                    const queries = [];
+                    const queryIds = [];
+                    for (const book of books) {
+                        guard();
+                        const ext = String(book.ext || '').toLowerCase();
+                        if (isbn.extract(book.isbn).length || book.del || !['fb2','epub'].includes(ext)) continue;
+                        const info = await bookData.resolveSource(worker, book, cache);
+                        if (!info) continue;
+                        resolved.set(book.id, {...info, format:ext});
+                        queries.push({...info, format:ext, limit:max});
+                        queryIds.push(book.id);
+                    }
+                    if (queries.length) {
+                        const hits = await this.native.lookupCache(queries).catch(() => null);
+                        if (Array.isArray(hits) && hits.length === queryIds.length) {
+                            for (let index = 0; index < hits.length; index++) {
+                                if (Array.isArray(hits[index])) cachedHits.set(queryIds[index], hits[index]);
+                            }
+                        }
+                    }
+                }
+                const batchCached = new Set();
+                for (const book of books) {
                     guard();
                     let numbers = isbn.extract(book.isbn);
                     if (!numbers.length && !book.del && ['fb2','epub'].includes(String(book.ext).toLowerCase())) {
-                        try {
-                            const max = worker.config.isbnMaxBookBytes || 64 * 1024 * 1024;
-                            const data = await require('./LibraryBookData').read(worker,book,cache,signal,max,'isbn');
-                            guard();
-                            numbers = Array.isArray(data) ? data : await require('./BookMetadata').isbnFromData(data,book.ext,worker.config,max);
-                        } catch (error) {
-                            guard();
-                            if (['AUDIT_SOURCE_UNAVAILABLE','INPX_RESOURCE_QUEUE_FULL','INPX_RESOURCE_QUEUE_TIMEOUT','INPX_RESOURCE_TIMEOUT','INPX_CONVERSION_TIMEOUT'].includes(error.code)) throw error;
-                            this.state.errors++;
+                        if (cachedHits.has(book.id)) {
+                            numbers = cachedHits.get(book.id);
+                        } else {
+                            try {
+                                const data = await bookData.read(worker,book,cache,signal,max,'isbn');
+                                guard();
+                                numbers = Array.isArray(data) ? data : await require('./BookMetadata').isbnFromData(data,book.ext,worker.config,max);
+                                const info = resolved.get(book.id);
+                                if (info) {
+                                    const dedupeKey = info.sourceKey + '\0' + info.member;
+                                    if (!batchCached.has(dedupeKey)) {
+                                        const after = await fs.stat(info.sourceKey, {bigint:true}).catch(() => null);
+                                        if (after && String(after.ino) === info.inode && Number(after.size) === info.len && String(after.mtimeNs) === info.modifiedNs) {
+                                            batchCached.add(dedupeKey);
+                                            this.pendingCache.push({...info, limit:max, numbers});
+                                        }
+                                    }
+                                }
+                            } catch (error) {
+                                guard();
+                                if (['AUDIT_SOURCE_UNAVAILABLE','INPX_RESOURCE_QUEUE_FULL','INPX_RESOURCE_QUEUE_TIMEOUT','INPX_RESOURCE_TIMEOUT','INPX_CONVERSION_TIMEOUT'].includes(error.code)) throw error;
+                                this.state.errors++;
+                            }
                         }
                     } else if (!numbers.length) this.state.skipped++;
                     guard();
@@ -172,7 +219,7 @@ class LibraryIsbnIndex {
                 }
                 tasks.update(job.id,{phase:'Чтение ISBN',done:this.state.checked,total:this.state.total});
                 // Bound pending Rust writes while keeping whole-file legacy checkpoints infrequent.
-                if (Date.now() - checkpointAt >= 30000 || this.native && this.state.entries.length>=4096) {
+                if (Date.now() - checkpointAt >= 30000 || this.native && (this.state.entries.length>=4096 || this.pendingCache.length>=4096)) {
                     await this.save(); checkpointAt = Date.now();
                 }
                 await require('./utils').processLoop();

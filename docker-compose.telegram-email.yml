@@ -27,7 +27,11 @@ services:
       EMAIL_FROM: "user@example.com"
       EMAIL_TO: "reader@example.com"
     volumes:
-      - /mnt/user/appdata/inpx-web:/usr/local/bin/.inpx-web
+      - type: bind
+        source: /path/to/inpx-web-data
+        target: /usr/local/bin/.inpx-web
+        bind:
+          create_host_path: false
       # Left side is a host path, right side is a path inside the container.
       # INPX=/library/... and LIBDIR=/library must point to this mounted path.
-      - /mnt/user/books/my-library:/library:ro
+      - /path/to/library:/library:ro

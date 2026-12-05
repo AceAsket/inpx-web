@@ -280,6 +280,7 @@ async function main() {
 
     const readingListStore = new (require('./core/ReadingListStore'))(config);
     await readingListStore.initialize();
+    new (require('./core/WebWorker'))(config, readingListStore, {deferIndexBoot: true});
     const opds = require('./core/opds');
     opds(app, config, security, readingListStore);
 
@@ -289,7 +290,7 @@ async function main() {
     const libraryAccess = await webAccess.init();
 
     const { WebSocketController } = require('./controllers');
-    const webSocketController = new WebSocketController(wss, webAccess, config, security, readingListStore);
+    const webSocketController = new WebSocketController(wss, webAccess, config, security, readingListStore, {deferIndexBoot: true});
     require('./core/ProfileWebLogin').register(app, config, webSocketController.webWorker, security, webAccess, webSocketController.profileAccess);
     const {ServerActivity} = require('./core/ServerActivity');
     webSocketController.webWorker.serverActivity = new ServerActivity(config, security.secret, log);
@@ -341,6 +342,7 @@ async function main() {
     } else {
         server.listen(config.server.port,config.server.host,()=>ready(server.address().port));
     }
+    webSocketController.webWorker.startIndexBoot();
 }
 
 (async() => {

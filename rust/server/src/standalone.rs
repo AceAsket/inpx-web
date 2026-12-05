@@ -59,8 +59,12 @@ pub(crate) mod logging;
 pub(crate) mod metadata;
 #[path = "standalone_metrics.rs"]
 pub(crate) mod metrics;
+#[path = "standalone_net.rs"]
+pub(crate) mod net;
 #[path = "standalone_profile_http.rs"]
 mod profile_http;
+#[path = "standalone_reader_http.rs"]
+mod reader_http;
 #[path = "standalone_remote.rs"]
 pub(crate) mod remote;
 #[path = "standalone_resources.rs"]
@@ -77,6 +81,8 @@ mod socket;
 mod speech;
 #[path = "standalone_startup.rs"]
 mod startup;
+#[path = "standalone_storage.rs"]
+mod storage;
 #[path = "standalone_tasks.rs"]
 mod tasks;
 #[path = "standalone_telegram.rs"]
@@ -112,6 +118,7 @@ struct State {
     isbn_worker_capacity: usize,
     metrics: metrics::Monitor,
     launch: Value,
+    lease_lost: tokio::sync::watch::Sender<Option<String>>,
 }
 
 #[derive(Default)]
@@ -139,7 +146,7 @@ impl Args {
                 "--reset-admin-password" if value.is_none() => parsed.reset = true,
                 "--reset-admin-network" if value.is_none() => parsed.reset_admin_network = true,
                 "--recreate" if value.is_none() => parsed.recreate = true,
-                // Rust interprets the record predicate without executing JavaScript.
+                // Accepted for CLI compatibility; Rust evaluates JS record predicates in a sandboxed QuickJS runtime without host access.
                 "--unsafe-filter" if value.is_none() => {}
                 "--host" | "--port" | "--config" | "--data-dir" | "--app-dir" | "--lib-dir"
                 | "--inpx" | "--library-sources" | "--admin-login" | "--admin-password"
@@ -248,6 +255,10 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     let prefix = text(&config["server"]["root"]).unwrap_or_default();
     let data = text(&config["dataDir"]).map_or(default_data, PathBuf::from);
     logging::init(args.get("--log-level"), &config, &data)?;
+    let storage_warning = storage::Warning::detect(&data);
+    if let Some(warning) = &storage_warning {
+        warning.log();
+    }
     let remote = remote::Remote::new(&config, &data)?.map(Arc::new);
     let kosync_enabled = runtime::kosync_enabled(&config);
     let fb2_download = fb2_download_enabled(&config);
@@ -283,12 +294,30 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         prefix,
         request_access::Services::new(&config, prefix),
     )?));
+    let (lease_lost_tx, mut lease_lost_rx) = tokio::sync::watch::channel(None::<String>);
+    let lease_lost_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let on_lease_lost: inpx_catalog::catalogue_lock::OnLost = {
+        let tx = lease_lost_tx.clone();
+        let flag = lease_lost_flag.clone();
+        Arc::new(move |reason| {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            let _ = tx.send_if_modified(|current| {
+                if current.is_some() {
+                    false
+                } else {
+                    *current = Some(reason);
+                    true
+                }
+            });
+        })
+    };
     let access = Access::new(
         &data,
         &config,
         kosync_enabled,
         settings.build_opds(&config, &conversion_formats)?,
         request_access.clone(),
+        Some(on_lease_lost.clone()),
     )?;
     if fresh || needs_save {
         configuration::save(&file, &data, &config)?;
@@ -308,7 +337,16 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     }
 
     let sources = settings.sources(&config)?;
-    let index = index::Index::new(settings.index_files(&config), sources);
+    let index_files = settings.index_files(&config);
+    let read_cache = index::read_cache_bytes(&config, index_files.low_memory, memory);
+    let index = index::Index::new(
+        index_files,
+        sources,
+        read_cache,
+        isbn_limit(&config),
+        lease_lost_flag,
+        on_lease_lost,
+    );
     let login = override_string(&args, "--admin-login", "INPX_ADMIN_LOGIN", &Value::Null)
         .unwrap_or_else(|| "admin".into());
     let password = args
@@ -404,10 +442,16 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         metrics,
         launch: json!({
             "host":host, "address":listener.local_addr()?.to_string(), "prefix":prefix,
-            "dataDir":data, "configFile":file
+            "dataDir":data, "configFile":file, "dataStorageWarning":storage_warning
         }),
+        lease_lost: lease_lost_tx,
     });
+    let connections = Arc::new(Semaphore::new(512));
     println!("{NAME} v{VERSION} listening on {}", listener.local_addr()?);
+    if let Some(reason) = lease_lost_rx.borrow_and_update().clone() {
+        drop(listener);
+        return Err(handle_lease_loss(&state, &reason).await);
+    }
     let initializing = state.clone();
     let mut opening = tokio::task::spawn_blocking(move || {
         initializing
@@ -415,12 +459,41 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
             .initialize(args.recreate)
             .map_err(|err| err.to_string())
     });
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     let created = loop {
         tokio::select! {
-            result = &mut opening => break result??,
-            connection = listener.accept() => serve_connection(&state,connection?),
+            _ = &mut shutdown => {
+                drop(listener);
+                flush_on_shutdown(&state).await;
+                return Ok(());
+            }
+            _ = lease_lost_rx.changed() => {
+                if let Some(reason) = lease_lost_rx.borrow_and_update().clone() {
+                    drop(listener);
+                    return Err(handle_lease_loss(&state, &reason).await);
+                }
+            }
+            result = &mut opening => {
+                if let Some(reason) = lease_lost_rx.borrow_and_update().clone() {
+                    drop(listener);
+                    return Err(handle_lease_loss(&state, &reason).await);
+                }
+                break result??;
+            }
+            connection = listener.accept() => match connection {
+                Ok(connection) => serve_connection(&state, &connections, connection),
+                Err(error) => {
+                    log::warn!(target: "inpx::http", "HTTP accept failed: {error}");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            },
         }
     };
+    if let Some(reason) = lease_lost_rx.borrow_and_update().clone() {
+        drop(listener);
+        return Err(handle_lease_loss(&state, &reason).await);
+    }
     delivery::Delivery::start(&state);
     tokio::spawn(admin_cache::Cache::schedule(state.clone()));
     tokio::spawn(diagnostics::Diagnostics::collect_lag(state.clone()));
@@ -445,6 +518,9 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
+                if state.access.library.is_lease_lost() || state.index.is_lease_lost() {
+                    break;
+                }
                 let state = state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Err(error) = state.access.library.flush() {
@@ -456,21 +532,110 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         });
     }
     loop {
-        serve_connection(&state, listener.accept().await?);
+        tokio::select! {
+            _ = &mut shutdown => {
+                drop(listener);
+                flush_on_shutdown(&state).await;
+                return Ok(());
+            }
+            _ = lease_lost_rx.changed() => {
+                if let Some(reason) = lease_lost_rx.borrow_and_update().clone() {
+                    drop(listener);
+                    return Err(handle_lease_loss(&state, &reason).await);
+                }
+            }
+            connection = listener.accept() => match connection {
+                Ok(connection) => serve_connection(&state, &connections, connection),
+                Err(error) => {
+                    log::warn!(target: "inpx::http", "HTTP accept failed: {error}");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            },
+        }
+    }
+}
+
+async fn handle_lease_loss(state: &Arc<State>, reason: &str) -> Box<dyn std::error::Error> {
+    log::error!(
+        target: "inpx::index",
+        "Fatal: catalogue lease lost ({reason}); stopping server and closing stores"
+    );
+    eprintln!("inpx-web: catalogue lease lost ({reason}); shutting down");
+    let closing = state.clone();
+    let close_task = tokio::task::spawn_blocking(move || {
+        closing.index.close();
+        closing.access.library.close();
+    });
+    if tokio::time::timeout(Duration::from_secs(5), close_task)
+        .await
+        .is_err()
+    {
+        log::error!(
+            target: "inpx::index",
+            "Timed out closing stores after catalogue lease loss; terminating process"
+        );
+        std::process::exit(1);
+    }
+    format!("Catalogue lease lost: {reason}").into()
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let term = async {
+            if let Ok(mut signal) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                signal.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = term => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn flush_on_shutdown(state: &Arc<State>) {
+    if state.access.library.protected() && !state.access.library.is_lease_lost() {
+        let state = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = state.access.library.flush() {
+                log::error!(target: "inpx::auth", "WebAccess shutdown flush: {error}");
+            }
+        })
+        .await;
     }
 }
 
 fn serve_connection(
     state: &Arc<State>,
+    connections: &Arc<Semaphore>,
     (stream, peer): (tokio::net::TcpStream, std::net::SocketAddr),
 ) {
+    let Ok(permit) = connections.clone().try_acquire_owned() else {
+        drop(stream);
+        return;
+    };
     let state = state.clone();
     tokio::spawn(async move {
+        let _permit = permit;
         let _ = stream.set_nodelay(true);
         let service = service_fn(|request| state.serve(request, peer.ip()));
         let _ = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(Duration::from_secs(60))
+            .max_buf_size(64 * 1024)
+            .max_headers(100)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades()
             .await;
@@ -635,6 +800,9 @@ impl State {
         let config = self.settings.snapshot();
         let sources = self.settings.sources(&config)?;
         let files = self.settings.index_files(&config);
+        let (_, memory) = diagnostics::hardware();
+        self.index
+            .set_cache_bytes(index::read_cache_bytes(&config, files.low_memory, memory));
         if !self.index.start(true) {
             return Ok(json!({"started":false}));
         }
@@ -701,6 +869,9 @@ impl State {
         request: Request<Incoming>,
         peer: IpAddr,
     ) -> std::result::Result<Response<Body>, Infallible> {
+        if self.index.is_lease_lost() || self.access.library.is_lease_lost() {
+            return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
+        }
         if request.method() == Method::CONNECT || request.uri().authority().is_some() {
             return Ok(error(StatusCode::BAD_REQUEST));
         }
@@ -756,7 +927,14 @@ impl State {
             match route {
                 ServiceRoute::Metrics => {
                     self.metrics
-                        .serve(self, &policy.services.metrics, admission.service, head)
+                        .serve(
+                            self,
+                            &policy.services.metrics,
+                            admission.service,
+                            request.headers(),
+                            &admission,
+                            head,
+                        )
                         .await
                 }
                 ServiceRoute::Metadata => {
@@ -773,7 +951,7 @@ impl State {
         {
             standalone_access::private(response.headers_mut());
         }
-        let mut headers = request_access::security_headers(secure);
+        let mut headers = request_access::standalone_security_headers(secure);
         if response
             .headers()
             .contains_key(header::CONTENT_SECURITY_POLICY)
@@ -791,17 +969,31 @@ impl State {
     ) -> std::result::Result<Response<Body>, Infallible> {
         if admission.profile_transport == request_access::ProfileTransport::AdminOnly
             && admission.service == request_access::ServiceAccess::None
-            && self
-                .access
-                .require_http_admin(request.headers(), &admission)
-                .is_err()
         {
-            return Ok(self
-                .static_asset(&request, &admission)
-                .unwrap_or_else(|| error(StatusCode::FORBIDDEN)));
+            let state = self.clone();
+            let headers = request.headers().clone();
+            let check_admission = admission.clone();
+            let allowed = tokio::task::spawn_blocking(move || {
+                state
+                    .access
+                    .require_http_admin(&headers, &check_admission)
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if !allowed {
+                return Ok(self
+                    .static_asset(&request, &admission)
+                    .unwrap_or_else(|| error(StatusCode::FORBIDDEN)));
+            }
         }
         if self.ebook.matches(request.uri().path()) {
             return Ok(self.ebook.serve(self, request, admission).await);
+        }
+        if request.method() == Method::POST
+            && let Some(preview) = self.backups.upload_route(request.uri().path())
+        {
+            return Ok(self.backups.upload(self, request, admission, preview).await);
         }
         if self.backups.matches(request.uri().path())
             && matches!(*request.method(), Method::GET | Method::HEAD)
@@ -845,6 +1037,14 @@ impl State {
                     Ok(grant) => grant,
                     Err(rejected) => return rejected.response(),
                 };
+                if state.access.library.protected()
+                    && !grant.authenticated
+                    && !state
+                        .access
+                        .http_library_allowed(request.headers(), admission.cookie_port)
+                {
+                    return Rejection::Unauthorized.response();
+                }
                 let opds = opds_policy.route.as_ref().expect("OPDS enabled");
                 let reading = if let Some(required) = opds.published_reading(request.uri().path()) {
                     match state.access.published_reading(&grant) {
@@ -859,7 +1059,18 @@ impl State {
                 let Some(catalogue) = catalogue.as_ref() else {
                     return error(StatusCode::SERVICE_UNAVAILABLE);
                 };
-                match opds.serve(&request, catalogue, &grant, reading.as_ref()) {
+                let default_restriction = if grant.scope.is_none() {
+                    state.access.profile_genre_filter("default")
+                } else {
+                    inpx_catalog::genre_filter::GenreFilter::none()
+                };
+                match opds.serve(
+                    &request,
+                    catalogue,
+                    &grant,
+                    reading.as_ref(),
+                    &default_restriction,
+                ) {
                     Ok(response) => response,
                     Err(_) => {
                         log::error!(target: "inpx::opds", "Не удалось сформировать выдачу OPDS");
@@ -877,6 +1088,9 @@ impl State {
         if request.method() == Method::POST && self.socket.profile_login_route(request.uri().path())
         {
             return Ok(profile_http::login(self, request, &admission).await);
+        }
+        if request.method() == Method::GET && self.socket.reader_book_route(request.uri().path()) {
+            return Ok(reader_http::serve(self, request, admission).await);
         }
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             return Ok(error(StatusCode::NOT_FOUND));
@@ -928,7 +1142,7 @@ impl State {
             let download = requested.is_some() && !head;
             let slots = self.download_slots.clone();
             let permit = if cover.is_some() {
-                Some(slots.take().await)
+                slots.take().await
             } else {
                 slots.try_take()
             };
@@ -942,12 +1156,22 @@ impl State {
                 let grant = state
                     .access
                     .check(&request, &admission, Resource::Download)?;
+                if state.access.library.protected()
+                    && !grant.authenticated
+                    && !state
+                        .access
+                        .http_library_allowed(request.headers(), admission.cookie_port)
+                {
+                    return Err(Rejection::Unauthorized);
+                }
+                let restriction = state.access.download_genre_filter(&grant)?;
                 let prepared = if let Some(uid) = cover {
                     state.downloads.cover(
                         &uid,
                         &state.index.catalogue,
                         state.index.generation(),
                         &state.index.sources(),
+                        &restriction,
                     )
                 } else {
                     state.downloads.prepare(
@@ -955,6 +1179,8 @@ impl State {
                         &state.index.catalogue,
                         &state.index.sources(),
                         state.access.kosync_enabled().then_some(&state.access),
+                        &restriction,
+                        grant.scope.as_ref().map(|scope| scope.id.as_str()),
                     )
                 };
                 let owner = (download && state.metrics.activity.is_some())

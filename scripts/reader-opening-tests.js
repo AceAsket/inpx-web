@@ -238,19 +238,25 @@ async function testInactiveReaderSkipsCardRoutesAndDiscardsLateDocuments() {
     let finish, started;
     const gate = new Promise(resolve => {finish = resolve;});
     const requested = new Promise(resolve => {started = resolve;});
-    let parsed = 0;
+    let parsed = 0, bookSignal, stateSignal;
     Object.assign(reader, {isStandaloneMode: false, $route: {path: '/reader'}, readerLoadJobId: 0, pagedBuildJobId: 0, $refs: {},
         pagedLayoutCache: new Map([['old-document', {type: 'partial'}]]), bottomClipCompensationByGeometry: new Map(), bottomClipCalibrationAttemptsByGeometry: new Map(),
         readerPageFootnotes: new Map([['old-note', 'Note from the previous book']]),
         resetBottomClipCalibrationSample() {}, cancelCompactChromeBuildPendingClear() {}, clearCompactChromeStatusHold() {},
         afterLayoutRefreshPaint: async() => {}, applyStoredReaderPreferences: async() => {}, uiText: {}, applyReaderDocumentSource: async() => {parsed++;},
-        $root: {api: {getReaderBook: async uid => {assert.strictEqual(uid, 'same-uid'); started(); return gate;}, getReaderState: async() => ({})}},
+        $root: {api: {
+            getReaderBook: async(uid, {signal}) => {assert.strictEqual(uid, 'same-uid'); bookSignal = signal; started(); return gate;},
+            getReaderState: async(uid, {signal}) => {stateSignal = signal; return {};},
+        }},
     });
     const pending = reader.loadReader();
     await requested;
     assert.strictEqual(reader.pagedLayoutCache.size, 0, 'A new document clears pagination checkpoints before fetching its text');
     assert.strictEqual(reader.readerPageFootnotes.size, 0, 'A new document clears footnotes from the previous book');
+    assert.strictEqual(bookSignal, stateSignal);
+    assert.strictEqual(bookSignal.aborted, false);
     reader.readerActive = false; reader.cancelReaderLoad();
+    assert.strictEqual(bookSignal.aborted, true, 'Leaving the reader aborts the book request');
     finish({bookInfo: {book: {}, fb2: 'obsolete large document'}});
     await pending;
     assert.strictEqual(parsed, 0, 'Leaving the reader discards late responses before parsing or pagination');

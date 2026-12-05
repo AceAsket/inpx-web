@@ -1,5 +1,7 @@
 const search = require('../../shared/CatalogSearch');
 const model = require('../../shared/CatalogDiscovery');
+const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+const DbSearcher = require('./DbSearcher');
 const MAX_CHAR = String.fromCodePoint(0xFFFFF);
 const KINDS = ['author', 'series', 'title'];
 const Lookup = require('./CatalogLookupIndex');
@@ -22,8 +24,9 @@ function encodeSelection(ids) {
     return {format:'ids',data:bytes.toString('base64')};
 }
 
-function matchesScope(book, filters) {
+function matchesScope(book, filters, restriction = null) {
     if (!book || book.del) return false;
+    if (profileGenreFilter.isActive(restriction) && !profileGenreFilter.allowsBook(restriction, book)) return false;
     if (filters.sourceId && (book.sourceId || '') !== filters.sourceId.trim()) return false;
     for (const key of ['lang','ext']) {
         if (!filters[key]) continue;
@@ -70,21 +73,21 @@ class CatalogDiscovery {
         return promise;
     }
 
-    async suggest(options = {}) {
+    async suggest(options = {}, restriction = null) {
         const query = model.text(options.query || ''), filters = model.scope(options.filters);
         const kind = options.kind ?? '';
         if (kind !== '' && !KINDS.includes(kind)) throw new Error('Укажите title, author или series для подсказок');
         if (Array.from(query).length < model.MIN_SUGGEST_CHARS || !search.words(query).length || /^[=~*#?]/.test(query)) return {query, groups: [], corrections: []};
-        return this.cached(JSON.stringify(['suggest', query, filters, kind]), db => {
+        return this.cached(JSON.stringify(['suggest', query, filters, kind, profileGenreFilter.cacheKey(restriction)]), db => {
             const lookup = this.worker.dbSearcher?.rustLookup;
-            const suggest = native => this.suggestGroups(query, filters, kind, db, native);
+            const suggest = native => this.suggestGroups(query, filters, kind, db, native, restriction);
             return lookup ? lookup.run(suggest, suggest) : suggest();
         });
     }
 
-    async suggestGroups(query, filters, kind, db, native) {
+    async suggestGroups(query, filters, kind, db, native, restriction = null) {
         const groups = [];
-        const scoped = Object.keys(filters).length > 1;
+        const scoped = Object.keys(filters).length > 1 || profileGenreFilter.isActive(restriction);
         let limited = false;
         for (const field of kind ? [kind] : KINDS) {
             const candidates = await Lookup.candidates(db, field, query, scoped, native);
@@ -99,7 +102,7 @@ class CatalogDiscovery {
             }
             const items = [];
             for (const row of rows) {
-                const matching = row.bookIds.map(id => byId.get(id)).filter(book => matchesScope(book, filters));
+                const matching = row.bookIds.map(id => byId.get(id)).filter(book => matchesScope(book, filters, restriction));
                 if ((scoped || field === 'title') && !matching.length) {
                     limited ||= !row.complete;
                     continue;
@@ -118,11 +121,11 @@ class CatalogDiscovery {
             groups.push({kind:field, items});
         }
         const corrections = groups.some(group => group.items.length) ? []
-            : await this.correct(query, kind ? [kind] : KINDS, filters, db, native);
+            : await this.correct(query, kind ? [kind] : KINDS, filters, db, native, restriction);
         return {query, groups, corrections, ...(limited ? {limited:true} : {})};
     }
 
-    async correct(query, fields, filters, db, native) {
+    async correct(query, fields, filters, db, native, restriction = null) {
         const tokens = search.words(query), result = [], deadline = Date.now() + 240;
         if (tokens.length > 6 || !await db.tableExists({table: 'word'})) return result;
         for (const field of fields) for (let position = 0; position < tokens.length; position++) {
@@ -134,7 +137,7 @@ class CatalogDiscovery {
             if (!candidates.length) continue;
             const books=await Lookup.books(db,[...new Set(candidates.flatMap(row=>row.bookIds))]);
             for (const candidate of candidates) {
-                const book=books.find(book=>candidate.bookIds.includes(book.id) && matchesScope(book,filters));
+                const book=books.find(book=>candidate.bookIds.includes(book.id) && matchesScope(book,filters,restriction));
                 const word = search.words(book?.[field]).find(word => search.root(word) === candidate.word);
                 if (!word) continue;
                 const corrected = tokens.map((value, index) => index === position ? word : value).join(' ');
@@ -147,16 +150,18 @@ class CatalogDiscovery {
         return result;
     }
 
-    async browse(options = {}) {
+    async browse(options = {}, restriction = null) {
         const kind = options.kind;
         if (!['author', 'series'].includes(kind)) throw new Error('Укажите авторов или серии');
         const prefix = model.prefix(options.prefix || ''), filters = model.scope(options.filters);
-        return this.cached(JSON.stringify(['browse', kind, prefix, filters]), async db => {
-            const scoped = Object.keys(filters).length > 1;
+        const restricted = profileGenreFilter.isActive(restriction);
+        const scopedFilters = restricted ? {...filters, [DbSearcher.profileGenreFilterKey]: restriction} : filters;
+        return this.cached(JSON.stringify(['browse', kind, prefix, filters, profileGenreFilter.cacheKey(restriction)]), async db => {
+            const scoped = Object.keys(filters).length > 1 || restricted;
             const searcher = this.worker.dbSearcher;
             let selected = null;
             const selectBooks = async () => {
-                if (scoped && selected === null) selected = (await searcher.selectBookIds(filters)) || [];
+                if (scoped && selected === null) selected = (await searcher.selectBookIds(scopedFilters)) || [];
                 return selected;
             };
             if (db.nativeCatalogue) {
@@ -167,7 +172,9 @@ class CatalogDiscovery {
                         if (!ranges) return null;
                         selection = {kind:'windows',ranges};
                     }
-                    const packed = scoped ? await searcher.discoverySelection?.(filters) ?? encodeSelection(await selectBooks()) : null;
+                    const packed = scoped
+                        ? (!restricted && await searcher.discoverySelection?.(filters)) || encodeSelection(await selectBooks())
+                        : null;
                     return process.nameQuery('browseNames',kind,{prefix,selection,selected:packed});
                 }, () => null);
                 if (native) return {kind,prefix,total:native.total,
@@ -229,18 +236,21 @@ class CatalogDiscovery {
         });
     }
 
-    async entity(options = {}, user = null) {
+    async entity(options = {}, user = null, restriction = null) {
         const kind = options.kind, name = model.text(options.name || '', 500);
         if (!['author', 'series'].includes(kind) || !name) throw new Error('Укажите автора или серию');
         const filters = model.scope(options.filters), page = Math.max(1, Math.floor(Number(options.page) || 1));
         const limit = Math.max(1, Math.min(100, Math.floor(Number(options.limit) || 40)));
         const db = this.worker.db, generation = this.worker.libraryAssetGeneration;
+        const restricted = profileGenreFilter.isActive(restriction);
         // Only public order/metadata is cached. Progress is evaluated against the current profile on every request.
-        const ordered = await this.cached(JSON.stringify(['entity', kind, name, filters]), async activeDb => {
+        const ordered = await this.cached(JSON.stringify(['entity', kind, name, filters, profileGenreFilter.cacheKey(restriction)]), async activeDb => {
             if (activeDb !== db) throw new Error('Библиотека обновилась. Повторите запрос');
-            let rows = await RustEntity.rows(this.worker.dbSearcher,kind,name,filters);
+            let rows = restricted ? null : await RustEntity.rows(this.worker.dbSearcher,kind,name,filters);
             if (rows === null) {
-                const ids = await this.worker.dbSearcher.selectBookIds({...filters, [kind]: '=' + name});
+                const query = {...filters, [kind]: '=' + name};
+                if (restricted) query[DbSearcher.profileGenreFilterKey] = restriction;
+                const ids = await this.worker.dbSearcher.selectBookIds(query);
                 if (db !== this.worker.db || generation !== this.worker.libraryAssetGeneration)
                     throw new Error('Библиотека обновилась. Повторите запрос');
                 if (db.nativeCatalogue) {
