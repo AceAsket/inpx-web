@@ -65,10 +65,11 @@ impl Shares {
     pub(super) fn create(
         &self,
         state: &State,
+        store: &inpx_catalog::reader_state::ReaderState,
         owner: &str,
+        stamp: &str,
         restriction: &GenreFilter,
         request: &Value,
-        prefix: &str,
     ) -> CatalogueResult<Value> {
         let kind = request["kind"].as_str().unwrap_or("book").trim();
         let target_id = request["targetId"].as_str().unwrap_or_default().trim();
@@ -98,7 +99,7 @@ impl Shares {
                     row["title"].as_str().unwrap_or("Книга").trim().to_owned()
                 }
                 "shelf" => {
-                    let shelf = state.access.shared_shelf(owner, target_id, catalogue)?;
+                    let shelf = store.ebook_shelf(owner, stamp, target_id, 0, 1, catalogue)?;
                     shelf["name"].as_str().unwrap_or("Полка").trim().to_owned()
                 }
                 _ => return Err("Укажите тип ссылки: book или shelf".into()),
@@ -114,6 +115,7 @@ impl Shares {
         let link = self
             .store
             .create(owner, kind, target_id, title, ttl_hours, max_downloads)?;
+        let prefix = self.route.strip_suffix("/s/").unwrap_or_default();
         Ok(json!({ "link": serialize_link(&link, prefix) }))
     }
 
@@ -226,17 +228,19 @@ impl Shares {
         base_url: &str,
     ) -> Result<String, (StatusCode, &'static str)> {
         let (link, restriction) = self.resolve_active(state, token)?;
-        let guard = state.index.catalogue.read().expect("open catalogue");
-        let catalogue = guard
-            .as_ref()
-            .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Каталог загружается"))?;
         let overrides = state.access.metadata_overrides().ok();
         let meta = overrides.as_deref();
         if link.kind == "book" {
-            let mut row = catalogue
-                .browser_book(&link.target_id)
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Ошибка каталога"))?
-                .ok_or((StatusCode::NOT_FOUND, "Книга больше недоступна в каталоге"))?;
+            let mut row = {
+                let guard = state.index.catalogue.read().expect("open catalogue");
+                let catalogue = guard
+                    .as_ref()
+                    .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Каталог загружается"))?;
+                catalogue
+                    .browser_book(&link.target_id)
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Ошибка каталога"))?
+                    .ok_or((StatusCode::NOT_FOUND, "Книга больше недоступна в каталоге"))?
+            };
             if !restriction.allows_book_value(&row) {
                 return Err((StatusCode::NOT_FOUND, "Книга недоступна по этой ссылке"));
             }
@@ -251,7 +255,7 @@ impl Shares {
         } else {
             let shelf = state
                 .access
-                .shared_shelf(&link.owner_id, &link.target_id, catalogue)
+                .shared_shelf(&link.owner_id, &link.target_id, &state.index.catalogue)
                 .map_err(|_| (StatusCode::NOT_FOUND, "Полка не найдена"))?;
             let mut books: Vec<Value> = shelf["books"]
                 .as_array()
@@ -402,13 +406,9 @@ fn resolve_target_uid(
     match (link.kind.as_str(), shelf_book_uid) {
         ("book", None) => Ok(link.target_id.clone()),
         ("shelf", Some(uid)) => {
-            let guard = state.index.catalogue.read().expect("open catalogue");
-            let catalogue = guard
-                .as_ref()
-                .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Каталог загружается"))?;
             let shelf = state
                 .access
-                .shared_shelf(&link.owner_id, &link.target_id, catalogue)
+                .shared_shelf(&link.owner_id, &link.target_id, &state.index.catalogue)
                 .map_err(|_| (StatusCode::NOT_FOUND, "Полка не найдена"))?;
             let allowed = shelf["books"].as_array().into_iter().flatten().any(|book| {
                 book["_uid"].as_str() == Some(uid)

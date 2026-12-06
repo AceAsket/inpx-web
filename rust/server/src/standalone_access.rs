@@ -726,13 +726,17 @@ impl Access {
         &self,
         owner: &str,
         shelf_id: &str,
-        catalogue: &inpx_catalog::standalone_catalogue::Catalogue,
+        catalogue: &std::sync::RwLock<Option<inpx_catalog::standalone_catalogue::Catalogue>>,
     ) -> inpx_catalog::Result<Value> {
         let stamp = self.profile_stamp()?;
         let reader = self
             .reader
             .lock()
             .map_err(|_| "Хранилище профилей недоступно")?;
+        let guard = catalogue.read().expect("open catalogue");
+        let catalogue = guard
+            .as_ref()
+            .ok_or("Каталог недоступен. Перезапустите сервер.")?;
         reader.ebook_shelf(owner, &stamp, shelf_id, 0, 200, catalogue)
     }
 

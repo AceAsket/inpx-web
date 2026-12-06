@@ -688,10 +688,10 @@ impl Socket {
             }
             "create-share-link" => state
                 .access
-                .with_personal_profile(profile_request, |_, owner, _| {
+                .with_personal_profile(profile_request, |store, owner, stamp| {
                     state
                         .share
-                        .create(state, owner, &restriction, &request, &self.root)
+                        .create(state, store, owner, stamp, &restriction, &request)
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "revoke-share-link" => state
