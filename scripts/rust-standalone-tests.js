@@ -3065,6 +3065,7 @@ async function verifyReaderTransfer(binary, root) {
             const epubRelink = await send('relink-reader-book',{bookUid:'missing-epub-seed',replacementBookUid:epubUid,baseRevision:epubSeed.progress.revision});
             assert.equal(epubRelink.bookUid,epubUid,epubRelink.error);
             assert.equal(epubRelink.progress.percent,0.25);
+            assert.equal(epubRelink.progress.bookExt,'epub');
 
             const largeImage = Buffer.concat([png,Buffer.alloc(1024*1024)]);
             const preferences = (await send('update-reader-preferences',{preferences:{
@@ -3113,7 +3114,7 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal(denied.error,'need_profile_login');
             const restored = await admin('import-reading-lists',{data:exported});
             assert.equal(restored.importedLists,2,restored.error);
-            assert.equal(restored.importedProgress,2);
+            assert.equal(restored.importedProgress,4);
             assert.equal(restored.importedBookmarks,2);
             const repeated = await admin('import-reading-lists',{data:exported});
             assert.equal(repeated.importedLists,0,repeated.error);
@@ -3124,6 +3125,8 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal(roundTrip.user.readerPreferences.backgroundImage,result.user.readerPreferences.backgroundImage);
             assert.deepEqual(roundTrip.user.overviewShelfNames,result.user.overviewShelfNames);
             assert.equal(roundTrip.user.readerProgress[uid].revision,2);
+            assert.equal(roundTrip.user.readerProgress['missing-epub-seed'].bookTitle,'Пропавшая EPUB');
+            assert.equal(roundTrip.user.readerProgress[epubUid].bookExt,'epub');
             assert.equal((await fetch(server.url+imageLink,{headers:{cookie,'x-inpx-profile-token':login.profileAccessToken}})).status,403);
             const failed = await admin('import-reading-lists',{data:{lists:[{name:'Новая'},{name:''}]}});
             assert.match(failed.error,/Название списка/);
@@ -3150,7 +3153,7 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal((await forget(hidden.progress.revision)).success,true);
             assert((await admin('get-reader-state',{bookUid:old})).bookmarks.some(mark=>mark.title==='Другая книга'));
             const clear = await admin('clear-reader-progress');
-            assert.equal(clear.count,1,clear.error);
+            assert.equal(clear.count,3,clear.error);
             assert.equal(clear.generation,1);
             const reset = await admin('update-reader-progress',{bookUid:old,progress:{baseRevision:0,generation:0,percent:0.75,updatedAt:oldTime}});
             assert.equal(reset.progress.reset,true);
