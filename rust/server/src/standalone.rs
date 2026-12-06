@@ -754,9 +754,16 @@ impl State {
             || self.speech.matches(path)
             || matches!(path, "/" | "/health" | "/ready" | "/api/index-status")
             || in_route(&opds_path)
-            || ["book", "cover", "api", "reader-background", "s", "admin-upload"]
-                .iter()
-                .any(|route| in_route(&format!("{prefix}/{route}")))
+            || [
+                "book",
+                "cover",
+                "api",
+                "reader-background",
+                "s",
+                "admin-upload",
+            ]
+            .iter()
+            .any(|route| in_route(&format!("{prefix}/{route}")))
         {
             return Err("Путь метрик занят другим маршрутом библиотеки".into());
         }

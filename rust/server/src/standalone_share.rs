@@ -111,7 +111,9 @@ impl Shares {
         } else {
             custom_title
         };
-        let link = self.store.create(owner, kind, target_id, title, ttl_hours, max_downloads)?;
+        let link = self
+            .store
+            .create(owner, kind, target_id, title, ttl_hours, max_downloads)?;
         Ok(json!({ "link": serialize_link(&link, prefix) }))
     }
 
@@ -408,15 +410,11 @@ fn resolve_target_uid(
                 .access
                 .shared_shelf(&link.owner_id, &link.target_id, catalogue)
                 .map_err(|_| (StatusCode::NOT_FOUND, "Полка не найдена"))?;
-            let allowed = shelf["books"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|book| {
-                    book["_uid"].as_str() == Some(uid)
-                        && book["unavailable"] != true
-                        && restriction.allows_book_value(book)
-                });
+            let allowed = shelf["books"].as_array().into_iter().flatten().any(|book| {
+                book["_uid"].as_str() == Some(uid)
+                    && book["unavailable"] != true
+                    && restriction.allows_book_value(book)
+            });
             if allowed {
                 Ok(uid.to_owned())
             } else {
@@ -548,7 +546,11 @@ fn render_book_html(link: &ShareLink, row: &Value, base_url: &str, formats: &[&s
                 .map(str::to_owned)
         })
         .unwrap_or_default();
-    let ext = row["ext"].as_str().unwrap_or_default().trim().to_ascii_uppercase();
+    let ext = row["ext"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
     let size = format_size(row["size"].as_u64().unwrap_or_default());
     let lang = row["lang"].as_str().unwrap_or_default().trim();
     let exhausted = link.max_downloads > 0 && link.download_count >= link.max_downloads;
@@ -566,7 +568,10 @@ fn render_book_html(link: &ShareLink, row: &Value, base_url: &str, formats: &[&s
         meta_items.push(format!("<span class=\"chip\">{}</span>", encode_text(&ext)));
     }
     if !size.is_empty() {
-        meta_items.push(format!("<span class=\"chip\">{}</span>", encode_text(&size)));
+        meta_items.push(format!(
+            "<span class=\"chip\">{}</span>",
+            encode_text(&size)
+        ));
     }
     if !lang.is_empty() {
         meta_items.push(format!("<span class=\"chip\">{}</span>", encode_text(lang)));
@@ -640,15 +645,16 @@ fn render_shelf_html(
         }
         let encoded_uid = utf8_percent_encode(uid, NON_ALPHANUMERIC).to_string();
         let title = encode_text(book["title"].as_str().unwrap_or("Без названия"));
-        let author = encode_text(&format_authors(book["author"].as_str().unwrap_or_default()));
-        let ext = encode_text(
-            &book["ext"]
-                .as_str()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_uppercase(),
-        );
-        let size = encode_text(&format_size(book["size"].as_u64().unwrap_or_default()));
+        let raw_author = format_authors(book["author"].as_str().unwrap_or_default());
+        let author = encode_text(&raw_author);
+        let raw_ext = book["ext"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase();
+        let ext = encode_text(&raw_ext);
+        let raw_size = format_size(book["size"].as_u64().unwrap_or_default());
+        let size = encode_text(&raw_size);
         let action = if exhausted {
             "<span class=\"muted\">Лимит исчерпан</span>".to_owned()
         } else {

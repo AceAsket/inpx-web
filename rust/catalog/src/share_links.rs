@@ -102,7 +102,11 @@ impl ShareStore {
         let _guard = self.lock.lock().expect("share store lock");
         let now = OffsetDateTime::now_utc();
         let (mut store, _) = self.load_pruned(now)?;
-        let owner_count = store.links.iter().filter(|link| link.owner_id == owner_id).count();
+        let owner_count = store
+            .links
+            .iter()
+            .filter(|link| link.owner_id == owner_id)
+            .count();
         if owner_count >= MAX_LINKS_PER_OWNER {
             return Err("Достигнут лимит активных общих ссылок (50)".into());
         }
@@ -244,7 +248,9 @@ impl ShareStore {
 
 fn valid_token(token: &str) -> bool {
     (24..=128).contains(&token.len())
-        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -281,14 +287,21 @@ mod tests {
     fn share_store_create_resolve_consume_and_revoke() {
         let dir = tempdir().unwrap();
         let store = ShareStore::new(dir.path());
-        let link = store.create("user-1", "book", "uid-1", "Дюна", Some(24), 2).unwrap();
+        let link = store
+            .create("user-1", "book", "uid-1", "Дюна", Some(24), 2)
+            .unwrap();
         assert_eq!(link.kind, "book");
         assert_eq!(link.max_downloads, 2);
         assert!(link.expires_at.is_some());
 
         let found = store.resolve(&link.token).unwrap().expect("resolved");
         assert_eq!(found.id, link.id);
-        assert!(store.resolve("wrong-token-value-123456789012").unwrap().is_none());
+        assert!(
+            store
+                .resolve("wrong-token-value-123456789012")
+                .unwrap()
+                .is_none()
+        );
 
         assert!(matches!(
             store.consume_download(&link.token).unwrap(),

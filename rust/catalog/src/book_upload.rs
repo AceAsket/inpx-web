@@ -119,8 +119,8 @@ fn looks_like_fb2_bytes(head: &[u8]) -> bool {
     if head.is_empty() {
         return false;
     }
-    let ascii_lower: Vec<u8> =
-        if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+    let ascii_lower: Vec<u8> = if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF])
+    {
         let big_endian = head[0] == 0xFE;
         head[2..]
             .chunks_exact(2)
@@ -140,7 +140,9 @@ fn looks_like_fb2_bytes(head: &[u8]) -> bool {
     } else {
         head.iter().map(u8::to_ascii_lowercase).collect()
     };
-    ascii_lower.windows(12).any(|window| window == b"<fictionbook")
+    ascii_lower
+        .windows(12)
+        .any(|window| window == b"<fictionbook")
 }
 
 fn validate_fb2(file: &mut File) -> Result<()> {
@@ -220,8 +222,8 @@ fn persist_unique(temp: NamedTempFile, dir: &Path, stem: &str, ext: &str) -> Res
     Err("Слишком много файлов с таким именем в папке".into())
 }
 
-pub fn open_staged_upload() -> Result<File> {
-    Ok(tempfile::tempfile()?)
+pub fn open_staged_upload() -> io::Result<File> {
+    tempfile::tempfile()
 }
 
 pub fn commit_uploaded_book(

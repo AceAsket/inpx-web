@@ -272,7 +272,9 @@ async fn receive_multipart(
     if !has_file {
         return Err(StatusCode::BAD_REQUEST);
     }
-    file.flush().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    file.flush()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((file.into_std().await, fields))
 }
 

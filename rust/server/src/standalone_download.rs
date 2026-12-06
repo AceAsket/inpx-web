@@ -775,7 +775,7 @@ impl Downloads {
             }
         }
         let format = match target {
-            Target::ByUid => query_format
+            Target::ByUid | Target::DirectByUid => query_format
                 .as_deref()
                 .or(if zip { Some("zip") } else { None }),
             Target::Hash(_) => path_format.filter(|value| !value.is_empty()),
