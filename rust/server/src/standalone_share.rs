@@ -553,21 +553,21 @@ impl Shares {
             {
                 let consume_state = state.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
-                    consume_state.share.store.consume_download(&token)
+                    consume_state.share.store.consume_download(&token).ok()
                 })
                 .await;
                 match outcome {
-                    Ok(Ok(ConsumeOutcome::Allowed(_))) => {
+                    Ok(Some(ConsumeOutcome::Allowed(_))) => {
                         state.share.record_resume_grant(grant_key, response_etag);
                     }
-                    Ok(Ok(ConsumeOutcome::LimitReached)) => {
+                    Ok(Some(ConsumeOutcome::LimitReached)) => {
                         return share_error(
                             StatusCode::GONE,
                             "Лимит скачиваний по этой ссылке исчерпан",
                             head,
                         );
                     }
-                    Ok(Ok(ConsumeOutcome::Missing)) => {
+                    Ok(Some(ConsumeOutcome::Missing)) => {
                         return share_error(
                             StatusCode::NOT_FOUND,
                             "Ссылка больше недействительна",
