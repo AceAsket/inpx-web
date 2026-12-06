@@ -4400,12 +4400,31 @@ async function verifyUploadAndShareLinks(binary, root) {
         const kidAuth = {userId: kidId, profileAccessToken: kidLogin.profileAccessToken};
 
         const uploadUrl = `${server.url}/reader/admin-upload`;
+        const rejectedUpload = (headers, size = 512, type = 'multipart/form-data; boundary=fixture') => new Promise((resolve, reject) => {
+            const request = httpRequest(uploadUrl, {
+                method: 'POST',
+                signal: AbortSignal.timeout(10000),
+                headers: {...headers, expect: '100-continue', 'content-type': type, 'content-length': size},
+            }, response => {
+                response.resume();
+                resolve(response.statusCode);
+                request.destroy();
+            });
+            request.on('error', reject);
+            request.flushHeaders();
+        });
         const postUpload = async(headers, fileName, bytes, extra = {}) => {
             const form = new FormData();
             for (const [key, value] of Object.entries(extra))
                 form.append(key, String(value));
             form.append('file', new Blob([bytes]), fileName);
-            return await fetch(uploadUrl, {method: 'POST', headers, body: form});
+            const encoded = new Request(uploadUrl, {method: 'POST', body: form});
+            const payload = Buffer.from(await encoded.arrayBuffer());
+            return await fetch(uploadUrl, {
+                method: 'POST',
+                headers: {...headers, 'content-type': encoded.headers.get('content-type')},
+                body: payload,
+            });
         };
         const adminHeaders = {
             cookie: adminClient.cookie,
@@ -4419,9 +4438,10 @@ async function verifyUploadAndShareLinks(binary, root) {
         };
 
         const newFb2 = Buffer.from(makeFb2('Загруженный роман', 'sf'), 'utf8');
-        assert.equal((await postUpload({}, 'novel.fb2', newFb2)).status, 401);
-        assert.equal((await postUpload({cookie: adminClient.cookie}, 'novel.fb2', newFb2)).status, 403);
-        assert.equal((await postUpload(kidHeaders, 'novel.fb2', newFb2)).status, 403);
+        assert.equal(await rejectedUpload({}), 401);
+        assert.equal(await rejectedUpload({cookie: adminClient.cookie}), 403);
+        assert.equal(await rejectedUpload(kidHeaders), 403);
+        assert.equal(await rejectedUpload(adminHeaders, 7, 'text/plain'), 415);
         assert.equal((await postUpload(adminHeaders, 'bad.pdf', Buffer.from('pdf'))).status, 400);
         assert.equal((await postUpload(adminHeaders, 'bad.fb2', Buffer.from('not xml'))).status, 400);
         assert.equal((await postUpload(adminHeaders, 'novel.fb2', newFb2, {subfolder: '../escape'})).status, 400);
