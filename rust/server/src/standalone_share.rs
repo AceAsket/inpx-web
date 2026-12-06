@@ -35,6 +35,12 @@ struct ResumeKey {
     client: IpAddr,
 }
 
+#[derive(Clone, Debug)]
+struct ResumeGrant {
+    expires: Instant,
+    etag: Option<String>,
+}
+
 struct DownloadArgs {
     token: String,
     shelf_book_uid: Option<String>,
@@ -55,7 +61,7 @@ struct ShelfPage<'a> {
 pub(super) struct Shares {
     route: String,
     store: ShareStore,
-    resume_grants: Mutex<HashMap<ResumeKey, Instant>>,
+    resume_grants: Mutex<HashMap<ResumeKey, ResumeGrant>>,
 }
 
 enum ShareRoute<'a> {
@@ -76,14 +82,13 @@ impl Shares {
         }
     }
 
-    fn has_resume_grant(&self, key: &ResumeKey) -> bool {
+    fn has_any_resume_grant(&self, key: &ResumeKey) -> bool {
         let now = Instant::now();
         let Ok(mut grants) = self.resume_grants.lock() else {
             return false;
         };
-        if let Some(expires) = grants.get_mut(key) {
-            if *expires > now {
-                *expires = now + RESUME_GRANT_TTL;
+        if let Some(grant) = grants.get(key) {
+            if grant.expires > now {
                 return true;
             }
             grants.remove(key);
@@ -91,17 +96,39 @@ impl Shares {
         false
     }
 
-    fn record_resume_grant(&self, key: ResumeKey) {
+    fn authorize_resume_grant(&self, key: &ResumeKey, response_etag: Option<&str>) -> bool {
+        let now = Instant::now();
+        let Ok(mut grants) = self.resume_grants.lock() else {
+            return false;
+        };
+        if let Some(grant) = grants.get_mut(key) {
+            if grant.expires <= now {
+                grants.remove(key);
+                return false;
+            }
+            let version_matches = grant
+                .etag
+                .as_deref()
+                .is_some_and(|saved| Some(saved) == response_etag);
+            if version_matches {
+                grant.expires = now + RESUME_GRANT_TTL;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_resume_grant(&self, key: ResumeKey, etag: Option<String>) {
         let now = Instant::now();
         let Ok(mut grants) = self.resume_grants.lock() else {
             return;
         };
         if grants.len() >= MAX_RESUME_GRANTS {
-            grants.retain(|_, expires| *expires > now);
+            grants.retain(|_, grant| grant.expires > now);
             while grants.len() >= MAX_RESUME_GRANTS {
                 let Some(oldest) = grants
                     .iter()
-                    .min_by_key(|(_, expires)| **expires)
+                    .min_by_key(|(_, grant)| grant.expires)
                     .map(|(entry, _)| entry.clone())
                 else {
                     break;
@@ -109,7 +136,13 @@ impl Shares {
                 grants.remove(&oldest);
             }
         }
-        grants.insert(key, now + RESUME_GRANT_TTL);
+        grants.insert(
+            key,
+            ResumeGrant {
+                expires: now + RESUME_GRANT_TTL,
+                etag,
+            },
+        );
     }
 
     pub(super) fn matches(&self, path: &str) -> bool {
@@ -454,76 +487,111 @@ impl Shares {
             .filter(|value| !value.is_empty());
         let gzip = standalone_download::accepts_gzip(&conditions);
         let range_continuation = is_range_continuation(&conditions);
-        let state = state.clone();
+        let prepare_state = state.clone();
+        let prepare_token = token.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let (link, restriction) = state.share.resolve_active(&state, &token)?;
-            let uid = resolve_target_uid(&state, &link, shelf_book_uid.as_deref())?;
+            let (link, restriction) = prepare_state
+                .share
+                .resolve_active(&prepare_state, &prepare_token)?;
+            let uid = resolve_target_uid(&prepare_state, &link, shelf_book_uid.as_deref())?;
             let grant_key = ResumeKey {
-                token: token.clone(),
+                token: prepare_token.clone(),
                 uid: uid.clone(),
                 format: requested_format.clone().unwrap_or_default(),
                 client,
             };
-            let authorized_resume =
-                !head && range_continuation && state.share.has_resume_grant(&grant_key);
-            if !authorized_resume
-                && link.max_downloads > 0
-                && link.download_count >= link.max_downloads
-            {
+            let exhausted = link.max_downloads > 0 && link.download_count >= link.max_downloads;
+            let may_resume =
+                !head && range_continuation && prepare_state.share.has_any_resume_grant(&grant_key);
+            if exhausted && !may_resume {
                 return Err((StatusCode::GONE, "Лимит скачиваний по этой ссылке исчерпан"));
             }
-            let request = state
+            let request = prepare_state
                 .downloads
                 .direct_by_uid_request(uid, requested_format.as_deref(), gzip)
                 .map_err(|status| (status, "Неподдерживаемый формат скачивания"))?;
-            let prepared = state
+            let prepared = prepare_state
                 .downloads
                 .prepare(
                     request,
-                    &state.index.catalogue,
-                    &state.index.sources(),
+                    &prepare_state.index.catalogue,
+                    &prepare_state.index.sources(),
                     None,
                     &restriction,
                     None,
                 )
                 .map_err(|status| (status, "Книга недоступна для скачивания"))?;
-            if !head && !authorized_resume {
-                match state.share.store.consume_download(&token) {
-                    Ok(ConsumeOutcome::Allowed(_)) => {
-                        state.share.record_resume_grant(grant_key);
-                    }
-                    Ok(ConsumeOutcome::LimitReached) => {
-                        return Err((StatusCode::GONE, "Лимит скачиваний по этой ссылке исчерпан"));
-                    }
-                    Ok(ConsumeOutcome::Missing) => {
-                        return Err((StatusCode::NOT_FOUND, "Ссылка больше недействительна"));
-                    }
-                    Err(_) => {
-                        return Err((
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "Не удалось обновить счётчик скачиваний",
-                        ));
-                    }
-                }
-            }
-            Ok(prepared)
+            Ok((prepared, grant_key, exhausted))
         })
         .await;
-        match prepared {
-            Ok(Ok(prepared)) => {
-                let mut response =
-                    standalone_download::respond(Ok(prepared), conditions, head).await;
-                apply_share_headers(response.headers_mut());
-                response
+        let _permit = permit;
+        let (prepared, grant_key, exhausted) = match prepared {
+            Ok(Ok(ready)) => ready,
+            Ok(Err((status, message))) => return share_error(status, message, head),
+            Err(_) => {
+                return share_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Не удалось подготовить скачивание",
+                    head,
+                );
             }
-            Ok(Err((status, message))) => share_error(status, message, head),
-            Err(_) => share_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Не удалось подготовить скачивание",
-                head,
-            ),
+        };
+        let mut response = standalone_download::respond(Ok(prepared), conditions, head).await;
+        if !head {
+            let status = response.status();
+            let response_etag = response
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let authorized_resume = range_continuation
+                && status == StatusCode::PARTIAL_CONTENT
+                && state
+                    .share
+                    .authorize_resume_grant(&grant_key, response_etag.as_deref());
+            if !authorized_resume && matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+            {
+                let consume_state = state.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    consume_state.share.store.consume_download(&token)
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(ConsumeOutcome::Allowed(_))) => {
+                        state.share.record_resume_grant(grant_key, response_etag);
+                    }
+                    Ok(Ok(ConsumeOutcome::LimitReached)) => {
+                        return share_error(
+                            StatusCode::GONE,
+                            "Лимит скачиваний по этой ссылке исчерпан",
+                            head,
+                        );
+                    }
+                    Ok(Ok(ConsumeOutcome::Missing)) => {
+                        return share_error(
+                            StatusCode::NOT_FOUND,
+                            "Ссылка больше недействительна",
+                            head,
+                        );
+                    }
+                    _ => {
+                        return share_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Не удалось обновить счётчик скачиваний",
+                            head,
+                        );
+                    }
+                }
+            } else if !authorized_resume && exhausted {
+                return share_error(
+                    StatusCode::GONE,
+                    "Лимит скачиваний по этой ссылке исчерпан",
+                    head,
+                );
+            }
         }
+        apply_share_headers(response.headers_mut());
+        response
     }
 }
 

@@ -4558,12 +4558,18 @@ async function verifyUploadAndShareLinks(binary, root) {
             headers: {'accept-encoding': 'identity', range: 'bytes=0-31'},
         });
         assert.equal(resumePart1.status, 206);
+        const resumeEtag = resumePart1.headers.get('etag');
+        assert(resumeEtag, 'Share download must expose ETag for resume version check');
         assert.equal((await resumePart1.arrayBuffer()).byteLength, 32);
         const resumePart2 = await fetch(server.url + rangeResumeLink.link.url + '/download', {
-            headers: {'accept-encoding': 'identity', range: 'bytes=32-63'},
+            headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'if-range': resumeEtag},
         });
         assert.equal(resumePart2.status, 206);
         assert.equal((await resumePart2.arrayBuffer()).byteLength, 32);
+        const resumeStaleIfRange = await fetch(server.url + rangeResumeLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'if-range': '"stale-version"'},
+        });
+        assert.equal(resumeStaleIfRange.status, 410, 'Mismatched If-Range falling back to 200 OK must not bypass exhausted quota');
         const resumeFreshGet = await fetch(server.url + rangeResumeLink.link.url + '/download', {
             headers: {'accept-encoding': 'identity'},
         });

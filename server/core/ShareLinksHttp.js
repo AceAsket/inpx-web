@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const fs = require('fs-extra');
 const path = require('path');
 const utils = require('./utils');
 const bookConverter = require('./BookConverter');
@@ -97,30 +98,61 @@ function renderLimitsBadge(link) {
     return parts.length ? `<div class="limits">${parts.join(' · ')}</div>` : '';
 }
 
-function isRangeContinuation(req) {
+function parseContinuationRangeStart(req) {
     const range = String(req.headers.range || '').trim();
     const match = /^bytes\s*=\s*(\d+)\s*-/i.exec(range);
-    return Boolean(match && Number(match[1]) > 0);
+    if (!match) return -1;
+    const start = Number(match[1]);
+    return Number.isSafeInteger(start) && start > 0 ? start : -1;
+}
+
+function fileVersionFromStat(stat) {
+    if (!stat || !Number.isFinite(stat.size)) return '';
+    const mtimeHex = Math.floor(stat.mtimeMs || 0).toString(16);
+    const sizeHex = stat.size.toString(16);
+    return `W/"${sizeHex}-${mtimeHex}"`;
+}
+
+function ifRangeAllowsPartial(req, stat, etag) {
+    const raw = String(req.headers['if-range'] || '').trim();
+    if (!raw) return true;
+    if (raw.startsWith('"') || raw.startsWith('W/"')) {
+        return raw === etag;
+    }
+    const parsed = Date.parse(raw);
+    if (!Number.isFinite(parsed) || !stat) return false;
+    return Math.floor((stat.mtimeMs || 0) / 1000) <= Math.floor(parsed / 1000);
 }
 
 function pruneResumeGrants(grants, nowMs) {
-    for (const [key, expiresAt] of grants.entries()) {
-        if (expiresAt <= nowMs) grants.delete(key);
+    for (const [key, grant] of grants.entries()) {
+        if (!grant || grant.expiresAt <= nowMs) grants.delete(key);
     }
 }
 
-function hasActiveResumeGrant(grants, key, nowMs = Date.now()) {
-    const expiresAt = grants.get(key);
-    if (!expiresAt) return false;
-    if (expiresAt <= nowMs) {
+function hasAnyActiveResumeGrant(grants, key, nowMs = Date.now()) {
+    const grant = grants.get(key);
+    if (!grant) return false;
+    if (grant.expiresAt <= nowMs) {
         grants.delete(key);
         return false;
     }
-    grants.set(key, nowMs + RESUME_GRANT_TTL_MS);
     return true;
 }
 
-function recordResumeGrant(grants, key, nowMs = Date.now()) {
+function authorizeResumeGrant(grants, key, version, nowMs = Date.now()) {
+    const grant = grants.get(key);
+    if (!grant) return false;
+    if (grant.expiresAt <= nowMs) {
+        grants.delete(key);
+        return false;
+    }
+    if (!version || grant.version !== version) return false;
+    grant.expiresAt = nowMs + RESUME_GRANT_TTL_MS;
+    return true;
+}
+
+function recordResumeGrant(grants, key, version, nowMs = Date.now()) {
     if (grants.size >= MAX_RESUME_GRANTS) {
         pruneResumeGrants(grants, nowMs);
         while (grants.size >= MAX_RESUME_GRANTS) {
@@ -129,7 +161,7 @@ function recordResumeGrant(grants, key, nowMs = Date.now()) {
             grants.delete(oldestKey);
         }
     }
-    grants.set(key, nowMs + RESUME_GRANT_TTL_MS);
+    grants.set(key, {expiresAt: nowMs + RESUME_GRANT_TTL_MS, version: String(version || '')});
 }
 
 function register(app, config, webWorker, getBookDownloadMimeType, security = null) {
@@ -202,10 +234,11 @@ function register(app, config, webWorker, getBookDownloadMimeType, security = nu
                 return sendShareError(res, 400, 'Неподдерживаемый формат скачивания');
             }
             const grantKey = `${req.params.token}\0${target.uid}\0${fileType}\0${clientAddress(req)}`;
-            const authorizedResume = req.method === 'GET'
-                && isRangeContinuation(req)
-                && hasActiveResumeGrant(resumeGrants, grantKey);
-            if (!authorizedResume && link.maxDownloads > 0 && link.downloadCount >= link.maxDownloads) {
+            const rangeStart = parseContinuationRangeStart(req);
+            const mayResume = req.method === 'GET'
+                && rangeStart > 0
+                && hasAnyActiveResumeGrant(resumeGrants, grantKey);
+            if (!mayResume && link.maxDownloads > 0 && link.downloadCount >= link.maxDownloads) {
                 return sendShareError(res, 410, 'Лимит скачиваний по этой ссылке исчерпан');
             }
             const bookLink = await webWorker.getBookLink(target.uid, restriction);
@@ -247,6 +280,18 @@ function register(app, config, webWorker, getBookDownloadMimeType, security = nu
                     return sendShareError(res, 404, 'Неподдерживаемый формат скачивания');
                 }
             }
+            let fileStat = null;
+            try {
+                fileStat = await fs.stat(bookFile);
+            } catch (e) {
+                return sendShareError(res, 404, 'Книга недоступна для скачивания');
+            }
+            const fileVersion = fileVersionFromStat(fileStat);
+            const authorizedResume = req.method === 'GET'
+                && rangeStart > 0
+                && rangeStart < fileStat.size
+                && ifRangeAllowsPartial(req, fileStat, fileVersion)
+                && authorizeResumeGrant(resumeGrants, grantKey, fileVersion);
             if (req.method === 'GET' && !authorizedResume) {
                 const consumed = await webWorker.getShareLinksStore().consumeDownload(req.params.token);
                 if (consumed.status === 'limit_reached') {
@@ -255,7 +300,7 @@ function register(app, config, webWorker, getBookDownloadMimeType, security = nu
                 if (consumed.status !== 'allowed') {
                     return sendShareError(res, 404, 'Ссылка больше недействительна');
                 }
-                recordResumeGrant(resumeGrants, grantKey);
+                recordResumeGrant(resumeGrants, grantKey, fileVersion);
             }
             applyShareHeaders(res, false);
             if (gzipped) res.set('Content-Encoding', 'gzip');

@@ -311,52 +311,247 @@ mod dir_pin {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 mod dir_pin {
-    use std::fs::{self, File};
+    use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
     use std::io;
-    use std::path::{Path, PathBuf};
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::ptr;
 
-    use tempfile::NamedTempFile;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, SetFileInformationByHandle,
+    };
 
-    use crate::Result;
+    use crate::{Result, crypto_support};
+
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const FILE_CREATE: u32 = 0x0000_0002;
+    const FILE_OPEN_IF: u32 = 0x0000_0003;
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035u32 as i32;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: HANDLE,
+        object_name: *mut UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status_or_pointer: *mut c_void,
+        information: usize,
+    }
+
+    #[repr(C)]
+    struct FileRenameInfoPrefix {
+        flags: u32,
+        root_directory: HANDLE,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+
+    #[repr(C)]
+    struct FileDispositionFlag {
+        delete_file: u8,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut HANDLE,
+            desired_access: u32,
+            object_attributes: *mut ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *mut i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *mut c_void,
+            ea_length: u32,
+        ) -> i32;
+    }
+
+    fn nt_open_relative(
+        dir: &OwnedHandle,
+        name: &str,
+        desired_access: u32,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+    ) -> std::result::Result<File, i32> {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        let byte_len = wide
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or(-1i32)?;
+        let mut object_name = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: wide.as_mut_ptr(),
+        };
+        let mut attrs = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root_directory: dir.as_raw_handle(),
+            object_name: &raw mut object_name,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: ptr::null_mut(),
+            security_quality_of_service: ptr::null_mut(),
+        };
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: ptr::null_mut(),
+            information: 0,
+        };
+        let mut handle: HANDLE = ptr::null_mut();
+        let status = unsafe {
+            NtCreateFile(
+                &raw mut handle,
+                desired_access,
+                &raw mut attrs,
+                &raw mut iosb,
+                ptr::null_mut(),
+                file_attributes,
+                share_access,
+                create_disposition,
+                create_options,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(status);
+        }
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    fn rename_in_dir(file: &File, dir: &OwnedHandle, candidate: &str) -> io::Result<()> {
+        let wide: Vec<u16> = candidate.encode_utf16().collect();
+        let name_bytes = wide
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "name too long"))?;
+        let header_offset = offset_of!(FileRenameInfoPrefix, file_name);
+        let total_bytes = header_offset + (wide.len() + 1) * 2;
+        let words = total_bytes.div_ceil(size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let base = buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let header = base.cast::<FileRenameInfoPrefix>();
+            (*header).flags = 0;
+            (*header).root_directory = dir.as_raw_handle();
+            (*header).file_name_length = name_bytes;
+            let dst = base.add(header_offset).cast::<u16>();
+            ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            *dst.add(wide.len()) = 0;
+            let ok = SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileRenameInfo,
+                base.cast(),
+                total_bytes as u32,
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    struct TempCleanup {
+        file: Option<File>,
+    }
+
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            if let Some(file) = self.file.take() {
+                let info = FileDispositionFlag { delete_file: 1 };
+                unsafe {
+                    SetFileInformationByHandle(
+                        file.as_raw_handle(),
+                        FileDispositionInfo,
+                        (&raw const info).cast(),
+                        size_of::<FileDispositionFlag>() as u32,
+                    );
+                }
+            }
+        }
+    }
 
     pub(super) struct PinnedDir {
-        root_canonical: PathBuf,
-        path: PathBuf,
+        handle: OwnedHandle,
     }
 
     impl PinnedDir {
         pub(super) fn open(root: &Path, parts: &[String]) -> Result<Self> {
-            let root_meta = fs::symlink_metadata(root).map_err(|_| "Папка источника недоступна")?;
-            if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+            let dir_access = FILE_LIST_DIRECTORY
+                | FILE_ADD_FILE
+                | FILE_ADD_SUBDIRECTORY
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE_ACCESS;
+            let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+            let root_file = OpenOptions::new()
+                .access_mode(dir_access)
+                .share_mode(share)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(root)
+                .map_err(|_| "Папка источника недоступна")?;
+            let root_meta = root_file
+                .metadata()
+                .map_err(|_| "Папка источника недоступна")?;
+            if !root_meta.is_dir()
+                || (root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
                 return Err("Папка источника недоступна".into());
             }
-            let root_canonical =
-                fs::canonicalize(root).map_err(|_| "Папка источника недоступна")?;
-            let mut current = root_canonical.clone();
+            let mut dir = OwnedHandle::from(root_file);
+            let dir_options =
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
             for segment in parts {
-                current.push(segment);
-                match fs::symlink_metadata(&current) {
-                    Ok(meta) => {
-                        if !meta.is_dir() || meta.file_type().is_symlink() {
-                            return Err("Целевая подпапка недоступна".into());
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        fs::create_dir(&current)?;
-                    }
-                    Err(error) => return Err(error.into()),
+                let next_file = nt_open_relative(
+                    &dir,
+                    segment,
+                    dir_access,
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    share,
+                    FILE_OPEN_IF,
+                    dir_options,
+                )
+                .map_err(|_| "Целевая подпапка недоступна")?;
+                let meta = next_file
+                    .metadata()
+                    .map_err(|_| "Целевая подпапка недоступна")?;
+                if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err("Целевая подпапка недоступна".into());
                 }
+                dir = OwnedHandle::from(next_file);
             }
-            let resolved = fs::canonicalize(&current).map_err(|_| "Целевая подпапка недоступна")?;
-            if !resolved.starts_with(&root_canonical) {
-                return Err("Целевая подпапка выходит за пределы источника".into());
-            }
-            Ok(Self {
-                root_canonical,
-                path: resolved,
-            })
+            Ok(Self { handle: dir })
         }
 
         pub(super) fn write_and_publish(
@@ -365,27 +560,65 @@ mod dir_pin {
             ext: &str,
             write_fn: impl FnOnce(&mut File) -> Result<u64>,
         ) -> Result<(String, u64)> {
-            let checked =
-                fs::canonicalize(&self.path).map_err(|_| "Целевая подпапка недоступна")?;
-            if !checked.starts_with(&self.root_canonical) {
-                return Err("Целевая подпапка выходит за пределы источника".into());
+            let file_access = GENERIC_READ | GENERIC_WRITE | DELETE_ACCESS | SYNCHRONIZE_ACCESS;
+            let file_options =
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+            let mut created = None;
+            for _ in 0..32 {
+                let suffix = crypto_support::hex(&crypto_support::random::<8>()?);
+                let name = format!(".inpx-upload-{suffix}.tmp");
+                match nt_open_relative(
+                    &self.handle,
+                    &name,
+                    file_access,
+                    FILE_ATTRIBUTE_NORMAL,
+                    0,
+                    FILE_CREATE,
+                    file_options,
+                ) {
+                    Ok(file) => {
+                        created = Some(file);
+                        break;
+                    }
+                    Err(status) if status == STATUS_OBJECT_NAME_COLLISION => continue,
+                    Err(status) => {
+                        return Err(io::Error::other(format!(
+                            "Не удалось создать временный файл (0x{:08x})",
+                            status as u32
+                        ))
+                        .into());
+                    }
+                }
             }
-            let mut temp = NamedTempFile::new_in(&self.path)?;
-            let size = write_fn(temp.as_file_mut())?;
-            temp.as_file().sync_all()?;
+            let mut guard = TempCleanup {
+                file: Some(created.ok_or("Не удалось создать временный файл")?),
+            };
+            let size = {
+                let file = guard.file.as_mut().expect("temp file present");
+                let size = write_fn(file)?;
+                file.sync_all()?;
+                size
+            };
+
             for attempt in 0u32..1000 {
                 let candidate = if attempt == 0 {
                     format!("{stem}.{ext}")
                 } else {
                     format!("{stem} ({}).{ext}", attempt + 1)
                 };
-                let target = self.path.join(&candidate);
-                match temp.persist_noclobber(&target) {
-                    Ok(_) => return Ok((candidate, size)),
-                    Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                        temp = error.file;
+                let result = rename_in_dir(
+                    guard.file.as_ref().expect("temp file present"),
+                    &self.handle,
+                    &candidate,
+                );
+                match result {
+                    Ok(()) => {
+                        let published = guard.file.take();
+                        drop(published);
+                        return Ok((candidate, size));
                     }
-                    Err(error) => return Err(error.error.into()),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.into()),
                 }
             }
             Err("Слишком много файлов с таким именем в папке".into())
@@ -536,5 +769,31 @@ mod tests {
         let body = b"<FictionBook><body></body></FictionBook>";
         f.write_all(body).unwrap();
         assert!(commit_uploaded_book(dir.path(), "own", "escape", "book.fb2", f).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junction_subfolder_with_reparse_check() {
+        use std::process::Command;
+
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let junction = dir.path().join("escape");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                outside.path().to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut f = tempfile::tempfile().unwrap();
+        let body = b"<FictionBook><body></body></FictionBook>";
+        f.write_all(body).unwrap();
+        assert!(commit_uploaded_book(dir.path(), "own", "escape", "book.fb2", f).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

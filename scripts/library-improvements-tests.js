@@ -547,10 +547,10 @@ async function testCatalogRandomBookRespectsFiltersUnreadAndExclusions() {
     const restrictedPick = await discovery.randomBook({}, null, {mode: 'allow', genres: ['children'], child: true});
     assert.strictEqual(restrictedPick.book._uid, 'u1');
 
-    // Regression: rare unread match in a large pool (1 unread of 1,000) must still be discovered
-    const largeRows = Array.from({length: 1000}, (_, index) => ({
+    // Regression: rare unread match beyond 20,000 candidates (1 unread of 20,001) must still be discovered
+    const largeRows = Array.from({length: 20001}, (_, index) => ({
         id: index + 1,
-        _uid: index === 777 ? 'u-rare' : `u-read-${index}`,
+        _uid: index === 20000 ? 'u-rare' : `u-read-${index}`,
         title: `Книга ${index}`,
         author: 'Автор',
         genre: 'sf',
@@ -574,7 +574,7 @@ async function testCatalogRandomBookRespectsFiltersUnreadAndExclusions() {
         },
         applyMetadataOverridesToSearchResult: async(res) => res,
     });
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
         const rarePick = await largeDiscovery.randomBook({unreadOnly: true}, {readerProgress: largeProgress}, null);
         assert.strictEqual(rarePick.book?._uid, 'u-rare');
     }
@@ -705,6 +705,16 @@ async function testShareLinksHttpGenreFilterAndRangeQuota() {
             assert.strictEqual(chunk2SameIp.status, 206);
             assert.strictEqual((await chunk2SameIp.arrayBuffer()).byteLength, 32);
 
+            const staleIfRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': 'W/"stale-etag"',
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(staleIfRange.status, 410);
+
             const chunk2OtherIp = await fetch(`${baseUrl}${resumeLink.url}/download`, {
                 headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'x-test-client-ip': '10.0.0.99'},
             });
@@ -714,6 +724,18 @@ async function testShareLinksHttpGenreFilterAndRangeQuota() {
                 headers: {'accept-encoding': 'identity', 'x-test-client-ip': '10.0.0.2'},
             });
             assert.strictEqual(freshGetSameIp.status, 410);
+
+            // File version change invalidates resume grant (cannot resume new file version under old quota)
+            const updatedRaw = Buffer.concat([rawPayload, Buffer.from('<!-- v2 -->', 'utf8')]);
+            await fs.writeFile(path.join(bookDir, `${cacheName}.raw`), updatedRaw);
+            await fs.writeJson(path.join(bookDir, `${cacheName}.d.json`), {
+                downFileName: 'cosmos.fb2',
+                size: updatedRaw.length,
+            });
+            const changedFileResume = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(changedFileResume.status, 410);
         } finally {
             await new Promise(resolve => server.close(resolve));
         }

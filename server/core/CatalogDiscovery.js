@@ -353,11 +353,10 @@ class CatalogDiscovery {
         const crypto = require('node:crypto');
         let remaining = ids.length;
         let sampled = 0;
-        const maxSamples = Math.min(remaining, 20000);
 
-        while (sampled < maxSamples && remaining > 0) {
-            const batchLimit = sampled < 96 ? 16 : 128;
-            const batchSize = Math.min(batchLimit, maxSamples - sampled, remaining);
+        while (remaining > 0) {
+            const batchLimit = sampled < 96 ? 16 : (sampled < 1024 ? 128 : 512);
+            const batchSize = Math.min(batchLimit, remaining);
             const batch = [];
             for (let i = 0; i < batchSize; i += 1) {
                 const pick = crypto.randomInt(remaining);

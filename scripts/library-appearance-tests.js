@@ -554,6 +554,31 @@ async function testReaderHighlightsDisambiguateRepeatedPhrasesAndPages() {
         sectionRange: {start: secondPos - 10, end: scrollText.length},
     });
     assert.deepEqual(scopedScroll, {start: secondPos, end: secondPos + 'Важная фраза'.length});
+
+    // 4. Regression (Chromium repro 26 -> 7): quote split across page boundary must NOT jump to an earlier occurrence
+    const splitDoc = 'Начало важная фраза. Ещё. важная фраза. Конец.';
+    assert.equal(splitDoc.indexOf('важная фраза'), 7);
+    assert.equal(splitDoc.lastIndexOf('важная фраза'), 26);
+    const splitPage0 = 'Начало важная фраза. Ещё. важная';
+    const splitPage1 = 'фраза. Конец.';
+    const splitOffsets = computePagedHighlightBaseOffsets(splitDoc, [splitPage0, splitPage1]);
+    assert.deepEqual(splitOffsets, [0, 33]);
+
+    const splitOnPage0 = selectHighlightMatch(splitPage0, 'важная фраза', {
+        textOffset: 26,
+        length: 'важная фраза'.length,
+        paged: true,
+        baseOffset: splitOffsets[0],
+    });
+    assert.deepEqual(splitOnPage0, {start: 26, end: splitPage0.length}, 'Must highlight split tail at 26, never jump back to 7');
+
+    const splitOnPage1 = selectHighlightMatch(splitPage1, 'важная фраза', {
+        textOffset: 26,
+        length: 'важная фраза'.length,
+        paged: true,
+        baseOffset: splitOffsets[1],
+    });
+    assert.deepEqual(splitOnPage1, {start: 0, end: 'фраза'.length}, 'Must highlight continuation head on page 1');
 }
 
 module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndependently, testLibraryHomeCoalescesConcurrentRefreshes,

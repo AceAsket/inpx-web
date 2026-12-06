@@ -159,11 +159,19 @@ export function computePagedHighlightBaseOffsets(documentText = '', pageTexts = 
 
         let foundAt = -1;
         if (doc) {
-            const minStart = starts.length ? Math.max(starts[starts.length - 1] + 1, searchFrom - 4) : 0;
+            const strictStart = starts.length ? Math.max(starts[starts.length - 1] + 1, searchFrom) : 0;
             for (const needle of needles) {
-                foundAt = doc.indexOf(needle, Math.max(0, minStart));
+                foundAt = doc.indexOf(needle, strictStart);
                 if (foundAt >= 0)
                     break;
+            }
+            if (foundAt < 0 && starts.length) {
+                const relaxedStart = Math.max(starts[starts.length - 1] + 1, searchFrom - 4);
+                for (const needle of needles) {
+                    foundAt = doc.indexOf(needle, relaxedStart);
+                    if (foundAt >= 0)
+                        break;
+                }
             }
         }
         if (foundAt < 0)
@@ -257,6 +265,55 @@ function computeSectionTextRange(charMap, sectionElement) {
     return start >= 0 ? {start, end} : null;
 }
 
+function matchPageBoundaryFragment(source, normExcerpt, localStart, localEnd, isRangeMarked) {
+    if (!source || !normExcerpt)
+        return null;
+
+    const sourceLower = source.toLowerCase();
+    const excerptLower = normExcerpt.toLowerCase();
+
+    // Case A: quote starts near the end of this page and continues onto the next page
+    if (localStart >= 0 && localStart < source.length && localEnd > source.length) {
+        for (const delta of [0, -1, 1, -2, 2]) {
+            const start = localStart + delta;
+            if (start < 0 || start >= source.length)
+                continue;
+            const fragment = sourceLower.slice(start);
+            if (!fragment.trim())
+                continue;
+            if (excerptLower.startsWith(fragment)) {
+                if (!isRangeMarked || !isRangeMarked(start, source.length))
+                    return {start, end: source.length};
+            }
+        }
+        return null;
+    }
+
+    // Case B: quote started on a previous page and continues at the beginning of this page
+    if (localStart < 0 && localEnd > 0) {
+        const baseSkip = -localStart;
+        for (const delta of [0, 1, -1, 2, -2]) {
+            const skip = baseSkip + delta;
+            if (skip <= 0 || skip >= excerptLower.length)
+                continue;
+            const remaining = excerptLower.slice(skip).trimStart();
+            if (!remaining)
+                continue;
+            if (sourceLower.startsWith(remaining)) {
+                const end = remaining.length;
+                if (!isRangeMarked || !isRangeMarked(0, end))
+                    return {start: 0, end};
+            }
+            if (remaining.startsWith(sourceLower) && sourceLower.trim()) {
+                if (!isRangeMarked || !isRangeMarked(0, source.length))
+                    return {start: 0, end: source.length};
+            }
+        }
+    }
+
+    return null;
+}
+
 export function selectHighlightMatch(text = '', excerpt = '', options = {}) {
     const source = String(text || '');
     if (!source)
@@ -266,6 +323,7 @@ export function selectHighlightMatch(text = '', excerpt = '', options = {}) {
     if (!pattern)
         return null;
 
+    const normExcerpt = String(excerpt || '').replace(/\s+/g, ' ').trim();
     const targetOffset = Number(options.textOffset);
     const hasOffset = Number.isFinite(targetOffset) && targetOffset >= 0;
     const baseOffset = Math.max(0, Number(options.baseOffset) || 0);
@@ -276,8 +334,10 @@ export function selectHighlightMatch(text = '', excerpt = '', options = {}) {
     const isRangeMarked = typeof options.isRangeMarked === 'function' ? options.isRangeMarked : null;
 
     if (hasOffset) {
+        const spanLength = targetLength > 0 ? targetLength : normExcerpt.length;
         const localOffset = targetOffset - baseOffset;
-        if (paged && (localOffset < 0 || localOffset >= source.length))
+        const localEnd = localOffset + Math.max(1, spanLength);
+        if (paged && (localEnd <= 0 || localOffset >= source.length))
             return null;
 
         let best = null;
@@ -307,15 +367,13 @@ export function selectHighlightMatch(text = '', excerpt = '', options = {}) {
             }
         }
 
-        if (!best)
-            return null;
-
-        const tolerance = Math.max(64, Math.min(200, targetLength));
-        if (best.distance <= tolerance)
+        const maxDrift = 4;
+        if (best && best.distance <= maxDrift)
             return {start: best.start, end: best.end};
 
-        if (!paged && sectionRange && best.inSection && best.distance <= Math.max(tolerance, 256))
-            return {start: best.start, end: best.end};
+        if (paged && (localOffset < 0 || localEnd > source.length)) {
+            return matchPageBoundaryFragment(source, normExcerpt, localOffset, localEnd, isRangeMarked);
+        }
 
         return null;
     }
