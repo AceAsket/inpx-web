@@ -1,5 +1,5 @@
 <template>
-    <section class="book-shelf" :aria-labelledby="headingId">
+    <section class="book-shelf" :class="{'book-shelf--eink': isEink}" :aria-labelledby="headingId">
         <div class="book-shelf__heading">
             <h2 :id="headingId">{{ title }}</h2>
             <div v-if="$slots.action" class="book-shelf__link"><slot name="action" /></div>
@@ -24,6 +24,7 @@ import {bookUid, overviewShelfColumns} from './libraryModel';
 const props = defineProps({title: {type: String, required: true}, books: {type: Array, required: true}, headingId: {type: String, required: true}});
 const library = inject(libraryContextKey, null);
 const uiDensity = computed(() => library?.settings?.value?.uiDensity || 'normal');
+const isEink = computed(() => library?.settings?.value?.uiTheme === 'eink');
 const strip = ref(null), canBack = ref(false), canForward = ref(false);
 let observer;
 function measure() {
@@ -53,7 +54,7 @@ function measureLayout() {
 }
 function scroll(direction) {
     strip.value?.scrollBy({left: direction * Math.max(150, strip.value.clientWidth * .8),
-        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'});
+        behavior: (isEink.value || window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'instant' : 'smooth'});
 }
 watch(strip, node => {
     observer?.disconnect();
@@ -78,5 +79,5 @@ button:focus-visible, .book-shelf__strip:focus-visible {outline: 2px solid var(-
 .book-shelf__strip::-webkit-scrollbar {display: none;}
 .book-shelf__strip > * {scroll-snap-align: start;}
 .book-shelf__strip :deep(.book-tile__details) {right: -4px;}
-@media (max-width: 599px) {.book-shelf__strip {grid-auto-columns: 112px; gap: 20px;} h2 {font-size: 18px;} .book-shelf__actions > button {display: none;}}
+@media (max-width: 599px) {.book-shelf__strip {grid-auto-columns: 112px; gap: 20px;} h2 {font-size: 18px;} .book-shelf:not(.book-shelf--eink) .book-shelf__actions > button {display: none;}}
 </style>

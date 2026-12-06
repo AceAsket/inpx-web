@@ -43,6 +43,9 @@
             </RouterLink><RouterLink :to="catalogTarget('/series-index', {}, suggestionFilters)">
                 Серии по алфавиту <q-icon name="la la-arrow-right" />
             </RouterLink>
+            <button v-if="library" type="button" class="catalog-random-btn" @click="library.openRandomBook(suggestionFilters)">
+                <q-icon name="la la-dice" /> Случайная книга
+            </button>
         </nav>
     </section>
 </template>
@@ -137,8 +140,10 @@ h1 {font-size: 26px; font-weight: 550; line-height: 1.3; letter-spacing: -.03em;
 .catalog-search-panel__extended {display: flex; align-items: center; gap: 12px; flex-wrap: wrap;}
 .catalog-search-panel__extended > span {color: var(--app-muted); font-size: 13px;}
 button:focus-visible {outline: 2px solid var(--app-primary); outline-offset: 2px;}
-.catalog-index-links {display: flex; gap: 16px; flex-wrap: wrap; margin-top: 14px;}
+.catalog-index-links {display: flex; gap: 16px; flex-wrap: wrap; align-items: center; margin-top: 14px;}
 .catalog-index-links a {color: var(--app-primary); font-size: 12px; text-decoration: none; padding: 5px 0;}
+.catalog-random-btn {display: inline-flex; align-items: center; gap: 5px; border: 0; background: transparent; color: var(--app-primary); font: inherit; font-size: 12px; padding: 5px 8px; border-radius: 8px; cursor: pointer;}
+.catalog-random-btn:hover {background: var(--app-surface-2);}
 @media (max-width: 599px) {.catalog-search-panel {padding: 12px 16px 8px;} .catalog-search-panel__heading {margin-bottom: 18px;} h1 {font-size: 23px;} .catalog-search-panel__main {gap: 8px;} .catalog-search-panel__main > .q-btn {padding: 0 14px; font-size: 12px;} .catalog-search-panel__main > .q-btn :deep(.q-icon) {display: none;} .catalog-search-panel__extra {grid-template-columns: minmax(0, 1fr);} .catalog-search-panel__tools > button {font-size: 12px; padding: 8px 6px;} .catalog-search-panel__save > span {display: none;}}
 @media (max-width: 359px) {
     .catalog-search-panel__main > .q-btn {min-width: 42px; padding: 0;}

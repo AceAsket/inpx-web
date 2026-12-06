@@ -2784,10 +2784,21 @@ async function verifyRuntimeSettings(binary, root) {
             assert.match((await save({uiDefaults:{limit:0}})).error, /uiDefaults/);
 
             const logFile = join(data, 'log', 'inpx-web.log');
+            const waitForLogMatch = async(pattern, timeoutMs = 3000) => {
+                const deadline = Date.now() + timeoutMs;
+                let content = '';
+                while (Date.now() < deadline) {
+                    try { content = await fs.readFile(logFile, 'utf8'); } catch {}
+                    if (pattern.test(content)) return content;
+                    await new Promise(r => setTimeout(r, 50));
+                }
+                assert.match(content, pattern);
+                return content;
+            };
             const logging = await save({logLevel:'info', logToFile:true});
             assert.equal(logging.runtime.logging.effectiveLevel, 'info');
             assert.equal(logging.runtime.logging.fileActive, true);
-            assert.match(await fs.readFile(logFile, 'utf8'), /INFO \[inpx::settings\].*logToFile/);
+            await waitForLogMatch(/INFO \[inpx::settings\].*logToFile/);
             await fs.truncate(logFile, 8 * 1024 * 1024);
             const debugging = await admin.send('update-admin-runtime', {...identity, settings:{}, debugLogging:true});
             assert.equal(debugging.runtime.logging.effectiveLevel, 'debug');
@@ -2801,7 +2812,7 @@ async function verifyRuntimeSettings(binary, root) {
                 headers:{origin:server.url.replace('127.0.0.1','localhost')},
             });
             assert.match((await once(rejectedWs,'error'))[0].message, /403/);
-            assert.match(await fs.readFile(logFile, 'utf8'), /WARN \[inpx::proxy\] foreign-origin/);
+            await waitForLogMatch(/WARN \[inpx::proxy\] foreign-origin/);
 
             const larger = {padding:'x'.repeat(1024*1024)};
             const limits = await save({wsMessageLimitMb:2,importLimitMb:4,backupUploadLimitMb:8,backupExpandedLimitMb:16});
@@ -4281,6 +4292,25 @@ async function verifyProfileGenreFilters(binary, root) {
             ...kidAuth,
         });
         assert.match(String(kidTrySelfStrip.error || ''), /администратор/i);
+
+        // Verify catalog-random-book respects profileGenreFilter, excludeUids, and filters.
+        const kidRandom = await kidClient.send('catalog-random-book', {
+            options: {filters: {ext: 'fb2'}},
+            ...kidAuth,
+        });
+        assert(!kidRandom.error, kidRandom.error);
+        assert.equal(kidRandom.book?._uid, childUid);
+        assert.equal(kidRandom.totalCandidates, 1);
+        const kidExcluded = await kidClient.send('catalog-random-book', {
+            options: {filters: {ext: 'fb2'}, excludeUids: [childUid]},
+            ...kidAuth,
+        });
+        assert.equal(kidExcluded.book, null);
+        const adminRandom = await adminClient.send('catalog-random-book', {
+            options: {filters: {ext: 'fb2'}},
+            ...adminAuth,
+        });
+        assert(adminRandom.book && adminRandom.totalCandidates >= 3);
         const kidTryPreset = await kidClient.send('save-genre-filter-preset', {
             preset: {name: 'Взлом', mode: 'exclude', genres: ['sf'], child: false},
             ...kidAuth,

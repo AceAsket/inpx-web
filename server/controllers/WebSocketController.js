@@ -192,6 +192,12 @@ class WebSocketController {
                     const restriction = await this.requestGenreFilter(req);
                     this.send(await this.readWithBudget(req, ws, () => this.webWorker.getCatalogDiscovery().entity(req.options, user, restriction)), req, ws); break;
                 }
+                case 'catalog-random-book': {
+                    const id = await this.webWorker.getProfileSessionUser(req.profileAccessToken,req[profileAdmission]);
+                    const user = id ? await this.webWorker.requireAuthorizedUser(id, req.profileAccessToken, {profileProof:req[profileAdmission]}) : null;
+                    const restriction = await this.requestGenreFilter(req);
+                    this.send(await this.readWithBudget(req, ws, () => this.webWorker.getCatalogDiscovery().randomBook(req.options || {}, user, restriction)), req, ws); break;
+                }
                 case 'mark-series-until': {
                     const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
                     this.send(await this.webWorker.getCatalogDiscovery().markSeriesUntil(user.id, req.options || {}), req, ws); break;

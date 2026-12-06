@@ -2841,9 +2841,14 @@ class WebWorker {
                 continue;
 
             seenBookUids.add(nextBook._uid);
+            const seriesTotal = books.length;
+            const seriesRead = books.filter((book) => book && book._uid && readBookUids.has(book._uid)).length;
             const updatedLabel = this.formatPersonalDiscoveryDate(state.updatedAt);
+            const progressPrefix = seriesTotal > 0 ? `\u041f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u043e ${seriesRead} \u0438\u0437 ${seriesTotal} \u00b7 ` : '';
             items.push(Object.assign({}, nextBook, {
-                discoveryReason: `\u0421\u043b\u0435\u0434\u0443\u044e\u0449\u0438\u0439 \u0442\u043e\u043c \u043f\u043e\u0441\u043b\u0435 \u00ab${state.lastTitle || '\u043f\u0440\u0435\u0434\u044b\u0434\u0443\u0449\u0435\u0439 \u043a\u043d\u0438\u0433\u0438'}\u00bb${updatedLabel ? ` \u00b7 \u0421\u0435\u0440\u0438\u044f \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0430 ${updatedLabel}` : ''}`,
+                seriesRead,
+                seriesTotal,
+                discoveryReason: `${progressPrefix}\u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0438\u0439 \u043f\u043e\u0441\u043b\u0435 \u00ab${state.lastTitle || '\u043f\u0440\u0435\u0434\u044b\u0434\u0443\u0449\u0435\u0439 \u043a\u043d\u0438\u0433\u0438'}\u00bb${updatedLabel ? ` \u00b7 \u0421\u0435\u0440\u0438\u044f \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0430 ${updatedLabel}` : ''}`,
                 discoveryRead: false,
             }));
 

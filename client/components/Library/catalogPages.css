@@ -42,4 +42,11 @@
 .catalog-page .info-box--embedded {height: auto !important; overflow: visible !important; max-height: none !important;}
 .catalog-page .info-box--embedded .info-scroll {overflow: visible !important; max-height: none !important; height: auto !important;}
 .catalog-page .info-box--embedded .info-panel {overflow: hidden !important; max-height: none !important; height: auto !important; min-width: 0; max-width: 100%;}
+.catalog-series-progress {padding: 18px 20px; border: 1px solid var(--app-border, #d6e3e3); border-radius: 18px; background: var(--app-surface, white); margin: 24px 0 18px;}
+.catalog-series-progress__head {display: flex; justify-content: space-between; align-items: center; gap: 12px 18px; flex-wrap: wrap;}
+.catalog-series-progress__head h2 {margin: 0 0 4px;}
+.catalog-series-progress__meta {margin: 0; color: var(--app-muted, #52696d); font-size: 13px;}
+.catalog-series-progress__actions {display: flex; flex-wrap: wrap; align-items: center; gap: 8px;}
+.catalog-series-progress__next {border-radius: 11px; max-width: 100%;}
+.catalog-series-progress__bar {margin-top: 12px;}
 @media (max-width: 599px) {.catalog-book-grid {grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 16px;} .catalog-entity-heading, .catalog-book-details, .catalog-page > .dialog-surface {padding: 18px;} .catalog-index-filters > * {flex: 1; min-width: 140px;}}

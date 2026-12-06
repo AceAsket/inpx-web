@@ -21,8 +21,8 @@
                     <div v-if="!loaded && !error" class="books-grid" role="status" aria-label="Загружаем книги">
                         <div v-for="slot in 3" :key="slot" class="books-placeholder" aria-hidden="true" />
                     </div>
-                    <div v-else-if="items.length" class="books-grid">
-                        <BookTile v-for="book in items" :key="bookUid(book)" :book="book" quick-actions :history-generation="listId ? undefined : resultGeneration" />
+                    <div v-else-if="pagedItems.length" class="books-grid">
+                        <BookTile v-for="book in pagedItems" :key="bookUid(book)" :book="book" quick-actions :history-generation="listId ? undefined : resultGeneration" />
                     </div>
                     <div v-else-if="!error" class="library-empty">
                         <q-icon name="la la-book-open" size="32px" />
@@ -33,7 +33,7 @@
                         <q-btn unelevated no-caps color="primary" label="Открыть каталог" to="/books" />
                     </div>
                     <LibraryNotice v-if="error" error title="Не удалось загрузить книги" message="Проверьте подключение и попробуйте ещё раз." action-label="Повторить" :busy="loading" @action="load" />
-                    <p v-if="count > items.length" class="library-page__subtitle">Показано {{ items.length }} из {{ count }}. Уточните поиск, чтобы найти нужную книгу.</p>
+                    <LibraryPagination v-if="totalPages > 1" :model-value="page" :page-count="totalPages" :disable="loading" @update:model-value="changePage" />
                 </div>
             </template>
         </div>
@@ -46,12 +46,31 @@ import {useRoute} from 'vue-router';
 import BookTile from './BookTile.vue';
 import LibraryNotice from './LibraryNotice.vue';
 import LibraryFavoriteBooks from './LibraryFavoriteBooks.vue';
+import LibraryPagination from './LibraryPagination.vue';
 import {bookUid, profileLoginError} from './libraryModel';
 import {useLibraryPage} from './useLibraryPage';
 
 const {library, active} = useLibraryPage('Мои книги', () => {library.repository.loadReading(true); load();});
 const {state, config} = library;
-const route = useRoute(), filter = ref('reading'), query = ref(''), items = ref([]), count = ref(0), error = ref(''), loading = ref(false), loaded = ref(false);
+const route = useRoute(), filter = ref('reading'), query = ref(''), items = ref([]), count = ref(0), page = ref(1), error = ref(''), loading = ref(false), loaded = ref(false);
+const pageSize = 40;
+const totalPages = computed(() => Math.max(1, Math.ceil((listId.value ? items.value.length : count.value) / pageSize)));
+const pagedItems = computed(() => {
+    if (!listId.value)
+        return items.value;
+    const start = (Math.max(1, page.value) - 1) * pageSize;
+    return items.value.slice(start, start + pageSize);
+});
+function changePage(next) {
+    const clamped = Math.max(1, Math.min(totalPages.value, Number(next) || 1));
+    if (clamped === page.value)
+        return;
+    page.value = clamped;
+    if (!listId.value) {
+        invalidateRequest();
+        load();
+    }
+}
 const favoritesSupported = computed(() => config.value.clientApi?.features?.includes('libraryFollowNews') === true);
 const favoritesView = computed(() => favoritesSupported.value && route.path === '/my-books' && route.query.view === 'favorites');
 const listId = computed(() => route.path === '/my-books' && !favoritesView.value ? String(route.query.list || '') : '');
@@ -91,11 +110,13 @@ async function load() {
             error.value = '';
             try {
                 const response = list ? await library.api.getReadingList(list, {suppressProfileLogin: true})
-                    : await library.api.getUserReadingLibrary({state: filter.value, excludeHidden:filter.value === 'all', query: query.value || '', sort: 'updatedDesc', limit: 100}, {suppressProfileLogin: true});
+                    : await library.api.getUserReadingLibrary({state: filter.value, excludeHidden:filter.value === 'all', query: query.value || '', sort: 'updatedDesc', limit: pageSize, offset: (Math.max(1, page.value) - 1) * pageSize}, {suppressProfileLogin: true});
                 if (!active.value || request !== sequence || epoch !== state.revision) continue;
                 items.value = (list ? response.books || [] : response.items || []).filter(book => bookUid(book) && (!book.hidden || (!list && filter.value === 'hidden')));
                 resultGeneration.value = response.progressGeneration;
                 count.value = Number(list ? response.list?.bookCount : response.count) || items.value.length;
+                const pages = Math.max(1, Math.ceil((list ? items.value.length : count.value) / pageSize));
+                if (page.value > pages) page.value = pages;
                 resultList = list;
                 loaded.value = true;
             } catch (failure) {
@@ -107,7 +128,8 @@ async function load() {
         }
     } finally {running = false; loading.value = false;}
 }
-watch([filter, query, () => state.readingRevision], schedule);
+watch([filter, query], () => {page.value = 1; schedule();});
+watch(() => state.readingRevision, schedule);
 function clearResults() {
     items.value = [];
     count.value = 0;
@@ -116,7 +138,7 @@ function clearResults() {
 }
 watch([listId, favoritesView], ([list, favorites]) => {
     if (route.path !== '/my-books') return;
-    if (!favorites && resultList !== list) clearResults();
+    if (!favorites && resultList !== list) {page.value = 1; clearResults();}
     invalidateRequest();
     if (active.value) load();
 });

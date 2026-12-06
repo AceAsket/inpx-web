@@ -16,6 +16,11 @@
                     <CatalogSuggestions ref="completion" :list-id="suggestionListId" :query="query" kind="title" :filters="searchFilters" :context="suggestionContext"
                         :focused="searchFocused && active" @choose="chooseSuggestion" @search="search" @dismiss="searchFocused = false" @active="activeSuggestionId = $event" @expanded="suggestionsExpanded = $event" />
                 </form>
+                <q-btn flat round class="overview-toolbar__shelves" aria-label="Случайная книга"
+                    aria-haspopup="dialog" @click="library.openRandomBook(searchFilters)">
+                    <q-icon name="la la-dice" size="22px" aria-hidden="true" />
+                    <q-tooltip :delay="400">Случайная книга</q-tooltip>
+                </q-btn>
                 <q-btn v-if="canCustomize" flat round class="overview-toolbar__shelves" aria-label="Управление полками"
                     aria-haspopup="dialog" @click="managing = true">
                     <q-icon name="la la-layer-group" size="22px" aria-hidden="true" />

@@ -159,7 +159,7 @@ impl Socket {
         web_config.extend(json!({
             "name":NAME,"version":VERSION,"branch":"production","dbVersion":"15",
             "rootPathStatic":root,"freeAccess":free_access,
-            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","adminDashboard","adminBackupHttpUpload","readerBookHttp"]},
+            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","catalogRandomBook","adminDashboard","adminBackupHttpUpload","readerBookHttp"]},
             "libraryProtocol":{"version":1,"features":["metadata","ratings"]},
             "opdsRoot":config["opds"]["root"].as_str().unwrap_or("/opds"),
             "extendedSearch":config["extendedSearch"]!=false,
@@ -657,6 +657,21 @@ impl Socket {
                         .as_ref()
                         .ok_or("Каталог недоступен. Перезапустите сервер.")?;
                     catalogue.browser_entity_restricted(&request["options"], &reading, &restriction)
+                };
+                read().unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
+            "catalog-random-book" => {
+                let read = || {
+                    let reading = state.access.catalogue_reading(&access, permitted_scope)?;
+                    let catalogue = state.index.catalogue.read().expect("open catalogue");
+                    let catalogue = catalogue
+                        .as_ref()
+                        .ok_or("Каталог недоступен. Перезапустите сервер.")?;
+                    catalogue.browser_random_book_restricted(
+                        &request["options"],
+                        &reading,
+                        &restriction,
+                    )
                 };
                 read().unwrap_or_else(|failure| fault(&failure.to_string()))
             }

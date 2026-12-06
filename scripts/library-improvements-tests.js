@@ -509,7 +509,46 @@ async function testOverviewPinnedShelvesAreOrderedBoundedAndPrivate() {
     });
 }
 
-module.exports = [testReadingAndAudioRevisionConflicts, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate];
+async function testCatalogRandomBookRespectsFiltersUnreadAndExclusions() {
+    const CatalogDiscovery = require('../server/core/CatalogDiscovery');
+    const rows = [
+        {id: 1, _uid: 'u1', title: 'Сказка', author: 'Автор', genre: 'children', ext: 'fb2', del: 0, librate: 5},
+        {id: 2, _uid: 'u2', title: 'Космос', author: 'Автор', genre: 'sf', ext: 'epub', del: 0, librate: 4},
+        {id: 3, _uid: 'u3', title: 'Удалена', author: 'Автор', genre: 'sf', ext: 'fb2', del: 1, librate: 5},
+    ];
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const worker = {
+        db: {
+            catalogueBookIds: async() => [1, 2, 3],
+            booksByIds: async(ids) => ids.map(id => byId.get(id)).filter(Boolean),
+        },
+        dbSearcher: {
+            selectBookIds: async(query) => rows
+                .filter(row => !row.del && (!query.ext || row.ext === query.ext) && (!query.genre || row.genre === query.genre))
+                .map(row => row.id),
+        },
+        applyMetadataOverridesToSearchResult: async(res) => res,
+    };
+    const discovery = new CatalogDiscovery(worker);
+    const epubPick = await discovery.randomBook({filters: {ext: 'epub'}}, null, null);
+    assert.strictEqual(epubPick.book._uid, 'u2');
+    assert.strictEqual(epubPick.totalCandidates, 1);
+
+    const unreadPick = await discovery.randomBook(
+        {unreadOnly: true},
+        {readerProgress: {u2: {percent: 1, hidden: false}}},
+        null,
+    );
+    assert.strictEqual(unreadPick.book._uid, 'u1');
+
+    const excludedPick = await discovery.randomBook({filters: {ext: 'epub'}, excludeUids: ['u2']}, null, null);
+    assert.strictEqual(excludedPick.book, null);
+
+    const restrictedPick = await discovery.randomBook({}, null, {mode: 'allow', genres: ['children'], child: true});
+    assert.strictEqual(restrictedPick.book._uid, 'u1');
+}
+
+module.exports = [testReadingAndAudioRevisionConflicts, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions];
 if (require.main === module) {
     require('../server/core/Logger');
     (async() => {

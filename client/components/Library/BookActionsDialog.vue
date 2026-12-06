@@ -44,7 +44,23 @@
                 <a v-if="bookAvailable" :href="getDirectBookDownloadHref(book, downloadFormat)" class="book-actions-download" :aria-label="'Скачать ' + downloadLabel"><span>Скачать книгу</span><span>{{ downloadLabel }}</span></a>
                 <button v-if="!embedded && bookAvailable" type="button" class="book-actions-full-description" @click="$emit('details', book); dialogVisible = false">Полное описание</button>
                 <a v-if="lightReaderUrl" :href="lightReaderUrl" class="book-actions-reader">Лёгкая читалка</a>
-                <RouterLink v-if="book.series" class="book-actions-series" :to="seriesTarget" @click="dialogVisible = false">Серия: {{ book.series }}<span v-if="book.serno"> · Том {{ book.serno }}</span></RouterLink>
+                <div v-if="book.series" class="book-actions-series-box">
+                    <RouterLink class="book-actions-series" :to="seriesTarget" @click="dialogVisible = false">
+                        Серия: {{ book.series }}<span v-if="book.serno"> · Том {{ book.serno }}</span>
+                        <span v-if="seriesProgressLabel" class="book-actions-series-badge">{{ seriesProgressLabel }}</span>
+                    </RouterLink>
+                    <q-btn
+                        v-if="nextInSeries"
+                        flat
+                        dense
+                        no-caps
+                        color="primary"
+                        icon="la la-step-forward"
+                        label="Следующая в серии"
+                        class="book-actions-series-next"
+                        @click="openNextInSeries"
+                    />
+                </div>
                 <dl v-if="keywordLabels.length" class="book-actions-details book-actions-keywords"><div><dt>Ключевые слова</dt><dd>{{ keywordLabels.join(', ') }}</dd></div></dl>
                 <p v-if="sizeLabel || dateLabel" class="book-actions-file"><span v-if="sizeLabel">Файл · {{ sizeLabel }}</span><span v-if="dateLabel">Добавлена {{ dateLabel }}</span></p>
                 <section v-if="!embedded && bookAvailable" class="book-actions-annotation" :aria-busy="annotationLoading" aria-label="Аннотация книги">
@@ -141,6 +157,7 @@ class BookActionsDialog extends BaseList {
     annotationActive = true;
     annotationController = null;
     previewDetails = {};
+    seriesStats = null;
     summaryElement = null;
     stopCoverSizing = null;
 
@@ -222,13 +239,47 @@ class BookActionsDialog extends BaseList {
         this.annotationGeneration++;this.annotationController?.abort();this.annotationController=null;
         this.annotationText='';this.annotationStatus='';this.annotationLimited=false;this.annotationLoading=false;this.annotationLoaded=false;
         this.previewDetails={};
+        this.seriesStats=null;
     }
     annotationCurrent(generation,identity) {return this.annotationActive && this.dialogVisible && generation===this.annotationGeneration && identity===this.annotationIdentity;}
+    get seriesProgressLabel() {
+        if (!this.seriesStats || !this.seriesStats.total) return '';
+        if (typeof this.seriesStats.read === 'number')
+            return `прочитано ${this.seriesStats.read} из ${this.seriesStats.total}`;
+        return `книг: ${this.seriesStats.total}`;
+    }
+    get nextInSeries() {
+        const next = this.seriesStats?.next;
+        const currentUid = this.getBookUid(this.book);
+        return next && next._uid && next._uid !== currentUid ? next : null;
+    }
+    openNextInSeries() {
+        const next = this.nextInSeries;
+        if (!next) return;
+        this.dialogVisible = false;
+        this.$router.push(catalogTarget('/book', {bookUid: next._uid}, this.previewScope));
+    }
+    async loadSeriesProgress(generation, identity) {
+        const series = String(this.book?.series || '').trim();
+        if (!series || this.embedded || !this.bookAvailable || !this.api?.catalogEntity) return;
+        try {
+            const response = await this.api.catalogEntity({kind: 'series', name: series, limit: 1, filters: this.previewScope});
+            if (!this.annotationCurrent(generation, identity)) return;
+            this.seriesStats = {
+                total: Number(response?.total) || 0,
+                read: typeof response?.read === 'number' ? response.read : null,
+                next: response?.next || null,
+            };
+        } catch {
+            // Optional series stats; ignore errors
+        }
+    }
     async loadAnnotation() {
         if(!this.annotationActive || !this.dialogVisible || this.embedded || this.annotationLoading || this.annotationLoaded
             || !this.getBookUid(this.book) || this.book.discoveryMissingLocal || this.book.unavailable)return;
         const generation=this.annotationGeneration,identity=this.annotationIdentity,uid=this.getBookUid(this.book),controller=new AbortController();
         this.annotationController=controller;this.annotationLoading=true;this.annotationStatus='';
+        this.loadSeriesProgress(generation, identity);
         try {
             const response=await this.api.getBookPreview(uid,{signal:controller.signal});
             if(!this.annotationCurrent(generation,identity))return;
@@ -388,8 +439,11 @@ h1.book-actions-title {margin-bottom: 20px;}
 .book-actions-download span:last-child {font-size: 12px; font-weight: 500; opacity: .85;}
 .book-actions-full-description {width: 100%; min-height: 44px; margin-top: 14px; padding: 10px 16px; border: 1px solid var(--app-muted); border-radius: 13px; color: var(--app-link); background: transparent; font: inherit; font-size: 14px; cursor: pointer;}
 .book-actions-reader {display: inline-block; padding: 8px 0; color: var(--app-link); font-size: 14px;}
-.book-actions-series {font-size: 14px; margin-top: 26px; margin-bottom: 24px; text-decoration: none;}
+.book-actions-series-box {display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 22px; margin-bottom: 20px;}
+.book-actions-series {font-size: 14px; text-decoration: none; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px;}
 .book-actions-series:hover {text-decoration: underline;}
+.book-actions-series-badge {font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--app-surface-2); color: var(--app-primary); font-weight: 550; text-decoration: none;}
+.book-actions-series-next {border-radius: 10px;}
 .book-actions-keywords dt {display: block; color: var(--app-muted); font-size: 12px; margin-bottom: 5px;}
 .book-actions-keywords dd {margin: 0; display: block; line-height: 1.55;}
 .book-actions-file {display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--app-muted); font-size: 12px; margin: 14px 0 22px;}

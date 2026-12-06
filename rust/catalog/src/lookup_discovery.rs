@@ -143,6 +143,24 @@ impl SelectedBooks {
         }
     }
 
+    pub(crate) fn to_vec(&self) -> Vec<u32> {
+        match self {
+            Self::Bitmap(data) => {
+                let mut ids = Vec::new();
+                for (byte_index, &byte) in data.iter().enumerate() {
+                    let mut bits = byte;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros();
+                        ids.push((byte_index as u32) * 8 + bit);
+                        bits &= bits - 1;
+                    }
+                }
+                ids
+            }
+            Self::Ids(ids) => ids.iter().copied().collect(),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Bitmap(data) => data.iter().map(|byte| byte.count_ones() as usize).sum(),

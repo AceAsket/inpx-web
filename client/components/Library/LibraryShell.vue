@@ -8,6 +8,19 @@
                 </RouterLink>
                 <span class="library-shell__collection" :title="collection">{{ collection }}</span>
                 <div class="library-shell__header-actions">
+                    <button
+                        type="button"
+                        class="library-shell__quick-search"
+                        aria-label="Быстрый поиск и команды (Ctrl+K)"
+                        @click="commandPaletteVisible = true"
+                    >
+                        <q-icon name="la la-search" size="18px" aria-hidden="true" />
+                        <span>Поиск</span>
+                        <kbd>Ctrl+K</kbd>
+                    </button>
+                    <q-btn flat round icon="la la-dice" aria-label="Случайная книга" @click="openRandomBook()">
+                        <q-tooltip :delay="400">Случайная книга</q-tooltip>
+                    </q-btn>
                     <AppConnection class="library-shell__app-mobile" :root-path="config.rootPathStatic || ''" />
                     <q-btn flat round :icon="isDark ? 'la la-sun' : 'la la-moon'"
                         :aria-label="isDark ? 'Включить светлую тему' : 'Включить тёмную тему'"
@@ -44,13 +57,15 @@
             <ReadingListsDialog v-if="listsVisible" v-model="listsVisible" :book="listsBook" @shelves-changed="shelvesChanged" />
             <BookInfoDialog v-if="detailsVisible" :model-value="detailsVisible" :back-to-book="returnToActions" :book-info="details" :genre-map="genreMap" @update:model-value="detailsVisibilityChanged" @navigate="navigateFromBook" />
             <BookActionsDialog v-if="actionsVisible || returnToActions" v-model="actionsVisible" :book="actionsBook" :genre-map="genreMap" @navigate="navigateFromBook" @details="book => openDetails(book, true)" @list-event="bookActionEvent" @updated="repository.invalidatePinnedShelves(); repository.loadReading(true)" />
+            <CommandPaletteDialog v-model="commandPaletteVisible" @toggle-dark="toggleDarkTheme" />
+            <RandomBookDialog v-if="randomBookVisible" v-model="randomBookVisible" :initial-filters="randomBookFilters" />
             <LibraryTools ref="libraryTools" />
         </template>
     </div>
 </template>
 
 <script setup>
-import {computed, ref, reactive, watch, provide, getCurrentInstance, defineAsyncComponent} from 'vue';
+import {computed, ref, reactive, watch, provide, getCurrentInstance, defineAsyncComponent, onMounted, onBeforeUnmount} from 'vue';
 import {useStore} from 'vuex';
 import {useRoute, useRouter} from 'vue-router';
 import {useQuasar} from 'quasar';
@@ -69,6 +84,8 @@ const ReadingListsDialog = defineAsyncComponent(() => import('../Search/ReadingL
 const BookInfoDialog = defineAsyncComponent(() => import('../Search/BookInfoDialog/BookInfoDialog.vue'));
 const LibraryTools = defineAsyncComponent(() => import('../Search/LibraryTools.vue'));
 const BookActionsDialog = defineAsyncComponent(() => import('./BookActionsDialog.vue'));
+const CommandPaletteDialog = defineAsyncComponent(() => import('./CommandPaletteDialog.vue'));
+const RandomBookDialog = defineAsyncComponent(() => import('./RandomBookDialog.vue'));
 const props = defineProps({enabled: Boolean});
 const store = useStore(), route = useRoute(), router = useRouter(), $q = useQuasar();
 const root = getCurrentInstance().proxy.$root;
@@ -80,6 +97,7 @@ const lastCatalog = ref('/books');
 const settingsVisible = ref(false), profilesVisible = ref(false), listsVisible = ref(false), detailsVisible = ref(false);
 const details = ref({}), listsBook = ref(null), genreMap = ref(new Map()), libraryTools = ref(null);
 const actionsVisible = ref(false), actionsBook = ref({}), returnToActions = ref(false);
+const commandPaletteVisible = ref(false), randomBookVisible = ref(false), randomBookFilters = ref({});
 let detailRequest = 0;
 let genreRequest = null;
 let genresLoaded = false;
@@ -111,6 +129,7 @@ watch(() => route.fullPath, () => {
     listsVisible.value = false;
     detailsVisible.value = false;
     actionsVisible.value = false;
+    commandPaletteVisible.value = false;
     returnToActions.value = false;
 }, {immediate: true});
 watch([config, settings], () => {
@@ -155,8 +174,22 @@ watch([() => props.enabled, () => config.value.profileAuthorized, () => config.v
     cleanup(() => {clearTimeout(timer); dispose();});
 }, {immediate:true});
 watch(() => props.enabled, enabled => {
-    if (!enabled) {settingsVisible.value = false; profilesVisible.value = false; detailsVisible.value = false; listsVisible.value = false; actionsVisible.value = false; returnToActions.value = false;}
+    if (!enabled) {settingsVisible.value = false; profilesVisible.value = false; detailsVisible.value = false; listsVisible.value = false; actionsVisible.value = false; commandPaletteVisible.value = false; randomBookVisible.value = false; returnToActions.value = false;}
 });
+function onGlobalKeydown(event) {
+    if (!props.enabled || !event || route.path.startsWith('/reader'))
+        return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && String(event.key || '').toLowerCase() === 'k') {
+        event.preventDefault();
+        commandPaletteVisible.value = !commandPaletteVisible.value;
+    }
+}
+onMounted(() => window.addEventListener('keydown', onGlobalKeydown));
+onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeydown));
+function openRandomBook(filters = {}) {
+    randomBookFilters.value = filters && typeof filters === 'object' ? {...filters} : {};
+    randomBookVisible.value = true;
+}
 
 function toggleDarkTheme() {
     const nextDark = !isDark.value;
@@ -261,6 +294,8 @@ provide(libraryContextKey, {state, repository, config, settings, genreMap, ensur
     openProfiles: () => {profilesVisible.value = true;},
     openLists: book => {listsBook.value = book ? {...book, _uid: bookUid(book)} : null; listsVisible.value = true;},
     openFollows: () => libraryTools.value?.openFollows(),
+    openCommandPalette: () => {commandPaletteVisible.value = true;},
+    openRandomBook,
 });
 </script>
 
@@ -303,6 +338,9 @@ body[data-catalog-appearance="shelves"] .q-btn.bg-primary {color: var(--library-
 .library-shell__collection {color: var(--app-muted); font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1;}
 .library-shell__header-actions {display: flex; align-items: center; margin-left: auto; gap: 6px;}
 .library-shell__header-actions .q-btn {color: var(--app-text);}
+.library-shell__quick-search {display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--app-border); background: var(--app-surface); color: var(--app-muted); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap;}
+.library-shell__quick-search:hover {border-color: var(--app-primary); color: var(--app-text);}
+.library-shell__quick-search kbd {font-family: inherit; font-size: 11px; padding: 1px 5px; border-radius: 5px; border: 1px solid var(--app-border); background: var(--app-surface-2); color: var(--app-muted);}
 .library-shell__nav {grid-area: nav; display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; padding: 26px 16px 22px; border-right: 1px solid var(--app-border); scrollbar-width: thin; scrollbar-color: var(--app-border) transparent;}
 .library-nav-link {display: flex; gap: 12px; align-items: center; min-height: 52px; border-radius: 15px; padding: 0 16px; color: var(--app-muted); font-size: 14px; text-decoration: none; font-weight: 500;}
 .library-nav-link.is-active {background: var(--app-surface-2); color: var(--app-primary);}
@@ -330,6 +368,8 @@ body[data-catalog-appearance="shelves"] .q-btn.bg-primary {color: var(--library-
     .library-brand__mark {width: 30px; height: 30px; border-radius: 9px;}
     .library-shell__collection {display: none;}
     .library-shell__header-actions {gap: 0;}
+    .library-shell__quick-search span, .library-shell__quick-search kbd {display: none;}
+    .library-shell__quick-search {width: 38px; height: 38px; padding: 0; justify-content: center; border-color: transparent; background: transparent; color: var(--app-text);}
     .library-shell__header-actions .q-btn {min-width: 38px; min-height: 38px;}
     .library-shell__nav {flex-direction: row; justify-content: space-around; gap: 0; padding: 8px 4px max(8px, env(safe-area-inset-bottom)); border-right: 0; border-top: 1px solid var(--app-border); background: var(--app-surface);}
     .library-nav-link {flex: 1; min-width: 0; flex-direction: column; justify-content: center; gap: 3px; min-height: 54px; padding: 0 2px; font-size: 11px; border-radius: 0;}

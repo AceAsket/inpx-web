@@ -854,6 +854,110 @@ impl Catalogue {
         )
     }
 
+    pub fn browser_random_book_restricted(
+        &self,
+        options: &Value,
+        reading: &CatalogueReading,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
+        self.check_lease()?;
+        let filters = options
+            .get("filters")
+            .filter(|value| value.is_object())
+            .unwrap_or(&Value::Null);
+        let selected = match self.browse_selection(filters, restriction)? {
+            Some(selection) => selection,
+            None => self.store.opds_books(&[])?,
+        };
+        let mut candidates = selected.to_vec();
+        let total_candidates = candidates.len();
+        if candidates.is_empty() {
+            return Ok(json!({"book": Value::Null, "totalCandidates": 0}));
+        }
+        let unread_only = options["unreadOnly"] == true;
+        let min_librate = filters
+            .get("librate")
+            .map(query_number)
+            .filter(|&n| n >= 1.0)
+            .unwrap_or(0.0);
+        let excluded: HashSet<&str> = options["excludeUids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty())
+            .take(100)
+            .collect();
+        let seed_bytes = crate::crypto_support::random::<8>()?;
+        let mut rng = u64::from_le_bytes(seed_bytes);
+        if rng == 0 {
+            rng = 0x9e37_79b9_7f4a_7c15;
+        }
+        let mut next_u64 = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let progress_for = |uid: &str| {
+            reading
+                .progress
+                .as_ref()
+                .and_then(|entries| entries.get(uid))
+        };
+        let mut remaining = candidates.len();
+        let mut sampled = 0usize;
+        let max_samples = remaining.min(96);
+        while sampled < max_samples && remaining > 0 {
+            let batch_size = (max_samples - sampled).min(16).min(remaining);
+            let mut batch = Vec::with_capacity(batch_size);
+            for _ in 0..batch_size {
+                let pick = (next_u64() as usize) % remaining;
+                remaining -= 1;
+                candidates.swap(pick, remaining);
+                batch.push(candidates[remaining]);
+            }
+            sampled += batch_size;
+            for mut book in self.store.catalogue_rows(&self.generation, batch)? {
+                if number(&book, "del") != 0 {
+                    continue;
+                }
+                if min_librate >= 1.0 && (number(&book, "librate") as f64) < min_librate {
+                    continue;
+                }
+                let uid = field(&book, "_uid").to_owned();
+                if uid.is_empty() || excluded.contains(uid.as_str()) {
+                    continue;
+                }
+                let progress = progress_for(&uid);
+                if unread_only
+                    && progress.is_some_and(|entry| {
+                        entry["hidden"] == true || query_number(&entry["percent"]) >= 0.999
+                    })
+                {
+                    continue;
+                }
+                if let Some(override_) = reading.overrides[uid.trim()].as_object() {
+                    for key in ["title", "author", "series", "serno"] {
+                        if let Some(value) = override_.get(key) {
+                            book.insert(key.into(), value.clone());
+                        }
+                    }
+                    book.insert("metadataOverridden".into(), true.into());
+                }
+                if let Some(progress) = progress {
+                    book.insert("_readerProgress".into(), progress.clone());
+                }
+                return Ok(json!({
+                    "book": Value::Object(book),
+                    "totalCandidates": total_candidates
+                }));
+            }
+        }
+        Ok(json!({"book": Value::Null, "totalCandidates": total_candidates}))
+    }
+
     fn entity_candidates(&self, table: Table, original: &str, name: &str) -> Result<HashSet<u32>> {
         let select = |value: &str| {
             let key = lower(value);

@@ -327,6 +327,13 @@ impl Catalogue {
         for (name, volume, _, title) in ranked {
             let mut response = self.browser_series_restricted(name, &query, reading.restriction)?;
             let mut books = response["books"].take();
+            let series_total = books.as_array().map_or(0, Vec::len);
+            let series_read = books
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|book| reading.read.contains(text(book, "_uid")))
+                .count();
             let Some(next) = books
                 .as_array_mut()
                 .into_iter()
@@ -344,7 +351,14 @@ impl Catalogue {
             else {
                 continue;
             };
-            next["discoveryReason"] = format!("Следующий том после «{title}»").into();
+            next["seriesRead"] = series_read.into();
+            next["seriesTotal"] = series_total.into();
+            next["discoveryReason"] = if series_total > 0 {
+                format!("Прочитано {series_read} из {series_total} · следующий после «{title}»")
+                    .into()
+            } else {
+                format!("Следующий том после «{title}»").into()
+            };
             next["discoveryRead"] = false.into();
             result.push(next.take());
             if result.len() >= limit {

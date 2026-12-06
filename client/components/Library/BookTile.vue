@@ -5,6 +5,7 @@
             <span class="book-tile__title">{{ book.title || 'Без названия' }}</span>
             <span class="book-tile__author">{{ book.author || 'Автор не указан' }}</span>
             <span v-if="percent !== null" class="book-tile__progress">{{ Math.round(percent * 100) }}% прочитано</span>
+            <span v-else-if="book.seriesTotal > 0" class="book-tile__progress">Серия: {{ book.seriesRead || 0 }}/{{ book.seriesTotal }}</span>
             <span v-else class="book-tile__format">{{ book.discoveryMissingLocal ? 'Внешняя подборка' : (book.ext || '').toUpperCase() }}</span>
         </button>
         <div v-if="quickActions" class="book-tile__toolbar" role="group" :aria-label="'Действия с книгой: ' + book.title">
