@@ -267,12 +267,14 @@ fn build_library_item(
         value if value == 0 => json!(""),
         value => value.clone(),
     };
-    Some(json!({"bookUid":uid,"title":title,"author":author,"series":series,"serno":serno,
+    Some(
+        json!({"bookUid":uid,"title":title,"author":author,"series":series,"serno":serno,
             "ext":ext,"librate":number(&metadata["librate"]),"del":number(&metadata["del"]),
             "genre":string(&metadata["genre"]),"publishedYear":year(&metadata["publishedYear"]).or_else(|| year(&metadata["year"])).unwrap_or_default(),
             "unavailable":unavailable,"percent":percent,"hidden":status=="hidden","state":status,
             "revision":number(&progress["revision"]),"sectionId":string(&progress["sectionId"]).trim(),
-            "textSnippet":snip,"updatedAt":string(&progress["updatedAt"]).trim()}))
+            "textSnippet":snip,"updatedAt":string(&progress["updatedAt"]).trim()}),
+    )
 }
 
 fn sort_key(value: &Value) -> String {

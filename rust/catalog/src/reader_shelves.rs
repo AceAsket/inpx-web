@@ -745,7 +745,9 @@ fn change_list(
             let read = truthy(&request["read"]);
             let uids = [uid.to_owned()];
             if row["filters"].is_object() {
-                mark_books(data, user_index, owner, &uids, read, None, catalogue, updated)?;
+                mark_books(
+                    data, user_index, owner, &uids, read, None, catalogue, updated,
+                )?;
                 let entries = computed_entries(
                     &data["lists"][position],
                     &read_uids(data, &data["users"][user_index], owner),
@@ -760,7 +762,13 @@ fn change_list(
                 return Err("Книга не найдена в списке".into());
             }
             let meta_map = catalogue_metas(data, catalogue, &uids)?;
-            set_progress(&mut data["users"][user_index], &uids, read, &meta_map, updated)?;
+            set_progress(
+                &mut data["users"][user_index],
+                &uids,
+                read,
+                &meta_map,
+                updated,
+            )?;
             for entry in entries.iter_mut().filter(|entry| entry.book_uid == uid) {
                 entry.read = read;
             }
@@ -1036,11 +1044,7 @@ pub(super) fn entries(row: &Value) -> Vec<Entry> {
                 .unwrap_or_default()
                 .trim();
             (!uid.is_empty() && seen.insert(uid)).then(|| {
-                Entry::with_meta(
-                    uid.into(),
-                    truthy(&row["read"]),
-                    BookMeta::from_saved(row),
-                )
+                Entry::with_meta(uid.into(), truthy(&row["read"]), BookMeta::from_saved(row))
             })
         })
         .collect()

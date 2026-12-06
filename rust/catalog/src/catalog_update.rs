@@ -20,9 +20,7 @@ use crate::folder_index::{CacheStaging, FolderCache};
 use crate::folder_inventory::Entry;
 use crate::inpx_filter::Filter;
 use crate::jemba::write_updated_books;
-use crate::jemba_identity::{
-    BookRows, FallbackKeys, Identity, fallback_keys, physical_identity,
-};
+use crate::jemba_identity::{BookRows, FallbackKeys, Identity, fallback_keys, physical_identity};
 use crate::store::{BookStore, BookStoreWriter, write_store};
 use crate::wide_search::{source_order, write_book_order};
 
@@ -593,9 +591,9 @@ impl Import<'_> {
         if !identity.is_empty() {
             row.insert("_legacyUid".into(), parsed.as_str().into());
         }
-        let (uid, prior) =
-            self.previous
-                .identify(&parsed, &identity, &fallbacks, folder, &self.seen);
+        let (uid, prior) = self
+            .previous
+            .identify(&parsed, &identity, &fallbacks, folder, &self.seen);
         if uid != parsed {
             row.insert("_uid".into(), uid.as_str().into());
         }
@@ -1161,10 +1159,18 @@ mod tests {
 
         let seen = HashSet::new();
         // 1. Repacked archive matches via libid fallback.
-        let phys1 = physical_identity("main", "fb2-001.zip", "101", "fb2", 0, "L101", "flibusta")
-            .unwrap();
-        let fb1 = fallback_keys("main", "fb2-001.zip", "101", "fb2", 5000, "L101", "flibusta")
-            .unwrap();
+        let phys1 =
+            physical_identity("main", "fb2-001.zip", "101", "fb2", 0, "L101", "flibusta").unwrap();
+        let fb1 = fallback_keys(
+            "main",
+            "fb2-001.zip",
+            "101",
+            "fb2",
+            5000,
+            "L101",
+            "flibusta",
+        )
+        .unwrap();
         assert_eq!(
             previous.identify("new-parsed-1", &phys1, &fb1, false, &seen),
             ("uid-libid".into(), Some(0))
@@ -1205,6 +1211,9 @@ mod tests {
         let mut seen_in = std::collections::HashMap::new();
         record_incoming_fallback(&mut previous.fallback_libid, &mut seen_in, fb1.libid, "a");
         record_incoming_fallback(&mut previous.fallback_libid, &mut seen_in, fb1.libid, "b");
-        assert_eq!(previous.fallback_libid.get(&fb1.libid.unwrap()), Some(&None));
+        assert_eq!(
+            previous.fallback_libid.get(&fb1.libid.unwrap()),
+            Some(&None)
+        );
     }
 }

@@ -222,7 +222,7 @@ async function testRc13PriorIdentitiesStreamCompactBatchesAndReleaseCursor() {
             assert(chunk.length <= 1000); batches++;
             assert.equal(reads,consumed+chunk.length,'Deliver each bounded batch before reading the next');
             for (const row of chunk) {
-                assert.deepEqual(Object.keys(row).sort(),['hash','id','identity','legacyUid','sourceId','uid']);
+                assert.deepEqual(Object.keys(row).sort(),['fileKey','folderKey','hash','id','identity','legacyUid','libidKey','sourceId','uid']);
                 const source = rows[consumed++];
                 assert.equal(row.uid,source._uid); assert.equal(row.id,source.id);
                 assert.equal(row.identity,creator.physicalIdentity(source));
