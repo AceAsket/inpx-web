@@ -206,6 +206,9 @@ impl ReaderState {
             let mut bookmarks = normalize_rows(items(&user["readerBookmarks"][source]), &updated)?;
             for bookmark in &mut bookmarks {
                 bookmark["sectionId"] = "".into();
+                if let Some(map) = bookmark.as_object_mut() {
+                    map.remove("textOffset");
+                }
             }
             assign(user, source, original, &updated);
             assign(user, target, progress.clone(), &updated);

@@ -376,6 +376,7 @@ impl Socket {
                 | "delete-user-profile"
                 | "import-reading-lists"
                 | "add-reader-bookmark"
+                | "update-reader-bookmark"
                 | "delete-reader-bookmark"
                 | "change-library-follow"
                 | "update-discovery-preferences"
@@ -937,7 +938,7 @@ impl Socket {
                     }
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
-            "add-reader-bookmark" | "delete-reader-bookmark" => state
+            "add-reader-bookmark" | "update-reader-bookmark" | "delete-reader-bookmark" => state
                 .access
                 .with_profile(profile_request, |store, owner, stamp| {
                     store.bookmark_request(owner, stamp, &action, &request)
@@ -2233,6 +2234,7 @@ fn reader_change(action: &str) -> bool {
                 | "clear-reader-progress"
                 | "update-reader-preferences"
                 | "add-reader-bookmark"
+                | "update-reader-bookmark"
                 | "delete-reader-bookmark"
                 | "import-reading-lists"
                 | "change-library-follow"

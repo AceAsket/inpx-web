@@ -272,6 +272,49 @@
                                     <q-btn flat dense no-caps :class="{'is-active': !activePreferences.textShadow}" @click="setTextShadow(false)">{{ uiText.textShadowOff }}</q-btn>
                                 </div>
                             </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Выравнивание</div>
+                                <div class="reader-theme-switch">
+                                    <q-btn flat dense no-caps :class="{'is-active': activePreferences.textAlign !== 'left'}" @click="setTextAlign('justify')">По ширине</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': activePreferences.textAlign === 'left'}" @click="setTextAlign('left')">По левому</q-btn>
+                                </div>
+                            </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Переносы слов</div>
+                                <div class="reader-theme-switch">
+                                    <q-btn flat dense no-caps :class="{'is-active': !!activePreferences.hyphens}" @click="setHyphens(true)">Вкл</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': !activePreferences.hyphens}" @click="setHyphens(false)">Выкл</q-btn>
+                                </div>
+                            </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Межбуквенный интервал</div>
+                                <div class="reader-stepper">
+                                    <q-btn flat dense round icon="la la-minus" @click="changeLetterSpacing(-0.01)" />
+                                    <div class="reader-stepper-value">{{ formatSignedEm(activePreferences.letterSpacing) }}</div>
+                                    <q-btn flat dense round icon="la la-plus" @click="changeLetterSpacing(0.01)" />
+                                </div>
+                            </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Красная строка</div>
+                                <div class="reader-stepper">
+                                    <q-btn flat dense round icon="la la-minus" @click="changeParagraphIndent(-0.5)" />
+                                    <div class="reader-stepper-value">{{ Number(activePreferences.paragraphIndent || 0).toFixed(1) }}em</div>
+                                    <q-btn flat dense round icon="la la-plus" @click="changeParagraphIndent(0.5)" />
+                                </div>
+                            </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Отступ абзацев</div>
+                                <div class="reader-stepper">
+                                    <q-btn flat dense round icon="la la-minus" @click="changeParagraphSpacing(-0.1)" />
+                                    <div class="reader-stepper-value">{{ Number(activePreferences.paragraphSpacing != null ? activePreferences.paragraphSpacing : 0.8).toFixed(2) }}em</div>
+                                    <q-btn flat dense round icon="la la-plus" @click="changeParagraphSpacing(0.1)" />
+                                </div>
+                            </div>
                         </section>
 
                         <section class="reader-controls-group">
@@ -841,6 +884,7 @@
                         :class="{
                             'reader-body--paged': activePreferences.readMode === 'paged',
                         }"
+                        :lang="readerLanguage || undefined"
                         :style="readerBodyStyle"
                     >
                         <template v-if="!isPagedMode">
@@ -1164,7 +1208,30 @@
         <div v-if="fullscreenActive && bookmarksDialogOpen" class="reader-overlay-panel std-dialog-card--reader" :class="readerThemeClass" :style="readerDialogSurfaceStyle">
             <div class="reader-dialog-header">
                 <div class="reader-dialog-title">{{ uiText.myPlaces }}</div>
-                <q-btn flat dense round icon="la la-times" @click="bookmarksDialogOpen = false" />
+                <div class="reader-dialog-header-actions">
+                    <q-btn
+                        v-if="bookmarks.length"
+                        flat
+                        dense
+                        no-caps
+                        size="sm"
+                        icon="la la-file-download"
+                        label=".md"
+                        title="Экспорт заметок и цитат в Markdown"
+                        @click="exportBookmarksToMarkdown"
+                    />
+                    <q-btn
+                        v-if="bookmarks.length"
+                        flat
+                        dense
+                        round
+                        size="sm"
+                        icon="la la-copy"
+                        title="Скопировать в Markdown"
+                        @click="copyBookmarksToMarkdown"
+                    />
+                    <q-btn flat dense round icon="la la-times" @click="bookmarksDialogOpen = false" />
+                </div>
             </div>
 
             <div class="reader-dialog-body">
@@ -1195,6 +1262,28 @@
                     </button>
                 </div>
 
+                <div v-if="currentPlacesTab !== 'progress' && hasColoredBookmarks" class="reader-color-filter">
+                    <button
+                        type="button"
+                        class="reader-color-filter__chip"
+                        :class="{'is-active': !bookmarkColorFilter}"
+                        @click="bookmarkColorFilter = ''"
+                    >
+                        Все
+                    </button>
+                    <button
+                        v-for="color in highlightColorOptions"
+                        :key="color.id"
+                        type="button"
+                        class="reader-color-filter__dot"
+                        :class="{'is-active': bookmarkColorFilter === color.id}"
+                        :style="{backgroundColor: color.swatch}"
+                        :title="color.label"
+                        :aria-label="color.label"
+                        @click="bookmarkColorFilter = bookmarkColorFilter === color.id ? '' : color.id"
+                    />
+                </div>
+
                 <div v-if="currentPlacesTab === 'progress'" class="reader-continue-card">
                     <div class="reader-continue-title">{{ currentSectionTitle || title }}</div>
                     <div class="reader-continue-meta">
@@ -1209,11 +1298,16 @@
 
                 <template v-else-if="currentPlacesTab === 'bookmarks'">
                     <button
-                        v-for="item in plainBookmarks"
+                        v-for="item in filteredPlainBookmarks"
                         :key="item.id"
                         class="reader-dialog-link reader-dialog-link--bookmark"
                         @click="jumpToBookmark(item)"
                     >
+                        <span
+                            v-if="item.color"
+                            class="reader-bookmark-color-dot"
+                            :style="{backgroundColor: highlightSwatch(item.color)}"
+                        />
                         <span class="reader-dialog-link-text">
                             <span>{{ item.title }}</span>
                             <small v-if="item.excerpt" class="reader-dialog-link-subtext">{{ item.excerpt }}</small>
@@ -1223,21 +1317,35 @@
                             flat
                             dense
                             round
+                            icon="la la-pen"
+                            class="reader-bookmark-edit"
+                            title="Редактировать"
+                            @click.stop="editBookmark(item)"
+                        />
+                        <q-btn
+                            flat
+                            dense
+                            round
                             icon="la la-trash"
                             class="reader-bookmark-delete"
                             @click.stop="removeBookmark(item.id)"
                         />
                     </button>
-                    <div v-if="!plainBookmarks.length" class="reader-dialog-empty">{{ uiText.noBookmarks }}</div>
+                    <div v-if="!filteredPlainBookmarks.length" class="reader-dialog-empty">{{ uiText.noBookmarks }}</div>
                 </template>
 
                 <template v-else>
                     <button
-                        v-for="item in noteBookmarks"
+                        v-for="item in filteredNoteBookmarks"
                         :key="item.id"
                         class="reader-dialog-link reader-dialog-link--bookmark"
                         @click="jumpToBookmark(item)"
                     >
+                        <span
+                            v-if="item.color"
+                            class="reader-bookmark-color-dot"
+                            :style="{backgroundColor: highlightSwatch(item.color)}"
+                        />
                         <span class="reader-dialog-link-text">
                             <span>{{ item.title }}</span>
                             <small v-if="item.note" class="reader-dialog-link-note">{{ item.note }}</small>
@@ -1248,12 +1356,21 @@
                             flat
                             dense
                             round
+                            icon="la la-pen"
+                            class="reader-bookmark-edit"
+                            title="Редактировать"
+                            @click.stop="editBookmark(item)"
+                        />
+                        <q-btn
+                            flat
+                            dense
+                            round
                             icon="la la-trash"
                             class="reader-bookmark-delete"
                             @click.stop="removeBookmark(item.id)"
                         />
                     </button>
-                    <div v-if="!noteBookmarks.length" class="reader-dialog-empty">{{ uiText.noNotes }}</div>
+                    <div v-if="!filteredNoteBookmarks.length" class="reader-dialog-empty">{{ uiText.noNotes }}</div>
                 </template>
             </div>
         </div>
@@ -1386,7 +1503,30 @@
             <div class="reader-dialog reader-dialog--contents std-dialog-card--reader" :class="readerThemeClass" :style="readerDialogSurfaceStyle">
                 <div class="reader-dialog-header">
                     <div class="reader-dialog-title">{{ uiText.myPlaces }}</div>
-                    <q-btn flat dense round icon="la la-times" @click="bookmarksDialogOpen = false" />
+                    <div class="reader-dialog-header-actions">
+                        <q-btn
+                            v-if="bookmarks.length"
+                            flat
+                            dense
+                            no-caps
+                            size="sm"
+                            icon="la la-file-download"
+                            label=".md"
+                            title="Экспорт заметок и цитат в Markdown"
+                            @click="exportBookmarksToMarkdown"
+                        />
+                        <q-btn
+                            v-if="bookmarks.length"
+                            flat
+                            dense
+                            round
+                            size="sm"
+                            icon="la la-copy"
+                            title="Скопировать в Markdown"
+                            @click="copyBookmarksToMarkdown"
+                        />
+                        <q-btn flat dense round icon="la la-times" @click="bookmarksDialogOpen = false" />
+                    </div>
                 </div>
 
                 <div class="reader-dialog-body">
@@ -1417,6 +1557,28 @@
                         </button>
                     </div>
 
+                    <div v-if="currentPlacesTab !== 'progress' && hasColoredBookmarks" class="reader-color-filter">
+                        <button
+                            type="button"
+                            class="reader-color-filter__chip"
+                            :class="{'is-active': !bookmarkColorFilter}"
+                            @click="bookmarkColorFilter = ''"
+                        >
+                            Все
+                        </button>
+                        <button
+                            v-for="color in highlightColorOptions"
+                            :key="color.id"
+                            type="button"
+                            class="reader-color-filter__dot"
+                            :class="{'is-active': bookmarkColorFilter === color.id}"
+                            :style="{backgroundColor: color.swatch}"
+                            :title="color.label"
+                            :aria-label="color.label"
+                            @click="bookmarkColorFilter = bookmarkColorFilter === color.id ? '' : color.id"
+                        />
+                    </div>
+
                     <div v-if="currentPlacesTab === 'progress'" class="reader-continue-card">
                         <div class="reader-continue-title">{{ currentSectionTitle || title }}</div>
                         <div class="reader-continue-meta">
@@ -1431,11 +1593,16 @@
 
                     <template v-else-if="currentPlacesTab === 'bookmarks'">
                         <button
-                            v-for="item in plainBookmarks"
+                            v-for="item in filteredPlainBookmarks"
                             :key="item.id"
                             class="reader-dialog-link reader-dialog-link--bookmark"
                             @click="jumpToBookmark(item)"
                         >
+                            <span
+                                v-if="item.color"
+                                class="reader-bookmark-color-dot"
+                                :style="{backgroundColor: highlightSwatch(item.color)}"
+                            />
                             <span class="reader-dialog-link-text">
                                 <span>{{ item.title }}</span>
                                 <small v-if="item.excerpt" class="reader-dialog-link-subtext">{{ item.excerpt }}</small>
@@ -1445,21 +1612,35 @@
                                 flat
                                 dense
                                 round
+                                icon="la la-pen"
+                                class="reader-bookmark-edit"
+                                title="Редактировать"
+                                @click.stop="editBookmark(item)"
+                            />
+                            <q-btn
+                                flat
+                                dense
+                                round
                                 icon="la la-trash"
                                 class="reader-bookmark-delete"
                                 @click.stop="removeBookmark(item.id)"
                             />
                         </button>
-                        <div v-if="!plainBookmarks.length" class="reader-dialog-empty">{{ uiText.noBookmarks }}</div>
+                        <div v-if="!filteredPlainBookmarks.length" class="reader-dialog-empty">{{ uiText.noBookmarks }}</div>
                     </template>
 
                     <template v-else>
                         <button
-                            v-for="item in noteBookmarks"
+                            v-for="item in filteredNoteBookmarks"
                             :key="item.id"
                             class="reader-dialog-link reader-dialog-link--bookmark"
                             @click="jumpToBookmark(item)"
                         >
+                            <span
+                                v-if="item.color"
+                                class="reader-bookmark-color-dot"
+                                :style="{backgroundColor: highlightSwatch(item.color)}"
+                            />
                             <span class="reader-dialog-link-text">
                                 <span>{{ item.title }}</span>
                                 <small v-if="item.note" class="reader-dialog-link-note">{{ item.note }}</small>
@@ -1470,12 +1651,21 @@
                                 flat
                                 dense
                                 round
+                                icon="la la-pen"
+                                class="reader-bookmark-edit"
+                                title="Редактировать"
+                                @click.stop="editBookmark(item)"
+                            />
+                            <q-btn
+                                flat
+                                dense
+                                round
                                 icon="la la-trash"
                                 class="reader-bookmark-delete"
                                 @click.stop="removeBookmark(item.id)"
                             />
                         </button>
-                        <div v-if="!noteBookmarks.length" class="reader-dialog-empty">{{ uiText.noNotes }}</div>
+                        <div v-if="!filteredNoteBookmarks.length" class="reader-dialog-empty">{{ uiText.noNotes }}</div>
                     </template>
                 </div>
             </div>
@@ -1595,13 +1785,37 @@
         <q-dialog v-model="bookmarkComposerOpen">
             <div class="reader-dialog reader-dialog--composer std-dialog-card--reader" :class="readerThemeClass" :style="readerDialogSurfaceStyle">
                 <div class="reader-dialog-header">
-                    <div class="reader-dialog-title">{{ uiText.newPlace }}</div>
+                    <div class="reader-dialog-title">{{ bookmarkDraft.id ? 'Редактировать заметку' : uiText.newPlace }}</div>
                     <q-btn flat dense round icon="la la-times" @click="bookmarkComposerOpen = false" />
                 </div>
 
                 <div class="reader-dialog-body">
                     <div class="reader-compose-title">{{ bookmarkDraft.title || title }}</div>
                     <div v-if="bookmarkDraft.excerpt" class="reader-compose-excerpt">{{ bookmarkDraft.excerpt }}</div>
+                    <div v-if="bookmarkDraft.excerpt" class="reader-compose-colors">
+                        <span class="reader-compose-colors__label">Цвет цитаты</span>
+                        <div class="reader-compose-colors__row">
+                            <button
+                                type="button"
+                                class="reader-color-filter__chip"
+                                :class="{'is-active': !bookmarkDraft.color}"
+                                @click="bookmarkDraft.color = ''"
+                            >
+                                Нет
+                            </button>
+                            <button
+                                v-for="color in highlightColorOptions"
+                                :key="color.id"
+                                type="button"
+                                class="reader-color-filter__dot"
+                                :class="{'is-active': bookmarkDraft.color === color.id}"
+                                :style="{backgroundColor: color.swatch}"
+                                :title="color.label"
+                                :aria-label="color.label"
+                                @click="bookmarkDraft.color = color.id"
+                            />
+                        </div>
+                    </div>
                     <q-input
                         class="reader-compose-input"
                         v-model="bookmarkDraft.note"
@@ -1610,13 +1824,35 @@
                         type="textarea"
                         :label="uiText.noteLabel"
                     />
-                    <div class="reader-compose-actions">
+                    <div v-if="bookmarkDraft.id" class="reader-compose-actions">
+                        <q-btn flat dense no-caps icon="la la-trash" color="negative" class="reader-inline-action-btn" @click="removeEditingBookmark">Удалить</q-btn>
+                        <q-btn flat dense no-caps icon="la la-check" class="reader-inline-action-btn" @click="saveEditedBookmark">Сохранить</q-btn>
+                    </div>
+                    <div v-else class="reader-compose-actions">
                         <q-btn flat dense no-caps icon="la la-bookmark" class="reader-inline-action-btn" @click="saveBookmarkDraft('bookmark')">{{ uiText.simpleBookmark }}</q-btn>
                         <q-btn flat dense no-caps icon="la la-sticky-note" class="reader-inline-action-btn" @click="saveBookmarkDraft('note')">{{ uiText.saveAsNote }}</q-btn>
                     </div>
                 </div>
             </div>
         </q-dialog>
+
+        <ReaderSelectionToolbar
+            :visible="selectionToolbar.visible"
+            :x="selectionToolbar.x"
+            :y="selectionToolbar.y"
+            @highlight="highlightCurrentSelection"
+            @note="openNoteForSelection"
+            @copy="copyCurrentSelection"
+            @bookmark="bookmarkCurrentSelection"
+        />
+
+        <ReaderFootnotePopup
+            :visible="footnotePopup.visible"
+            :html="footnotePopup.html"
+            :target-id="footnotePopup.targetId"
+            @close="closeFootnotePopup"
+            @jump="jumpFromFootnotePopup"
+        />
     </div>
 </template>
 
@@ -1631,6 +1867,8 @@ const _ = {cloneDeep, debounce, isEqual};
 import he from 'he';
 import ReaderAudio from './ReaderAudio.vue';
 import ReaderBrowserSpeech from './ReaderBrowserSpeech.vue';
+import ReaderSelectionToolbar from './ReaderSelectionToolbar.vue';
+import ReaderFootnotePopup from './ReaderFootnotePopup.vue';
 import {goalClock} from './readingGoalClock';
 import readerPreferencesStorage from './readerPreferencesStorage';
 import {clearStoredReaderProgress, readerProgressStorageKey} from './readerProgressStorage';
@@ -1640,6 +1878,16 @@ import * as readerSearchUtils from './readerSearchUtils';
 import * as readerPaginationUtils from './readerPaginationUtils';
 import * as readerProgressUtils from './readerProgressUtils';
 import * as readerSpeechUtils from './readerSpeechUtils';
+import {
+    HIGHLIGHT_COLORS,
+    applyHighlightsToHtml,
+    highlightColorMeta,
+    normalizeHighlightColor,
+} from './readerHighlightsUtils';
+import {
+    copyBookmarksMarkdown,
+    downloadBookmarksMarkdown,
+} from './readerBookmarksExport';
 import uiThemes from '../../../shared/UiThemes';
 
 const readerPreferencesVersion = 3;
@@ -1669,7 +1917,12 @@ const readerDeviceScopedPreferenceKeys = new Set([
 
 const componentOptions = {
     name: 'Reader',
-    components: {ReaderAudio, ReaderBrowserSpeech},
+    components: {
+        ReaderAudio,
+        ReaderBrowserSpeech,
+        ReaderSelectionToolbar,
+        ReaderFootnotePopup,
+    },
     watch: {
         readerSourceKey: {
             immediate: true,
@@ -1777,11 +2030,32 @@ class Reader {
     reflowPageStartOverride = null;
     reflowAnchorHighlightTimer = null;
     bookmarkDraft = {
+        id: '',
         title: '',
         excerpt: '',
         note: '',
+        color: '',
         percent: 0,
         sectionId: '',
+        textOffset: -1,
+        length: 0,
+    };
+    bookmarkColorFilter = '';
+    selectionToolbar = {
+        visible: false,
+        x: 0,
+        y: 0,
+        text: '',
+        sectionId: '',
+        percent: 0,
+        textOffset: -1,
+        length: 0,
+    };
+    selectionToolbarTimer = null;
+    footnotePopup = {
+        visible: false,
+        html: '',
+        targetId: '',
     };
     preferences = {
         readerPreferencesVersion,
@@ -1803,6 +2077,11 @@ class Reader {
         fontFamily: 'serif',
         fontSize: 18,
         lineHeight: 1.7,
+        textAlign: 'justify',
+        hyphens: false,
+        letterSpacing: 0,
+        paragraphIndent: 0,
+        paragraphSpacing: 0.8,
         textShadow: false,
         contentWidth: 1040,
         contentWidthMode: 'viewport',
@@ -1839,6 +2118,11 @@ class Reader {
             fontFamily: 'serif',
             fontSize: 19,
             lineHeight: 1.8,
+            textAlign: 'justify',
+            hyphens: false,
+            letterSpacing: 0,
+            paragraphIndent: 0,
+            paragraphSpacing: 0.8,
             textShadow: false,
             contentWidth: 920,
             contentWidthMode: 'fixed',
@@ -2033,6 +2317,9 @@ class Reader {
         this.handleReaderKeydown = (event) => {
             this.handleGlobalKeydown(event);
         };
+        this.handleReaderSelectionChange = () => {
+            this.scheduleReaderSelectionToolbarUpdate();
+        };
         this.handleVisibilityChange = () => {
             if (document.visibilityState === 'hidden') {
                 this.flushProgress();
@@ -2069,6 +2356,7 @@ class Reader {
         else
             window.screen.orientation?.addEventListener('change', this.handleOrientationChange);
         window.addEventListener('keydown', this.handleReaderKeydown);
+        document.addEventListener('selectionchange', this.handleReaderSelectionChange);
         document.addEventListener('visibilitychange', this.handleVisibilityChange);
         window.addEventListener('pagehide', this.handlePageHide);
         this.startStatusClock();
@@ -2104,6 +2392,8 @@ class Reader {
         this.clearSnapTimer();
         this.clearSpacingReflowTimer();
         this.clearSearchInputTimer();
+        this.dismissSelectionToolbar();
+        this.closeFootnotePopup();
         clearTimeout(this.pageTurnTimer);
         if (this.savePreferencesDebounced && this.savePreferencesDebounced.flush)
             this.savePreferencesDebounced.flush();
@@ -2121,6 +2411,7 @@ class Reader {
         else
             window.screen.orientation?.removeEventListener('change', this.handleOrientationChange);
         window.removeEventListener('keydown', this.handleReaderKeydown);
+        document.removeEventListener('selectionchange', this.handleReaderSelectionChange);
         document.removeEventListener('visibilitychange', this.handleVisibilityChange);
         window.removeEventListener('pagehide', this.handlePageHide);
         if (window.visualViewport) {
@@ -2130,6 +2421,8 @@ class Reader {
         this.clearSnapTimer();
         this.clearSpacingReflowTimer();
         this.clearSearchInputTimer();
+        this.dismissSelectionToolbar();
+        this.closeFootnotePopup();
         this.clearReaderReflowAnchorHighlight();
         if (this.pagePaddingPreviewTimer) {
             clearTimeout(this.pagePaddingPreviewTimer);
@@ -3336,7 +3629,7 @@ class Reader {
     }
 
     get readerRenderedHtml() {
-        return this.hydrateReaderImages(this.readerHtml);
+        return applyHighlightsToHtml(this.hydrateReaderImages(this.readerHtml), this.bookmarks);
     }
 
     renderPagedPageHtml(page = null, pageIndex = 0) {
@@ -3344,6 +3637,7 @@ class Reader {
             return '';
 
         let html = page.html || '';
+        html = applyHighlightsToHtml(html, this.bookmarks);
         const activeResult = this.searchResults[this.currentSearchResultIndex];
         if (this.searchQuery.trim() && activeResult?.pageIndex === pageIndex)
             html = this.highlightHtmlMatches(html, this.searchQuery);
@@ -3580,10 +3874,24 @@ class Reader {
             pageHeight - (this.isCompactLayout ? 48 : 84),
             pageHeight - this.pagePaddingTop - this.pagePaddingBottom - imageMargins - 14,
         );
+        const paragraphSpacing = Number.isFinite(Number(this.activePreferences.paragraphSpacing))
+            ? Number(this.activePreferences.paragraphSpacing)
+            : 0.8;
+        const pagedParagraphSpacing = Math.abs(paragraphSpacing - 0.8) < 0.001
+            ? 0.42
+            : Math.max(0, Math.round(paragraphSpacing * 0.65 * 100) / 100);
+        const letterSpacing = Number(this.activePreferences.letterSpacing || 0) || 0;
+        const paragraphIndent = Number(this.activePreferences.paragraphIndent || 0) || 0;
         return {
             '--reader-font-size': `${this.activePreferences.fontSize}px`,
             '--reader-font-family': this.readerFontFamilyCss,
             '--reader-line-height': String(this.activePreferences.lineHeight),
+            '--reader-text-align': this.activePreferences.textAlign === 'left' ? 'left' : 'justify',
+            '--reader-hyphens': this.activePreferences.hyphens ? 'auto' : 'manual',
+            '--reader-letter-spacing': `${letterSpacing}em`,
+            '--reader-paragraph-indent': `${paragraphIndent}em`,
+            '--reader-paragraph-spacing': `${paragraphSpacing}em`,
+            '--reader-paged-paragraph-spacing': `${pagedParagraphSpacing}em`,
             '--reader-content-width': this.activePreferences.contentWidthMode === 'viewport'
                 ? '100%' : `${this.readerFixedContentWidth}px`,
             '--reader-page-min-height': `${pageHeight}px`,
@@ -3771,6 +4079,37 @@ class Reader {
 
     get noteBookmarks() {
         return this.bookmarks.filter((item) => String(item.note || '').trim());
+    }
+
+    get highlightColorOptions() {
+        return HIGHLIGHT_COLORS;
+    }
+
+    get hasColoredBookmarks() {
+        return this.bookmarks.some((item) => Boolean(normalizeHighlightColor(item && item.color)));
+    }
+
+    get filteredPlainBookmarks() {
+        if (!this.bookmarkColorFilter)
+            return this.plainBookmarks;
+        return this.plainBookmarks.filter((item) => normalizeHighlightColor(item && item.color) === this.bookmarkColorFilter);
+    }
+
+    get filteredNoteBookmarks() {
+        if (!this.bookmarkColorFilter)
+            return this.noteBookmarks;
+        return this.noteBookmarks.filter((item) => normalizeHighlightColor(item && item.color) === this.bookmarkColorFilter);
+    }
+
+    get hasCustomPagedTypography() {
+        const prefs = this.activePreferences || {};
+        const spacing = Number.isFinite(Number(prefs.paragraphSpacing)) ? Number(prefs.paragraphSpacing) : 0.8;
+        return Boolean(
+            prefs.hyphens
+            || Math.abs(Number(prefs.letterSpacing || 0) || 0) > 0.001
+            || Math.abs(Number(prefs.paragraphIndent || 0) || 0) > 0.001
+            || Math.abs(spacing - 0.8) > 0.001
+        );
     }
 
     get currentSectionTitle() {
@@ -7074,6 +7413,8 @@ class Reader {
     }
 
     canFastMeasurePagedRoot(root = null) {
+        if (this.hasCustomPagedTypography)
+            return false;
         return readerPaginationUtils.canFastMeasurePagedRoot(root);
     }
 
@@ -8880,11 +9221,33 @@ class Reader {
         }
 
         const target = event.target;
+        const highlightMark = (target && target.closest)
+            ? target.closest('mark.reader-highlight[data-bookmark-id]')
+            : null;
+        if (highlightMark && this.$refs.page && this.$refs.page.contains(highlightMark)) {
+            const selectionText = (window.getSelection ? window.getSelection().toString().trim() : '');
+            if (!selectionText) {
+                const bookmarkId = String(highlightMark.dataset.bookmarkId || '').trim();
+                const found = this.bookmarks.find((item) => item && item.id === bookmarkId);
+                if (found) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    this.editBookmark(found);
+                    return;
+                }
+            }
+        }
+
         const noteLink = this.getReaderInternalLink(target);
         if (noteLink) {
             event.preventDefault();
             event.stopPropagation();
             this.followReaderLink(noteLink);
+            return;
+        }
+
+        if (this.footnotePopup.visible) {
+            this.closeFootnotePopup();
             return;
         }
 
@@ -8967,6 +9330,16 @@ class Reader {
 
         const key = String(event.key || '');
         if (key === 'Escape') {
+            if (this.footnotePopup.visible) {
+                event.preventDefault();
+                this.closeFootnotePopup();
+                return;
+            }
+            if (this.selectionToolbar.visible) {
+                event.preventDefault();
+                this.dismissSelectionToolbar();
+                return;
+            }
             if (this.searchDialogOpen) {
                 event.preventDefault();
                 this.searchDialogOpen = false;
@@ -9225,7 +9598,32 @@ class Reader {
                 return;
             }
         }
+        if (target && !this.readerPageFootnotes.size && this.$refs && this.$refs.readerHtml)
+            this.indexReaderPageFootnotes(this.$refs.readerHtml);
+        const popupHtml = target ? this.readerPageFootnotes.get(target) : '';
+        if (popupHtml) {
+            this.dismissSelectionToolbar();
+            this.footnotePopup = {
+                visible: true,
+                html: this.hydrateReaderImages(popupHtml),
+                targetId: target,
+            };
+            return;
+        }
         this.jumpToReaderAnchor(target, {returnPoint: this.captureReaderNoteReturnPoint()});
+    }
+
+    closeFootnotePopup() {
+        if (!this.footnotePopup.visible)
+            return;
+        this.footnotePopup = {visible: false, html: '', targetId: ''};
+    }
+
+    jumpFromFootnotePopup(targetId = '') {
+        const id = String(targetId || this.footnotePopup.targetId || '').trim();
+        this.closeFootnotePopup();
+        if (id)
+            this.jumpToReaderAnchor(id, {returnPoint: this.captureReaderNoteReturnPoint()});
     }
 
     getReaderInternalLink(target = null) {
@@ -9555,18 +9953,277 @@ class Reader {
         this.setCurrentPagedPage(this.currentPagedPageIndex, false);
     }
 
+    highlightSwatch(color = '') {
+        const meta = highlightColorMeta(color);
+        return meta ? meta.swatch : '';
+    }
+
+    formatSignedEm(value = 0) {
+        const num = Number(value || 0) || 0;
+        if (Math.abs(num) < 0.0005)
+            return '0em';
+        return `${num > 0 ? '+' : ''}${num.toFixed(2)}em`;
+    }
+
+    dismissSelectionToolbar() {
+        if (this.selectionToolbarTimer) {
+            clearTimeout(this.selectionToolbarTimer);
+            this.selectionToolbarTimer = null;
+        }
+        if (this.selectionToolbar.visible) {
+            this.selectionToolbar = {
+                visible: false,
+                x: 0,
+                y: 0,
+                text: '',
+                sectionId: '',
+                percent: 0,
+                textOffset: -1,
+                length: 0,
+            };
+        }
+    }
+
+    scheduleReaderSelectionToolbarUpdate() {
+        if (this.selectionToolbarTimer)
+            clearTimeout(this.selectionToolbarTimer);
+        this.selectionToolbarTimer = setTimeout(() => {
+            this.selectionToolbarTimer = null;
+            this.updateReaderSelectionToolbar();
+        }, 120);
+    }
+
+    updateReaderSelectionToolbar() {
+        if (!this.readerActive || !this.bookUid || this.bookmarkComposerOpen || this.controlsOpen) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const selection = (typeof window !== 'undefined' && window.getSelection) ? window.getSelection() : null;
+        if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const text = String(selection.toString() || '').replace(/\s+/g, ' ').trim();
+        if (text.length < 2) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const range = selection.getRangeAt(0);
+        const common = range.commonAncestorContainer;
+        const hostElement = common && common.nodeType === Node.ELEMENT_NODE ? common : common?.parentElement;
+        const readerHtmlEl = hostElement && hostElement.closest ? hostElement.closest('.reader-html') : null;
+        if (!readerHtmlEl || !this.$refs.page || !this.$refs.page.contains(readerHtmlEl)) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const rect = range.getBoundingClientRect();
+        if (!rect || (!rect.width && !rect.height)) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const toolbarHeight = 44;
+        const y = rect.top >= toolbarHeight + 16 ? (rect.top - toolbarHeight - 10) : (rect.bottom + 10);
+        const x = rect.left + rect.width / 2;
+        const clipped = text.slice(0, 600);
+        this.selectionToolbar = {
+            visible: true,
+            x,
+            y,
+            text: clipped,
+            sectionId: this.currentSectionId || '',
+            percent: Number(this.progress.percent || 0) || 0,
+            textOffset: Number.isFinite(Number(this.progress.textOffset)) ? Number(this.progress.textOffset) : -1,
+            length: clipped.length,
+        };
+    }
+
+    clearBrowserSelection() {
+        try {
+            const selection = window.getSelection ? window.getSelection() : null;
+            if (selection && selection.removeAllRanges)
+                selection.removeAllRanges();
+        } catch (e) {
+            // ignore
+        }
+        this.dismissSelectionToolbar();
+    }
+
+    async highlightCurrentSelection(color = 'yellow') {
+        const snap = {...this.selectionToolbar};
+        this.clearBrowserSelection();
+        if (!snap.text)
+            return;
+        if (!await this.ensureReaderProfileReady())
+            return;
+        await this.saveBookmark({
+            title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
+            excerpt: snap.text,
+            note: '',
+            color: normalizeHighlightColor(color) || 'yellow',
+            percent: snap.percent,
+            sectionId: snap.sectionId,
+            textOffset: snap.textOffset,
+            length: snap.length,
+        }, 'Цитата выделена');
+    }
+
+    async openNoteForSelection() {
+        const snap = {...this.selectionToolbar};
+        this.clearBrowserSelection();
+        if (!snap.text)
+            return;
+        if (!await this.ensureReaderProfileReady())
+            return;
+        this.bookmarkDraft = {
+            id: '',
+            title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
+            excerpt: snap.text,
+            note: '',
+            color: 'yellow',
+            percent: snap.percent,
+            sectionId: snap.sectionId,
+            textOffset: snap.textOffset,
+            length: snap.length,
+        };
+        this.bookmarkComposerOpen = true;
+    }
+
+    async copyCurrentSelection() {
+        const text = String(this.selectionToolbar.text || '').trim();
+        this.clearBrowserSelection();
+        if (!text)
+            return;
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+            } else {
+                const area = document.createElement('textarea');
+                area.value = text;
+                area.setAttribute('readonly', 'readonly');
+                area.style.position = 'fixed';
+                area.style.opacity = '0';
+                document.body.appendChild(area);
+                area.select();
+                document.execCommand('copy');
+                document.body.removeChild(area);
+            }
+            this.$root.notify.success('Цитата скопирована', '', this.readerNotifyOptions);
+        } catch (e) {
+            this.$root.notify.error('Не удалось скопировать текст', '', this.readerNotifyOptions);
+        }
+    }
+
+    async bookmarkCurrentSelection() {
+        const snap = {...this.selectionToolbar};
+        this.clearBrowserSelection();
+        if (!snap.text)
+            return;
+        if (!await this.ensureReaderProfileReady())
+            return;
+        await this.saveBookmark({
+            title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
+            excerpt: snap.text,
+            note: '',
+            color: '',
+            percent: snap.percent,
+            sectionId: snap.sectionId,
+            textOffset: snap.textOffset,
+            length: snap.length,
+        }, this.uiText.bookmarkAdded);
+    }
+
+    editBookmark(item = null) {
+        if (!item || !item.id)
+            return;
+        this.dismissSelectionToolbar();
+        this.bookmarkDraft = {
+            id: String(item.id),
+            title: String(item.title || this.title || this.uiText.bookmarkTitle),
+            excerpt: String(item.excerpt || ''),
+            note: String(item.note || ''),
+            color: normalizeHighlightColor(item.color),
+            percent: Number(item.percent || 0) || 0,
+            sectionId: String(item.sectionId || ''),
+            textOffset: Number.isFinite(Number(item.textOffset)) ? Number(item.textOffset) : -1,
+            length: Number(item.length || 0) || 0,
+        };
+        this.bookmarkComposerOpen = true;
+    }
+
+    async saveEditedBookmark() {
+        const api = this.$root.api;
+        const bookmarkId = String(this.bookmarkDraft.id || '').trim();
+        if (!api || !this.bookUid || !bookmarkId)
+            return;
+        try {
+            const response = await api.updateReaderBookmark(this.bookUid, bookmarkId, {
+                title: this.bookmarkDraft.title || this.title || this.uiText.bookmarkTitle,
+                note: String(this.bookmarkDraft.note || '').trim(),
+                color: normalizeHighlightColor(this.bookmarkDraft.color),
+            });
+            this.bookmarks = Array.isArray(response.bookmarks) ? response.bookmarks : this.bookmarks;
+            this.bookmarkComposerOpen = false;
+            this.$root.notify.success('Изменения сохранены', '', this.readerNotifyOptions);
+        } catch (e) {
+            this.$root.stdDialog.alert(e.message, this.uiText.error);
+        }
+    }
+
+    async removeEditingBookmark() {
+        const bookmarkId = String(this.bookmarkDraft.id || '').trim();
+        this.bookmarkComposerOpen = false;
+        if (bookmarkId)
+            await this.removeBookmark(bookmarkId);
+    }
+
+    exportBookmarksToMarkdown() {
+        if (!this.bookmarks.length)
+            return;
+        const ok = downloadBookmarksMarkdown({
+            title: this.title,
+            author: this.authorLine,
+            series: this.seriesLine,
+            bookmarks: this.bookmarks,
+            contents: this.contents,
+        });
+        if (ok)
+            this.$root.notify.success('Заметки экспортированы в Markdown', '', this.readerNotifyOptions);
+    }
+
+    async copyBookmarksToMarkdown() {
+        if (!this.bookmarks.length)
+            return;
+        try {
+            await copyBookmarksMarkdown({
+                title: this.title,
+                author: this.authorLine,
+                series: this.seriesLine,
+                bookmarks: this.bookmarks,
+                contents: this.contents,
+            });
+            this.$root.notify.success('Markdown скопирован в буфер обмена', '', this.readerNotifyOptions);
+        } catch (e) {
+            this.$root.notify.error('Не удалось скопировать Markdown', '', this.readerNotifyOptions);
+        }
+    }
+
     async addCurrentBookmark() {
         if (!await this.ensureReaderProfileReady())
             return;
 
         const selection = (window.getSelection ? window.getSelection().toString().trim() : '');
         if (selection) {
+            this.dismissSelectionToolbar();
             this.bookmarkDraft = {
+                id: '',
                 title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
-                excerpt: selection,
+                excerpt: selection.slice(0, 600),
                 note: '',
+                color: '',
                 percent: Number(this.progress.percent || 0) || 0,
                 sectionId: this.currentSectionId || '',
+                textOffset: Number.isFinite(Number(this.progress.textOffset)) ? Number(this.progress.textOffset) : -1,
+                length: Math.min(600, selection.length),
             };
             this.bookmarkComposerOpen = true;
             return;
@@ -9576,6 +10233,7 @@ class Reader {
             title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
             excerpt: '',
             note: '',
+            color: '',
             percent: Number(this.progress.percent || 0) || 0,
             sectionId: this.currentSectionId || '',
         });
@@ -9602,16 +10260,23 @@ class Reader {
             title: this.bookmarkDraft.title || this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
             excerpt: this.bookmarkDraft.excerpt || '',
             note,
+            color: normalizeHighlightColor(this.bookmarkDraft.color),
             percent: Number(this.bookmarkDraft.percent || 0) || 0,
             sectionId: this.bookmarkDraft.sectionId || '',
+            textOffset: this.bookmarkDraft.textOffset,
+            length: this.bookmarkDraft.length,
         }, mode === 'note' ? this.uiText.noteSaved : this.uiText.bookmarkAdded);
         this.bookmarkComposerOpen = false;
         this.bookmarkDraft = {
+            id: '',
             title: '',
             excerpt: '',
             note: '',
+            color: '',
             percent: 0,
             sectionId: '',
+            textOffset: -1,
+            length: 0,
         };
         this.openPlacesDialog(mode === 'note' ? 'notes' : 'bookmarks');
     }
@@ -9641,6 +10306,29 @@ class Reader {
         this.$nextTick(() => {
             const scroller = this.$refs.scroller;
             const percent = Math.max(0, Math.min(1, Number(bookmark.percent || 0) || 0));
+            const excerpt = String(bookmark.excerpt || '').trim();
+            const bookmarkId = String(bookmark.id || '').trim();
+
+            if (!this.isPagedMode && bookmarkId && this.$refs.readerHtml) {
+                const escapedId = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(bookmarkId) : bookmarkId.replace(/"/g, '\\"');
+                const mark = this.$refs.readerHtml.querySelector(`mark[data-bookmark-id="${escapedId}"]`);
+                if (mark && mark.scrollIntoView) {
+                    mark.scrollIntoView({behavior: this.effectiveReaderTheme === 'eink' ? 'auto' : 'smooth', block: 'center'});
+                    return;
+                }
+            }
+
+            if (this.isPagedMode && excerpt && typeof this.findPagedPageIndexByReaderTextAnchor === 'function') {
+                const approxPage = percent > 0 ? Math.round((this.totalPagedLogicalPages - 1) * percent) : 0;
+                const matchedPage = this.findPagedPageIndexByReaderTextAnchor(excerpt.slice(0, 140), {
+                    preferredPageIndex: approxPage,
+                    sectionId: String(bookmark.sectionId || '').trim(),
+                });
+                if (matchedPage >= 0) {
+                    this.setCurrentPagedPage(matchedPage, true);
+                    return;
+                }
+            }
 
             if (percent > 0) {
                 if (this.isPagedMode) {
@@ -10399,6 +11087,55 @@ class Reader {
             textShadow: !!enabled,
         });
         this.savePreferencesDebounced();
+    }
+
+    setTextAlign(align = 'justify') {
+        const next = String(align || '').trim().toLowerCase() === 'left' ? 'left' : 'justify';
+        if (next === (this.activePreferences.textAlign || 'justify'))
+            return;
+        this.capturePendingReflowAnchor(true);
+        this.updateActivePreferences({textAlign: next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
+    }
+
+    setHyphens(enabled = false) {
+        const next = !!enabled;
+        if (next === !!this.activePreferences.hyphens)
+            return;
+        this.capturePendingReflowAnchor(true);
+        this.updateActivePreferences({hyphens: next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
+    }
+
+    changeLetterSpacing(delta = 0) {
+        this.capturePendingReflowAnchor(true);
+        const current = Number(this.activePreferences.letterSpacing || 0) || 0;
+        const next = Math.round(Math.max(-0.04, Math.min(0.15, current + delta)) * 100) / 100;
+        this.updateActivePreferences({letterSpacing: next === 0 ? 0 : next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
+    }
+
+    changeParagraphIndent(delta = 0) {
+        this.capturePendingReflowAnchor(true);
+        const current = Number(this.activePreferences.paragraphIndent || 0) || 0;
+        const next = Math.round(Math.max(0, Math.min(3, current + delta)) * 10) / 10;
+        this.updateActivePreferences({paragraphIndent: next === 0 ? 0 : next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
+    }
+
+    changeParagraphSpacing(delta = 0) {
+        this.capturePendingReflowAnchor(true);
+        const current = Number.isFinite(Number(this.activePreferences.paragraphSpacing))
+            ? Number(this.activePreferences.paragraphSpacing)
+            : 0.8;
+        const next = Math.round(Math.max(0, Math.min(2, current + delta)) * 20) / 20;
+        this.updateActivePreferences({paragraphSpacing: next === 0 ? 0 : next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
     }
 }
 
@@ -11966,13 +12703,135 @@ export default vueComponent(Reader);
 
 .reader-html :deep(p),
 .reader-paragraph {
-    margin: 0.8em 0;
-    text-align: justify;
+    margin: var(--reader-paragraph-spacing, 0.8em) 0;
+    text-align: var(--reader-text-align, justify);
+    text-indent: var(--reader-paragraph-indent, 0);
+    letter-spacing: var(--reader-letter-spacing, 0);
+    hyphens: var(--reader-hyphens, manual);
+    -webkit-hyphens: var(--reader-hyphens, manual);
 }
 
 .reader-body--paged .reader-html :deep(p),
 .reader-body--paged .reader-paragraph {
-    margin: 0.42em 0;
+    margin: var(--reader-paged-paragraph-spacing, 0.42em) 0;
+}
+
+.reader-html :deep(mark.reader-highlight) {
+    color: inherit;
+    border-radius: 3px;
+    padding: 0 2px;
+    cursor: pointer;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+}
+
+.reader-html :deep(mark.reader-highlight--yellow) {
+    background: rgba(246, 213, 92, 0.34);
+    border-bottom: 1.5px solid rgba(212, 168, 22, 0.65);
+}
+
+.reader-html :deep(mark.reader-highlight--green) {
+    background: rgba(103, 197, 135, 0.30);
+    border-bottom: 1.5px solid rgba(52, 162, 92, 0.65);
+}
+
+.reader-html :deep(mark.reader-highlight--blue) {
+    background: rgba(99, 169, 245, 0.30);
+    border-bottom: 1.5px solid rgba(52, 128, 214, 0.65);
+}
+
+.reader-html :deep(mark.reader-highlight--pink) {
+    background: rgba(242, 138, 178, 0.30);
+    border-bottom: 1.5px solid rgba(204, 78, 128, 0.65);
+}
+
+.reader-html :deep(mark.reader-highlight--purple) {
+    background: rgba(181, 142, 242, 0.32);
+    border-bottom: 1.5px solid rgba(132, 86, 214, 0.65);
+}
+
+.reader-theme--eink .reader-html :deep(mark.reader-highlight) {
+    background: rgba(0, 0, 0, 0.09);
+    border-bottom: 2px solid currentColor;
+}
+
+.reader-dialog-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.reader-color-filter {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.reader-color-filter__chip {
+    padding: 2px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--reader-border);
+    background: transparent;
+    color: var(--reader-text);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.reader-color-filter__chip.is-active {
+    background: var(--reader-accent);
+    border-color: var(--reader-accent);
+    color: #fff;
+}
+
+.reader-color-filter__dot {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    padding: 0;
+}
+
+.reader-color-filter__dot.is-active {
+    border-color: var(--reader-text);
+    box-shadow: 0 0 0 2px var(--reader-panel);
+}
+
+.reader-bookmark-color-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex: 0 0 10px;
+    align-self: center;
+}
+
+.reader-bookmark-edit {
+    opacity: 0.72;
+}
+
+.reader-bookmark-edit:hover {
+    opacity: 1;
+}
+
+.reader-compose-colors {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 8px 0 10px;
+}
+
+.reader-compose-colors__label {
+    font-size: 12px;
+    opacity: 0.8;
+}
+
+.reader-compose-colors__row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
 }
 
 .reader-body--paged .reader-html :deep(.reader-section-heading) {
@@ -13240,11 +14099,6 @@ export default vueComponent(Reader);
     .reader-mobile-btn :deep(.block),
     .reader-mobile-btn-label {
         font-size: 10px;
-    }
-
-    .reader-html :deep(p),
-    .reader-paragraph {
-        text-align: left;
     }
 }
 </style>

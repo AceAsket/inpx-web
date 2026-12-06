@@ -377,6 +377,107 @@ async function testUiThemesContrastModesAndReaderPreferences() {
     assert.equal(warmPrefs.followAppTheme, false);
     const invalidPrefs = store.normalizeReaderPreferences({theme: 'neon'});
     assert.equal(invalidPrefs.theme, 'dark');
+
+    // Reader 2.0 extended typography preferences (defaults, zero preservation, clamping)
+    assert.equal(invalidPrefs.textAlign, 'justify');
+    assert.equal(invalidPrefs.hyphens, false);
+    assert.equal(invalidPrefs.letterSpacing, 0);
+    assert.equal(invalidPrefs.paragraphIndent, 0);
+    assert.equal(invalidPrefs.paragraphSpacing, 0.8);
+    const typoPrefs = store.normalizeReaderPreferences({
+        textAlign: 'left',
+        hyphens: true,
+        letterSpacing: 0.064,
+        paragraphIndent: 1.5,
+        paragraphSpacing: 0,
+    });
+    assert.equal(typoPrefs.textAlign, 'left');
+    assert.equal(typoPrefs.hyphens, true);
+    assert.equal(typoPrefs.letterSpacing, 0.06);
+    assert.equal(typoPrefs.paragraphIndent, 1.5);
+    assert.equal(typoPrefs.paragraphSpacing, 0);
+    const clampedTypo = store.normalizeReaderPreferences({
+        textAlign: 'center',
+        letterSpacing: -2,
+        paragraphIndent: 9,
+        paragraphSpacing: 5,
+    });
+    assert.equal(clampedTypo.textAlign, 'justify');
+    assert.equal(clampedTypo.letterSpacing, -0.04);
+    assert.equal(clampedTypo.paragraphIndent, 3);
+    assert.equal(clampedTypo.paragraphSpacing, 2);
+
+    // Reader 2.0 bookmark highlight color + updateReaderBookmark lifecycle
+    const fs = require('node:fs/promises');
+    const os = require('node:os');
+    const path = require('node:path');
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-reader2-'));
+    try {
+        const liveStore = new ReadingListStore({dataDir: tempDir});
+        const added = await liveStore.addReaderBookmark('default', 'book-r2', {
+            title: 'Глава 1',
+            excerpt: 'Важная цитата',
+            note: 'Первая мысль',
+            color: 'Green',
+            textOffset: 340,
+            length: 13,
+            percent: 0.2,
+            sectionId: 'sec-1',
+        });
+        assert.equal(added.length, 1);
+        assert.equal(added[0].color, 'green');
+        assert.equal(added[0].textOffset, 340);
+        assert.equal(added[0].length, 13);
+
+        const updated = await liveStore.updateReaderBookmark('default', 'book-r2', added[0].id, {
+            note: 'Уточнённая мысль',
+            color: 'purple',
+        });
+        assert.equal(updated.length, 1);
+        assert.equal(updated[0].note, 'Уточнённая мысль');
+        assert.equal(updated[0].color, 'purple');
+        assert.equal(updated[0].excerpt, 'Важная цитата');
+        assert.equal(updated[0].textOffset, 340);
+
+        const clearedColor = await liveStore.updateReaderBookmark('default', 'book-r2', added[0].id, {
+            color: '',
+        });
+        assert.equal(clearedColor[0].color, undefined);
+    } finally {
+        await fs.rm(tempDir, {recursive: true, force: true});
+    }
+
+    // Reader 2.0 layout signature & Markdown export
+    const {loadClient} = require('./catalog-list-filter-tests');
+    const readerRoot = path.resolve(__dirname, '../client/components/Reader');
+    const {layoutSignatureForPreferences} = loadClient(path.join(readerRoot, 'readerProgressUtils.js'));
+    const sigBase = layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7});
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, textAlign: 'left'}), sigBase);
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, hyphens: true}), sigBase);
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, letterSpacing: 0.05}), sigBase);
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, paragraphIndent: 1.5}), sigBase);
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, paragraphSpacing: 0.4}), sigBase);
+
+    const {formatBookmarksMarkdown, sanitizeMarkdownFilename} = loadClient(path.join(readerRoot, 'readerBookmarksExport.js'));
+    const md = formatBookmarksMarkdown({
+        title: 'Дюна',
+        author: 'Фрэнк Герберт',
+        series: 'Хроники Дюны #1',
+        contents: [{id: 'ch1', title: 'Глава 1'}],
+        bookmarks: [
+            {id: '2', sectionId: 'ch1', title: 'Глава 1', excerpt: 'Страх убивает разум.', note: 'Литания', color: 'yellow', percent: 0.12, createdAt: '2026-04-01T10:00:00Z'},
+            {id: '1', sectionId: 'ch1', title: 'Глава 1', excerpt: 'Вода принадлежит племени.', note: '', color: 'blue', percent: 0.45, createdAt: '2026-04-01T11:00:00Z'},
+        ],
+    });
+    assert(md.startsWith('# Дюна\n'));
+    assert(md.includes('**Автор:** Фрэнк Герберт'));
+    assert(md.includes('## Глава 1'));
+    assert(md.includes('> Страх убивает разум.'));
+    assert(md.includes('Литания'));
+    assert(md.includes('🟡 Жёлтый'));
+    assert(md.includes('🔵 Синий'));
+    assert(md.indexOf('Страх убивает разум.') < md.indexOf('Вода принадлежит племени.'), 'Markdown export sorts in reading order');
+    assert.equal(sanitizeMarkdownFilename('Книга: "Тест"?'), 'Книга Тест -notes.md'.replace(' -notes.md', '-notes.md'));
 }
 
 module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndependently, testLibraryHomeCoalescesConcurrentRefreshes,

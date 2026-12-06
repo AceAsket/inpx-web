@@ -5505,6 +5505,12 @@ class WebWorker {
         return {bookmarks};
     }
 
+    async updateReaderBookmark(userId = '', bookUid = '', bookmarkId = '', bookmark = {}) {
+        this.checkMyState();
+        const bookmarks = await this.readingListStore.updateReaderBookmark(userId, bookUid, bookmarkId, bookmark);
+        return {bookmarks};
+    }
+
     async deleteReaderBookmark(userId = '', bookUid = '', bookmarkId = '') {
         this.checkMyState();
         const bookmarks = await this.readingListStore.deleteReaderBookmark(userId, bookUid, bookmarkId);

@@ -957,6 +957,10 @@ class Api {
         return await this.request({action: 'add-reader-bookmark', bookUid, bookmark}, 120);
     }
 
+    async updateReaderBookmark(bookUid, bookmarkId, bookmark = {}) {
+        return await this.request({action: 'update-reader-bookmark', bookUid, bookmarkId, bookmark}, 120);
+    }
+
     async deleteReaderBookmark(bookUid, bookmarkId) {
         return await this.request({action: 'delete-reader-bookmark', bookUid, bookmarkId}, 120);
     }

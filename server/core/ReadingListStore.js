@@ -197,6 +197,14 @@ class ReadingListStore {
         const fontFamily = String(setting('fontFamily', 'serif')).trim().toLowerCase();
         const contentWidthMode = String(setting('contentWidthMode', 'fixed')).trim().toLowerCase();
         const pagedSpreadMode = String(setting('pagedSpreadMode', 'single')).trim().toLowerCase();
+        const textAlign = String(setting('textAlign', 'justify')).trim().toLowerCase();
+        const clampFloat = (key, fallback, min, max, scale) => {
+            const raw = setting(key, fallback);
+            const parsed = (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') ? NaN : Number(raw);
+            const value = Number.isFinite(parsed) ? parsed : fallback;
+            const rounded = Math.round(Math.max(min, Math.min(max, value)) * scale) / scale;
+            return rounded === 0 ? 0 : rounded;
+        };
         return {
             readMode: (String(setting('readMode', '')).trim().toLowerCase() === 'paged' ? 'paged' : 'scroll'),
             pagedNavigation: (String(setting('pagedNavigation', '')).trim().toLowerCase() === 'wheel' ? 'wheel' : 'tap'),
@@ -217,6 +225,11 @@ class ReadingListStore {
             fontFamily: (['serif', 'sans', 'mono', 'system'].includes(fontFamily) ? fontFamily : 'serif'),
             fontSize: Math.max(14, Math.min(30, parseInt(setting('fontSize', 18), 10) || 18)),
             lineHeight: Math.max(1.15, Math.min(2.2, Number(setting('lineHeight', 1.7)) || 1.7)),
+            textAlign: (textAlign === 'left' ? 'left' : 'justify'),
+            hyphens: (value.hyphens === true),
+            letterSpacing: clampFloat('letterSpacing', 0, -0.04, 0.15, 100),
+            paragraphIndent: clampFloat('paragraphIndent', 0, 0, 3, 10),
+            paragraphSpacing: clampFloat('paragraphSpacing', 0.8, 0, 2, 20),
             textShadow: (setting('textShadow', false) === true),
             contentWidth: Math.max(480, Math.min(2200, parseInt(setting('contentWidth', 1040), 10) || 1040)),
             contentWidthMode: (contentWidthMode === 'viewport' ? 'viewport' : 'fixed'),
@@ -320,6 +333,11 @@ class ReadingListStore {
             fontFamily: 'serif',
             fontSize: 18,
             lineHeight: 1.7,
+            textAlign: 'justify',
+            hyphens: false,
+            letterSpacing: 0,
+            paragraphIndent: 0,
+            paragraphSpacing: 0.8,
             textShadow: false,
             contentWidth: 1040,
             contentWidthMode: 'fixed',
@@ -358,6 +376,11 @@ class ReadingListStore {
             fontFamily: 'serif',
             fontSize: 19,
             lineHeight: 1.8,
+            textAlign: 'justify',
+            hyphens: false,
+            letterSpacing: 0,
+            paragraphIndent: 0,
+            paragraphSpacing: 0.8,
             textShadow: false,
             contentWidth: 920,
             contentWidthMode: 'fixed',
@@ -620,16 +643,33 @@ class ReadingListStore {
                 continue;
 
             const seenIds = new Set();
+            const highlightColors = new Set(['yellow', 'green', 'blue', 'pink', 'purple']);
             result[normalizedBookUid] = rows
-                .map((row) => ({
-                    id: String(row && row.id ? row.id : '').trim() || this.makeId(),
-                    sectionId: String(row && row.sectionId ? row.sectionId : '').trim(),
-                    title: this.normalizeName(row && row.title ? row.title : '') || 'Закладка',
-                    excerpt: this.normalizeName(row && row.excerpt ? row.excerpt : ''),
-                    note: this.normalizeName(row && row.note ? row.note : ''),
-                    percent: Number.isFinite(Number(row && row.percent)) ? Math.max(0, Math.min(1, Number(row.percent))) : 0,
-                    createdAt: String(row && row.createdAt ? row.createdAt : '').trim() || this.nowIso(),
-                }))
+                .map((row) => {
+                    const normalized = {
+                        id: String(row && row.id ? row.id : '').trim() || this.makeId(),
+                        sectionId: String(row && row.sectionId ? row.sectionId : '').trim(),
+                        title: this.normalizeName(row && row.title ? row.title : '') || 'Закладка',
+                        excerpt: this.normalizeName(row && row.excerpt ? row.excerpt : ''),
+                        note: this.normalizeName(row && row.note ? row.note : ''),
+                        percent: Number.isFinite(Number(row && row.percent)) ? Math.max(0, Math.min(1, Number(row.percent))) : 0,
+                        createdAt: String(row && row.createdAt ? row.createdAt : '').trim() || this.nowIso(),
+                    };
+                    const color = String(row && row.color ? row.color : '').trim().toLowerCase();
+                    if (highlightColors.has(color))
+                        normalized.color = color;
+                    const textOffset = row && row.textOffset !== undefined && row.textOffset !== null && row.textOffset !== ''
+                        ? Math.round(Number(row.textOffset))
+                        : -1;
+                    if (Number.isFinite(textOffset) && textOffset >= 0 && textOffset <= 100000000)
+                        normalized.textOffset = textOffset;
+                    const length = row && row.length !== undefined && row.length !== null && row.length !== ''
+                        ? Math.round(Number(row.length))
+                        : 0;
+                    if (Number.isFinite(length) && length >= 1 && length <= 2000)
+                        normalized.length = length;
+                    return normalized;
+                })
                 .filter((item) => {
                     if (!item.id || seenIds.has(item.id))
                         return false;
@@ -2212,7 +2252,11 @@ class ReadingListStore {
                     generation: Math.max(0, Number(user.readerProgressGeneration) || 0)};
                 user.readerProgress[targetUid] = progress;
                 user.readerBookmarks[targetUid] = (user.readerBookmarks[sourceUid] || [])
-                    .map(bookmark => ({...bookmark, sectionId: ''}));
+                    .map(bookmark => {
+                        const copy = {...bookmark, sectionId: ''};
+                        delete copy.textOffset;
+                        return copy;
+                    });
                 // Keep the original position and notes; stale devices cannot revive this entry.
                 user.readerProgress[sourceUid] = {...source, hidden: true, relinkedTo: targetUid,
                     updatedAt, revision: (Number(source.revision) || 0) + 1};
@@ -2341,10 +2385,52 @@ class ReadingListStore {
             excerpt: this.normalizeName(bookmark.excerpt || ''),
             note: this.normalizeName(bookmark.note || ''),
             percent: Number.isFinite(Number(bookmark.percent)) ? Math.max(0, Math.min(1, Number(bookmark.percent))) : 0,
+            color: bookmark.color,
+            textOffset: bookmark.textOffset,
+            length: bookmark.length,
             createdAt: this.nowIso(),
         });
 
         target.readerBookmarks[normalizedBookUid] = this.normalizeReaderBookmarks({[normalizedBookUid]: current})[normalizedBookUid] || [];
+        target.updatedAt = this.nowIso();
+        await this.save(data);
+        return target.readerBookmarks[normalizedBookUid];
+    }
+
+    async updateReaderBookmark(userId = '', bookUid = '', bookmarkId = '', patch = {}) {
+        const {data, user} = await this.resolveUser(userId);
+        const target = data.users.find((item) => item.id === user.id);
+        if (!target)
+            throw new Error('Пользователь не найден');
+
+        const normalizedBookUid = this.normalizeBookUid(bookUid);
+        if (!normalizedBookUid)
+            throw new Error('bookUid is empty');
+
+        const normalizedBookmarkId = String(bookmarkId || '').trim();
+        if (!normalizedBookmarkId)
+            throw new Error('bookmarkId is empty');
+
+        if (!patch || typeof(patch) !== 'object' || Array.isArray(patch))
+            throw new Error('Некорректные данные закладки');
+
+        const current = Array.isArray(target.readerBookmarks && target.readerBookmarks[normalizedBookUid])
+            ? target.readerBookmarks[normalizedBookUid].map(item => ({...item}))
+            : [];
+        const index = current.findIndex((item) => item.id === normalizedBookmarkId);
+        if (index < 0)
+            throw new Error('Закладка не найдена');
+
+        const updated = {...current[index]};
+        for (const key of ['title', 'note', 'color', 'excerpt']) {
+            if (utilsHasProp(patch, key))
+                updated[key] = patch[key];
+        }
+        current[index] = updated;
+
+        target.readerBookmarks = Object.assign({}, target.readerBookmarks, {
+            [normalizedBookUid]: this.normalizeReaderBookmarks({[normalizedBookUid]: current})[normalizedBookUid] || [],
+        });
         target.updatedAt = this.nowIso();
         await this.save(data);
         return target.readerBookmarks[normalizedBookUid];

@@ -282,6 +282,7 @@ fn runtime(value: &Value, eink: bool, legacy: bool) -> Map<String, Value> {
         ),
         ("contentWidthMode", &["viewport"][..], "fixed", "fixed"),
         ("pagedSpreadMode", &["dual"][..], "single", "single"),
+        ("textAlign", &["left"][..], "justify", "justify"),
     ] {
         result.insert(
             key.into(),
@@ -298,6 +299,7 @@ fn runtime(value: &Value, eink: bool, legacy: bool) -> Map<String, Value> {
         "statusBarProgressBar",
         "statusBarRemaining",
         "textShadow",
+        "hyphens",
         "backgroundTransparentPages",
         "backgroundTransparentStatus",
     ] {
@@ -349,6 +351,16 @@ fn runtime(value: &Value, eink: bool, legacy: bool) -> Map<String, Value> {
             if n == 0.0 { 1.7 } else { n }
         });
     result.insert("lineHeight".into(), line_height.clamp(1.15, 2.2).into());
+    for (key, default, min, max, scale) in [
+        ("letterSpacing", 0.0, -0.04, 0.15, 100.0),
+        ("paragraphIndent", 0.0, 0.0, 3.0, 10.0),
+        ("paragraphSpacing", 0.8, 0.0, 2.0, 20.0),
+    ] {
+        result.insert(
+            key.into(),
+            bounded_float(value.get(key), default, min, max, scale).into(),
+        );
+    }
     result.insert(
         "backgroundImage".into(),
         text(&value["backgroundImage"]).trim().into(),
@@ -396,6 +408,12 @@ fn device(value: &Value, eink: bool) -> Map<String, Value> {
             })
     });
     settings
+}
+
+fn bounded_float(value: Option<&Value>, default: f64, min: f64, max: f64, scale: f64) -> f64 {
+    let raw = value.and_then(super::numeric).unwrap_or(default);
+    let rounded = (raw.clamp(min, max) * scale).round() / scale;
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 fn choice(value: &Value, accepted: &[&str], fallback: &str) -> Value {
@@ -467,5 +485,39 @@ mod tests {
         let invalid = normalize(&json!({"theme": "unknown"}));
         assert_eq!(invalid["theme"], "dark");
         assert_eq!(invalid["followAppTheme"], json!(false));
+    }
+
+    #[test]
+    fn normalize_supports_extended_typography_and_preserves_zero() {
+        let defaults = normalize(&json!({}));
+        assert_eq!(defaults["textAlign"], "justify");
+        assert_eq!(defaults["hyphens"], json!(false));
+        assert_eq!(defaults["letterSpacing"], json!(0.0));
+        assert_eq!(defaults["paragraphIndent"], json!(0.0));
+        assert_eq!(defaults["paragraphSpacing"], json!(0.8));
+
+        let custom = normalize(&json!({
+            "textAlign": "left",
+            "hyphens": true,
+            "letterSpacing": 0.064,
+            "paragraphIndent": 1.5,
+            "paragraphSpacing": 0.0
+        }));
+        assert_eq!(custom["textAlign"], "left");
+        assert_eq!(custom["hyphens"], json!(true));
+        assert_eq!(custom["letterSpacing"], json!(0.06));
+        assert_eq!(custom["paragraphIndent"], json!(1.5));
+        assert_eq!(custom["paragraphSpacing"], json!(0.0));
+
+        let clamped = normalize(&json!({
+            "textAlign": "center",
+            "letterSpacing": -1.0,
+            "paragraphIndent": 9.0,
+            "paragraphSpacing": 5.0
+        }));
+        assert_eq!(clamped["textAlign"], "justify");
+        assert_eq!(clamped["letterSpacing"], json!(-0.04));
+        assert_eq!(clamped["paragraphIndent"], json!(3.0));
+        assert_eq!(clamped["paragraphSpacing"], json!(2.0));
     }
 }

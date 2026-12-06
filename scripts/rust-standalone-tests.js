@@ -3069,15 +3069,41 @@ async function verifyReaderTransfer(binary, root) {
 
             const largeImage = Buffer.concat([png,Buffer.alloc(1024*1024)]);
             const preferences = (await send('update-reader-preferences',{preferences:{
-                theme:' Sepia ',fontSize:100,pagePaddingTop:5,backgroundImage:'data:image/png;base64,'+largeImage.toString('base64'),
+                theme:' Sepia ',fontSize:100,pagePaddingTop:5,textAlign:'left',hyphens:true,letterSpacing:0.05,paragraphIndent:1.5,paragraphSpacing:0,
+                backgroundImage:'data:image/png;base64,'+largeImage.toString('base64'),
                 regularProfile:{pageOuterGap:32},einkProfile:{fontSize:24,backgroundImage:image},
             }})).preferences;
             assert.equal(preferences?.theme,'sepia');
             assert.equal(preferences.fontSize,30);
+            assert.equal(preferences.textAlign,'left');
+            assert.equal(preferences.hyphens,true);
+            assert.equal(preferences.letterSpacing,0.05);
+            assert.equal(preferences.paragraphIndent,1.5);
+            assert.equal(preferences.paragraphSpacing,0);
             assert.equal(preferences.pagePaddingBottom,22);
             assert.equal(preferences.regularProfile.pageOuterGap,32);
             assert.equal(preferences.regularProfile.pageOuterGapBottom,28);
             assert.equal(preferences.einkProfile.fontSize,24);
+
+            // Verify Reader 2.0 colored highlight creation, update-reader-bookmark, and deletion in Rust standalone.
+            const addedHighlight = await send('add-reader-bookmark',{bookUid:uid,bookmark:{
+                title:'Глава 1',excerpt:'Цветная цитата',note:'Начальная заметка',color:'green',textOffset:120,length:14,percent:0.35,sectionId:'s1',
+            }});
+            const highlight = (addedHighlight.bookmarks || []).find(item=>item.excerpt==='Цветная цитата');
+            assert(highlight,addedHighlight.error);
+            assert.equal(highlight.color,'green');
+            assert.equal(highlight.textOffset,120);
+            assert.equal(highlight.length,14);
+            const editedHighlight = await send('update-reader-bookmark',{bookUid:uid,bookmarkId:highlight.id,bookmark:{
+                color:'purple',note:'Обновлённая заметка',
+            }});
+            const updatedHighlight = (editedHighlight.bookmarks || []).find(item=>item.id===highlight.id);
+            assert(updatedHighlight,editedHighlight.error);
+            assert.equal(updatedHighlight.color,'purple');
+            assert.equal(updatedHighlight.note,'Обновлённая заметка');
+            assert.equal(updatedHighlight.excerpt,'Цветная цитата');
+            const deletedHighlight = await send('delete-reader-bookmark',{bookUid:uid,bookmarkId:highlight.id});
+            assert(!(deletedHighlight.bookmarks || []).some(item=>item.id===highlight.id));
             imageLink = preferences.backgroundImage;
             assert.match(imageLink,/^\/reader\/reader-background\/default\/[a-f0-9]{64}\.png$/);
             const picture = await fetch(server.url+imageLink,{headers:{cookie}});

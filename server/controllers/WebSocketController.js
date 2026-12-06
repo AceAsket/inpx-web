@@ -347,6 +347,8 @@ class WebSocketController {
                     await this.updateReaderPreferences(req, ws); break;
                 case 'add-reader-bookmark':
                     await this.addReaderBookmark(req, ws); break;
+                case 'update-reader-bookmark':
+                    await this.updateReaderBookmark(req, ws); break;
                 case 'delete-reader-bookmark':
                     await this.deleteReaderBookmark(req, ws); break;
                 case 'get-reading-lists':
@@ -547,6 +549,7 @@ class WebSocketController {
             'clear-reader-progress',
             'update-reader-preferences',
             'add-reader-bookmark',
+            'update-reader-bookmark',
             'delete-reader-bookmark',
             'create-reading-list',
             'rename-reading-list',
@@ -1032,6 +1035,17 @@ class WebSocketController {
 
         const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
         const result = await this.webWorker.addReaderBookmark(user.id, req.bookUid, req.bookmark || {});
+        this.send(result, req, ws);
+    }
+
+    async updateReaderBookmark(req, ws) {
+        if (!utils.hasProp(req, 'bookUid'))
+            throw new Error('bookUid is empty');
+        if (!utils.hasProp(req, 'bookmarkId'))
+            throw new Error('bookmarkId is empty');
+
+        const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
+        const result = await this.webWorker.updateReaderBookmark(user.id, req.bookUid, req.bookmarkId, req.bookmark || {});
         this.send(result, req, ws);
     }
 
