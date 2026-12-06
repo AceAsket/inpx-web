@@ -191,7 +191,7 @@ jobs:
       - if: runner.os != 'Linux'
         run: |
           cargo +1.100.0 build --manifest-path rust/Cargo.toml --locked --release -p inpx-server -p inpx-catalog -p inpx-reader
-          cargo +1.100.0 test --manifest-path rust/Cargo.toml --locked -p inpx-catalog book_upload
+          cargo +1.100.0 test --manifest-path rust/Cargo.toml --locked --release -p inpx-server -p inpx-catalog book_upload
       - run: npm run build:${{ matrix.target }}
       - name: Test extracted release application and permissions
         env:
