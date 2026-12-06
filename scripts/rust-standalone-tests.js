@@ -4517,7 +4517,7 @@ async function verifyUploadAndShareLinks(binary, root) {
         assert(!shelf.error, shelf.error);
         const shelfId = shelf.list.id;
         const added = await adminClient.send('update-reading-list-book', {
-            listId: shelfId, bookUid: taleUid, present: true, ...adminAuth,
+            listId: shelfId, bookUid: taleUid, enabled: true, ...adminAuth,
         });
         assert(!added.error, added.error);
         const createdShelfLink = await adminClient.send('create-share-link', {
