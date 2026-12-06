@@ -122,13 +122,14 @@ fn looks_like_fb2_bytes(head: &[u8]) -> bool {
     let ascii_lower: Vec<u8> = if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF])
     {
         let big_endian = head[0] == 0xFE;
-        head[2..]
-            .chunks_exact(2)
+        let (pairs, _) = head[2..].as_chunks::<2>();
+        pairs
+            .iter()
             .map(|pair| {
                 let code = if big_endian {
-                    u16::from_be_bytes([pair[0], pair[1]])
+                    u16::from_be_bytes(*pair)
                 } else {
-                    u16::from_le_bytes([pair[0], pair[1]])
+                    u16::from_le_bytes(*pair)
                 };
                 if code < 128 {
                     (code as u8).to_ascii_lowercase()
