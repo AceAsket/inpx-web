@@ -455,47 +455,6 @@ pub(super) fn relink_book(state: &mut Value, source: &str, target: &str) {
     }
 }
 
-#[cfg(test)]
-mod relink_tests {
-    use serde_json::json;
-
-    use super::relink_book;
-
-    #[test]
-    fn relink_book_migrates_history_activity_waiting_goals_and_earned() {
-        let mut state = json!({
-            "history": {
-                "old": {"first": 100, "chapter": 150, "publicationYear": 1998},
-                "new": {"first": 200, "chapter": 120}
-            },
-            "activity": {
-                "old": {"text": [[10, 20], [30, 40]], "audio": [[5, 15]]},
-                "new": {"text": [[18, 32]]}
-            },
-            "waiting": {"old": "2025-01-01T00:00:00Z"},
-            "goals": {
-                "g1": {"kind": "series", "books": ["old", "other", "new"], "choice": "old"}
-            },
-            "earned": {
-                "ink": {"at": 100, "books": ["old", "b2"]}
-            }
-        });
-        relink_book(&mut state, "old", "new");
-        assert!(state["history"]["old"].is_null());
-        assert_eq!(state["history"]["new"]["first"], 100);
-        assert_eq!(state["history"]["new"]["chapter"], 150);
-        assert_eq!(state["history"]["new"]["publicationYear"], 1998);
-        assert!(state["activity"]["old"].is_null());
-        assert_eq!(state["activity"]["new"]["text"], json!([[10, 40]]));
-        assert_eq!(state["activity"]["new"]["audio"], json!([[5, 15]]));
-        assert!(state["waiting"]["old"].is_null());
-        assert_eq!(state["waiting"]["new"], "2025-01-01T00:00:00Z");
-        assert_eq!(state["goals"]["g1"]["books"], json!(["new", "other"]));
-        assert_eq!(state["goals"]["g1"]["choice"], "new");
-        assert_eq!(state["earned"]["ink"]["books"], json!(["new", "b2"]));
-    }
-}
-
 impl ReaderState {
     pub fn reading_goals_year_candidates(
         &self,
@@ -717,5 +676,46 @@ impl ReaderState {
             self.publish(snapshot, stamp)?;
         }
         Ok(out["view"].clone())
+    }
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use serde_json::json;
+
+    use super::relink_book;
+
+    #[test]
+    fn relink_book_migrates_history_activity_waiting_goals_and_earned() {
+        let mut state = json!({
+            "history": {
+                "old": {"first": 100, "chapter": 150, "publicationYear": 1998},
+                "new": {"first": 200, "chapter": 120}
+            },
+            "activity": {
+                "old": {"text": [[10, 20], [30, 40]], "audio": [[5, 15]]},
+                "new": {"text": [[18, 32]]}
+            },
+            "waiting": {"old": "2025-01-01T00:00:00Z"},
+            "goals": {
+                "g1": {"kind": "series", "books": ["old", "other", "new"], "choice": "old"}
+            },
+            "earned": {
+                "ink": {"at": 100, "books": ["old", "b2"]}
+            }
+        });
+        relink_book(&mut state, "old", "new");
+        assert!(state["history"]["old"].is_null());
+        assert_eq!(state["history"]["new"]["first"], 100);
+        assert_eq!(state["history"]["new"]["chapter"], 150);
+        assert_eq!(state["history"]["new"]["publicationYear"], 1998);
+        assert!(state["activity"]["old"].is_null());
+        assert_eq!(state["activity"]["new"]["text"], json!([[10, 40]]));
+        assert_eq!(state["activity"]["new"]["audio"], json!([[5, 15]]));
+        assert!(state["waiting"]["old"].is_null());
+        assert_eq!(state["waiting"]["new"], "2025-01-01T00:00:00Z");
+        assert_eq!(state["goals"]["g1"]["books"], json!(["new", "other"]));
+        assert_eq!(state["goals"]["g1"]["choice"], "new");
+        assert_eq!(state["earned"]["ink"]["books"], json!(["new", "b2"]));
     }
 }
