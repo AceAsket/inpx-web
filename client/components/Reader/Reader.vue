@@ -3634,18 +3634,23 @@ class Reader {
         return this.renderPagedPageHtml(page, this.currentPageIndex);
     }
 
-    getPagedHighlightBaseOffsets() {
+    getPagedHighlightState() {
         const pages = this.pagedPages || [];
         const html = this.readerHtml || '';
         const cache = this._pagedHighlightBaseOffsetsCache;
         if (cache && cache.pages === pages && cache.html === html && cache.length === pages.length)
-            return cache.offsets;
+            return cache;
 
         const docText = extractHighlightPlainText(html);
         const pageTexts = pages.map((page) => extractHighlightPlainText(page?.html || ''));
         const offsets = computePagedHighlightBaseOffsets(docText, pageTexts);
-        this._pagedHighlightBaseOffsetsCache = {pages, html, length: pages.length, offsets};
-        return offsets;
+        const next = {pages, html, length: pages.length, offsets, docText};
+        this._pagedHighlightBaseOffsetsCache = next;
+        return next;
+    }
+
+    getPagedHighlightBaseOffsets() {
+        return this.getPagedHighlightState().offsets;
     }
 
     getPagedHighlightBaseOffset(pageIndex = 0) {
@@ -3664,11 +3669,13 @@ class Reader {
         if (!page)
             return '';
 
+        const highlightState = this.getPagedHighlightState();
         let html = page.html || '';
         html = applyHighlightsToHtml(html, this.bookmarks, {
             paged: true,
-            baseOffset: this.getPagedHighlightBaseOffset(pageIndex),
+            baseOffset: Number(highlightState.offsets[pageIndex]) || 0,
             sectionId: String(page.sectionId || '').trim(),
+            documentText: highlightState.docText || '',
         });
         const activeResult = this.searchResults[this.currentSearchResultIndex];
         if (this.searchQuery.trim() && activeResult?.pageIndex === pageIndex)

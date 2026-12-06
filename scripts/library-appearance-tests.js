@@ -604,6 +604,57 @@ async function testReaderHighlightsDisambiguateRepeatedPhrasesAndPages() {
         null,
         'Adjacent short repeat on next page must not be highlighted',
     );
+
+    // 6. Regression: long 799-char selection whose saved excerpt is truncated to 600 chars
+    const longPrefix = 'Начало главы перед длинной цитатой. ';
+    const longBody = Array.from({length: 40}, (_, idx) => `Слово${String(idx).padStart(2, '0')} длинный текст`).join(' ');
+    const longQuote = longBody.slice(0, 799);
+    assert.equal(longQuote.length, 799);
+    const truncatedExcerpt = longQuote.slice(0, 600);
+    const longSuffix = ' Финальное предложение после выделения.';
+    const longDoc = `${longPrefix}${longQuote}${longSuffix}`;
+    const longOffset = longPrefix.length;
+
+    // 6a. Scroll mode must highlight the full 799-char span, not 599/600 chars
+    const longScroll = selectHighlightMatch(longDoc, truncatedExcerpt, {
+        textOffset: longOffset,
+        length: 799,
+        paged: false,
+        baseOffset: 0,
+    });
+    assert.deepEqual(longScroll, {start: longOffset, end: longOffset + 799});
+
+    // 6b. Paged mode split across 2 pages before char 600 (both with and without documentText)
+    const splitAt350 = longOffset + 350;
+    const longPageA0 = longDoc.slice(0, splitAt350).trimEnd();
+    const longPageA1 = longDoc.slice(splitAt350).trimStart();
+    const longOffsetsA = computePagedHighlightBaseOffsets(longDoc, [longPageA0, longPageA1]);
+    for (const docOpt of [longDoc, '']) {
+        const hitA0 = selectHighlightMatch(longPageA0, truncatedExcerpt, {
+            textOffset: longOffset, length: 799, paged: true, baseOffset: longOffsetsA[0], documentText: docOpt,
+        });
+        assert.deepEqual(hitA0, {start: longOffset, end: longPageA0.length});
+        const hitA1 = selectHighlightMatch(longPageA1, truncatedExcerpt, {
+            textOffset: longOffset, length: 799, paged: true, baseOffset: longOffsetsA[1], documentText: docOpt,
+        });
+        assert.deepEqual(hitA1, {start: 0, end: longOffset + 799 - longOffsetsA[1]});
+    }
+
+    // 6c. Paged mode split across 2 pages AFTER char 600 (tail past truncated excerpt)
+    const splitAt650 = longOffset + 650;
+    const longPageB0 = longDoc.slice(0, splitAt650).trimEnd();
+    const longPageB1 = longDoc.slice(splitAt650).trimStart();
+    const longOffsetsB = computePagedHighlightBaseOffsets(longDoc, [longPageB0, longPageB1]);
+    for (const docOpt of [longDoc, '']) {
+        const hitB0 = selectHighlightMatch(longPageB0, truncatedExcerpt, {
+            textOffset: longOffset, length: 799, paged: true, baseOffset: longOffsetsB[0], documentText: docOpt,
+        });
+        assert.deepEqual(hitB0, {start: longOffset, end: longPageB0.length});
+        const hitB1 = selectHighlightMatch(longPageB1, truncatedExcerpt, {
+            textOffset: longOffset, length: 799, paged: true, baseOffset: longOffsetsB[1], documentText: docOpt,
+        });
+        assert.deepEqual(hitB1, {start: 0, end: longOffset + 799 - longOffsetsB[1]});
+    }
 }
 
 module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndependently, testLibraryHomeCoalescesConcurrentRefreshes,

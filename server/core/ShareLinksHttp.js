@@ -123,7 +123,7 @@ function fileVersionFromStat(stat) {
 function ifRangeAllowsPartial(req, stat, etag) {
     const raw = String(req.headers['if-range'] || '').trim();
     if (!raw) return true;
-    // RFC 7233 §3.2: only a strong entity-tag or exact HTTP-date satisfies If-Range.
+    // RFC 9110 §13.1.5: only a strong entity-tag or exact Last-Modified HTTP-date satisfies If-Range.
     if (raw.startsWith('"')) {
         return raw === etag;
     }
@@ -132,7 +132,7 @@ function ifRangeAllowsPartial(req, stat, etag) {
     }
     const parsed = Date.parse(raw);
     if (!Number.isFinite(parsed) || !stat) return false;
-    return Math.floor((stat.mtimeMs || 0) / 1000) <= Math.floor(parsed / 1000);
+    return Math.floor((stat.mtimeMs || 0) / 1000) === Math.floor(parsed / 1000);
 }
 
 function pruneResumeGrants(grants, nowMs) {

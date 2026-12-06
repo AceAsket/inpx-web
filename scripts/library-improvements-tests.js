@@ -743,6 +743,42 @@ async function testShareLinksHttpGenreFilterAndRangeQuota() {
             });
             assert.strictEqual(staleIfRange.status, 410);
 
+            // RFC 9110 §13.1.5: HTTP-date If-Range must match Last-Modified exactly (later/earlier dates fail)
+            const lastModified = chunk1.headers.get('last-modified');
+            assert(lastModified, 'Share download must expose Last-Modified');
+            const exactDateResume = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': lastModified,
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(exactDateResume.status, 206);
+            await exactDateResume.arrayBuffer();
+
+            const laterDate = new Date(Date.parse(lastModified) + 60000).toUTCString();
+            const laterDateIfRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': laterDate,
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(laterDateIfRange.status, 410);
+
+            const earlierDate = new Date(Date.parse(lastModified) - 60000).toUTCString();
+            const earlierDateIfRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': earlierDate,
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(earlierDateIfRange.status, 410);
+
             const chunk2OtherIp = await fetch(`${baseUrl}${resumeLink.url}/download`, {
                 headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'x-test-client-ip': '10.0.0.99'},
             });
