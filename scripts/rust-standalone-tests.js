@@ -3040,11 +3040,14 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal(previous.preferences.pagePaddingBottom,22);
             assert.equal(previous.preferences.textShadow,false);
             assert.equal(previous.bookmarks[0].note,'Заметка из RC15');
+            const otherFormatUid = await requireBook('Другой формат');
             const search = await send('search-reader-replacement',{author:'Тестов Иван'});
             assert(search.found.some(book=>book._uid===uid),search.error);
-            assert(search.found.every(book=>book.ext==='fb2'));
+            assert(search.found.every(book=>book.ext==='fb2' || book.ext==='epub'));
+            const fb2Only = await send('search-reader-replacement',{author:'Тестов Иван',ext:'fb2'});
+            assert(fb2Only.found.every(book=>book.ext==='fb2'));
             const relink = {bookUid:old,replacementBookUid:uid,baseRevision:previous.progress.revision};
-            assert.match((await send('relink-reader-book',{...relink,replacementBookUid:epubUid})).error,/FB2/);
+            assert.match((await send('relink-reader-book',{...relink,replacementBookUid:otherFormatUid})).error,/FB2/);
             assert.match((await send('relink-reader-book',{...relink,baseRevision:99})).error,/Прогресс изменился/);
             assert.equal((await send('relink-reader-book',{...relink,csrfToken:''})).error,'bad_csrf_token');
             const moved = await send('relink-reader-book',relink);
@@ -3056,6 +3059,12 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal((await send('get-reader-state',{bookUid:uid})).bookmarks[0].sectionId,'');
             assert.equal((await send('update-reader-progress',{bookUid:old,progress:{percent:0.9,baseRevision:0}})).progress.conflict,true);
             assert.match((await send('relink-reader-book',{...relink,bookUid:uid})).error,/Исходная книга доступна/);
+            // Verify relinking to EPUB succeeds and preserves metadata snapshot on unavailable books.
+            const epubSeed = await send('update-reader-progress',{bookUid:'missing-epub-seed',progress:{percent:0.25,bookTitle:'Пропавшая EPUB',bookAuthor:'Автор EPUB',bookExt:'epub',baseRevision:0}});
+            assert.equal(epubSeed.progress.bookTitle,'Пропавшая EPUB');
+            const epubRelink = await send('relink-reader-book',{bookUid:'missing-epub-seed',replacementBookUid:epubUid,baseRevision:epubSeed.progress.revision});
+            assert.equal(epubRelink.bookUid,epubUid,epubRelink.error);
+            assert.equal(epubRelink.progress.percent,0.25);
 
             const largeImage = Buffer.concat([png,Buffer.alloc(1024*1024)]);
             const preferences = (await send('update-reader-preferences',{preferences:{

@@ -52,14 +52,33 @@ async function testReaderBookReplacement() {
         worker.checkMyState = () => {};
         worker.readingListStore = store;
         worker.getBookRecordByUid = async bookUid => bookUid === 'new' || bookUid === 'occupied'
-            ? {_uid: bookUid, title: 'Книга', ext: 'fb2'} : bookUid === 'epub' ? {ext: 'epub'} : null;
+            ? {_uid: bookUid, title: 'Книга', author: 'Автор', ext: 'fb2'}
+            : bookUid === 'epub'
+                ? {_uid: 'epub', title: 'Книга EPUB', author: 'Автор EPUB', ext: 'epub'}
+                : bookUid === 'pdf'
+                    ? {_uid: 'pdf', title: 'Книга PDF', ext: 'pdf'}
+                    : null;
         const source = await store.updateReaderProgress(uid, 'missing', {percent: 0.52, sectionId: 'old-section',
-            pageIndex: 52, textOffset: 8000, textSnippet: 'Место чтения', baseRevision: 0});
+            pageIndex: 52, textOffset: 8000, textSnippet: 'Место чтения',
+            bookTitle: 'Старая книга', bookAuthor: 'Старый автор', bookSeries: 'Старая серия', bookExt: 'fb2', baseRevision: 0});
         await store.addReaderBookmark(uid, 'missing', {title: 'Закладка', note: 'Сохранить заметку', percent: 0.4, sectionId: 'old-section'});
         await store.audioPosition(uid, 'missing', 'voice', {chapter: 2, time: 43, baseRevision: 0});
+        const shelf = await store.createList(uid, 'Избранная полка');
+        await store.setBookMembership(uid, shelf.id, 'missing', true, {title: 'Старая книга', author: 'Старый автор', ext: 'fb2'});
+        await store.setBookRead(uid, shelf.id, 'missing', true);
         await store.updateReaderProgress(other.id, 'missing', {percent: 0.2, baseRevision: 0});
         await store.updateReaderProgress(uid, 'occupied', {percent: 0.1, baseRevision: 0});
-        await assert.rejects(() => worker.relinkReaderBook(uid, 'missing', 'epub', source.revision), /FB2/);
+        {
+            const {user} = await store.resolveUser(uid);
+            const libBefore = await worker.getUserReadingLibrary(user, {state: 'all'});
+            const unavailableItem = libBefore.items.find(book => book.bookUid === 'missing');
+            assert.strictEqual(unavailableItem.unavailable, true);
+            assert.strictEqual(unavailableItem.title, 'Старая книга');
+            assert.strictEqual(unavailableItem.author, 'Старый автор');
+            assert.strictEqual(unavailableItem.series, 'Старая серия');
+            assert.strictEqual(unavailableItem.ext, 'fb2');
+        }
+        await assert.rejects(() => worker.relinkReaderBook(uid, 'missing', 'pdf', source.revision), /FB2/);
         await assert.rejects(() => worker.relinkReaderBook(uid, 'new', 'occupied', 0), /доступна/);
         await assert.rejects(() => worker.relinkReaderBook(uid, 'missing', 'new', source.revision + 1), /изменился/);
         await assert.rejects(() => worker.relinkReaderBook(uid, 'missing', 'occupied', source.revision), /уже есть/);
@@ -73,6 +92,7 @@ async function testReaderBookReplacement() {
         const state = await reopened.getReaderState(uid, 'new');
         assert.strictEqual(state.progress.percent, 0.52);
         assert.strictEqual(state.progress.textSnippet, 'Место чтения');
+        assert.strictEqual(state.progress.bookTitle, 'Книга');
         assert.strictEqual(state.progress.sectionId, '');
         assert.strictEqual(state.progress.pageIndex, 0);
         assert.strictEqual(state.progress.textOffset, -1);
@@ -83,13 +103,19 @@ async function testReaderBookReplacement() {
         const stale = await reopened.updateReaderProgress(uid, 'missing', {percent: 0.8, hidden: false, force: true});
         assert.strictEqual(stale.conflict, true);
         assert.strictEqual((await reopened.getReaderState(other.id, 'missing')).progress.percent, 0.2);
-        assert.strictEqual((await reopened.audioPosition(uid, 'missing', 'voice')).time, 43);
-        assert.strictEqual((await reopened.audioPosition(uid, 'new', 'voice')).revision, 0);
+        assert.strictEqual((await reopened.audioPosition(uid, 'missing', 'voice')).revision, 0);
+        assert.strictEqual((await reopened.audioPosition(uid, 'new', 'voice')).time, 43);
+        const relinkedShelf = await reopened.getList(uid, shelf.id);
+        assert.deepStrictEqual(relinkedShelf.books.map(entry => ({bookUid: entry.bookUid, read: entry.read})), [{bookUid: 'new', read: true}]);
         const {user} = await reopened.resolveUser(uid);
         const library = await worker.getUserReadingLibrary(user, {state: 'all'});
         assert.strictEqual(library.counters.all, 2);
         assert.deepStrictEqual(library.items.map(book => book.bookUid).sort(), ['new', 'occupied']);
         assert.strictEqual(library.items.find(book => book.bookUid === 'new').revision, 1);
+        const epubSource = await store.updateReaderProgress(uid, 'missing-epub', {percent: 0.35, baseRevision: 0});
+        const epubMoved = await worker.relinkReaderBook(uid, 'missing-epub', 'epub', epubSource.revision);
+        assert.strictEqual(epubMoved.bookUid, 'epub');
+        assert.strictEqual(epubMoved.progress.percent, 0.35);
         await store.updateReaderProgress(uid, 'another-missing', {baseRevision: 0});
         worker.getBookRecordByUid = async bookUid => bookUid === 'notes-only' ? {ext: 'fb2'} : null;
         await store.addReaderBookmark(uid, 'notes-only', {note: 'Не перезаписывать'});

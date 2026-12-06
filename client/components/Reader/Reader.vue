@@ -1583,10 +1583,10 @@
                         @click="readerReplacementSelected = candidate._uid; readerReplacementError = ''"
                     >
                         <strong>{{ candidate.title }}</strong>
-                        <span>{{ candidate.author }}</span>
+                        <span>{{ candidate.author }}<template v-if="candidate.ext"> · {{ String(candidate.ext).toUpperCase() }}</template></span>
                         <span v-if="candidate.series">{{ candidate.series }}<span v-if="candidate.serno"> #{{ candidate.serno }}</span></span>
                     </button>
-                    <div v-if="readerReplacementSelected" class="reader-replacement-hint">Перенесём позицию и закладки. В другом издании место чтения может немного отличаться. Позиция аудио остаётся у старой записи.</div>
+                    <div v-if="readerReplacementSelected" class="reader-replacement-hint">Перенесём позицию, закладки, полки, аудио и цели чтения. В другом издании место чтения может немного отличаться.</div>
                     <q-btn v-if="readerReplacementSelected" outline no-caps icon="la la-exchange-alt" label="Перенести прогресс" :loading="readerReplacementSaving" :disable="readerReplacementBusy" @click="saveReaderReplacement" />
                 </div>
             </div>
@@ -4040,14 +4040,19 @@ class Reader {
     openReaderReplacement(book) {
         this.readerReplacementSource = {...book};
         this.readerReplacementProfile = this.currentUserId;
-        this.readerReplacementTitle = '';
-        this.readerReplacementAuthor = '';
+        const savedTitle = String(book && book.title || '').trim();
+        this.readerReplacementTitle = (savedTitle && savedTitle !== 'Книга недоступна' && savedTitle !== 'Без названия')
+            ? savedTitle
+            : '';
+        this.readerReplacementAuthor = String(book && book.author || '').trim();
         this.readerReplacementBooks = [];
         this.readerReplacementSelected = '';
         this.readerReplacementTotal = 0;
         this.readerReplacementSearched = false;
         this.readerReplacementError = '';
         this.readerReplacementOpen = true;
+        if (this.readerReplacementTitle || this.readerReplacementAuthor)
+            this.searchReaderReplacement();
     }
 
     async searchReaderReplacement() {

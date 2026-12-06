@@ -314,6 +314,188 @@ pub(super) fn merge_import(user: &mut Value, exported: &Value) -> Result<()> {
     Ok(())
 }
 
+fn replace_uid_in_array(value: &mut Value, source: &str, target: &str) {
+    let Some(items) = value.as_array_mut() else {
+        return;
+    };
+    if !items.iter().any(|item| item.as_str() == Some(source)) {
+        return;
+    }
+    let mut seen_target = false;
+    let mut updated = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        match item.as_str() {
+            Some(uid) if uid == source || uid == target => {
+                if !seen_target {
+                    seen_target = true;
+                    updated.push(Value::String(target.to_owned()));
+                }
+            }
+            _ => updated.push(item),
+        }
+    }
+    *items = updated;
+}
+
+fn merge_interval_arrays(existing: Option<&Value>, incoming: Option<&Value>) -> Value {
+    let mut pairs = Vec::new();
+    for list in [existing, incoming].into_iter().flatten() {
+        for item in list.as_array().into_iter().flatten() {
+            if let Some(pair) = item.as_array()
+                && pair.len() >= 2
+                && let (Some(start), Some(end)) =
+                    (interval_bound(&pair[0]), interval_bound(&pair[1]))
+            {
+                pairs.push((start, end));
+            }
+        }
+    }
+    pairs.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(pairs.len());
+    for (start, end) in pairs {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    Value::Array(merged.into_iter().map(|(s, e)| json!([s, e])).collect())
+}
+
+pub(super) fn relink_book(state: &mut Value, source: &str, target: &str) {
+    let Some(root) = state.as_object_mut() else {
+        return;
+    };
+    if let Some(history) = root.get_mut("history").and_then(Value::as_object_mut)
+        && let Some(src) = history.remove(source)
+        && let Some(src_obj) = src.as_object()
+    {
+        let entry = history
+            .entry(target.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        let dst = entry.as_object_mut().expect("history target");
+        if let Some(first) = src_obj.get("first").and_then(interval_bound) {
+            let merged = dst
+                .get("first")
+                .and_then(interval_bound)
+                .map_or(first, |prev| prev.min(first));
+            dst.insert("first".into(), merged.into());
+        }
+        for key in ["reread", "reopened", "again", "chapter", "yearChecked"] {
+            if let Some(val) = src_obj.get(key).and_then(interval_bound) {
+                let merged = dst
+                    .get(key)
+                    .and_then(interval_bound)
+                    .map_or(val, |prev| prev.max(val));
+                dst.insert(key.into(), merged.into());
+            }
+        }
+        if !dst.get("publicationYear").is_some_and(has_year)
+            && let Some(year) = src_obj.get("publicationYear").filter(|v| has_year(v))
+        {
+            dst.insert("publicationYear".into(), year.clone());
+        }
+    }
+    if let Some(activity) = root.get_mut("activity").and_then(Value::as_object_mut)
+        && let Some(src) = activity.remove(source)
+        && let Some(src_obj) = src.as_object()
+    {
+        let entry = activity
+            .entry(target.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        let dst = entry.as_object_mut().expect("activity target");
+        for mode in ["text", "audio"] {
+            if src_obj.get(mode).is_some() {
+                let merged = merge_interval_arrays(dst.get(mode), src_obj.get(mode));
+                dst.insert(mode.into(), merged);
+            }
+        }
+    }
+    if let Some(waiting) = root.get_mut("waiting").and_then(Value::as_object_mut)
+        && let Some(src) = waiting.remove(source)
+    {
+        let replace = match waiting.get(target) {
+            None => true,
+            Some(dst) => match (seconds(&src), seconds(dst)) {
+                (Some(s), Some(d)) => s < d,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+        if replace {
+            waiting.insert(target.to_owned(), src);
+        }
+    }
+    if let Some(goals) = root.get_mut("goals").and_then(Value::as_object_mut) {
+        for goal in goals.values_mut() {
+            if let Some(obj) = goal.as_object_mut() {
+                if let Some(books) = obj.get_mut("books") {
+                    replace_uid_in_array(books, source, target);
+                }
+                if obj.get("choice").and_then(Value::as_str) == Some(source) {
+                    obj.insert("choice".into(), Value::String(target.to_owned()));
+                }
+            }
+        }
+    }
+    if let Some(earned) = root.get_mut("earned").and_then(Value::as_object_mut) {
+        for badge in earned.values_mut() {
+            if let Some(books) = badge.as_object_mut().and_then(|o| o.get_mut("books")) {
+                replace_uid_in_array(books, source, target);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use serde_json::json;
+
+    use super::relink_book;
+
+    #[test]
+    fn relink_book_migrates_history_activity_waiting_goals_and_earned() {
+        let mut state = json!({
+            "history": {
+                "old": {"first": 100, "chapter": 150, "publicationYear": 1998},
+                "new": {"first": 200, "chapter": 120}
+            },
+            "activity": {
+                "old": {"text": [[10, 20], [30, 40]], "audio": [[5, 15]]},
+                "new": {"text": [[18, 32]]}
+            },
+            "waiting": {"old": "2025-01-01T00:00:00Z"},
+            "goals": {
+                "g1": {"kind": "series", "books": ["old", "other", "new"], "choice": "old"}
+            },
+            "earned": {
+                "ink": {"at": 100, "books": ["old", "b2"]}
+            }
+        });
+        relink_book(&mut state, "old", "new");
+        assert!(state["history"]["old"].is_null());
+        assert_eq!(state["history"]["new"]["first"], 100);
+        assert_eq!(state["history"]["new"]["chapter"], 150);
+        assert_eq!(state["history"]["new"]["publicationYear"], 1998);
+        assert!(state["activity"]["old"].is_null());
+        assert_eq!(state["activity"]["new"]["text"], json!([[10, 40]]));
+        assert_eq!(state["activity"]["new"]["audio"], json!([[5, 15]]));
+        assert!(state["waiting"]["old"].is_null());
+        assert_eq!(state["waiting"]["new"], "2025-01-01T00:00:00Z");
+        assert_eq!(state["goals"]["g1"]["books"], json!(["new", "other"]));
+        assert_eq!(state["goals"]["g1"]["choice"], "new");
+        assert_eq!(state["earned"]["ink"]["books"], json!(["new", "b2"]));
+    }
+}
+
 impl ReaderState {
     pub fn reading_goals_year_candidates(
         &self,

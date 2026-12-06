@@ -22,7 +22,7 @@
                 </div>
             </div>
             <div class="book-actions-content">
-                <div v-if="bookAvailable || (config.profileAuthorized && ['reading', 'hidden'].includes(book.state))" class="book-actions-primary">
+                <div v-if="bookAvailable || (config.profileAuthorized && (book.unavailable || ['reading', 'hidden', 'read'].includes(book.state)))" class="book-actions-primary">
                     <q-select v-if="bookAvailable" v-model="downloadFormat" outlined dense emit-value map-options :options="downloadFormats" :display-value="downloadLabel" aria-label="Формат скачивания" class="book-actions-formats" />
                     <q-btn v-if="bookAvailable" outline aria-label="Поделиться книгой" title="Поделиться книгой" aria-haspopup="menu" :aria-expanded="shareMenuOpen" :disable="actionBusy">
                         <BookActionIcon name="share" />
@@ -37,7 +37,7 @@
                     <BookSendButton v-if="bookAvailable" :book="book" :config="config" />
                     <q-btn v-if="bookAvailable && canRead" outline no-caps icon="la la-book-open" :aria-label="readLabel" :title="readLabel" @click="bookEvent({action: 'readBook', book})" />
                     <BookQuickMenu :book="book" @changed="historyChanged">
-                        <q-item v-if="bookAvailable" v-close-popup clickable role="menuitem" @click="bookEvent({action: 'readingList', book})"><q-item-section avatar><BookActionIcon name="shelf" /></q-item-section><q-item-section>Добавить на полку</q-item-section></q-item>
+                        <q-item v-if="bookAvailable || (book.unavailable && config.profileAuthorized && !book.discoveryMissingLocal)" v-close-popup clickable role="menuitem" @click="bookEvent({action: 'readingList', book})"><q-item-section avatar><BookActionIcon name="shelf" /></q-item-section><q-item-section>{{ book.unavailable ? 'Полки (убрать с полки)' : 'Добавить на полку' }}</q-item-section></q-item>
                         <q-item v-if="bookAvailable && config.profileAuthorized" v-close-popup clickable role="menuitem" :disable="updatingRead" @click="toggleRead"><q-item-section avatar><q-icon :name="markedRead ? 'la la-undo' : 'la la-check-circle'" /></q-item-section><q-item-section>{{ markedRead ? 'Снять отметку' : 'Прочитано' }}</q-item-section></q-item>
                     </BookQuickMenu>
                 </div>
@@ -62,9 +62,22 @@
             <div v-if="!bookAvailable && externalUrl" class="book-actions-source">
                 <q-btn color="primary" no-caps unelevated label="Открыть источник" icon="la la-external-link-alt" :href="externalUrl" target="_blank" rel="noopener noreferrer" />
             </div>
-            <p v-else-if="!bookAvailable" class="book-actions-unavailable">Книга сейчас недоступна в каталоге.</p>
+            <div v-else-if="!bookAvailable" class="book-actions-unavailable-box">
+                <p class="book-actions-unavailable">Книга сейчас недоступна в каталоге.</p>
+                <q-btn
+                    v-if="config.profileAuthorized && !book.discoveryMissingLocal"
+                    color="primary"
+                    unelevated
+                    no-caps
+                    icon="la la-exchange-alt"
+                    label="Найти замену / Перепривязать"
+                    class="book-actions-relink-btn"
+                    @click="relinkDialogVisible = true"
+                />
+            </div>
         </div>
         <BookImageDialog v-model="coverDialogVisible" :src="loadedCover" label="Обложка" />
+        <BookRelinkDialog v-if="config.profileAuthorized && book.unavailable" v-model="relinkDialogVisible" :book="book" @relinked="onBookRelinked" />
     </DialogSurface>
 </template>
 
@@ -75,6 +88,7 @@ import BookCover from './BookCover.vue';
 import BookActionIcon from './BookActionIcon.vue';
 import BookQuickMenu from './BookQuickMenu.vue';
 import BookSendButton from './BookSendButton.vue';
+import BookRelinkDialog from './BookRelinkDialog.vue';
 import LoadingMessage from '../Search/LoadingMessage/LoadingMessage.vue';
 import DialogSurface from '../share/DialogSurface.vue';
 import BookImageDialog from '../share/BookImageDialog.vue';
@@ -90,7 +104,7 @@ const previewMetadata = require('../../../shared/BookPreview');
 class BookActionsDialog extends BaseList {
     _props = {modelValue: Boolean, book: Object, genreMap: Object, embedded: Boolean};
     _options = {
-        components: {DialogSurface, BookImageDialog, BookCover, BookActionIcon, BookQuickMenu, BookSendButton, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
+        components: {DialogSurface, BookImageDialog, BookCover, BookActionIcon, BookQuickMenu, BookSendButton, BookRelinkDialog, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
         emits: ['update:modelValue', 'listEvent', 'navigate', 'details', 'updated'],
         watch: {
             modelValue(value) {this.dialogVisible = value;},
@@ -110,6 +124,7 @@ class BookActionsDialog extends BaseList {
     };
     dialogVisible = false;
     coverDialogVisible = false;
+    relinkDialogVisible = false;
     loadedCover = '';
     list = {liberamaReady: false};
     downloadFormat = 'raw';
@@ -284,6 +299,11 @@ class BookActionsDialog extends BaseList {
         if (this.embedded) this.$emit('updated');
         else this.dialogVisible = false;
     }
+    onBookRelinked() {
+        this.relinkDialogVisible = false;
+        this.$emit('updated');
+        if (!this.embedded) this.dialogVisible = false;
+    }
     async toggleRead() {
         if (this.updatingRead) return;
         this.updatingRead = true;
@@ -340,7 +360,9 @@ h2 {font-size: 23px; font-weight: 550; line-height: 1.35; margin: 0 0 10px; over
 .book-actions-download {display: flex; align-items: center; gap: 9px; text-decoration: none; color: var(--app-primary); border: 1px solid var(--app-border);}
 .book-actions-formats {margin-top: 16px; max-width: 340px;}
 .book-actions-source {padding-block-start: 20px;}
-.book-actions-unavailable {margin: 20px 0 0; color: var(--app-muted);}
+.book-actions-unavailable-box {display: flex; flex-direction: column; align-items: flex-start; gap: 12px; margin: 20px 0 0;}
+.book-actions-unavailable {margin: 0; color: var(--app-muted);}
+.book-actions-relink-btn {border-radius: 12px; min-height: 42px; padding: 8px 16px;}
 .book-actions-annotation {margin: 20px 0 0; padding: 16px 0 0; border-top: 1px solid var(--app-border);}
 .book-actions-annotation h3 {font-size: 14px; font-weight: 600; margin: 0 0 10px;}
 .book-actions-annotation-text {white-space: pre-line; overflow-wrap: anywhere; font-size: 14px; line-height: 1.65; margin: 0;}

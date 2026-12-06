@@ -3607,13 +3607,17 @@ class WebWorker {
         const limit = Math.max(1, Math.min(500, Number(options.limit || 200) || 200));
         const offset = Math.max(0, Math.trunc(Number(options.offset) || 0));
 
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        const restriction = profileGenreFilter.normalizeFilter(user?.genreFilter, {isAdmin: !!user?.isAdmin});
+        const filterActive = profileGenreFilter.isActive(restriction);
+
         const counters = {
             all: 0,
             reading: 0,
             read: 0,
             hidden: 0,
         };
-        const rows = Object.entries(progressMap)
+        const rawRows = Object.entries(progressMap)
             .map(([bookUid, progress]) => {
                 bookUid = String(bookUid || '').trim();
                 if (!bookUid || (progress && progress.relinkedTo))
@@ -3622,34 +3626,42 @@ class WebWorker {
                 const percent = Math.max(0, Math.min(1, Number(normalizedProgress.percent || 0) || 0));
                 const hidden = normalizedProgress.hidden === true;
                 const rowState = hidden ? 'hidden' : (percent >= READ_PERCENT ? 'read' : 'reading');
-                counters.all++;
-                counters[rowState]++;
                 return {
                     bookUid,
                     progress: Object.assign(normalizedProgress, {percent, hidden}),
                     state: rowState,
                 };
             })
-            .filter(item => item && (item.state === state ||
-                (state === 'all' && (options.excludeHidden !== true || item.state !== 'hidden'))));
+            .filter(Boolean);
 
         const items = [];
-        for (const item of rows) {
+        for (const item of rawRows) {
             const book = await this.getBookRecordByUid(item.bookUid);
+            if (filterActive && (!book || !profileGenreFilter.allowsBook(restriction, book)))
+                continue;
+            counters.all++;
+            counters[item.state]++;
+            if (!(item.state === state || (state === 'all' && (options.excludeHidden !== true || item.state !== 'hidden'))))
+                continue;
+            const unavailable = !book;
             const metadata = book || {};
+            const savedTitle = String(item.progress.bookTitle || '').trim();
+            const savedAuthor = String(item.progress.bookAuthor || '').trim();
+            const savedSeries = String(item.progress.bookSeries || '').trim();
+            const savedExt = String(item.progress.bookExt || '').trim();
 
             const resultItem = {
                 bookUid: item.bookUid,
-                title: metadata.title || (book ? 'Без названия' : 'Книга недоступна'),
-                author: metadata.author || '',
-                series: metadata.series || '',
+                title: unavailable ? (savedTitle || 'Книга недоступна') : (metadata.title || 'Без названия'),
+                author: unavailable ? savedAuthor : (metadata.author || ''),
+                series: unavailable ? savedSeries : (metadata.series || ''),
                 serno: metadata.serno || '',
-                ext: metadata.ext || '',
+                ext: unavailable ? savedExt : (metadata.ext || ''),
                 librate: metadata.librate || 0,
                 del: metadata.del || 0,
                 genre: metadata.genre || '',
                 publishedYear: previewMetadata.year(metadata.publishedYear) || previewMetadata.year(metadata.year),
-                unavailable: !book,
+                unavailable,
                 percent: item.progress.percent,
                 hidden: item.progress.hidden === true,
                 state: item.state,
@@ -5455,14 +5467,25 @@ class WebWorker {
         if (await this.getBookRecordByUid(bookUid))
             throw new Error('Исходная книга доступна. Перенос не требуется');
         const replacement = await this.getBookRecordByUid(replacementBookUid);
-        if (!replacement || String(replacement.ext || '').toLowerCase() !== 'fb2')
-            throw new Error('Выберите доступную книгу в формате FB2');
-        return await this.readingListStore.relinkReaderBook(userId, bookUid, replacementBookUid, baseRevision);
+        const ext = String(replacement?.ext || '').toLowerCase();
+        if (!replacement || (ext !== 'fb2' && ext !== 'epub'))
+            throw new Error('Выберите доступную книгу в формате FB2 или EPUB');
+        return await this.readingListStore.relinkReaderBook(userId, bookUid, replacementBookUid, baseRevision, replacement);
     }
 
     async updateReaderProgress(userId = '', bookUid = '', patch = {}) {
         this.checkMyState();
-        const progress = await this.readingListStore.updateReaderProgress(userId, bookUid, patch);
+        let nextPatch = patch || {};
+        if (bookUid && (!nextPatch.bookTitle || !nextPatch.bookExt)) {
+            const book = await this.getBookRecordByUid(bookUid).catch(() => null);
+            if (book) {
+                nextPatch = Object.assign(
+                    this.readingListStore.bookMetaSnapshot(book),
+                    nextPatch
+                );
+            }
+        }
+        const progress = await this.readingListStore.updateReaderProgress(userId, bookUid, nextPatch);
         return {progress};
     }
 
@@ -5581,15 +5604,39 @@ class WebWorker {
         const books = [];
         for (let offset = 0; offset < listEntries.length; offset += 500) {
             const chunk = listEntries.slice(offset, offset + 500);
-            const read = new Map(chunk.map(entry => [entry.bookUid, !!entry.read]));
             const uids = chunk.map(entry => entry.bookUid);
             const rows = this.db.booksByUids ? await this.db.booksByUids(uids)
                 : await this.db.select({table:'book',where:`@@hash('_uid', ${this.db.esc(uids)})`});
-            for (const book of rows) {
-                book._readingListRead = read.get(book._uid);
-                const progress = progressByBook[book._uid];
-                book._readerProgress = progress ? {percent: progress.percent, started: !!progress.updatedAt} : null;
-                books.push(book);
+            const byUid = new Map(rows.map(book => [book._uid, book]));
+            for (const entry of chunk) {
+                const progress = progressByBook[entry.bookUid];
+                const found = byUid.get(entry.bookUid);
+                if (found) {
+                    found._readingListRead = !!entry.read;
+                    found._readerProgress = progress ? {percent: progress.percent, started: !!progress.updatedAt} : null;
+                    books.push(found);
+                } else {
+                    const savedTitle = String(entry.bookTitle || progress?.bookTitle || '').trim();
+                    const savedAuthor = String(entry.bookAuthor || progress?.bookAuthor || '').trim();
+                    const savedSeries = String(entry.bookSeries || progress?.bookSeries || '').trim();
+                    const savedExt = String(entry.bookExt || progress?.bookExt || '').trim();
+                    books.push({
+                        _uid: entry.bookUid,
+                        title: savedTitle || 'Книга недоступна',
+                        author: savedAuthor,
+                        series: savedSeries,
+                        ext: savedExt,
+                        unavailable: true,
+                        _readingListRead: !!entry.read,
+                        _readerProgress: progress ? {percent: progress.percent, started: !!progress.updatedAt} : null,
+                        ...(progress ? {
+                            percent: Number(progress.percent) || 0,
+                            revision: Number(progress.revision) || 0,
+                            hidden: progress.hidden === true,
+                            textSnippet: String(progress.textSnippet || '').trim().slice(0, 240),
+                        } : {}),
+                    });
+                }
             }
         }
 
@@ -5670,11 +5717,14 @@ class WebWorker {
     async updateReadingListBook(userId = '', listId, bookUid, enabled) {
         this.checkMyState();
 
-        const book = await this.getBookRecordByUid(bookUid);
-        if (!book)
-            throw new Error('404 Файл не найден');
+        let book = null;
+        if (enabled) {
+            book = await this.getBookRecordByUid(bookUid);
+            if (!book)
+                throw new Error('404 Файл не найден');
+        }
 
-        const item = await this.readingListStore.setBookMembership(userId, listId, bookUid, enabled);
+        const item = await this.readingListStore.setBookMembership(userId, listId, bookUid, enabled, book);
         return {
             list: this.readingListStore.listStats(item),
             bookUid,

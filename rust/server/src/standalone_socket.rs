@@ -777,10 +777,19 @@ impl Socket {
                 let default_patch = json!({});
                 let patch = (action == "update-reader-progress")
                     .then(|| request.get("progress").unwrap_or(&default_patch));
+                let uid = text(&request, "bookUid");
+                let book = if patch.is_some() && !uid.trim().is_empty() {
+                    let catalogue = state.index.catalogue.read().expect("open catalogue");
+                    catalogue
+                        .as_ref()
+                        .and_then(|cat| cat.browser_book(uid.trim()).ok().flatten())
+                } else {
+                    None
+                };
                 state
                     .access
                     .with_profile(profile_request, |store, owner, stamp| {
-                        store.request(owner, stamp, text(&request, "bookUid"), patch)
+                        store.request_with_book(owner, stamp, uid, patch, book.as_ref())
                     })
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
@@ -842,6 +851,14 @@ impl Socket {
                 }
                 let title = truncate(text(&request, "title").trim(), 200);
                 let author = truncate(text(&request, "author").trim(), 200);
+                let requested_ext = text(&request, "ext").trim().to_lowercase();
+                let ext_filter = if requested_ext.is_empty() {
+                    "fb2,epub"
+                } else if requested_ext == "fb2" || requested_ext == "epub" {
+                    requested_ext.as_str()
+                } else {
+                    return fault("Выберите формат FB2 или EPUB");
+                };
                 if title.is_empty() && author.is_empty() {
                     return fault("Укажите название или автора");
                 }
@@ -849,7 +866,7 @@ impl Socket {
                     state,
                     "bookSearch",
                     &json!({
-                        "query":{"title":title,"author":author,"ext":"fb2","del":"0","limit":20,"offset":0}
+                        "query":{"title":title,"author":author,"ext":ext_filter,"del":"0","limit":20,"offset":0}
                     }),
                     &restriction,
                 )
@@ -867,15 +884,23 @@ impl Socket {
                         return Err("Исходная книга доступна. Перенос не требуется".into());
                     }
                     let Some(row) = catalogue.browser_book(target)? else {
-                        return Err("Выберите доступную книгу в формате FB2".into());
+                        return Err("Выберите доступную книгу в формате FB2 или EPUB".into());
                     };
                     if !restriction.allows_book_value(&row) {
                         return Err(RESTRICTED_BOOK_ERROR.into());
                     }
-                    if !text(&row, "ext").eq_ignore_ascii_case("fb2") {
-                        return Err("Выберите доступную книгу в формате FB2".into());
+                    let ext = text(&row, "ext");
+                    if !ext.eq_ignore_ascii_case("fb2") && !ext.eq_ignore_ascii_case("epub") {
+                        return Err("Выберите доступную книгу в формате FB2 или EPUB".into());
                     }
-                    store.relink_progress(owner, stamp, source, target, &request["baseRevision"])
+                    store.relink_progress_with_meta(
+                        owner,
+                        stamp,
+                        source,
+                        target,
+                        &request["baseRevision"],
+                        Some(&row),
+                    )
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "delete-reader-progress" | "forget-hidden-book" | "clear-reader-progress" => state

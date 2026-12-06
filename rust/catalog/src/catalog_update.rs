@@ -20,7 +20,9 @@ use crate::folder_index::{CacheStaging, FolderCache};
 use crate::folder_inventory::Entry;
 use crate::inpx_filter::Filter;
 use crate::jemba::write_updated_books;
-use crate::jemba_identity::{BookRows, Identity, physical_identity};
+use crate::jemba_identity::{
+    BookRows, FallbackKeys, Identity, fallback_keys, physical_identity,
+};
 use crate::store::{BookStore, BookStoreWriter, write_store};
 use crate::wide_search::{source_order, write_book_order};
 
@@ -167,7 +169,46 @@ struct Previous {
     books: Vec<OldBook>,
     by_uid: HashMap<Rc<str>, usize>,
     physical: HashMap<Rc<str>, ByIdentity>,
+    fallback_libid: HashMap<[u8; 16], Option<usize>>,
+    fallback_file: HashMap<[u8; 16], Option<usize>>,
+    fallback_folder: HashMap<[u8; 16], Option<usize>>,
+    reserved_exact: Vec<bool>,
     max_id: u32,
+}
+
+fn insert_unique_fallback(
+    map: &mut HashMap<[u8; 16], Option<usize>>,
+    key: Option<[u8; 16]>,
+    index: usize,
+) {
+    if let Some(key) = key {
+        map.entry(key)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(index));
+    }
+}
+
+fn record_incoming_fallback(
+    previous_map: &mut HashMap<[u8; 16], Option<usize>>,
+    seen_map: &mut HashMap<[u8; 16], String>,
+    key: Option<[u8; 16]>,
+    marker: &str,
+) {
+    let Some(key) = key else {
+        return;
+    };
+    if previous_map.get(&key).copied().flatten().is_none() {
+        return;
+    }
+    match seen_map.get(&key) {
+        None => {
+            seen_map.insert(key, marker.to_owned());
+        }
+        Some(existing) if existing == marker => (),
+        Some(_) => {
+            previous_map.insert(key, None);
+        }
+    }
 }
 
 impl Previous {
@@ -176,6 +217,10 @@ impl Previous {
             books: Vec::with_capacity(count),
             by_uid: HashMap::with_capacity(count),
             physical: HashMap::with_capacity(count),
+            fallback_libid: HashMap::new(),
+            fallback_file: HashMap::new(),
+            fallback_folder: HashMap::new(),
+            reserved_exact: Vec::new(),
             max_id: 0,
         }
     }
@@ -232,6 +277,10 @@ impl Previous {
                 },
             }
         }
+        let fallbacks = row.fallback_keys();
+        insert_unique_fallback(&mut previous.fallback_libid, fallbacks.libid, index);
+        insert_unique_fallback(&mut previous.fallback_file, fallbacks.file_size, index);
+        insert_unique_fallback(&mut previous.fallback_folder, fallbacks.folder_rel, index);
         let hash = row
             .hash
             .as_ref()
@@ -250,12 +299,7 @@ impl Previous {
         Ok(())
     }
 
-    fn identify(
-        &self,
-        parsed: &str,
-        identity: &str,
-        seen: &HashSet<String>,
-    ) -> (String, Option<usize>) {
+    fn match_exact(&self, parsed: &str, identity: &str) -> (Option<usize>, bool, Option<usize>) {
         let by_uid = self.by_uid.get(parsed).copied();
         let uid_matches =
             by_uid.is_some_and(|index| self.books[index].identity.as_ref() == identity);
@@ -268,10 +312,168 @@ impl Previous {
                 None => None,
             }
         };
+        (by_uid, uid_matches, prior)
+    }
+
+    fn reserve_incoming(
+        &mut self,
+        request: &UpdateRequest,
+        folders: &[Option<PreparedFolder>],
+    ) -> Result<()> {
+        if self.books.is_empty() {
+            return Ok(());
+        }
+        self.reserved_exact = vec![false; self.books.len()];
+        let mut seen_libid = HashMap::new();
+        let mut seen_file = HashMap::new();
+        let mut seen_folder = HashMap::new();
+        let mut inspect_row = |mut row: Record, source: &Source, is_folder: bool| -> Result<()> {
+            let parsed = field(&row, "_uid").to_owned();
+            if parsed.is_empty() {
+                return Ok(());
+            }
+            let identity = if is_folder {
+                String::new()
+            } else {
+                physical_identity(
+                    &source.id,
+                    field(&row, "folder"),
+                    field(&row, "file"),
+                    field(&row, "ext"),
+                    number(&row, "insno"),
+                    field(&row, "libid"),
+                    field(&row, "sourcelib"),
+                )?
+            };
+            row.insert("sourceId".into(), source.id.as_str().into());
+            row.insert("sourceName".into(), source.name.as_str().into());
+            row.insert("sourceLibDir".into(), source.lib_dir.as_str().into());
+            if !row_passes_filters(request, &row)? {
+                return Ok(());
+            }
+            let (_, _, exact) = self.match_exact(&parsed, &identity);
+            if let Some(index) = exact {
+                self.reserved_exact[index] = true;
+                return Ok(());
+            }
+            let fallbacks = fallback_keys(
+                &source.id,
+                field(&row, "folder"),
+                field(&row, "file"),
+                field(&row, "ext"),
+                number(&row, "size"),
+                field(&row, "libid"),
+                field(&row, "sourcelib"),
+            )?;
+            let marker = if identity.is_empty() {
+                parsed.as_str()
+            } else {
+                identity.as_str()
+            };
+            if is_folder {
+                record_incoming_fallback(
+                    &mut self.fallback_folder,
+                    &mut seen_folder,
+                    fallbacks.folder_rel,
+                    marker,
+                );
+                record_incoming_fallback(
+                    &mut self.fallback_file,
+                    &mut seen_file,
+                    fallbacks.file_size,
+                    marker,
+                );
+            } else {
+                record_incoming_fallback(
+                    &mut self.fallback_libid,
+                    &mut seen_libid,
+                    fallbacks.libid,
+                    marker,
+                );
+                record_incoming_fallback(
+                    &mut self.fallback_file,
+                    &mut seen_file,
+                    fallbacks.file_size,
+                    marker,
+                );
+            }
+            Ok(())
+        };
+
+        for (source, folder) in request.sources.iter().zip(folders.iter()) {
+            if let Some(folder) = folder {
+                for entry in &folder.entries {
+                    let row = serde_json::from_str(folder.cache.record(&entry.relative)?.get())?;
+                    inspect_row(row, source, true)?;
+                }
+            } else {
+                let path = source.inpx.as_ref().ok_or("missing INPX source path")?;
+                let mut archive = Archive::open(BufReader::new(File::open(path)?))?;
+                archive
+                    .scan(|event| {
+                        if let Event::Record(row) = event {
+                            inspect_row(row, source, false)
+                                .map_err(|e| io::Error::other(e.to_string()))?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        for map in [
+            &mut self.fallback_libid,
+            &mut self.fallback_file,
+            &mut self.fallback_folder,
+        ] {
+            map.retain(|_, slot| slot.is_some_and(|index| !self.reserved_exact[index]));
+        }
+        Ok(())
+    }
+
+    fn resolve_fallback(
+        &self,
+        map: &HashMap<[u8; 16], Option<usize>>,
+        key: Option<[u8; 16]>,
+        seen: &HashSet<String>,
+    ) -> Option<usize> {
+        let index = key.and_then(|key| map.get(&key).copied().flatten())?;
+        if self.reserved_exact.get(index).copied().unwrap_or(false)
+            || seen.contains(self.books[index].uid.as_ref())
+        {
+            return None;
+        }
+        Some(index)
+    }
+
+    fn identify(
+        &self,
+        parsed: &str,
+        identity: &str,
+        fallbacks: &FallbackKeys,
+        is_folder: bool,
+        seen: &HashSet<String>,
+    ) -> (String, Option<usize>) {
+        let (by_uid, uid_matches, prior) = self.match_exact(parsed, identity);
         if let Some(index) = prior
             && !seen.contains(self.books[index].uid.as_ref())
         {
             return (self.books[index].uid.to_string(), Some(index));
+        }
+        if prior.is_none() {
+            let fallback = if is_folder {
+                self.resolve_fallback(&self.fallback_folder, fallbacks.folder_rel, seen)
+                    .or_else(|| {
+                        self.resolve_fallback(&self.fallback_file, fallbacks.file_size, seen)
+                    })
+            } else {
+                self.resolve_fallback(&self.fallback_libid, fallbacks.libid, seen)
+                    .or_else(|| {
+                        self.resolve_fallback(&self.fallback_file, fallbacks.file_size, seen)
+                    })
+            };
+            if let Some(index) = fallback {
+                return (self.books[index].uid.to_string(), Some(index));
+            }
         }
         if !identity.is_empty() {
             if !self.physical.contains_key(identity)
@@ -297,6 +499,29 @@ impl Previous {
         }
         (parsed.into(), None)
     }
+}
+
+fn row_passes_filters(request: &UpdateRequest, row: &Record) -> Result<bool> {
+    if let Some(filter) = &request.record_filter
+        && !filter.includes(row)?
+    {
+        return Ok(false);
+    }
+    let author = field(row, "author");
+    if request.include_authors.is_some() || !request.exclude_authors.is_empty() {
+        let author = lower(if author.is_empty() { "?" } else { author });
+        if request
+            .include_authors
+            .as_ref()
+            .is_some_and(|included| !included.contains(author.as_ref()))
+            || author
+                .split(',')
+                .any(|name| request.exclude_authors.contains(name))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct ChangedBook {
@@ -353,35 +578,29 @@ impl Import<'_> {
                 field(&row, "sourcelib"),
             )?
         };
+        let fallbacks = fallback_keys(
+            &source.id,
+            field(&row, "folder"),
+            field(&row, "file"),
+            field(&row, "ext"),
+            number(&row, "size"),
+            field(&row, "libid"),
+            field(&row, "sourcelib"),
+        )?;
         row.insert("sourceId".into(), source.id.as_str().into());
         row.insert("sourceName".into(), source.name.as_str().into());
         row.insert("sourceLibDir".into(), source.lib_dir.as_str().into());
         if !identity.is_empty() {
             row.insert("_legacyUid".into(), parsed.as_str().into());
         }
-        let (uid, prior) = self.previous.identify(&parsed, &identity, &self.seen);
+        let (uid, prior) =
+            self.previous
+                .identify(&parsed, &identity, &fallbacks, folder, &self.seen);
         if uid != parsed {
             row.insert("_uid".into(), uid.as_str().into());
         }
-        if let Some(filter) = &self.request.record_filter
-            && !filter.includes(&row)?
-        {
+        if !row_passes_filters(self.request, &row)? {
             return Ok(());
-        }
-        let author = field(&row, "author");
-        if self.request.include_authors.is_some() || !self.request.exclude_authors.is_empty() {
-            let author = lower(if author.is_empty() { "?" } else { author });
-            if self
-                .request
-                .include_authors
-                .as_ref()
-                .is_some_and(|included| !included.contains(author.as_ref()))
-                || author
-                    .split(',')
-                    .any(|name| self.request.exclude_authors.contains(name))
-            {
-                return Ok(());
-            }
         }
         if !self.seen.insert(uid.clone()) {
             return Ok(());
@@ -716,6 +935,7 @@ pub(crate) fn prepare_update_reporting<'a>(
         None
     };
     let previous_count = previous.books.len();
+    previous.reserve_incoming(request, &folders)?;
     let mut caches = CacheStaging::new(directory);
     let mut import = Import {
         request,
@@ -786,9 +1006,20 @@ pub(crate) fn prepare_update_reporting<'a>(
         books,
         by_uid,
         physical,
+        fallback_libid,
+        fallback_file,
+        fallback_folder,
+        reserved_exact,
         ..
     } = previous;
-    drop((by_uid, physical));
+    drop((
+        by_uid,
+        physical,
+        fallback_libid,
+        fallback_file,
+        fallback_folder,
+        reserved_exact,
+    ));
     let expected = previous_count - records_removed + new_count;
     output(
         json!({"job":"book order","jobMessage":"Сохранение порядка книг","jobStep":1,"progress":0}),
@@ -860,4 +1091,120 @@ pub(crate) fn prepare_update_reporting<'a>(
         records_changed,
         records_removed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use serde_json::json;
+
+    use super::{Previous, record_incoming_fallback};
+    use crate::jemba_identity::{Identity, fallback_keys, physical_identity};
+
+    fn identity_row(value: serde_json::Value) -> Identity {
+        serde_json::from_value(value).expect("valid identity row")
+    }
+
+    #[test]
+    fn fallback_preserves_uid_on_repack_and_prevents_duplicate_theft() {
+        let mut previous = Previous::new(4);
+        previous
+            .add(
+                1,
+                &identity_row(json!({
+                    "id": 1, "_uid": "uid-libid", "sourceId": "main",
+                    "folder": "d.fb2-001.zip", "file": "101", "ext": "fb2",
+                    "insno": 0, "size": 5000, "libid": "L101", "sourcelib": "flibusta"
+                })),
+            )
+            .unwrap();
+        previous
+            .add(
+                2,
+                &identity_row(json!({
+                    "id": 2, "_uid": "uid-size", "sourceId": "main",
+                    "folder": "d.fb2-002.zip", "file": "202", "ext": "fb2",
+                    "insno": 0, "size": 7777, "libid": "", "sourcelib": ""
+                })),
+            )
+            .unwrap();
+        previous
+            .add(
+                3,
+                &identity_row(json!({
+                    "id": 3, "_uid": "uid-kept", "sourceId": "main",
+                    "folder": "keep.zip", "file": "303", "ext": "fb2",
+                    "insno": 0, "size": 9999, "libid": "L303", "sourcelib": "flibusta"
+                })),
+            )
+            .unwrap();
+        previous
+            .add(
+                4,
+                &identity_row(json!({
+                    "id": 4, "_uid": "uid-folder", "sourceId": "own",
+                    "folder": "sci-fi", "file": "dune", "ext": "epub",
+                    "insno": 0, "size": 12345, "libid": "", "sourcelib": ""
+                })),
+            )
+            .unwrap();
+        // Mark book 3 as reserved because its exact physical archive still exists.
+        previous.reserved_exact = vec![false, false, true, false];
+        for map in [
+            &mut previous.fallback_libid,
+            &mut previous.fallback_file,
+            &mut previous.fallback_folder,
+        ] {
+            map.retain(|_, slot| slot.is_some_and(|index| !previous.reserved_exact[index]));
+        }
+
+        let seen = HashSet::new();
+        // 1. Repacked archive matches via libid fallback.
+        let phys1 = physical_identity("main", "fb2-001.zip", "101", "fb2", 0, "L101", "flibusta")
+            .unwrap();
+        let fb1 = fallback_keys("main", "fb2-001.zip", "101", "fb2", 5000, "L101", "flibusta")
+            .unwrap();
+        assert_eq!(
+            previous.identify("new-parsed-1", &phys1, &fb1, false, &seen),
+            ("uid-libid".into(), Some(0))
+        );
+
+        // 2. Repacked archive without libid matches via (source, file, ext, size).
+        let phys2 = physical_identity("main", "fb2-002.zip", "202", "fb2", 0, "", "").unwrap();
+        let fb2 = fallback_keys("main", "fb2-002.zip", "202", "fb2", 7777, "", "").unwrap();
+        assert_eq!(
+            previous.identify("new-parsed-2", &phys2, &fb2, false, &seen),
+            ("uid-size".into(), Some(1))
+        );
+
+        // 3. Duplicate copy in a new archive must NOT steal uid-kept while keep.zip remains.
+        let phys3_dup =
+            physical_identity("main", "a-dup.zip", "303", "fb2", 0, "L303", "flibusta").unwrap();
+        let fb3_dup =
+            fallback_keys("main", "a-dup.zip", "303", "fb2", 9999, "L303", "flibusta").unwrap();
+        let (dup_uid, dup_prior) =
+            previous.identify("new-parsed-3", &phys3_dup, &fb3_dup, false, &seen);
+        assert_ne!(dup_uid, "uid-kept");
+        assert_eq!(dup_prior, None);
+        let phys3_exact =
+            physical_identity("main", "keep.zip", "303", "fb2", 0, "L303", "flibusta").unwrap();
+        assert_eq!(
+            previous.identify("old-parsed-3", &phys3_exact, &fb3_dup, false, &seen),
+            ("uid-kept".into(), Some(2))
+        );
+
+        // 4. Folder source relocated to another mount path keeps its UID via relative fallback.
+        let fb4 = fallback_keys("own", "sci-fi", "dune", "epub", 12345, "", "").unwrap();
+        assert_eq!(
+            previous.identify("new-folder-mount-uid", "", &fb4, true, &seen),
+            ("uid-folder".into(), Some(3))
+        );
+
+        // 5. Two different incoming copies with the same fallback key invalidate 1:1 matching.
+        let mut seen_in = std::collections::HashMap::new();
+        record_incoming_fallback(&mut previous.fallback_libid, &mut seen_in, fb1.libid, "a");
+        record_incoming_fallback(&mut previous.fallback_libid, &mut seen_in, fb1.libid, "b");
+        assert_eq!(previous.fallback_libid.get(&fb1.libid.unwrap()), Some(&None));
+    }
 }

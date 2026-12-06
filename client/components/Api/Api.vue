@@ -919,8 +919,10 @@ class Api {
         return await this.request({action: 'relink-reader-book', bookUid, replacementBookUid, baseRevision}, 120);
     }
 
-    async searchReaderReplacement(title, author) {
-        return await this.request({action: 'search-reader-replacement', title, author}, 30);
+    async searchReaderReplacement(title, author, ext = '') {
+        const payload = {action: 'search-reader-replacement', title, author};
+        if (ext) payload.ext = ext;
+        return await this.request(payload, 30);
     }
 
     async deleteReaderProgress(bookUid) {

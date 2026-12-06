@@ -80,9 +80,12 @@ pub(super) fn reading_library(
     };
     let mut counts = HashMap::from([("all", 0), ("reading", 0), ("read", 0), ("hidden", 0)]);
     let include_hidden = options["excludeHidden"] != true;
-    let mut selected = Vec::new();
+    let restriction =
+        GenreFilter::from_stored(&user["genreFilter"], super::profiles::is_admin(user));
+    let mut raw_entries = Vec::new();
     for (uid, progress) in user["readerProgress"].as_object().into_iter().flatten() {
-        if uid.trim().is_empty() || !string(&progress["relinkedTo"]).is_empty() {
+        let uid = uid.trim();
+        if uid.is_empty() || !string(&progress["relinkedTo"]).is_empty() {
             continue;
         }
         let percent = number(&progress["percent"]).clamp(0.0, 1.0);
@@ -94,88 +97,81 @@ pub(super) fn reading_library(
         } else {
             "reading"
         };
-        *counts.get_mut("all").expect("all counter") += 1;
-        *counts.get_mut(status).expect("status counter") += 1;
-        if state == status || (state == "all" && (include_hidden || !hidden)) {
-            selected.push((uid.trim(), progress, status, percent));
-        }
+        raw_entries.push((uid, progress, status, percent, hidden));
     }
-    let newest = match sort {
-        "updatedDesc" => Some(true),
-        "updatedAsc" => Some(false),
-        _ => None,
-    };
-    let limited_count = if let Some(descending) = newest.filter(|_| query.is_empty()) {
-        let count = selected.len();
-        selected.sort_by(|left, right| {
-            let order = string(&left.1["updatedAt"]).cmp(string(&right.1["updatedAt"]));
-            if descending { order.reverse() } else { order }
-        });
-        selected.drain(..offset.min(count));
-        selected.truncate(limit);
-        Some(count)
-    } else {
-        None
-    };
-    let restriction =
-        GenreFilter::from_stored(&user["genreFilter"], super::profiles::is_admin(user));
+
     let mut items = Vec::new();
-    for chunk in selected.chunks(500) {
-        let mut books: HashMap<_, _> = catalogue
-            .browser_books_by_uid(chunk.iter().map(|row| row.0))?
-            .into_iter()
-            .filter(|row| restriction.allows_book_value(row))
-            .map(|row| (string(&row["_uid"]).to_owned(), row))
-            .collect();
-        for &(uid, progress, status, percent) in chunk {
-            let book = books.remove(uid);
-            if restriction.is_active() && book.is_none() {
-                continue;
-            }
-            let unavailable = book.is_none();
-            let mut metadata = book.unwrap_or(Value::Null);
-            if let Some(override_) = data["metadataOverrides"][uid]
-                .as_object()
-                .filter(|_| !unavailable)
-            {
-                for field in ["title", "author", "series", "serno"] {
-                    if let Some(value) = override_.get(field) {
-                        metadata[field] = value.clone();
-                    }
+    let limited_count = if restriction.is_active() {
+        let mut resolved = Vec::new();
+        for chunk in raw_entries.chunks(500) {
+            let mut books: HashMap<_, _> = catalogue
+                .browser_books_by_uid(chunk.iter().map(|row| row.0))?
+                .into_iter()
+                .filter(|row| restriction.allows_book_value(row))
+                .map(|row| (string(&row["_uid"]).to_owned(), row))
+                .collect();
+            for &(uid, progress, status, percent, hidden) in chunk {
+                let Some(book) = books.remove(uid) else {
+                    continue;
+                };
+                *counts.get_mut("all").expect("all counter") += 1;
+                *counts.get_mut(status).expect("status counter") += 1;
+                if state == status || (state == "all" && (include_hidden || !hidden)) {
+                    resolved.push((uid, progress, status, percent, Some(book)));
                 }
             }
-            let title = match string(&metadata["title"]) {
-                "" if unavailable => "Книга недоступна",
-                "" => "Без названия",
-                title => title,
-            };
-            let author = string(&metadata["author"]);
-            let series = string(&metadata["series"]);
-            if !query.is_empty()
-                && !format!("{title} {author} {series}")
-                    .to_lowercase()
-                    .contains(&query)
-            {
-                continue;
-            }
-            let snip: String = string(&progress["textSnippet"])
-                .trim()
-                .chars()
-                .take(240)
-                .collect();
-            let serno = match &metadata["serno"] {
-                Value::Null => json!(""),
-                value if value == 0 => json!(""),
-                value => value.clone(),
-            };
-            items.push(json!({"bookUid":uid,"title":title,"author":author,"series":series,"serno":serno,
-                    "ext":string(&metadata["ext"]),"librate":number(&metadata["librate"]),"del":number(&metadata["del"]),
-                    "genre":string(&metadata["genre"]),"publishedYear":year(&metadata["publishedYear"]).or_else(|| year(&metadata["year"])).unwrap_or_default(),
-                    "unavailable":unavailable,"percent":percent,"hidden":status=="hidden","state":status,
-                    "revision":number(&progress["revision"]),"sectionId":string(&progress["sectionId"]).trim(),
-                    "textSnippet":snip,"updatedAt":string(&progress["updatedAt"]).trim()}));
         }
-    }
+        for (uid, progress, status, percent, book) in resolved {
+            if let Some(item) =
+                build_library_item(data, uid, progress, status, percent, book, &query)
+            {
+                items.push(item);
+            }
+        }
+        None
+    } else {
+        let mut selected = Vec::new();
+        for (uid, progress, status, percent, hidden) in raw_entries {
+            *counts.get_mut("all").expect("all counter") += 1;
+            *counts.get_mut(status).expect("status counter") += 1;
+            if state == status || (state == "all" && (include_hidden || !hidden)) {
+                selected.push((uid, progress, status, percent));
+            }
+        }
+        let newest = match sort {
+            "updatedDesc" => Some(true),
+            "updatedAsc" => Some(false),
+            _ => None,
+        };
+        let limited = if let Some(descending) = newest.filter(|_| query.is_empty()) {
+            let count = selected.len();
+            selected.sort_by(|left, right| {
+                let order = string(&left.1["updatedAt"]).cmp(string(&right.1["updatedAt"]));
+                if descending { order.reverse() } else { order }
+            });
+            selected.drain(..offset.min(count));
+            selected.truncate(limit);
+            Some(count)
+        } else {
+            None
+        };
+        for chunk in selected.chunks(500) {
+            let mut books: HashMap<_, _> = catalogue
+                .browser_books_by_uid(chunk.iter().map(|row| row.0))?
+                .into_iter()
+                .map(|row| (string(&row["_uid"]).to_owned(), row))
+                .collect();
+            for &(uid, progress, status, percent) in chunk {
+                let book = books.remove(uid);
+                if let Some(item) =
+                    build_library_item(data, uid, progress, status, percent, book, &query)
+                {
+                    items.push(item);
+                }
+            }
+        }
+        limited
+    };
     items.sort_by(|left, right| {
         let newest = || string(&right["updatedAt"]).cmp(string(&left["updatedAt"]));
         let name = |key: &str| sort_key(&left[key]).cmp(&sort_key(&right[key]));
@@ -200,6 +196,83 @@ pub(super) fn reading_library(
     Ok(json!({"state":state,"query":query,"sort":sort,
             "progressGeneration":number(&user["readerProgressGeneration"]).max(0.0) as u64,
             "counters":counts,"count":count,"items":items}))
+}
+
+fn build_library_item(
+    data: &Value,
+    uid: &str,
+    progress: &Value,
+    status: &str,
+    percent: f64,
+    book: Option<Value>,
+    query: &str,
+) -> Option<Value> {
+    let unavailable = book.is_none();
+    let mut metadata = book.unwrap_or(Value::Null);
+    if let Some(override_) = data["metadataOverrides"][uid]
+        .as_object()
+        .filter(|_| !unavailable)
+    {
+        for field in ["title", "author", "series", "serno"] {
+            if let Some(value) = override_.get(field) {
+                metadata[field] = value.clone();
+            }
+        }
+    }
+    let saved_title = string(&progress["bookTitle"]).trim();
+    let saved_author = string(&progress["bookAuthor"]).trim();
+    let saved_series = string(&progress["bookSeries"]).trim();
+    let saved_ext = string(&progress["bookExt"]).trim();
+    let title = if unavailable {
+        if saved_title.is_empty() {
+            "Книга недоступна"
+        } else {
+            saved_title
+        }
+    } else {
+        match string(&metadata["title"]) {
+            "" => "Без названия",
+            title => title,
+        }
+    };
+    let author = if unavailable {
+        saved_author
+    } else {
+        string(&metadata["author"])
+    };
+    let series = if unavailable {
+        saved_series
+    } else {
+        string(&metadata["series"])
+    };
+    let ext = if unavailable {
+        saved_ext
+    } else {
+        string(&metadata["ext"])
+    };
+    if !query.is_empty()
+        && !format!("{title} {author} {series}")
+            .to_lowercase()
+            .contains(query)
+    {
+        return None;
+    }
+    let snip: String = string(&progress["textSnippet"])
+        .trim()
+        .chars()
+        .take(240)
+        .collect();
+    let serno = match &metadata["serno"] {
+        Value::Null => json!(""),
+        value if value == 0 => json!(""),
+        value => value.clone(),
+    };
+    Some(json!({"bookUid":uid,"title":title,"author":author,"series":series,"serno":serno,
+            "ext":ext,"librate":number(&metadata["librate"]),"del":number(&metadata["del"]),
+            "genre":string(&metadata["genre"]),"publishedYear":year(&metadata["publishedYear"]).or_else(|| year(&metadata["year"])).unwrap_or_default(),
+            "unavailable":unavailable,"percent":percent,"hidden":status=="hidden","state":status,
+            "revision":number(&progress["revision"]),"sectionId":string(&progress["sectionId"]).trim(),
+            "textSnippet":snip,"updatedAt":string(&progress["updatedAt"]).trim()}))
 }
 
 fn sort_key(value: &Value) -> String {

@@ -15,8 +15,8 @@
                 <q-item v-close-popup clickable role="menuitem" @click="library.openCard(book)">
                     <q-item-section avatar><q-icon name="la la-info-circle" /></q-item-section><q-item-section>Открыть карточку</q-item-section>
                 </q-item>
-                <q-item v-if="available" v-close-popup clickable role="menuitem" @click="library.openLists(book)">
-                    <q-item-section avatar><q-icon name="la la-bookmark" /></q-item-section><q-item-section>Добавить на полку</q-item-section>
+                <q-item v-if="available || (book.unavailable && config.profileAuthorized && !book.discoveryMissingLocal)" v-close-popup clickable role="menuitem" @click="library.openLists(book)">
+                    <q-item-section avatar><q-icon name="la la-bookmark" /></q-item-section><q-item-section>{{ book.unavailable ? 'Полки (убрать с полки)' : 'Добавить на полку' }}</q-item-section>
                 </q-item>
             </BookQuickMenu>
         </div>

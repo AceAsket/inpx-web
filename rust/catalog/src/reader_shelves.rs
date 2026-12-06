@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use time::{Date, Duration, Month, OffsetDateTime};
 
-use super::{ReaderState, now, number, string};
+use super::{BookMeta, ReaderState, now, number, string};
 use crate::catalog_entity::{SeriesVolumes, normalize_entity_text};
 use crate::genre_filter::GenreFilter;
 use crate::standalone_catalogue::Catalogue;
@@ -33,6 +33,73 @@ pub(crate) const FILTERS: &[&str] = &[
 pub(super) struct Entry {
     pub(super) book_uid: String,
     pub(super) read: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) book_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) book_author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) book_series: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) book_ext: String,
+}
+
+impl Entry {
+    pub(super) fn with_meta(book_uid: String, read: bool, meta: BookMeta) -> Self {
+        Self {
+            book_uid,
+            read,
+            book_title: meta.title,
+            book_author: meta.author,
+            book_series: meta.series,
+            book_ext: meta.ext,
+        }
+    }
+
+    pub(super) fn meta(&self) -> BookMeta {
+        BookMeta {
+            title: self.book_title.clone(),
+            author: self.book_author.clone(),
+            series: self.book_series.clone(),
+            ext: self.book_ext.clone(),
+        }
+    }
+}
+
+fn unavailable_book(uid: &str, entry: Option<&Entry>, progress: &Value) -> Value {
+    let mut meta = entry.map(Entry::meta).unwrap_or_default();
+    meta = meta.merge(BookMeta::from_saved(progress));
+    let title = if meta.title.is_empty() {
+        "Книга недоступна"
+    } else {
+        meta.title.as_str()
+    };
+    let mut book = json!({
+        "_uid": uid,
+        "title": title,
+        "author": meta.author,
+        "series": meta.series,
+        "ext": meta.ext,
+        "unavailable": true,
+    });
+    if progress.is_object() {
+        let percent = number(&progress["percent"]).clamp(0.0, 1.0);
+        let hidden = progress["hidden"] == true;
+        let state = if hidden {
+            "hidden"
+        } else if percent >= 0.999 {
+            "read"
+        } else {
+            "reading"
+        };
+        book["_readerProgress"] =
+            json!({"percent": percent, "started": truthy(&progress["updatedAt"])});
+        book["percent"] = percent.into();
+        book["state"] = state.into();
+        book["hidden"] = hidden.into();
+        book["revision"] = number(&progress["revision"]).into();
+        book["textSnippet"] = string(&progress["textSnippet"]).trim().into();
+    }
+    book
 }
 
 impl ReaderState {
@@ -104,9 +171,13 @@ impl ReaderState {
                 if restriction.is_active() && !by_uid.contains_key(&entry.book_uid) {
                     continue;
                 }
-                let mut book = by_uid
-                    .remove(&entry.book_uid)
-                    .unwrap_or_else(|| json!({"_uid":entry.book_uid,"unavailable":true}));
+                let mut book = by_uid.remove(&entry.book_uid).unwrap_or_else(|| {
+                    unavailable_book(
+                        &entry.book_uid,
+                        Some(entry),
+                        &user["readerProgress"][entry.book_uid.as_str()],
+                    )
+                });
                 book["_shelfRead"] = entry.read.into();
                 books.push(book);
             }
@@ -146,7 +217,7 @@ impl ReaderState {
             {
                 continue;
             }
-            let mut book = found.unwrap_or_else(|| json!({"_uid":uid,"unavailable":true}));
+            let mut book = found.unwrap_or_else(|| unavailable_book(uid, None, progress));
             book["percent"] = progress["percent"].clone();
             books.push(book);
             if books.len() >= 10 {
@@ -321,7 +392,16 @@ impl ReaderState {
                 let lists = request["options"]["listIds"]
                     .as_array()
                     .map(|rows| unique_strings(rows.iter().map(string)));
-                mark_books(data, index, owner, &uids, read, lists.as_deref(), &updated)?
+                mark_books(
+                    data,
+                    index,
+                    owner,
+                    &uids,
+                    read,
+                    lists.as_deref(),
+                    catalogue,
+                    &updated,
+                )?
             }
             "mark-series-read" => {
                 let restriction = user_restriction(&data["users"][index]);
@@ -333,6 +413,7 @@ impl ReaderState {
                     &uids,
                     request.get("read").is_none_or(truthy),
                     None,
+                    catalogue,
                     &updated,
                 )?;
                 result["series"] = series.into();
@@ -367,7 +448,7 @@ impl ReaderState {
                         return Err("В серии больше 5000 книг. Выберите меньший диапазон".into());
                     }
                 };
-                mark_books(data, index, owner, &uids, true, None, &updated)?
+                mark_books(data, index, owner, &uids, true, None, catalogue, &updated)?
             }
             _ => {
                 if list_id.is_empty() {
@@ -544,30 +625,46 @@ pub(super) fn detail_for(
     let restriction = user_restriction(user);
     let entries = computed_entries(row, &read_uids(data, user, owner), catalogue, &restriction)?;
     let mut books = Vec::new();
+    let mut visible_entries = Vec::with_capacity(entries.len());
     for batch in entries.chunks(500) {
-        let flags: HashMap<_, _> = batch
-            .iter()
-            .map(|entry| (entry.book_uid.as_str(), entry.read))
+        let mut by_uid: HashMap<_, _> = catalogue
+            .browser_books_by_uid(batch.iter().map(|entry| entry.book_uid.as_str()))?
+            .into_iter()
+            .filter(|book| restriction.allows_book_value(book))
+            .map(|book| (string(&book["_uid"]).to_owned(), book))
             .collect();
-        for mut book in
-            catalogue.browser_books_by_uid(batch.iter().map(|entry| entry.book_uid.as_str()))?
-        {
-            if !restriction.allows_book_value(&book) {
-                continue;
-            }
-            let uid = string(&book["_uid"]);
+        for entry in batch {
+            let uid = entry.book_uid.as_str();
             let progress = &user["readerProgress"][uid];
-            let read = flags.get(uid).copied().unwrap_or_default();
-            book["_readerProgress"] = if progress.is_object() {
-                json!({"percent":number(&progress["percent"]),"started":truthy(&progress["updatedAt"])})
-            } else {
-                Value::Null
-            };
-            book["_readingListRead"] = read.into();
-            books.push(book);
+            if let Some(mut book) = by_uid.remove(uid) {
+                if let Some(overrides) = data["metadataOverrides"][uid].as_object() {
+                    for key in ["title", "author", "series", "serno"] {
+                        if let Some(value) = overrides.get(key) {
+                            book[key] = value.clone();
+                        }
+                    }
+                }
+                book["_readerProgress"] = if progress.is_object() {
+                    json!({"percent":number(&progress["percent"]),"started":truthy(&progress["updatedAt"])})
+                } else {
+                    Value::Null
+                };
+                book["_readingListRead"] = entry.read.into();
+                books.push(book);
+                visible_entries.push(entry);
+            } else if !restriction.is_active() {
+                let mut stub = unavailable_book(uid, Some(entry), progress);
+                stub["_readingListRead"] = entry.read.into();
+                books.push(stub);
+                visible_entries.push(entry);
+            }
         }
     }
-    let mut list = stats(row, owner, &entries, "");
+    let stats_entries: Vec<Entry> = visible_entries
+        .into_iter()
+        .map(|entry| Entry::with_meta(entry.book_uid.clone(), entry.read, entry.meta()))
+        .collect();
+    let mut list = stats(row, owner, &stats_entries, "");
     let details = list.as_object_mut().expect("shelf stats");
     details.remove("containsBook");
     details.remove("readBook");
@@ -612,22 +709,28 @@ fn change_list(
             }
         }
         "update-reading-list-book" => {
-            ensure_books(catalogue, &[uid.to_owned()])?;
+            if uid.is_empty() {
+                return Err("bookUid is empty".into());
+            }
             if row["filters"].is_object() {
                 return Err(SMART_MEMBERSHIP.into());
             }
             let enabled = truthy(&request["enabled"]);
             if enabled {
+                ensure_books(catalogue, &[uid.to_owned()])?;
                 if !entries.iter().any(|entry| entry.book_uid == uid) {
                     if string(&row["name"]).trim().to_lowercase() == "на потом"
                         && data["users"][user_index]["readingGoals"]["waiting"][uid].is_null()
                     {
                         data["users"][user_index]["readingGoals"]["waiting"][uid] = updated.into();
                     }
-                    entries.push(Entry {
-                        book_uid: uid.into(),
-                        read: false,
-                    });
+                    let meta = catalogue
+                        .browser_book(uid)?
+                        .map(|book| {
+                            BookMeta::from_catalogue(&book, data["metadataOverrides"].get(uid))
+                        })
+                        .unwrap_or_default();
+                    entries.push(Entry::with_meta(uid.into(), false, meta));
                 }
             } else {
                 entries.retain(|entry| entry.book_uid != uid);
@@ -642,7 +745,7 @@ fn change_list(
             let read = truthy(&request["read"]);
             let uids = [uid.to_owned()];
             if row["filters"].is_object() {
-                mark_books(data, user_index, owner, &uids, read, None, updated)?;
+                mark_books(data, user_index, owner, &uids, read, None, catalogue, updated)?;
                 let entries = computed_entries(
                     &data["lists"][position],
                     &read_uids(data, &data["users"][user_index], owner),
@@ -656,7 +759,8 @@ fn change_list(
             if !entries.iter().any(|entry| entry.book_uid == uid) {
                 return Err("Книга не найдена в списке".into());
             }
-            set_progress(&mut data["users"][user_index], &uids, read, updated)?;
+            let meta_map = catalogue_metas(data, catalogue, &uids)?;
+            set_progress(&mut data["users"][user_index], &uids, read, &meta_map, updated)?;
             for entry in entries.iter_mut().filter(|entry| entry.book_uid == uid) {
                 entry.read = read;
             }
@@ -671,12 +775,16 @@ fn change_list(
                 .iter()
                 .map(|entry| entry.book_uid.as_str())
                 .collect();
-            let added: Vec<_> = uids
+            let missing_uids: Vec<_> = uids
                 .into_iter()
                 .filter(|uid| !existing.contains(uid.as_str()))
-                .map(|book_uid| Entry {
-                    book_uid,
-                    read: false,
+                .collect();
+            let meta_map = catalogue_metas(data, catalogue, &missing_uids)?;
+            let added: Vec<_> = missing_uids
+                .into_iter()
+                .map(|book_uid| {
+                    let meta = meta_map.get(&book_uid).cloned().unwrap_or_default();
+                    Entry::with_meta(book_uid, false, meta)
                 })
                 .collect();
             extra.extend([
@@ -694,6 +802,25 @@ fn change_list(
     Ok(extra.into())
 }
 
+fn catalogue_metas(
+    data: &Value,
+    catalogue: &Catalogue,
+    uids: &[String],
+) -> Result<HashMap<String, BookMeta>> {
+    let mut map = HashMap::new();
+    for chunk in uids.chunks(500) {
+        for book in catalogue.browser_books_by_uid(chunk.iter().map(String::as_str))? {
+            let uid = string(&book["_uid"]).to_owned();
+            if !uid.is_empty() {
+                let meta = BookMeta::from_catalogue(&book, data["metadataOverrides"].get(&uid));
+                map.insert(uid, meta);
+            }
+        }
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn mark_books(
     data: &mut Value,
     index: usize,
@@ -701,9 +828,15 @@ fn mark_books(
     uids: &[String],
     read: bool,
     lists: Option<&[String]>,
+    catalogue: &Catalogue,
     updated: &str,
 ) -> Result<Value> {
-    set_progress(&mut data["users"][index], uids, read, updated)?;
+    let meta_map = if read {
+        catalogue_metas(data, catalogue, uids)?
+    } else {
+        HashMap::new()
+    };
+    set_progress(&mut data["users"][index], uids, read, &meta_map, updated)?;
     let requested: HashSet<_> = uids.iter().map(String::as_str).collect();
     let mut changes = Vec::new();
     for row in data["lists"]
@@ -735,7 +868,13 @@ fn mark_books(
     )
 }
 
-fn set_progress(user: &mut Value, uids: &[String], read: bool, updated: &str) -> Result<()> {
+fn set_progress(
+    user: &mut Value,
+    uids: &[String],
+    read: bool,
+    meta_map: &HashMap<String, BookMeta>,
+    updated: &str,
+) -> Result<()> {
     if uids.is_empty() {
         return Err("bookUids is empty".into());
     }
@@ -753,15 +892,20 @@ fn set_progress(user: &mut Value, uids: &[String], read: bool, updated: &str) ->
         .expect("reader progress");
     for uid in uids {
         if read {
-            let revision = progress
-                .get(uid)
+            let existing = progress.get(uid);
+            let revision = existing
                 .map_or(0, |row| number(&row["revision"]).max(0.0) as u64)
                 .saturating_add(1);
-            progress.insert(
-                uid.clone(),
-                json!({"percent":1,"sectionId":"","updatedAt":updated,
-                "hidden":false,"generation":generation,"revision":revision}),
-            );
+            let mut meta = meta_map.get(uid).cloned().unwrap_or_default();
+            if let Some(old) = existing {
+                meta = meta.merge(BookMeta::from_saved(old));
+            }
+            let mut row = json!({"percent":1,"sectionId":"","updatedAt":updated,
+                "hidden":false,"generation":generation,"revision":revision});
+            if let Some(map) = row.as_object_mut() {
+                meta.write_into(map);
+            }
+            progress.insert(uid.clone(), row);
         } else {
             progress.remove(uid);
         }
@@ -805,7 +949,7 @@ fn computed_entries(
         .into_iter()
         .filter_map(|book_uid| {
             let read = read.contains(&book_uid);
-            (!unread || !read).then_some(Entry { book_uid, read })
+            (!unread || !read).then_some(Entry::with_meta(book_uid, read, BookMeta::default()))
         })
         .collect())
 }
@@ -891,9 +1035,12 @@ pub(super) fn entries(row: &Value) -> Vec<Entry> {
                 })
                 .unwrap_or_default()
                 .trim();
-            (!uid.is_empty() && seen.insert(uid)).then(|| Entry {
-                book_uid: uid.into(),
-                read: truthy(&row["read"]),
+            (!uid.is_empty() && seen.insert(uid)).then(|| {
+                Entry::with_meta(
+                    uid.into(),
+                    truthy(&row["read"]),
+                    BookMeta::from_saved(row),
+                )
             })
         })
         .collect()

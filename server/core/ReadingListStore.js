@@ -543,9 +543,38 @@ class ReadingListStore {
                 generation: Math.max(0, parseInt(row.generation, 10) || 0),
                 revision: Math.max(0, parseInt(row.revision, 10) || 0),
                 ...(row.relinkedTo ? {relinkedTo: this.normalizeBookUid(row.relinkedTo)} : {}),
+                ...this.extractSavedBookMeta(row),
             };
         }
         return result;
+    }
+
+    extractSavedBookMeta(row = {}, fallback = {}) {
+        const pick = (key, max, lower = false) => {
+            const raw = String((row && row[key]) || (fallback && fallback[key]) || '').trim().slice(0, max);
+            return lower ? raw.toLowerCase() : raw;
+        };
+        const out = {};
+        const bookTitle = pick('bookTitle', 240);
+        const bookAuthor = pick('bookAuthor', 240);
+        const bookSeries = pick('bookSeries', 180);
+        const bookExt = pick('bookExt', 24, true);
+        if (bookTitle) out.bookTitle = bookTitle;
+        if (bookAuthor) out.bookAuthor = bookAuthor;
+        if (bookSeries) out.bookSeries = bookSeries;
+        if (bookExt) out.bookExt = bookExt;
+        return out;
+    }
+
+    bookMetaSnapshot(book = null) {
+        if (!book || typeof book !== 'object')
+            return {};
+        return this.extractSavedBookMeta({
+            bookTitle: book.title,
+            bookAuthor: book.author,
+            bookSeries: book.series,
+            bookExt: book.ext,
+        });
     }
 
     normalizeAudioProgress(value = {}) {
@@ -688,6 +717,7 @@ class ReadingListStore {
                 entry = {
                     bookUid: this.normalizeBookUid(row.bookUid || row.uid || row.id),
                     read: !!row.read,
+                    ...this.extractSavedBookMeta(row),
                 };
             }
 
@@ -2041,6 +2071,7 @@ class ReadingListStore {
             hidden,
             generation,
             revision: revision + 1,
+            ...this.extractSavedBookMeta(patch, current),
         };
         const updatedAt = this.nowIso();
         const line = Buffer.from(JSON.stringify([target.id, normalizedBookUid, progress, updatedAt]) + '\n');
@@ -2067,7 +2098,91 @@ class ReadingListStore {
         return {...progress};
     }
 
-    async relinkReaderBook(userId, bookUid, replacementBookUid, baseRevision) {
+    relinkReadingGoals(user, sourceUid, targetUid) {
+        const goals = user && user.readingGoals;
+        if (!goals || typeof goals !== 'object')
+            return;
+        const replaceArray = arr => {
+            if (!Array.isArray(arr) || !arr.includes(sourceUid))
+                return;
+            const seen = new Set();
+            const next = [];
+            for (const uid of arr) {
+                const value = uid === sourceUid ? targetUid : uid;
+                if (!seen.has(value)) {
+                    seen.add(value);
+                    next.push(value);
+                }
+            }
+            arr.splice(0, arr.length, ...next);
+        };
+        if (goals.history && typeof goals.history === 'object' && Object.hasOwn(goals.history, sourceUid)) {
+            const src = goals.history[sourceUid];
+            delete goals.history[sourceUid];
+            if (src && typeof src === 'object') {
+                const dst = (goals.history[targetUid] && typeof goals.history[targetUid] === 'object')
+                    ? goals.history[targetUid] : (goals.history[targetUid] = {});
+                if (Number.isFinite(Number(src.first))) {
+                    const prev = Number(dst.first);
+                    dst.first = Number.isFinite(prev) && prev > 0 ? Math.min(prev, Number(src.first)) : Number(src.first);
+                }
+                for (const key of ['reread', 'reopened', 'again', 'chapter', 'yearChecked']) {
+                    if (Number.isFinite(Number(src[key]))) {
+                        const prev = Number(dst[key]);
+                        dst[key] = Number.isFinite(prev) ? Math.max(prev, Number(src[key])) : Number(src[key]);
+                    }
+                }
+                if (!dst.publicationYear && src.publicationYear)
+                    dst.publicationYear = src.publicationYear;
+            }
+        }
+        if (goals.activity && typeof goals.activity === 'object' && Object.hasOwn(goals.activity, sourceUid)) {
+            const src = goals.activity[sourceUid];
+            delete goals.activity[sourceUid];
+            if (src && typeof src === 'object') {
+                const dst = (goals.activity[targetUid] && typeof goals.activity[targetUid] === 'object')
+                    ? goals.activity[targetUid] : (goals.activity[targetUid] = {});
+                for (const mode of ['text', 'audio']) {
+                    if (!Array.isArray(src[mode])) continue;
+                    const pairs = [...(Array.isArray(dst[mode]) ? dst[mode] : []), ...src[mode]]
+                        .filter(pair => Array.isArray(pair) && pair.length >= 2)
+                        .map(([s, e]) => [Number(s), Number(e)])
+                        .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e))
+                        .sort((a, b) => a[0] - b[0]);
+                    const merged = [];
+                    for (const [s, e] of pairs) {
+                        if (merged.length && s <= merged[merged.length - 1][1])
+                            merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+                        else
+                            merged.push([s, e]);
+                    }
+                    dst[mode] = merged;
+                }
+            }
+        }
+        if (goals.waiting && typeof goals.waiting === 'object' && Object.hasOwn(goals.waiting, sourceUid)) {
+            const src = goals.waiting[sourceUid];
+            delete goals.waiting[sourceUid];
+            if (!Object.hasOwn(goals.waiting, targetUid))
+                goals.waiting[targetUid] = src;
+        }
+        if (goals.goals && typeof goals.goals === 'object') {
+            for (const goal of Object.values(goals.goals)) {
+                if (!goal || typeof goal !== 'object') continue;
+                replaceArray(goal.books);
+                if (goal.choice === sourceUid)
+                    goal.choice = targetUid;
+            }
+        }
+        if (goals.earned && typeof goals.earned === 'object') {
+            for (const badge of Object.values(goals.earned)) {
+                if (badge && typeof badge === 'object')
+                    replaceArray(badge.books);
+            }
+        }
+    }
+
+    async relinkReaderBook(userId, bookUid, replacementBookUid, baseRevision, targetBook = null) {
         return await this.withProgressMutation(async() => {
             const data = await this.load();
             const user = this.findProgressUser(data.users, userId);
@@ -2075,21 +2190,74 @@ class ReadingListStore {
             const targetUid = this.normalizeBookUid(replacementBookUid);
             if (!sourceUid || !targetUid || sourceUid === targetUid)
                 throw new Error('Выберите другую книгу');
+            const targetMeta = this.bookMetaSnapshot(targetBook);
+            const onManualShelf = (data.lists || []).some(list =>
+                list.userId === user.id && !list.filters
+                && this.normalizeEntries(list.books).some(entry => entry.bookUid === sourceUid)
+            );
             const source = user.readerProgress[sourceUid];
-            if (!source || source.relinkedTo || Number(baseRevision) !== (Number(source.revision) || 0))
+            if (source) {
+                if (source.relinkedTo || Number(baseRevision) !== (Number(source.revision) || 0))
+                    throw new Error('Прогресс изменился. Обновите список и повторите выбор книги');
+                if (user.readerProgress[targetUid] || (user.readerBookmarks[targetUid] || []).length)
+                    throw new Error('У выбранной книги уже есть прогресс или закладки. Перенос отменён');
+            } else if (!onManualShelf || (Number(baseRevision) || 0) !== 0) {
                 throw new Error('Прогресс изменился. Обновите список и повторите выбор книги');
-            if (user.readerProgress[targetUid] || (user.readerBookmarks[targetUid] || []).length)
-                throw new Error('У выбранной книги уже есть прогресс или закладки. Перенос отменён');
+            }
             const updatedAt = this.nowIso();
-            const progress = {...source, sectionId: '', pageIndex: 0, textOffset: -1,
-                hidden: false, updatedAt, revision: 1,
-                generation: Math.max(0, Number(user.readerProgressGeneration) || 0)};
-            user.readerProgress[targetUid] = progress;
-            user.readerBookmarks[targetUid] = (user.readerBookmarks[sourceUid] || [])
-                .map(bookmark => ({...bookmark, sectionId: ''}));
-            // Keep the original position and notes; stale devices cannot revive this entry.
-            user.readerProgress[sourceUid] = {...source, hidden: true, relinkedTo: targetUid,
-                updatedAt, revision: (Number(source.revision) || 0) + 1};
+            let progress = null;
+            if (source) {
+                progress = {...source, ...targetMeta, sectionId: '', pageIndex: 0, textOffset: -1,
+                    hidden: false, updatedAt, revision: 1,
+                    generation: Math.max(0, Number(user.readerProgressGeneration) || 0)};
+                user.readerProgress[targetUid] = progress;
+                user.readerBookmarks[targetUid] = (user.readerBookmarks[sourceUid] || [])
+                    .map(bookmark => ({...bookmark, sectionId: ''}));
+                // Keep the original position and notes; stale devices cannot revive this entry.
+                user.readerProgress[sourceUid] = {...source, hidden: true, relinkedTo: targetUid,
+                    updatedAt, revision: (Number(source.revision) || 0) + 1};
+            }
+            if (user.audioProgress && typeof user.audioProgress === 'object') {
+                const prefix = `${sourceUid}:`;
+                for (const key of Object.keys(user.audioProgress)) {
+                    if (!key.startsWith(prefix)) continue;
+                    const entry = user.audioProgress[key];
+                    delete user.audioProgress[key];
+                    const nextKey = `${targetUid}:${key.slice(prefix.length)}`;
+                    if (!Object.hasOwn(user.audioProgress, nextKey))
+                        user.audioProgress[nextKey] = entry;
+                }
+            }
+            this.relinkReadingGoals(user, sourceUid, targetUid);
+            for (const list of (data.lists || [])) {
+                if (list.userId !== user.id || list.filters) continue;
+                const listEntries = this.normalizeEntries(list.books);
+                if (!listEntries.some(entry => entry.bookUid === sourceUid)) continue;
+                const hasTarget = listEntries.some(entry => entry.bookUid === targetUid);
+                const sourceRead = listEntries.find(entry => entry.bookUid === sourceUid)?.read === true;
+                const nextEntries = [];
+                for (const entry of listEntries) {
+                    if (entry.bookUid === sourceUid) {
+                        if (!hasTarget) {
+                            nextEntries.push({
+                                bookUid: targetUid,
+                                read: entry.read,
+                                ...(Object.keys(targetMeta).length ? targetMeta : this.extractSavedBookMeta(entry)),
+                            });
+                        }
+                    } else if (entry.bookUid === targetUid) {
+                        nextEntries.push({
+                            ...entry,
+                            read: entry.read || sourceRead,
+                            ...this.extractSavedBookMeta(targetMeta, entry),
+                        });
+                    } else {
+                        nextEntries.push(entry);
+                    }
+                }
+                list.books = nextEntries;
+                list.updatedAt = updatedAt;
+            }
             user.updatedAt = updatedAt;
             await this.save(data);
             return {bookUid: targetUid, progress};
@@ -2406,7 +2574,7 @@ class ReadingListStore {
         return this.normalizeEntries(entries).find((item) => item.bookUid === bookUid) || null;
     }
 
-    async setBookMembership(userId = '', listId, bookUid, enabled) {
+    async setBookMembership(userId = '', listId, bookUid, enabled, book = null) {
         const {data, user} = await this.resolveUser(userId, {strict: true});
         const item = data.lists.find((row) => row.id === listId && row.userId === user.id);
         if (!item)
@@ -2422,7 +2590,7 @@ class ReadingListStore {
 
         if (enabled) {
             if (!existing)
-                item.books.push({bookUid: normalizedBookUid, read: false});
+                item.books.push({bookUid: normalizedBookUid, read: false, ...this.bookMetaSnapshot(book)});
         } else {
             item.books = item.books.filter((row) => row.bookUid !== normalizedBookUid);
         }
@@ -2487,7 +2655,12 @@ class ReadingListStore {
         const generation = Math.max(0, parseInt(target.readerProgressGeneration, 10) || 0);
         for (const bookUid of normalizedBookUids) {
             if (read) {
-                const revision = (Number(target.readerProgress[bookUid]?.revision) || 0) + 1;
+                const existing = target.readerProgress[bookUid];
+                const revision = (Number(existing?.revision) || 0) + 1;
+                const meta = this.extractSavedBookMeta(
+                    options.metaByUid?.[bookUid],
+                    existing
+                );
                 target.readerProgress[bookUid] = {
                     percent: 1,
                     sectionId: '',
@@ -2495,6 +2668,7 @@ class ReadingListStore {
                     hidden: false,
                     generation,
                     revision,
+                    ...meta,
                 };
             } else {
                 delete target.readerProgress[bookUid];

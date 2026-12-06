@@ -10,6 +10,14 @@ const {createFixture, unusedPort} = require('./binary-smoke-test');
 const {chromium} = require(process.env.INPX_PLAYWRIGHT_MODULE || 'playwright');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+async function waitSafeTotpWindow(stepOffset = 0) {
+    const offset = Date.now() % 30000;
+    if (stepOffset < 0 && offset > 23000)
+        await pause(30500 - offset);
+    else if (stepOffset > 0 && offset < 5000)
+        await pause(5500 - offset);
+}
+
 function currentTotp(secret, stepOffset = 0) {
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
     const bits = [...secret].map(letter => alphabet.indexOf(letter).toString(2).padStart(5, '0')).join('');
@@ -671,6 +679,7 @@ function observeProfileSession(page) {
         await setupDialog.getByLabel('Код из приложения', {exact:true}).fill('incorrect');
         await setupDialog.getByRole('button', {name:'Включить OTP',exact:true}).click();
         await setupDialog.getByText('Не удалось подтвердить код. Проверьте код из приложения.').waitFor();
+        await waitSafeTotpWindow(-1);
         await setupDialog.getByLabel('Код из приложения', {exact:true}).fill(currentTotp(requiredSecret, -1));
         await setupDialog.getByRole('button', {name:'Включить OTP',exact:true}).click();
         const recoveryDialog = securePage.getByRole('dialog').filter({hasText:'Сохраните резервные коды'});
@@ -736,6 +745,7 @@ function observeProfileSession(page) {
         await securePage.reload();
         await submitSecureCredentials();
         await remember.click();
+        await waitSafeTotpWindow(1);
         await secureOtpDialog.getByLabel('Код из приложения или резервный код', {exact:true}).fill(currentTotp(requiredSecret, 1));
         await secureOtpDialog.getByRole('button', {name:'OK',exact:true}).click();
         await profileLogout(securePage).waitFor();

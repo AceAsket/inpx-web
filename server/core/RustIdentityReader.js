@@ -25,14 +25,15 @@ async function readBookIdentities(binary, directory, count, physicalIdentity, co
                     throw new Error('Invalid Rust book identity batch');
                 received += frame.length;
                 const mapped = frame.map(parts => {
-                    if (!Array.isArray(parts) || parts.length !== 5 || typeof parts[1] !== 'string')
+                    if (!Array.isArray(parts) || (parts.length !== 5 && parts.length !== 6) || typeof parts[1] !== 'string')
                         throw new Error('Unsupported Rust book identity fields');
-                    const [id,uid,legacyUid,hash,details] = parts;
-                    if (typeof details === 'string') return {id,uid,legacyUid,hash,identity:details};
+                    const [id,uid,legacyUid,hash,details,fallbacks] = parts;
+                    const [libidKey = '', fileKey = '', folderKey = ''] = Array.isArray(fallbacks) ? fallbacks : [];
+                    if (typeof details === 'string') return {id,uid,legacyUid,hash,identity:details,libidKey,fileKey,folderKey};
                     if (!Array.isArray(details) || details.length !== 7 || !details.every(value => value === null || typeof value !== 'object'))
                         throw new Error('Unsupported Rust book identity metadata');
                     const [sourceId,folder,file,ext,insno,libid,sourcelib] = details;
-                    return {id,uid,legacyUid,hash,identity:physicalIdentity({sourceId,folder,file,ext,insno,libid,sourcelib})};
+                    return {id,uid,legacyUid,hash,identity:physicalIdentity({sourceId,folder,file,ext,insno,libid,sourcelib}),libidKey,fileKey,folderKey};
                 });
                 busy = true;
                 try {

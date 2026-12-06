@@ -309,8 +309,11 @@ class WebSocketController {
                     await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
                     const title = String(req.title || '').trim().slice(0, 200);
                     const author = String(req.author || '').trim().slice(0, 200);
+                    const requestedExt = String(req.ext || '').trim().toLowerCase();
+                    if (requestedExt && requestedExt !== 'fb2' && requestedExt !== 'epub')
+                        throw new Error('Выберите формат FB2 или EPUB');
                     if (!title && !author) throw new Error('Укажите название или автора');
-                    this.send(await this.webWorker.bookSearch({title, author, ext: 'fb2', del: '0', limit: 20, offset: 0},
+                    this.send(await this.webWorker.bookSearch({title, author, ext: requestedExt || 'fb2,epub', del: '0', limit: 20, offset: 0},
                         await this.requestGenreFilter(req)), req, ws);
                     break;
                 }

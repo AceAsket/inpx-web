@@ -221,6 +221,17 @@ impl ReaderState {
         uid: &str,
         patch: Option<&Value>,
     ) -> Result<Value> {
+        self.request_with_book(owner, expected, uid, patch, None)
+    }
+
+    pub fn request_with_book(
+        &self,
+        owner: &str,
+        expected: &str,
+        uid: &str,
+        patch: Option<&Value>,
+        book: Option<&Value>,
+    ) -> Result<Value> {
         let uid = bounded(uid, 512)?;
         if uid.is_empty() {
             return Err("bookUid is empty".into());
@@ -234,7 +245,9 @@ impl ReaderState {
         let Some(patch) = patch else {
             return Ok(reader_state(user, uid));
         };
-        let progress = match prepare(user, uid, patch)? {
+        let overrides = snapshot.data["metadataOverrides"].get(uid);
+        let fallback_meta = book.map(|row| BookMeta::from_catalogue(row, overrides));
+        let progress = match prepare(user, uid, patch, fallback_meta.as_ref())? {
             Update::Reply(progress) => return Ok(json!({"progress": progress})),
             Update::Write(progress) => progress,
         };
@@ -324,7 +337,98 @@ enum Update {
     Reply(Value),
 }
 
-fn prepare(user: &Value, uid: &str, patch: &Value) -> Result<Update> {
+#[derive(Clone, Default)]
+pub(super) struct BookMeta {
+    pub(super) title: String,
+    pub(super) author: String,
+    pub(super) series: String,
+    pub(super) ext: String,
+}
+
+impl BookMeta {
+    pub(super) fn from_catalogue(book: &Value, overrides: Option<&Value>) -> Self {
+        let pick = |key: &str| {
+            overrides
+                .and_then(|map| map.get(key))
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| string(&book[key]))
+        };
+        Self {
+            title: clip_utf16(pick("title").trim(), 240).to_owned(),
+            author: clip_utf16(pick("author").trim(), 240).to_owned(),
+            series: clip_utf16(pick("series").trim(), 180).to_owned(),
+            ext: clip_utf16(string(&book["ext"]).trim(), 24).to_lowercase(),
+        }
+    }
+
+    pub(super) fn from_saved(row: &Value) -> Self {
+        Self {
+            title: clip_utf16(string(&row["bookTitle"]).trim(), 240).to_owned(),
+            author: clip_utf16(string(&row["bookAuthor"]).trim(), 240).to_owned(),
+            series: clip_utf16(string(&row["bookSeries"]).trim(), 180).to_owned(),
+            ext: clip_utf16(string(&row["bookExt"]).trim(), 24).to_lowercase(),
+        }
+    }
+
+    pub(super) fn merge(self, fallback: Self) -> Self {
+        Self {
+            title: if self.title.is_empty() {
+                fallback.title
+            } else {
+                self.title
+            },
+            author: if self.author.is_empty() {
+                fallback.author
+            } else {
+                self.author
+            },
+            series: if self.series.is_empty() {
+                fallback.series
+            } else {
+                self.series
+            },
+            ext: if self.ext.is_empty() {
+                fallback.ext
+            } else {
+                self.ext
+            },
+        }
+    }
+
+    pub(super) fn write_into(&self, target: &mut Map<String, Value>) {
+        for (key, value) in [
+            ("bookTitle", &self.title),
+            ("bookAuthor", &self.author),
+            ("bookSeries", &self.series),
+            ("bookExt", &self.ext),
+        ] {
+            if !value.is_empty() {
+                target.insert(key.into(), value.as_str().into());
+            }
+        }
+    }
+}
+
+pub(super) fn clip_utf16(text: &str, max_units: usize) -> &str {
+    let mut end = 0;
+    let mut units = 0;
+    for ch in text.chars() {
+        units += ch.len_utf16();
+        if units > max_units {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    &text[..end]
+}
+
+fn prepare(
+    user: &Value,
+    uid: &str,
+    patch: &Value,
+    catalogue_meta: Option<&BookMeta>,
+) -> Result<Update> {
     if !patch.is_object() {
         return Err("Некорректная позиция чтения".into());
     }
@@ -381,22 +485,23 @@ fn prepare(user: &Value, uid: &str, patch: &Value) -> Result<Update> {
     let field = |key: &str| patch.get(key).unwrap_or(&old[key]);
     let section = bounded(string(field("sectionId")), 4096)?;
     let text = string(field("textSnippet")).trim();
-    let mut end = 0;
-    let mut units = 0;
-    for ch in text.chars() {
-        units += ch.len_utf16();
-        if units > 240 {
-            break;
-        }
-        end += ch.len_utf8();
+    let snippet = clip_utf16(text, 240);
+    let mut meta = BookMeta::from_saved(patch);
+    if let Some(catalogue_meta) = catalogue_meta {
+        meta = meta.merge(catalogue_meta.clone());
     }
-    Ok(Update::Write(json!({
+    meta = meta.merge(BookMeta::from_saved(old));
+    let mut written = json!({
         "percent":number(field("percent")).clamp(0.0,1.0),"sectionId":section,
         "pageIndex":number(field("pageIndex")).round().max(0.0) as u64,
         "textOffset":numeric(field("textOffset")).unwrap_or(-1.0).round().max(-1.0) as i64,
-        "textSnippet":&text[..end],"updatedAt":if updated.is_empty() { now() } else { updated.to_owned() },
+        "textSnippet":snippet,"updatedAt":if updated.is_empty() { now() } else { updated.to_owned() },
         "hidden":field("hidden")==true,"generation":generation as u64,"revision":(revision as u64).saturating_add(1),
-    })))
+    });
+    if let Some(map) = written.as_object_mut() {
+        meta.write_into(map);
+    }
+    Ok(Update::Write(written))
 }
 
 fn string(value: &Value) -> &str {
