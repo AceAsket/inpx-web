@@ -18,7 +18,7 @@
                         <span>Поиск</span>
                         <kbd>Ctrl+K</kbd>
                     </button>
-                    <q-btn flat round icon="la la-dice" aria-label="Случайная книга" @click="openRandomBook()">
+                    <q-btn flat round icon="la la-dice" class="library-shell__random-btn" aria-label="Случайная книга" @click="openRandomBook()">
                         <q-tooltip :delay="400">Случайная книга</q-tooltip>
                     </q-btn>
                     <AppConnection class="library-shell__app-mobile" :root-path="config.rootPathStatic || ''" />
@@ -368,9 +368,10 @@ body[data-catalog-appearance="shelves"] .q-btn.bg-primary {color: var(--library-
     .library-brand__mark {width: 30px; height: 30px; border-radius: 9px;}
     .library-shell__collection {display: none;}
     .library-shell__header-actions {gap: 0;}
+    .library-shell__random-btn {display: none;}
     .library-shell__quick-search span, .library-shell__quick-search kbd {display: none;}
-    .library-shell__quick-search {width: 38px; height: 38px; padding: 0; justify-content: center; border-color: transparent; background: transparent; color: var(--app-text);}
-    .library-shell__header-actions .q-btn {min-width: 38px; min-height: 38px;}
+    .library-shell__quick-search {width: 36px; height: 36px; padding: 0; justify-content: center; border-color: transparent; background: transparent; color: var(--app-text);}
+    .library-shell__header-actions .q-btn {min-width: 36px; min-height: 36px;}
     .library-shell__nav {flex-direction: row; justify-content: space-around; gap: 0; padding: 8px 4px max(8px, env(safe-area-inset-bottom)); border-right: 0; border-top: 1px solid var(--app-border); background: var(--app-surface);}
     .library-nav-link {flex: 1; min-width: 0; flex-direction: column; justify-content: center; gap: 3px; min-height: 54px; padding: 0 2px; font-size: 11px; border-radius: 0;}
     .library-nav-link.is-active {background: transparent; color: var(--app-text);}

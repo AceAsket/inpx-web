@@ -867,7 +867,7 @@ impl Catalogue {
             .unwrap_or(&Value::Null);
         let selected = match self.browse_selection(filters, restriction)? {
             Some(selection) => selection,
-            None => self.store.opds_books(&[])?,
+            None => self.store.opds_books(&[])?.into_owned(),
         };
         let mut candidates = selected.to_vec();
         let total_candidates = candidates.len();
