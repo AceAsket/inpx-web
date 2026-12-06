@@ -87,6 +87,7 @@ impl Format {
 
 enum Target {
     ByUid,
+    DirectByUid,
     Hash(String),
 }
 
@@ -805,6 +806,38 @@ impl Downloads {
         }))
     }
 
+    pub(crate) fn direct_by_uid_request(
+        &self,
+        uid: String,
+        format: Option<&str>,
+        gzip: bool,
+    ) -> Result<Requested, StatusCode> {
+        let format = match format.map(str::trim).filter(|value| !value.is_empty()) {
+            Some("raw" | "original") => Some(Format::Raw),
+            Some("zip") => Some(Format::Zip),
+            Some(name) if self.conversion(name).is_some() => self.conversion(name),
+            Some(other)
+                if other.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'_' | b'-')
+                }) =>
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Some(_) => return Err(StatusCode::BAD_REQUEST),
+            None => None,
+        };
+        Ok(Requested {
+            target: Target::DirectByUid,
+            uid: Some(uid),
+            format,
+            gzip,
+            ascii_only: false,
+            scoped: false,
+        })
+    }
+
     pub(crate) fn prepare(
         &self,
         request: Requested,
@@ -815,7 +848,7 @@ impl Downloads {
         profile_id: Option<&str>,
     ) -> Result<Prepared, StatusCode> {
         let initial = match &request.target {
-            Target::ByUid => None,
+            Target::ByUid | Target::DirectByUid => None,
             Target::Hash(hash) => book_delivery::cached(&self.cache, hash).map_err(failure)?,
         };
         let uid = request
@@ -1015,7 +1048,7 @@ fn failure(error: Box<dyn std::error::Error>) -> StatusCode {
     }
 }
 
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+pub(crate) fn accepts_gzip(headers: &HeaderMap) -> bool {
     let mut wildcard = false;
     for value in headers
         .get_all(header::ACCEPT_ENCODING)

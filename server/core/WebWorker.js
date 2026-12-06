@@ -7914,6 +7914,62 @@ class WebWorker {
         }
     }
 
+    getShareLinksStore() {
+        if (!this.shareLinksStore) {
+            const ShareLinksStore = require('./ShareLinksStore');
+            this.shareLinksStore = new ShareLinksStore(this.config.dataDir);
+        }
+        return this.shareLinksStore;
+    }
+
+    async listShareLinks(userId, token, includeAll = false) {
+        const user = await this.personalLibraryUser(userId, token);
+        const links = await this.getShareLinksStore().list(
+            user.id,
+            !!user.isAdmin,
+            !!user.isAdmin && includeAll === true,
+            this.config.rootPathStatic || ''
+        );
+        return {links};
+    }
+
+    async createShareLink(userId, token, payload = {}, restriction = null) {
+        const user = await this.personalLibraryUser(userId, token);
+        this.checkMyState();
+        const kind = String(payload.kind || 'book').trim();
+        const targetId = String(payload.targetId || '').trim();
+        let defaultTitle = '';
+        if (kind === 'book') {
+            const book = await this.getBookRecordByUid(targetId);
+            if (!book) throw new Error('Книга не найдена в каталоге');
+            if (restriction && !profileGenreFilter.allowsBook(restriction, book)) {
+                throw new Error(profileGenreFilter.RESTRICTED_BOOK_ERROR);
+            }
+            defaultTitle = String(book.title || 'Книга').trim();
+        } else if (kind === 'shelf') {
+            const detail = await this.getReadingList(user.id, targetId);
+            defaultTitle = String(detail.list?.name || 'Полка').trim();
+        } else {
+            throw new Error('Укажите тип ссылки: book или shelf');
+        }
+        const link = await this.getShareLinksStore().create({
+            ownerId: user.id,
+            kind,
+            targetId,
+            title: String(payload.title || '').trim() || defaultTitle,
+            ttlHours: payload.ttlHours,
+            maxDownloads: payload.maxDownloads,
+            prefix: this.config.rootPathStatic || '',
+        });
+        return {link};
+    }
+
+    async revokeShareLink(userId, token, linkId = '') {
+        const user = await this.personalLibraryUser(userId, token);
+        const revoked = await this.getShareLinksStore().revoke(user.id, !!user.isAdmin, linkId);
+        return {revoked, linkId: String(linkId || '').trim()};
+    }
+
     async periodicCheckNewRelease() {
         const checkReleaseLink = this.config.checkReleaseLink;
         if (!checkReleaseLink)

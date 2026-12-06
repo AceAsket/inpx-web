@@ -138,6 +138,7 @@
                             label="Прочитано"
                             @update:model-value="toggleRead(item, $event)"
                         />
+                        <q-btn v-if="shareLinksSupported" flat dense round icon="la la-share-alt" aria-label="Поделиться полкой" title="Публичная ссылка на полку" @click="openShareShelf(item)" />
                         <q-btn flat dense round icon="la la-pen" @click="renameList(item)" />
                         <q-btn flat dense round icon="la la-trash" color="negative" @click="deleteList(item)" />
                     </div>
@@ -208,6 +209,7 @@
                 Закрыть
             </q-btn>
         </template>
+        <ShareLinkDialog v-if="shareLinksSupported" v-model="shareDialogVisible" kind="shelf" :target-id="shareTarget.id" :title="shareTarget.name" />
     </Dialog>
 </template>
 
@@ -216,11 +218,13 @@ import vueComponent from '../../vueComponent.js';
 import {readable} from '../../Library/libraryModel.js';
 
 import Dialog from '../../share/Dialog.vue';
+import ShareLinkDialog from '../../Library/ShareLinkDialog.vue';
 
 const componentOptions = {
     emits: ['update:modelValue', 'shelves-changed'],
     components: {
         Dialog,
+        ShareLinkDialog,
     },
     watch: {
         modelValue(newValue) {
@@ -255,6 +259,8 @@ class ReadingListsDialog {
     overviewShelfIds = [];
     overviewPinLimit = 0;
     savingPins = false;
+    shareDialogVisible = false;
+    shareTarget = {id: '', name: ''};
 
     created() {
         this.api = this.$root.api;
@@ -273,6 +279,15 @@ class ReadingListsDialog {
 
     get config() {
         return this.$store.state.config;
+    }
+
+    get shareLinksSupported() {
+        return !!(this.config.profileAuthorized && this.config.clientApi?.features?.includes('shareLinks'));
+    }
+
+    openShareShelf(item) {
+        this.shareTarget = {id: item.id, name: item.name || ''};
+        this.shareDialogVisible = true;
     }
 
     get pinnedLists() {

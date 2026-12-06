@@ -262,7 +262,7 @@ class Security {
             const root = String(this.config.rootPathStatic || '').replace(/\/$/, '');
             const documentRequest = pathname === `${root}/` || pathname === root
                 || String(req.headers.accept || '').includes('text/html');
-            if (!this.isHealthPath(req) && !this.isMetricsPath(req) && documentRequest)
+            if (!this.isHealthPath(req) && !this.isMetricsPath(req) && !this.isSharePath(req) && documentRequest)
                 this.ensureSession(req, res);
             else
                 this.getSession(req);
@@ -310,6 +310,12 @@ class Security {
         const pathname = String((req && req.path) || '').replace(/\/+$/, '') || '/';
         const metricsPath = String(this.config.metricsPath || '/metrics').replace(/\/+$/, '') || '/metrics';
         return pathname === metricsPath;
+    }
+
+    isSharePath(req) {
+        const pathname = String((req && req.path) || '');
+        const root = String(this.config.rootPathStatic || '').replace(/\/+$/, '');
+        return pathname.startsWith(`${root}/s/`);
     }
 
     isTrustedProxy(req) {
@@ -440,6 +446,9 @@ class Security {
             return {ok: true};
 
         if (this.isMetricsAuthExempt(req))
+            return {ok: true};
+
+        if (this.isSharePath(req) && (req.method === 'GET' || req.method === 'HEAD'))
             return {ok: true};
 
         if (mode === 'none')

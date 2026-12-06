@@ -612,6 +612,7 @@ module.exports = (app, config, webWorker = null, security = null) => {
         }
     });
 
+    require('./core/ShareLinksHttp').register(app, config, webWorker, getBookDownloadMimeType);
     require('./core/BatchDownload').register(app, config, recordDownload);
     app.get([`${config.bookPathStatic}/by-uid`, `${config.bookPathStatic}/by-uid/:downloadName`], async(req, res) => {
         if (!webWorker) {

@@ -464,6 +464,20 @@
                 </div>
             </div>
 
+            <div v-if="canEditExternalDiscovery && config.clientApi?.features?.includes('adminBookUploadHttp')" class="admin-mail-box admin-collapse-box">
+                <button class="admin-collapse-head" type="button" :aria-expanded="uploadExpanded" @click="uploadExpanded = !uploadExpanded">
+                    <q-icon class="settings-icon" name="la la-cloud-upload-alt" />
+                    <div class="admin-collapse-copy">
+                        <div class="admin-mail-title">Загрузка книг в библиотеку</div>
+                    </div>
+                    <q-icon class="admin-collapse-icon" :name="uploadExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
+                </button>
+
+                <div v-show="uploadExpanded" class="admin-collapse-body">
+                    <UploadBooksPanel v-if="uploadExpanded" :sources="adminDashboard.sources || config.adminLibrarySources || []" />
+                </div>
+            </div>
+
             <div v-if="canEditExternalDiscovery" class="admin-mail-box admin-collapse-box">
                 <button class="admin-collapse-head" type="button" :aria-expanded="backupExpanded" @click="backupExpanded = !backupExpanded">
                     <q-icon class="settings-icon" name="la la-archive" />
@@ -637,6 +651,7 @@ import DiscoverySourceDialog from '../DiscoverySourceDialog/DiscoverySourceDialo
 import PerformancePanel from './PerformancePanel.vue';
 import ServerSettingsPanel from './ServerSettingsPanel.vue';
 import BackupPanel from './BackupPanel.vue';
+import UploadBooksPanel from './UploadBooksPanel.vue';
 import TelegramBotStatus from './TelegramBotStatus.vue';
 import {telegramProbeNotice} from './telegramStatusModel';
 import ThemeAppearancePanel from '../../share/ThemeAppearancePanel.vue';
@@ -653,6 +668,7 @@ const componentOptions = {
         PerformancePanel,
         ServerSettingsPanel,
         BackupPanel,
+        UploadBooksPanel,
         TelegramBotStatus,
     },
     watch: {
@@ -807,6 +823,7 @@ class SettingsDialog {
     settingsExportLoading = false;
     settingsImportLoading = false;
     backupExpanded = false;
+    uploadExpanded = false;
     opdsSaveLoading = false;
     smtpPassVisible = false;
     telegramTokenVisible = false;

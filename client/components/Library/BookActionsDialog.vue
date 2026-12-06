@@ -30,6 +30,7 @@
                             <q-list role="menu" aria-label="Поделиться книгой">
                                 <q-item v-if="nativeShareSupported" v-close-popup clickable role="menuitem" @click="shareBook"><q-item-section avatar><BookActionIcon name="share" /></q-item-section><q-item-section>Поделиться…</q-item-section></q-item>
                                 <q-item v-close-popup clickable role="menuitem" @click="perform('copyLink')"><q-item-section avatar><q-icon name="la la-link" /></q-item-section><q-item-section>Копировать ссылку</q-item-section></q-item>
+                                <q-item v-if="shareLinksSupported" v-close-popup clickable role="menuitem" @click="shareLinkDialogVisible = true"><q-item-section avatar><q-icon name="la la-globe" /></q-item-section><q-item-section>Публичная ссылка…</q-item-section></q-item>
                                 <q-item v-if="!embedded && fullCardTarget" v-close-popup clickable role="menuitem" :to="fullCardTarget" @click="dialogVisible = false"><q-item-section avatar><q-icon name="la la-external-link-alt" /></q-item-section><q-item-section>Открыть страницу книги</q-item-section></q-item>
                             </q-list>
                         </q-menu>
@@ -94,6 +95,7 @@
         </div>
         <BookImageDialog v-model="coverDialogVisible" :src="loadedCover" label="Обложка" />
         <BookRelinkDialog v-if="config.profileAuthorized && book.unavailable" v-model="relinkDialogVisible" :book="book" @relinked="onBookRelinked" />
+        <ShareLinkDialog v-if="shareLinksSupported && bookAvailable" v-model="shareLinkDialogVisible" kind="book" :target-id="getBookUid(book)" :title="book.title || ''" />
     </DialogSurface>
 </template>
 
@@ -105,6 +107,7 @@ import BookActionIcon from './BookActionIcon.vue';
 import BookQuickMenu from './BookQuickMenu.vue';
 import BookSendButton from './BookSendButton.vue';
 import BookRelinkDialog from './BookRelinkDialog.vue';
+import ShareLinkDialog from './ShareLinkDialog.vue';
 import LoadingMessage from '../Search/LoadingMessage/LoadingMessage.vue';
 import DialogSurface from '../share/DialogSurface.vue';
 import BookImageDialog from '../share/BookImageDialog.vue';
@@ -120,7 +123,7 @@ const previewMetadata = require('../../../shared/BookPreview');
 class BookActionsDialog extends BaseList {
     _props = {modelValue: Boolean, book: Object, genreMap: Object, embedded: Boolean};
     _options = {
-        components: {DialogSurface, BookImageDialog, BookCover, BookActionIcon, BookQuickMenu, BookSendButton, BookRelinkDialog, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
+        components: {DialogSurface, BookImageDialog, BookCover, BookActionIcon, BookQuickMenu, BookSendButton, BookRelinkDialog, ShareLinkDialog, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
         emits: ['update:modelValue', 'listEvent', 'navigate', 'details', 'updated'],
         watch: {
             modelValue(value) {this.dialogVisible = value;},
@@ -141,6 +144,7 @@ class BookActionsDialog extends BaseList {
     dialogVisible = false;
     coverDialogVisible = false;
     relinkDialogVisible = false;
+    shareLinkDialogVisible = false;
     loadedCover = '';
     list = {liberamaReady: false};
     downloadFormat = 'raw';
@@ -299,6 +303,7 @@ class BookActionsDialog extends BaseList {
     get sourceFormat() {return String(this.book.ext || 'Книга').toUpperCase();}
     get bookAvailable() {return !this.book.discoveryMissingLocal && !this.book.unavailable;}
     get nativeShareSupported() {return typeof navigator!=='undefined' && typeof navigator.share==='function';}
+    get shareLinksSupported() {return !!(this.config.profileAuthorized && this.config.clientApi?.features?.includes('shareLinks'));}
     get downloadLabel() {return this.downloadFormat === 'raw' ? this.sourceFormat : this.downloadFormat.toUpperCase();}
     get annotationParagraphs() {return this.annotationText.split(/\n\s*\n/).filter(text=>text.trim());}
     get languageLabel() {

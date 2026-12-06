@@ -709,6 +709,33 @@ impl Access {
             .unwrap_or_default()
     }
 
+    pub(crate) fn share_owner(&self, owner: &str) -> Option<(GenreFilter, bool)> {
+        if owner.is_empty() {
+            return None;
+        }
+        let mut store = self.profiles.lock().ok()?;
+        let profiles = store.browser_profiles(&self.file).ok()?;
+        profiles
+            .users
+            .iter()
+            .find(|profile| profile.id == owner)
+            .map(|profile| (profile.genre_filter.clone(), profile.is_admin))
+    }
+
+    pub(crate) fn shared_shelf(
+        &self,
+        owner: &str,
+        shelf_id: &str,
+        catalogue: &inpx_catalog::standalone_catalogue::Catalogue,
+    ) -> inpx_catalog::Result<Value> {
+        let stamp = self.profile_stamp()?;
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?;
+        reader.ebook_shelf(owner, &stamp, shelf_id, 0, 200, catalogue)
+    }
+
     pub(crate) fn catalogue_reading(
         &self,
         access: &BrowserAccess,

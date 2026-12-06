@@ -28,8 +28,14 @@
                     <q-icon name="la la-angle-right" aria-hidden="true" />
                 </button>
                 <button v-if="config.profileAuthorized" type="button" @click="library.openFollows()"><q-icon name="la la-star" size="25px" /><span>Избранные авторы и серии<small>Новые книги любимых авторов</small></span><q-icon name="la la-angle-right" /></button>
+                <button v-if="hasShareLinks" type="button" aria-haspopup="dialog" @click="shareLinksOpen = true">
+                    <q-icon name="la la-share-alt" size="25px" aria-hidden="true" />
+                    <span>Общие ссылки<small>Активные временные ссылки на книги и полки</small></span>
+                    <q-icon name="la la-angle-right" aria-hidden="true" />
+                </button>
                 <button type="button" @click="library.openSettings()"><q-icon name="la la-sliders-h" size="25px" /><span>Настройки библиотеки<small>{{ config.currentUserProfile?.isAdmin ? 'Каталог, источники и администрирование' : 'Каталог, карточки и подборки' }}</small></span><q-icon name="la la-angle-right" /></button>
             </section>
+            <ShareLinksManagerDialog v-if="hasShareLinks" v-model="shareLinksOpen" />
             <DialogSurface v-if="hasReadingGoals" v-model="goalsOpen" variant="reading-goals">
                 <template #header>Мои цели</template>
                 <ReadingGoalsPanel />
@@ -53,6 +59,7 @@ import profileGenreFilter from '../../../shared/ProfileGenreFilter';
 
 const ReadingGoalsPanel = defineAsyncComponent(() => import('./ReadingGoalsPanel.vue'));
 const ProfileTotpPanel = defineAsyncComponent(() => import('./ProfileTotpPanel.vue'));
+const ShareLinksManagerDialog = defineAsyncComponent(() => import('./ShareLinksManagerDialog.vue'));
 const {library, active} = useLibraryPage('Профиль', () => {});
 const {config} = library;
 const name = computed(() => config.value.currentUserProfile?.name || 'Общий профиль');
@@ -69,8 +76,10 @@ const profileSubtitle = computed(() => {
     return 'Личный профиль';
 });
 const hasReadingGoals = computed(() => config.value.profileAuthorized && config.value.clientApi?.features?.includes('readingGoals'));
+const hasShareLinks = computed(() => config.value.profileAuthorized && config.value.clientApi?.features?.includes('shareLinks'));
 const goalsOpen = ref(false);
-watch([active, hasReadingGoals, () => config.value.currentUserId], () => {goalsOpen.value = false;});
+const shareLinksOpen = ref(false);
+watch([active, hasReadingGoals, hasShareLinks, () => config.value.currentUserId], () => {goalsOpen.value = false; shareLinksOpen.value = false;});
 </script>
 
 <style scoped>

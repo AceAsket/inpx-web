@@ -73,6 +73,8 @@ pub(crate) mod resources;
 mod runtime;
 #[path = "standalone_settings.rs"]
 mod settings;
+#[path = "standalone_share.rs"]
+mod share;
 #[path = "standalone_smtp.rs"]
 mod smtp;
 #[path = "standalone_socket.rs"]
@@ -87,6 +89,8 @@ mod storage;
 mod tasks;
 #[path = "standalone_telegram.rs"]
 mod telegram;
+#[path = "standalone_upload.rs"]
+mod upload;
 
 const VERSION: &str = env!("INPX_RELEASE_VERSION");
 const NAME: &str = "inpx-web";
@@ -99,6 +103,8 @@ struct State {
     admin_cache: admin_cache::Cache,
     diagnostics: diagnostics::Diagnostics,
     backups: backup::Backups,
+    upload: upload::Uploads,
+    share: share::Shares,
     assets: Assets,
     legacy: legacy_http::Routes,
     opds_slots: Arc<Semaphore>,
@@ -421,6 +427,8 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         admin_cache: admin_cache::Cache::new(),
         diagnostics: diagnostics::Diagnostics::new(&data),
         backups: backup::Backups::new(&data, &file, prefix, socket::TransportLimits::new(&config)),
+        upload: upload::Uploads::new(prefix),
+        share: share::Shares::new(&data, prefix),
         assets,
         legacy: legacy_http::Routes::new(prefix),
         opds_slots: Arc::new(Semaphore::new(8)),
@@ -740,11 +748,13 @@ impl State {
             || self.metadata.matches(path)
             || self.ebook.matches(path)
             || self.backups.matches(path)
+            || self.upload.matches(path)
+            || self.share.matches(path)
             || self.batch.matches(path)
             || self.speech.matches(path)
             || matches!(path, "/" | "/health" | "/ready" | "/api/index-status")
             || in_route(&opds_path)
-            || ["book", "cover", "api", "reader-background"]
+            || ["book", "cover", "api", "reader-background", "s", "admin-upload"]
                 .iter()
                 .any(|route| in_route(&format!("{prefix}/{route}")))
         {
@@ -773,6 +783,8 @@ impl State {
             ServiceRoute::Other
         } else if self.metadata.matches(path) {
             ServiceRoute::Metadata
+        } else if self.share.matches(path) {
+            ServiceRoute::Share
         } else if self.kosync.matches(path) {
             ServiceRoute::Other
         } else if matches!(
@@ -942,12 +954,16 @@ impl State {
                         .serve(self, &policy.services.metadata, &request, &admission)
                         .await
                 }
+                ServiceRoute::Share => self.share.serve(self, request, head).await,
                 _ => self.serve_http(request, admission).await?,
             }
         };
         if protected
             && !websocket
-            && !matches!(route, ServiceRoute::Metadata | ServiceRoute::Metrics)
+            && !matches!(
+                route,
+                ServiceRoute::Metadata | ServiceRoute::Metrics | ServiceRoute::Share
+            )
         {
             standalone_access::private(response.headers_mut());
         }
@@ -957,6 +973,9 @@ impl State {
             .contains_key(header::CONTENT_SECURITY_POLICY)
         {
             headers.remove(header::CONTENT_SECURITY_POLICY);
+        }
+        if response.headers().contains_key(header::REFERRER_POLICY) {
+            headers.remove(header::REFERRER_POLICY);
         }
         response.headers_mut().extend(headers);
         Ok(response)
@@ -989,6 +1008,9 @@ impl State {
         }
         if self.ebook.matches(request.uri().path()) {
             return Ok(self.ebook.serve(self, request, admission).await);
+        }
+        if request.method() == Method::POST && self.upload.matches(request.uri().path()) {
+            return Ok(self.upload.serve(self, request, admission).await);
         }
         if request.method() == Method::POST
             && let Some(preview) = self.backups.upload_route(request.uri().path())

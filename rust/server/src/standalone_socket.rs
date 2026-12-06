@@ -159,7 +159,7 @@ impl Socket {
         web_config.extend(json!({
             "name":NAME,"version":VERSION,"branch":"production","dbVersion":"15",
             "rootPathStatic":root,"freeAccess":free_access,
-            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","catalogRandomBook","adminDashboard","adminBackupHttpUpload","readerBookHttp"]},
+            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","catalogRandomBook","adminDashboard","adminBackupHttpUpload","adminBookUploadHttp","shareLinks","readerBookHttp"]},
             "libraryProtocol":{"version":1,"features":["metadata","ratings"]},
             "opdsRoot":config["opds"]["root"].as_str().unwrap_or("/opds"),
             "extendedSearch":config["extendedSearch"]!=false,
@@ -388,6 +388,8 @@ impl Socket {
                 | "cancel-isbn-index"
                 | "admin-reindex"
                 | "kosync-settings"
+                | "create-share-link"
+                | "revoke-share-link"
         ) || shelf_mutation(&action);
         if is_mutation
             && !state
@@ -675,6 +677,29 @@ impl Socket {
                 };
                 read().unwrap_or_else(|failure| fault(&failure.to_string()))
             }
+            "list-share-links" => {
+                let include_all = admin && request["all"] == true;
+                state
+                    .access
+                    .with_personal_profile(profile_request, |_, owner, _| {
+                        state.share.list(owner, admin, include_all, &self.root)
+                    })
+                    .unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
+            "create-share-link" => state
+                .access
+                .with_personal_profile(profile_request, |_, owner, _| {
+                    state
+                        .share
+                        .create(state, owner, &restriction, &request, &self.root)
+                })
+                .unwrap_or_else(|failure| fault(&failure.to_string())),
+            "revoke-share-link" => state
+                .access
+                .with_personal_profile(profile_request, |_, owner, _| {
+                    state.share.revoke(owner, admin, text(&request, "linkId"))
+                })
+                .unwrap_or_else(|failure| fault(&failure.to_string())),
             "admin-reindex" => {
                 let Some(profile) = access.users.iter().find(|profile| {
                     access.owner.as_deref() == Some(profile.id.as_str())

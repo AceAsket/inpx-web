@@ -454,7 +454,7 @@ impl Backups {
     }
 }
 
-fn upload_credentials<'a>(
+pub(super) fn upload_credentials<'a>(
     state: &State,
     headers: &'a HeaderMap,
     admission: &Admission,
@@ -483,7 +483,7 @@ fn upload_credentials<'a>(
     Ok((browser, token))
 }
 
-fn upload_profile<'a>(
+pub(super) fn upload_profile<'a>(
     admission: &'a Admission,
     browser: &'a str,
     token: &'a str,
@@ -554,7 +554,7 @@ async fn receive_upload(
     Ok((file.into_std().await, options))
 }
 
-fn multipart_error(error: multer::Error) -> StatusCode {
+pub(super) fn multipart_error(error: multer::Error) -> StatusCode {
     match error {
         multer::Error::FieldSizeExceeded { .. } | multer::Error::StreamSizeExceeded { .. } => {
             StatusCode::PAYLOAD_TOO_LARGE
@@ -576,11 +576,11 @@ fn upload_message(status: StatusCode) -> &'static str {
     }
 }
 
-fn upload_error(status: StatusCode, message: &str) -> Response<Body> {
+pub(super) fn upload_error(status: StatusCode, message: &str) -> Response<Body> {
     upload_response(status, json!({"error":message}))
 }
 
-fn upload_response(status: StatusCode, value: Value) -> Response<Body> {
+pub(super) fn upload_response(status: StatusCode, value: Value) -> Response<Body> {
     let mut response = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")

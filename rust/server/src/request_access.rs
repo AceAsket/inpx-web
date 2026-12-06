@@ -134,6 +134,7 @@ pub(crate) enum ServiceAccess {
     Exempt,
     Metrics,
     Metadata,
+    Share,
     SignedCover(u64),
 }
 
@@ -143,6 +144,7 @@ pub(crate) enum ServiceRoute {
     Health,
     Metrics,
     Metadata,
+    Share,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -911,7 +913,9 @@ impl Policy {
                     self.settings.revision
                 ))
                 .expect("valid signed cover approval"),
-                ServiceAccess::Exempt | ServiceAccess::None => self.http_approval.clone(),
+                ServiceAccess::Exempt | ServiceAccess::Share | ServiceAccess::None => {
+                    self.http_approval.clone()
+                }
             }
         };
         Ok(Decision::Allow {
@@ -966,6 +970,12 @@ impl Policy {
         on_metrics: bool,
         route: Option<ServiceRoute>,
     ) -> Result<ServiceAccess, Forward> {
+        if protocol == Protocol::Http
+            && route == Some(ServiceRoute::Share)
+            && matches!(*request.method(), Method::GET | Method::HEAD)
+        {
+            return Ok(ServiceAccess::Share);
+        }
         if protocol == Protocol::Http
             && route.is_none_or(|route| route == ServiceRoute::Metadata)
             && matches!(*request.method(), Method::GET | Method::HEAD)

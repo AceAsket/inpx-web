@@ -4347,10 +4347,213 @@ async function verifyProfileGenreFilters(binary, root) {
     console.log('ok per-profile genre filters (allow/exclude, presets, WS, HTTP, OPDS, admin-only enforcement)');
 }
 
+async function verifyUploadAndShareLinks(binary, root) {
+    const {connect} = require('./rust-events-tests');
+    const folderLib = join(root, 'folder-lib'), data = join(root, 'data');
+    const web = join(root, 'web.json'), config = join(root, 'config.json');
+    const adminPassword = 'upload-share-admin-fixture';
+    await fs.mkdir(folderLib, {recursive: true});
+    await bundle(web);
+
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const makeFb2 = (title, genre = 'sf') =>
+        '<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">'
+        + `<description><title-info><genre>${genre}</genre><author><first-name>Иван</first-name><last-name>Авторов</last-name></author>`
+        + `<book-title>${title}</book-title><coverpage><image l:href="#cover"/></coverpage><lang>ru</lang></title-info></description>`
+        + `<body><section><p>Текст книги ${title}</p></section></body><binary id="cover" content-type="image/png">${png}</binary></FictionBook>`;
+
+    await fs.writeFile(join(folderLib, 'tale.fb2'), makeFb2('Стартовая сказка', 'child_tale'));
+    await fs.writeFile(join(folderLib, 'space.fb2'), makeFb2('Стартовый космос', 'sf'));
+    await fs.writeFile(config, JSON.stringify({
+        server: {host: '127.0.0.1', root: '/reader'},
+        librarySources: [{id: 'own', name: 'Моя папка', type: 'folder', libDir: folderLib, enabled: true}],
+    }));
+
+    const args = [
+        '--standalone', '--config=' + config, '--data-dir=' + data,
+        '--web-bundle=' + web, '--admin-password=' + adminPassword,
+    ];
+    const server = await start(binary, args);
+    let adminClient, kidClient;
+    try {
+        adminClient = await connect(server.url, '/reader');
+        assert(adminClient.config.clientApi.features.includes('adminBookUploadHttp'));
+        assert(adminClient.config.clientApi.features.includes('shareLinks'));
+        const adminLogin = await adminClient.send('login-user-profile', {login: 'admin', password: adminPassword});
+        assert.equal(adminLogin.userId, 'admin', adminLogin.error);
+        const adminAuth = {userId: 'admin', profileAccessToken: adminLogin.profileAccessToken};
+
+        const createdKid = await adminClient.send('create-user-profile', {
+            profile: {
+                name: 'Ребёнок',
+                login: 'kid',
+                password: 'kid-password-1',
+                genreFilter: {mode: 'allow', genres: ['child_tale'], child: true},
+            },
+            ...adminAuth,
+        });
+        assert(!createdKid.error, createdKid.error);
+        const kidId = createdKid.user.id;
+        kidClient = await connect(server.url, '/reader');
+        const kidLogin = await kidClient.send('login-user-profile', {login: 'kid', password: 'kid-password-1'});
+        assert.equal(kidLogin.userId, kidId, kidLogin.error);
+        const kidAuth = {userId: kidId, profileAccessToken: kidLogin.profileAccessToken};
+
+        const uploadUrl = `${server.url}/reader/admin-upload`;
+        const postUpload = async(headers, fileName, bytes, extra = {}) => {
+            const form = new FormData();
+            for (const [key, value] of Object.entries(extra))
+                form.append(key, String(value));
+            form.append('file', new Blob([bytes]), fileName);
+            return await fetch(uploadUrl, {method: 'POST', headers, body: form});
+        };
+        const adminHeaders = {
+            cookie: adminClient.cookie,
+            'x-inpx-csrf-token': adminClient.config.csrfToken,
+            'x-inpx-profile-token': adminLogin.profileAccessToken,
+        };
+        const kidHeaders = {
+            cookie: kidClient.cookie,
+            'x-inpx-csrf-token': kidClient.config.csrfToken,
+            'x-inpx-profile-token': kidLogin.profileAccessToken,
+        };
+
+        const newFb2 = Buffer.from(makeFb2('Загруженный роман', 'sf'), 'utf8');
+        assert.equal((await postUpload({}, 'novel.fb2', newFb2)).status, 401);
+        assert.equal((await postUpload({cookie: adminClient.cookie}, 'novel.fb2', newFb2)).status, 403);
+        assert.equal((await postUpload(kidHeaders, 'novel.fb2', newFb2)).status, 403);
+        assert.equal((await postUpload(adminHeaders, 'bad.pdf', Buffer.from('pdf'))).status, 400);
+        assert.equal((await postUpload(adminHeaders, 'bad.fb2', Buffer.from('not xml'))).status, 400);
+        assert.equal((await postUpload(adminHeaders, 'novel.fb2', newFb2, {subfolder: '../escape'})).status, 400);
+
+        const uploaded1 = await postUpload(adminHeaders, 'Novel.fb2', newFb2, {
+            sourceId: 'own', subfolder: 'Новое', autoReindex: 'false',
+        });
+        assert.equal(uploaded1.status, 200, uploaded1.status === 200 ? '' : await uploaded1.text());
+        const upBody1 = await uploaded1.json();
+        assert.equal(upBody1.uploaded.sourceId, 'own');
+        assert.equal(upBody1.uploaded.relativePath, 'Новое/Novel.fb2');
+        assert.equal(upBody1.reindexStarted, false);
+
+        const zippedFb2 = await zip([['inner.fb2', makeFb2('Архивная книга', 'sf')]]);
+        const uploaded2 = await postUpload(adminHeaders, 'Archived.fb2.zip', zippedFb2, {
+            sourceId: 'own', autoReindex: 'true',
+        });
+        assert.equal(uploaded2.status, 200, uploaded2.status === 200 ? '' : await uploaded2.text());
+        const upBody2 = await uploaded2.json();
+        assert.equal(upBody2.uploaded.relativePath, 'Archived.fb2');
+        assert.equal(upBody2.reindexStarted, true);
+
+        let indexedUploaded = null;
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+            const res = await adminClient.send('bookSearch', {query: {title: 'Архивная книга', del: '0'}, ...adminAuth});
+            if (res.found && res.found.length) {
+                indexedUploaded = res.found[0];
+                break;
+            }
+            await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        assert(indexedUploaded, 'Uploaded book should appear in catalogue after autoReindex');
+
+        const allBooks = await adminClient.send('bookSearch', {query: {del: '0'}, ...adminAuth});
+        const byTitle = Object.fromEntries(allBooks.found.map(book => [book.title, book._uid]));
+        const taleUid = byTitle['Стартовая сказка'];
+        const spaceUid = byTitle['Стартовый космос'];
+        assert(taleUid && spaceUid);
+
+        // Single-book share link with maxDownloads=2
+        const createdBookLink = await adminClient.send('create-share-link', {
+            kind: 'book', targetId: spaceUid, ttlHours: 24, maxDownloads: 2, ...adminAuth,
+        });
+        assert(!createdBookLink.error, createdBookLink.error);
+        const bookShare = createdBookLink.link;
+        assert(bookShare.url.startsWith('/reader/s/'));
+
+        const landing = await fetch(server.url + bookShare.url);
+        assert.equal(landing.status, 200);
+        assert.equal(landing.headers.get('x-robots-tag'), 'noindex, nofollow');
+        assert.equal(landing.headers.get('referrer-policy'), 'no-referrer');
+        assert.match(landing.headers.get('cache-control') || '', /no-store/);
+        assert.match(landing.headers.get('content-security-policy') || '', /default-src 'none'/);
+        const landingHtml = await landing.text();
+        assert(landingHtml.includes('Стартовый космос'));
+
+        const coverRes = await fetch(server.url + bookShare.url + '/cover');
+        assert.equal(coverRes.status, 200);
+        assert.equal(coverRes.headers.get('content-type'), 'image/png');
+        assert.equal(coverRes.headers.get('referrer-policy'), 'no-referrer');
+
+        const dl1 = await fetch(server.url + bookShare.url + '/download');
+        assert.equal(dl1.status, 200);
+        assert((await dl1.text()).includes('Стартовый космос'));
+        const dl2 = await fetch(server.url + bookShare.url + '/download');
+        assert.equal(dl2.status, 200);
+        const dl3 = await fetch(server.url + bookShare.url + '/download');
+        assert.equal(dl3.status, 410);
+
+        // Shelf share link (only books on shelf are downloadable)
+        const shelf = await adminClient.send('create-reading-list', {name: 'Для друзей', visibility: 'private', ...adminAuth});
+        assert(!shelf.error, shelf.error);
+        const shelfId = shelf.list.id;
+        const added = await adminClient.send('update-reading-list-book', {
+            listId: shelfId, bookUid: taleUid, present: true, ...adminAuth,
+        });
+        assert(!added.error, added.error);
+        const createdShelfLink = await adminClient.send('create-share-link', {
+            kind: 'shelf', targetId: shelfId, ttlHours: 24, maxDownloads: 0, ...adminAuth,
+        });
+        assert(!createdShelfLink.error, createdShelfLink.error);
+        const shelfShare = createdShelfLink.link;
+        const shelfHtml = await (await fetch(server.url + shelfShare.url)).text();
+        assert(shelfHtml.includes('Для друзей') && shelfHtml.includes('Стартовая сказка'));
+        const shelfBookDl = await fetch(server.url + shelfShare.url + '/book/' + encodeURIComponent(taleUid) + '/download');
+        assert.equal(shelfBookDl.status, 200);
+        const offShelfDl = await fetch(server.url + shelfShare.url + '/book/' + encodeURIComponent(spaceUid) + '/download');
+        assert.equal(offShelfDl.status, 404);
+
+        // Kid profile genre filter enforcement and owner block invalidation
+        const kidForbidden = await kidClient.send('create-share-link', {
+            kind: 'book', targetId: spaceUid, ttlHours: 24, ...kidAuth,
+        });
+        assert.match(String(kidForbidden.error || ''), /фильтр/i);
+        const kidAllowed = await kidClient.send('create-share-link', {
+            kind: 'book', targetId: taleUid, ttlHours: 24, ...kidAuth,
+        });
+        assert(!kidAllowed.error, kidAllowed.error);
+        assert.equal((await fetch(server.url + kidAllowed.link.url)).status, 200);
+
+        // Kid cannot revoke admin's share link
+        const kidRevokeAdmin = await kidClient.send('revoke-share-link', {linkId: shelfShare.id, ...kidAuth});
+        assert.equal(kidRevokeAdmin.revoked, false);
+        assert.equal((await fetch(server.url + shelfShare.url)).status, 200);
+
+        // Blocking creator immediately invalidates their share link
+        const blocked = await adminClient.send('set-user-profile-blocked', {
+            targetUserId: kidId, blocked: true, ...adminAuth,
+        });
+        assert(!blocked.error, blocked.error);
+        assert.equal((await fetch(server.url + kidAllowed.link.url)).status, 404);
+
+        // Admin revokes shelf link
+        const listed = await adminClient.send('list-share-links', {all: true, ...adminAuth});
+        assert(listed.links.some(item => item.id === shelfShare.id));
+        const revoked = await adminClient.send('revoke-share-link', {linkId: shelfShare.id, ...adminAuth});
+        assert.equal(revoked.revoked, true);
+        assert.equal((await fetch(server.url + shelfShare.url)).status, 404);
+    } finally {
+        kidClient?.close();
+        adminClient?.close();
+        await server.stop();
+    }
+    console.log('ok admin HTTP book upload (fb2, fb2.zip, autoReindex, auth/CSRF/validation) and public share links (book, shelf, maxDownloads, genreFilter, block & revoke)');
+}
+
 (async()=>{
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        await verifyUploadAndShareLinks(binary,join(root,'upload-share'));
         await verifyProfileGenreFilters(binary,join(root,'genre-filters'));
         await verifyAdminBackupHttpUpload(binary,join(root,'backup-upload'));
         await verifyReaderBookHttp(binary,join(root,'reader-book-http'));

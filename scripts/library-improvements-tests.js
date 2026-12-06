@@ -548,7 +548,41 @@ async function testCatalogRandomBookRespectsFiltersUnreadAndExclusions() {
     assert.strictEqual(restrictedPick.book._uid, 'u1');
 }
 
-module.exports = [testReadingAndAudioRevisionConflicts, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions];
+async function testShareLinksStoreLifecycle() {
+    const ShareLinksStore = require('../server/core/ShareLinksStore');
+    await temporary(async dir => {
+        const store = new ShareLinksStore(dir);
+        const link = await store.create({
+            ownerId: 'u1', kind: 'book', targetId: 'book-uid-1', title: 'Дюна',
+            ttlHours: 24, maxDownloads: 2, prefix: '/reader',
+        });
+        assert.strictEqual(link.kind, 'book');
+        assert.strictEqual(link.url, `/reader/s/${link.token}`);
+        assert(await store.resolve(link.token));
+        assert.strictEqual(await store.resolve('wrong-token-12345678901234567890'), null);
+
+        const listOwner = await store.list('u1', false, false, '/reader');
+        assert.strictEqual(listOwner.length, 1);
+        const listOther = await store.list('u2', false, false, '/reader');
+        assert.strictEqual(listOther.length, 0);
+        const listAdminAll = await store.list('admin', true, true, '/reader');
+        assert.strictEqual(listAdminAll.length, 1);
+
+        assert.strictEqual((await store.consumeDownload(link.token)).status, 'allowed');
+        assert.strictEqual((await store.consumeDownload(link.token)).status, 'allowed');
+        assert.strictEqual((await store.consumeDownload(link.token)).status, 'limit_reached');
+
+        assert.strictEqual(await store.revoke('u2', false, link.id), false);
+        assert.strictEqual(await store.revoke('u1', false, link.id), true);
+        assert.strictEqual(await store.resolve(link.token), null);
+
+        const controller = require('../server/controllers/WebSocketController').prototype;
+        assert.strictEqual(controller.isCsrfProtectedAction('create-share-link'), true);
+        assert.strictEqual(controller.isCsrfProtectedAction('revoke-share-link'), true);
+    });
+}
+
+module.exports = [testReadingAndAudioRevisionConflicts, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions, testShareLinksStoreLifecycle];
 if (require.main === module) {
     require('../server/core/Logger');
     (async() => {

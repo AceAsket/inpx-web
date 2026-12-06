@@ -750,6 +750,74 @@ class Api {
         return this.request({action: 'admin-backup-vault', operation, options}, 300);
     }
 
+    async uploadAdminBook({file, sourceId = '', subfolder = '', autoReindex = true} = {}) {
+        if (!file)
+            throw new Error('Выберите файл книги');
+        const config = this.$store.state.config || {};
+        const settings = this.settings || {};
+        const base = String(config.rootPathStatic || '').replace(/\/+$/, '');
+        const headers = {};
+        if (config.csrfToken)
+            headers['x-inpx-csrf-token'] = config.csrfToken;
+        const profileAccessToken = settings.profileAccessToken || this.profileAccessToken;
+        if (profileAccessToken)
+            headers['x-inpx-profile-token'] = profileAccessToken;
+        const accessToken = settings.accessToken || this.accessToken;
+        if (accessToken)
+            headers['x-inpx-access-token'] = accessToken;
+
+        const form = new FormData();
+        if (sourceId)
+            form.append('sourceId', String(sourceId));
+        if (subfolder)
+            form.append('subfolder', String(subfolder));
+        form.append('autoReindex', autoReindex ? 'true' : 'false');
+        form.append('file', file, file.name || 'book.fb2');
+
+        const response = await fetch(`${base}/admin-upload`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            redirect: 'error',
+            headers,
+            body: form,
+        });
+        const result = await response.json().catch(() => null);
+        if (response.ok) {
+            if (result && typeof result === 'object') {
+                if (result.error)
+                    throw new Error(result.error);
+                return result;
+            }
+            throw new Error('Некорректный ответ сервера при загрузке книги');
+        }
+        const fallbackByStatus = {
+            400: 'Некорректные данные загрузки книги',
+            401: 'Войдите в профиль администратора',
+            403: 'Требуются права администратора и действующий токен CSRF',
+            408: 'Истекло время загрузки книги',
+            409: 'Выполняется слишком много одновременных загрузок',
+            413: 'Размер книги превышает лимит (64 МБ)',
+            415: 'Ожидается multipart/form-data',
+        };
+        throw Object.assign(
+            new Error(result?.error || fallbackByStatus[response.status] || `Не удалось загрузить книгу (HTTP ${response.status})`),
+            {status: response.status},
+        );
+    }
+
+    async listShareLinks(options = {}) {
+        return await this.request({action: 'list-share-links', all: options.all === true}, 60);
+    }
+
+    async createShareLink({kind = 'book', targetId = '', title = '', ttlHours = 72, maxDownloads = 0} = {}) {
+        return await this.request({action: 'create-share-link', kind, targetId, title, ttlHours, maxDownloads}, 60);
+    }
+
+    async revokeShareLink(linkId) {
+        return await this.request({action: 'revoke-share-link', linkId}, 60);
+    }
+
     async updateBookMetadata(bookUid, metadata = {}) {
         return await this.request({action: 'update-book-metadata', bookUid, metadata}, 120);
     }

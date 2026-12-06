@@ -198,6 +198,14 @@ class WebSocketController {
                     const restriction = await this.requestGenreFilter(req);
                     this.send(await this.readWithBudget(req, ws, () => this.webWorker.getCatalogDiscovery().randomBook(req.options || {}, user, restriction)), req, ws); break;
                 }
+                case 'list-share-links':
+                    this.send(await this.webWorker.listShareLinks(req.userId, req.profileAccessToken, req.all === true), req, ws); break;
+                case 'create-share-link': {
+                    const restriction = await this.requestGenreFilter(req);
+                    this.send(await this.webWorker.createShareLink(req.userId, req.profileAccessToken, req, restriction), req, ws); break;
+                }
+                case 'revoke-share-link':
+                    this.send(await this.webWorker.revokeShareLink(req.userId, req.profileAccessToken, req.linkId), req, ws); break;
                 case 'mark-series-until': {
                     const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
                     this.send(await this.webWorker.getCatalogDiscovery().markSeriesUntil(user.id, req.options || {}), req, ws); break;
@@ -498,6 +506,8 @@ class WebSocketController {
     isCsrfProtectedAction(action = '') {
         return new Set([
             'kosync-settings',
+            'create-share-link',
+            'revoke-share-link',
             'logout',
             'change-library-follow',
             'get-library-follows',

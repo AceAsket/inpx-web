@@ -1,0 +1,197 @@
+<template>
+    <DialogSurface v-model="open" variant="compact">
+        <template #header>
+            <span>{{ kind === 'shelf' ? 'Поделиться полкой' : 'Поделиться книгой' }}</span>
+        </template>
+        <div class="share-dialog">
+            <p class="share-dialog__caption">
+                {{ title || (kind === 'shelf' ? 'Выбранная полка' : 'Выбранная книга') }}
+            </p>
+            <p class="share-dialog__hint">
+                Любой человек с этой ссылкой сможет открыть и скачать {{ kind === 'shelf' ? 'книги с этой полки' : 'эту книгу' }} без входа в библиотеку.
+                Ссылку можно отозвать в любой момент в профиле.
+            </p>
+
+            <div v-if="!createdLink" class="share-dialog__form">
+                <q-select
+                    v-model="ttlHours"
+                    :options="ttlOptions"
+                    label="Срок действия"
+                    outlined
+                    dense
+                    emit-value
+                    map-options
+                />
+                <q-input
+                    v-model.number="maxDownloads"
+                    type="number"
+                    min="0"
+                    max="1000"
+                    outlined
+                    dense
+                    label="Лимит скачиваний (0 — без ограничений)"
+                />
+                <p v-if="error" class="share-dialog__error" role="alert">
+                    {{ error }}
+                </p>
+                <div class="share-dialog__actions">
+                    <q-btn flat no-caps label="Отмена" @click="open = false" />
+                    <q-btn color="primary" unelevated no-caps icon="la la-link" label="Создать ссылку" :loading="busy" @click="createLink" />
+                </div>
+            </div>
+
+            <div v-else class="share-dialog__result">
+                <q-input
+                    :model-value="fullUrl"
+                    readonly
+                    outlined
+                    dense
+                    label="Публичная ссылка"
+                    @focus="$event.target.select()"
+                />
+                <p class="share-dialog__meta">
+                    {{ summaryText }}
+                </p>
+                <div class="share-dialog__actions">
+                    <q-btn color="primary" unelevated no-caps icon="la la-copy" label="Копировать" @click="copyUrl" />
+                    <q-btn outline no-caps icon="la la-external-link-alt" label="Открыть" :href="fullUrl" target="_blank" rel="noopener noreferrer" />
+                    <q-btn flat no-caps label="Новая ссылка" @click="reset" />
+                </div>
+            </div>
+        </div>
+    </DialogSurface>
+</template>
+
+<script setup>
+import {ref, computed, watch, getCurrentInstance} from 'vue';
+import DialogSurface from '../share/DialogSurface.vue';
+
+const props = defineProps({
+    modelValue: Boolean,
+    kind: {type: String, default: 'book'},
+    targetId: {type: String, default: ''},
+    title: {type: String, default: ''},
+});
+const emit = defineEmits(['update:modelValue', 'created']);
+
+const root = getCurrentInstance().proxy.$root;
+const open = ref(props.modelValue);
+const ttlHours = ref(72);
+const maxDownloads = ref(0);
+const busy = ref(false);
+const error = ref('');
+const createdLink = ref(null);
+
+const ttlOptions = [
+    {label: '1 час', value: 1},
+    {label: '24 часа', value: 24},
+    {label: '3 дня', value: 72},
+    {label: '7 дней', value: 168},
+    {label: '30 дней', value: 720},
+    {label: 'Бессрочно', value: 0},
+];
+
+watch(() => props.modelValue, value => {
+    open.value = value;
+    if (value) reset();
+});
+watch(open, value => emit('update:modelValue', value));
+
+const fullUrl = computed(() => {
+    if (!createdLink.value?.url) return '';
+    try {
+        return new URL(createdLink.value.url, window.location.origin).href;
+    } catch {
+        return createdLink.value.url;
+    }
+});
+
+const summaryText = computed(() => {
+    const link = createdLink.value;
+    if (!link) return '';
+    const parts = [];
+    if (link.expiresAt) {
+        parts.push(`Действует до ${new Date(link.expiresAt).toLocaleString('ru')}`);
+    } else {
+        parts.push('Бессрочная ссылка');
+    }
+    if (link.maxDownloads > 0) {
+        parts.push(`лимит скачиваний: ${link.maxDownloads}`);
+    }
+    return parts.join(' · ');
+});
+
+function reset() {
+    createdLink.value = null;
+    error.value = '';
+    busy.value = false;
+}
+
+async function createLink() {
+    if (busy.value || !props.targetId) return;
+    busy.value = true;
+    error.value = '';
+    try {
+        const result = await root.api.createShareLink({
+            kind: props.kind,
+            targetId: props.targetId,
+            title: props.title,
+            ttlHours: ttlHours.value,
+            maxDownloads: Math.max(0, Math.min(1000, Number(maxDownloads.value) || 0)),
+        });
+        createdLink.value = result.link || null;
+        emit('created', createdLink.value);
+        if (fullUrl.value) await copyUrl(true);
+    } catch (e) {
+        error.value = e?.message || 'Не удалось создать ссылку';
+    } finally {
+        busy.value = false;
+    }
+}
+
+async function copyUrl(silentError = false) {
+    if (!fullUrl.value) return;
+    try {
+        await navigator.clipboard.writeText(fullUrl.value);
+        root.notify.success('Ссылка скопирована в буфер обмена');
+    } catch {
+        if (!silentError) root.notify.info('Выделите и скопируйте ссылку вручную');
+    }
+}
+</script>
+
+<style scoped>
+.share-dialog {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.share-dialog__caption {
+    margin: 0;
+    font-weight: 600;
+    font-size: 15px;
+}
+.share-dialog__hint,
+.share-dialog__meta {
+    margin: 0;
+    font-size: 13px;
+    color: var(--app-muted);
+}
+.share-dialog__form,
+.share-dialog__result {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.share-dialog__error {
+    margin: 0;
+    font-size: 13px;
+    color: var(--q-negative, #d32f2f);
+}
+.share-dialog__actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+}
+</style>
