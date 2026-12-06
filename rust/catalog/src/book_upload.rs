@@ -327,7 +327,7 @@ mod dir_pin {
         FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, SetFileInformationByHandle,
+        FILE_SHARE_WRITE, FileDispositionInfo, SetFileInformationByHandle,
     };
 
     use crate::{Result, crypto_support};
@@ -341,7 +341,9 @@ mod dir_pin {
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_RENAME_INFORMATION: u32 = 10;
     const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035u32 as i32;
+    const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 
     #[repr(C)]
     struct UnicodeString {
@@ -393,6 +395,14 @@ mod dir_pin {
             create_options: u32,
             ea_buffer: *mut c_void,
             ea_length: u32,
+        ) -> i32;
+
+        fn NtSetInformationFile(
+            file_handle: HANDLE,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut c_void,
+            length: u32,
+            file_information_class: u32,
         ) -> i32;
     }
 
@@ -450,7 +460,7 @@ mod dir_pin {
         Ok(unsafe { File::from_raw_handle(handle) })
     }
 
-    fn rename_in_dir(file: &File, dir: &OwnedHandle, candidate: &str) -> io::Result<()> {
+    fn nt_rename_with_root(file: &File, root: HANDLE, candidate: &str) -> io::Result<i32> {
         let wide: Vec<u16> = candidate.encode_utf16().collect();
         let name_bytes = wide
             .len()
@@ -462,25 +472,45 @@ mod dir_pin {
         let words = total_bytes.div_ceil(size_of::<usize>());
         let mut buf = vec![0usize; words];
         let base = buf.as_mut_ptr().cast::<u8>();
-        unsafe {
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: ptr::null_mut(),
+            information: 0,
+        };
+        let status = unsafe {
             let header = base.cast::<FileRenameInfoPrefix>();
             (*header).flags = 0;
-            (*header).root_directory = dir.as_raw_handle();
+            (*header).root_directory = root;
             (*header).file_name_length = name_bytes;
             let dst = base.add(header_offset).cast::<u16>();
             ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
             *dst.add(wide.len()) = 0;
-            let ok = SetFileInformationByHandle(
+            NtSetInformationFile(
                 file.as_raw_handle(),
-                FileRenameInfo,
+                &raw mut iosb,
                 base.cast(),
                 total_bytes as u32,
-            );
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
+                FILE_RENAME_INFORMATION,
+            )
+        };
+        Ok(status)
+    }
+
+    fn rename_in_dir(file: &File, dir: &OwnedHandle, candidate: &str) -> io::Result<()> {
+        let mut status = nt_rename_with_root(file, dir.as_raw_handle(), candidate)?;
+        if status == STATUS_NOT_SUPPORTED {
+            // Remote SMB shares reject non-null RootDirectory; bare filename stays in the same dir.
+            status = nt_rename_with_root(file, ptr::null_mut(), candidate)?;
         }
-        Ok(())
+        if status >= 0 {
+            return Ok(());
+        }
+        if status == STATUS_OBJECT_NAME_COLLISION {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        Err(io::Error::other(format!(
+            "NtSetInformationFile failed (0x{:08x})",
+            status as u32
+        )))
     }
 
     struct TempCleanup {
@@ -755,6 +785,17 @@ mod tests {
         let mut bad = tempfile::tempfile().unwrap();
         bad.write_all(b"not xml at all").unwrap();
         assert!(commit_uploaded_book(dir.path(), "own", "", "bad.fb2", bad).is_err());
+    }
+
+    #[test]
+    fn commits_fb2_in_nested_subfolder() {
+        let dir = tempdir().unwrap();
+        let body = b"<?xml version=\"1.0\"?><FictionBook><body><p>Hello</p></body></FictionBook>";
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(body).unwrap();
+        let saved = commit_uploaded_book(dir.path(), "own", "Новое/2026", "Novel.fb2", f).unwrap();
+        assert_eq!(saved.relative_path, "Новое/2026/Novel.fb2");
+        assert!(dir.path().join("Новое/2026/Novel.fb2").is_file());
     }
 
     #[cfg(unix)]

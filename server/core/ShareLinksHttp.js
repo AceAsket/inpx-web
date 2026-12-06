@@ -98,26 +98,37 @@ function renderLimitsBadge(link) {
     return parts.length ? `<div class="limits">${parts.join(' · ')}</div>` : '';
 }
 
-function parseContinuationRangeStart(req) {
+function parseContinuationRange(req, fileSize = null) {
     const range = String(req.headers.range || '').trim();
-    const match = /^bytes\s*=\s*(\d+)\s*-/i.exec(range);
-    if (!match) return -1;
+    const match = /^bytes=(\d+)-(\d*)$/i.exec(range);
+    if (!match) return null;
     const start = Number(match[1]);
-    return Number.isSafeInteger(start) && start > 0 ? start : -1;
+    if (!Number.isSafeInteger(start) || start <= 0) return null;
+    const hasEnd = match[2].length > 0;
+    const rawEnd = hasEnd ? Number(match[2]) : null;
+    if (hasEnd && (!Number.isSafeInteger(rawEnd) || rawEnd < start)) return null;
+    if (fileSize === null) return {start, end: rawEnd};
+    if (!Number.isSafeInteger(fileSize) || start >= fileSize) return null;
+    const end = hasEnd ? Math.min(rawEnd, fileSize - 1) : (fileSize - 1);
+    return end >= start ? {start, end} : null;
 }
 
 function fileVersionFromStat(stat) {
     if (!stat || !Number.isFinite(stat.size)) return '';
     const mtimeHex = Math.floor(stat.mtimeMs || 0).toString(16);
     const sizeHex = stat.size.toString(16);
-    return `W/"${sizeHex}-${mtimeHex}"`;
+    return `"${sizeHex}-${mtimeHex}"`;
 }
 
 function ifRangeAllowsPartial(req, stat, etag) {
     const raw = String(req.headers['if-range'] || '').trim();
     if (!raw) return true;
-    if (raw.startsWith('"') || raw.startsWith('W/"')) {
+    // RFC 7233 §3.2: only a strong entity-tag or exact HTTP-date satisfies If-Range.
+    if (raw.startsWith('"')) {
         return raw === etag;
+    }
+    if (raw.startsWith('W/')) {
+        return false;
     }
     const parsed = Date.parse(raw);
     if (!Number.isFinite(parsed) || !stat) return false;
@@ -234,9 +245,9 @@ function register(app, config, webWorker, getBookDownloadMimeType, security = nu
                 return sendShareError(res, 400, 'Неподдерживаемый формат скачивания');
             }
             const grantKey = `${req.params.token}\0${target.uid}\0${fileType}\0${clientAddress(req)}`;
-            const rangeStart = parseContinuationRangeStart(req);
+            const syntaxRange = parseContinuationRange(req);
             const mayResume = req.method === 'GET'
-                && rangeStart > 0
+                && Boolean(syntaxRange)
                 && hasAnyActiveResumeGrant(resumeGrants, grantKey);
             if (!mayResume && link.maxDownloads > 0 && link.downloadCount >= link.maxDownloads) {
                 return sendShareError(res, 410, 'Лимит скачиваний по этой ссылке исчерпан');
@@ -287,9 +298,9 @@ function register(app, config, webWorker, getBookDownloadMimeType, security = nu
                 return sendShareError(res, 404, 'Книга недоступна для скачивания');
             }
             const fileVersion = fileVersionFromStat(fileStat);
+            const parsedRange = parseContinuationRange(req, fileStat.size);
             const authorizedResume = req.method === 'GET'
-                && rangeStart > 0
-                && rangeStart < fileStat.size
+                && Boolean(parsedRange)
                 && ifRangeAllowsPartial(req, fileStat, fileVersion)
                 && authorizeResumeGrant(resumeGrants, grantKey, fileVersion);
             if (req.method === 'GET' && !authorizedResume) {
@@ -307,8 +318,25 @@ function register(app, config, webWorker, getBookDownloadMimeType, security = nu
             res.set('Content-Disposition', bookDownloadHeaders.disposition(downFileName, {}));
             const mimeType = getBookDownloadMimeType(downFileName);
             if (mimeType) res.set('Content-Type', mimeType);
+            if (authorizedResume) {
+                const {start, end} = parsedRange;
+                res.status(206);
+                res.set('Accept-Ranges', 'bytes');
+                res.set('Content-Range', `bytes ${start}-${end}/${fileStat.size}`);
+                res.set('Content-Length', String(end - start + 1));
+                res.set('ETag', fileVersion);
+                res.set('Last-Modified', fileStat.mtime.toUTCString());
+                const stream = fs.createReadStream(bookFile, {start, end});
+                stream.on('error', () => {
+                    if (!res.headersSent) sendShareError(res, 500, 'Книга недоступна для скачивания');
+                    else res.destroy();
+                });
+                stream.pipe(res);
+                return;
+            }
+            res.set('ETag', fileVersion);
             if (!deliverFile(req, res, 'book', bookFile)) {
-                res.sendFile(bookFile);
+                res.sendFile(bookFile, {etag: false});
             }
         } catch (e) {
             const status = e.message === profileGenreFilter.RESTRICTED_BOOK_ERROR ? 404 : 500;

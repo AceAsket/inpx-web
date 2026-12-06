@@ -697,19 +697,47 @@ async function testShareLinksHttpGenreFilterAndRangeQuota() {
                 headers: {'accept-encoding': 'identity', range: 'bytes=0-31', 'x-test-client-ip': '10.0.0.2'},
             });
             assert.strictEqual(chunk1.status, 206);
+            const chunk1Etag = chunk1.headers.get('etag');
+            assert(chunk1Etag && chunk1Etag.startsWith('"'), 'Share download must expose a strong ETag');
             assert.strictEqual((await chunk1.arrayBuffer()).byteLength, 32);
 
             const chunk2SameIp = await fetch(`${baseUrl}${resumeLink.url}/download`, {
-                headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'x-test-client-ip': '10.0.0.2'},
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': chunk1Etag,
+                    'x-test-client-ip': '10.0.0.2',
+                },
             });
             assert.strictEqual(chunk2SameIp.status, 206);
             assert.strictEqual((await chunk2SameIp.arrayBuffer()).byteLength, 32);
+
+            // Malformed/multi-range/weak If-Range must NEVER slip through as 200 OK without quota
+            const invertedRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=32-10', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(invertedRange.status, 410);
+
+            const multiRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=32-40, 0-10', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(multiRange.status, 410);
+
+            const weakIfRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': `W/${chunk1Etag}`,
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(weakIfRange.status, 410);
 
             const staleIfRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
                 headers: {
                     'accept-encoding': 'identity',
                     range: 'bytes=32-63',
-                    'if-range': 'W/"stale-etag"',
+                    'if-range': '"stale-etag"',
                     'x-test-client-ip': '10.0.0.2',
                 },
             });

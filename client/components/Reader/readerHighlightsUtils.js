@@ -274,32 +274,27 @@ function matchPageBoundaryFragment(source, normExcerpt, localStart, localEnd, is
 
     // Case A: quote starts near the end of this page and continues onto the next page
     if (localStart >= 0 && localStart < source.length && localEnd > source.length) {
-        for (const delta of [0, -1, 1, -2, 2]) {
-            const start = localStart + delta;
-            if (start < 0 || start >= source.length)
-                continue;
-            const fragment = sourceLower.slice(start);
-            if (!fragment.trim())
-                continue;
-            if (excerptLower.startsWith(fragment)) {
-                if (!isRangeMarked || !isRangeMarked(start, source.length))
-                    return {start, end: source.length};
-            }
+        const fragment = sourceLower.slice(localStart);
+        if (fragment.trim() && excerptLower.startsWith(fragment)) {
+            if (!isRangeMarked || !isRangeMarked(localStart, source.length))
+                return {start: localStart, end: source.length};
         }
         return null;
     }
 
     // Case B: quote started on a previous page and continues at the beginning of this page
     if (localStart < 0 && localEnd > 0) {
-        const baseSkip = -localStart;
-        for (const delta of [0, 1, -1, 2, -2]) {
-            const skip = baseSkip + delta;
-            if (skip <= 0 || skip >= excerptLower.length)
-                continue;
-            const remaining = excerptLower.slice(skip).trimStart();
+        const skip = -localStart;
+        if (skip <= 0 || skip >= excerptLower.length)
+            return null;
+        const candidates = [skip];
+        if (excerptLower[skip - 1] === ' ')
+            candidates.push(skip - 1);
+        for (const offset of candidates) {
+            const remaining = excerptLower.slice(offset).trimStart();
             if (!remaining)
                 continue;
-            if (sourceLower.startsWith(remaining)) {
+            if (sourceLower.startsWith(remaining) && remaining.length <= localEnd + 1) {
                 const end = remaining.length;
                 if (!isRangeMarked || !isRangeMarked(0, end))
                     return {start: 0, end};
@@ -340,6 +335,10 @@ export function selectHighlightMatch(text = '', excerpt = '', options = {}) {
         if (paged && (localEnd <= 0 || localOffset >= source.length))
             return null;
 
+        if (paged && (localOffset < 0 || localEnd > source.length)) {
+            return matchPageBoundaryFragment(source, normExcerpt, localOffset, localEnd, isRangeMarked);
+        }
+
         let best = null;
         let iterations = 0;
         let match;
@@ -367,13 +366,9 @@ export function selectHighlightMatch(text = '', excerpt = '', options = {}) {
             }
         }
 
-        const maxDrift = 4;
+        const maxDrift = Math.min(2, Math.max(0, spanLength - 1));
         if (best && best.distance <= maxDrift)
             return {start: best.start, end: best.end};
-
-        if (paged && (localOffset < 0 || localEnd > source.length)) {
-            return matchPageBoundaryFragment(source, normExcerpt, localOffset, localEnd, isRangeMarked);
-        }
 
         return null;
     }

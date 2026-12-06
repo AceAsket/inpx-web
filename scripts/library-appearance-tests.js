@@ -579,6 +579,31 @@ async function testReaderHighlightsDisambiguateRepeatedPhrasesAndPages() {
         baseOffset: splitOffsets[1],
     });
     assert.deepEqual(splitOnPage1, {start: 0, end: 'фраза'.length}, 'Must highlight continuation head on page 1');
+
+    // 5. Regression: short repeated word right at page boundary must NOT cause an extra/wrong highlight
+    const shortPage0 = 'да д';
+    const shortPage1 = 'а конец';
+    assert.deepEqual(
+        selectHighlightMatch(shortPage0, 'да', {textOffset: 3, length: 2, paged: true, baseOffset: 0}),
+        {start: 3, end: 4},
+        'Split short repeat must highlight tail at offset 3, not the earlier "да" at offset 0',
+    );
+    assert.deepEqual(
+        selectHighlightMatch(shortPage1, 'да', {textOffset: 3, length: 2, paged: true, baseOffset: 4}),
+        {start: 0, end: 1},
+    );
+
+    const adjPage0 = 'текст да';
+    const adjPage1 = 'да текст';
+    assert.deepEqual(
+        selectHighlightMatch(adjPage0, 'да', {textOffset: 6, length: 2, paged: true, baseOffset: 0}),
+        {start: 6, end: 8},
+    );
+    assert.equal(
+        selectHighlightMatch(adjPage1, 'да', {textOffset: 6, length: 2, paged: true, baseOffset: 9}),
+        null,
+        'Adjacent short repeat on next page must not be highlighted',
+    );
 }
 
 module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndependently, testLibraryHomeCoalescesConcurrentRefreshes,
