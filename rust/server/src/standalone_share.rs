@@ -220,7 +220,9 @@ impl Shares {
                 let base_url = format!("{}{token}", self.route);
                 let state = state.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    state.share.render_landing(&state, &token, &base_url, &query)
+                    state
+                        .share
+                        .render_landing(&state, &token, &base_url, &query)
                 })
                 .await;
                 match result {
@@ -535,12 +537,7 @@ fn resolve_target_uid(
         ("shelf", Some(uid)) => {
             let allowed = state
                 .access
-                .shared_shelf_contains(
-                    &link.owner_id,
-                    &link.target_id,
-                    uid,
-                    &state.index.catalogue,
-                )
+                .shared_shelf_contains(&link.owner_id, &link.target_id, uid, &state.index.catalogue)
                 .map_err(|_| (StatusCode::NOT_FOUND, "Полка не найдена"))?;
             if allowed {
                 Ok(uid.to_owned())

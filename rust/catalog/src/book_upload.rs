@@ -332,7 +332,8 @@ mod dir_pin {
             if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
                 return Err("Папка источника недоступна".into());
             }
-            let root_canonical = fs::canonicalize(root).map_err(|_| "Папка источника недоступна")?;
+            let root_canonical =
+                fs::canonicalize(root).map_err(|_| "Папка источника недоступна")?;
             let mut current = root_canonical.clone();
             for segment in parts {
                 current.push(segment);
@@ -364,7 +365,8 @@ mod dir_pin {
             ext: &str,
             write_fn: impl FnOnce(&mut File) -> Result<u64>,
         ) -> Result<(String, u64)> {
-            let checked = fs::canonicalize(&self.path).map_err(|_| "Целевая подпапка недоступна")?;
+            let checked =
+                fs::canonicalize(&self.path).map_err(|_| "Целевая подпапка недоступна")?;
             if !checked.starts_with(&self.root_canonical) {
                 return Err("Целевая подпапка выходит за пределы источника".into());
             }
