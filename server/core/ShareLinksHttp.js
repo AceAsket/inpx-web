@@ -7,6 +7,10 @@ const bookDownloadHeaders = require('./BookDownloadHeaders');
 const profileGenreFilter = require('../../shared/ProfileGenreFilter');
 const {deliverFile} = require('./RustHttpServer');
 
+const RESUME_GRANT_TTL_MS = 30 * 60 * 1000;
+const MAX_RESUME_GRANTS = 4096;
+const SHELF_PAGE_SIZE = 100;
+
 const SHARE_HTML_CSP = [
     "default-src 'none'",
     "img-src 'self' data:",
@@ -36,6 +40,7 @@ const SHARE_CSS = [
     '.thumb{width:44px;height:62px;object-fit:cover;border-radius:6px;background:var(--chip);flex-shrink:0}',
     '.shelf-meta{flex:1;min-width:0}.item-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     '.item-sub{font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.shelf-action{flex-shrink:0}',
+    '.pager{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:16px}',
 ].join('');
 
 function escapeHtml(value = '') {
@@ -94,13 +99,50 @@ function renderLimitsBadge(link) {
 
 function isRangeContinuation(req) {
     const range = String(req.headers.range || '').trim();
-    return Boolean(range && !range.startsWith('bytes=0-'));
+    const match = /^bytes\s*=\s*(\d+)\s*-/i.exec(range);
+    return Boolean(match && Number(match[1]) > 0);
 }
 
-function register(app, config, webWorker, getBookDownloadMimeType) {
+function pruneResumeGrants(grants, nowMs) {
+    for (const [key, expiresAt] of grants.entries()) {
+        if (expiresAt <= nowMs) grants.delete(key);
+    }
+}
+
+function hasActiveResumeGrant(grants, key, nowMs = Date.now()) {
+    const expiresAt = grants.get(key);
+    if (!expiresAt) return false;
+    if (expiresAt <= nowMs) {
+        grants.delete(key);
+        return false;
+    }
+    grants.set(key, nowMs + RESUME_GRANT_TTL_MS);
+    return true;
+}
+
+function recordResumeGrant(grants, key, nowMs = Date.now()) {
+    if (grants.size >= MAX_RESUME_GRANTS) {
+        pruneResumeGrants(grants, nowMs);
+        while (grants.size >= MAX_RESUME_GRANTS) {
+            const oldestKey = grants.keys().next().value;
+            if (oldestKey === undefined) break;
+            grants.delete(oldestKey);
+        }
+    }
+    grants.set(key, nowMs + RESUME_GRANT_TTL_MS);
+}
+
+function register(app, config, webWorker, getBookDownloadMimeType, security = null) {
     if (!webWorker) return;
     const prefix = String(config.rootPathStatic || '').replace(/\/+$/, '');
     const baseRoute = `${prefix}/s`;
+    const resumeGrants = new Map();
+
+    const clientAddress = req => {
+        if (security && typeof security.clientIp === 'function')
+            return String(security.clientIp(req) || '');
+        return String(req.ip || req.socket?.remoteAddress || '');
+    };
 
     const resolveActive = async(token) => {
         const store = webWorker.getShareLinksStore();
@@ -108,7 +150,7 @@ function register(app, config, webWorker, getBookDownloadMimeType) {
         if (!link) return {error: [404, 'Ссылка не найдена или срок её действия истёк']};
         const owner = await webWorker.readingListStore.getExactProfileIdentity(link.ownerId);
         if (!owner || owner.blocked) return {error: [404, 'Ссылка больше недействительна']};
-        const restriction = profileGenreFilter.normalize(owner.genreFilter);
+        const restriction = profileGenreFilter.normalizeFilter(owner.genreFilter, {isAdmin: !!owner.isAdmin});
         return {link, owner, restriction};
     };
 
@@ -153,14 +195,18 @@ function register(app, config, webWorker, getBookDownloadMimeType) {
             const resolved = await resolveActive(req.params.token);
             if (resolved.error) return sendShareError(res, ...resolved.error);
             const {link, restriction} = resolved;
-            if (link.maxDownloads > 0 && link.downloadCount >= link.maxDownloads) {
-                return sendShareError(res, 410, 'Лимит скачиваний по этой ссылке исчерпан');
-            }
             const target = await resolveTargetUid(link, restriction, shelfBookUid);
             if (target.error) return sendShareError(res, ...target.error);
             const fileType = String(req.query.format || '').trim().toLowerCase();
             if (fileType && !/^[a-z0-9_-]+$/.test(fileType)) {
                 return sendShareError(res, 400, 'Неподдерживаемый формат скачивания');
+            }
+            const grantKey = `${req.params.token}\0${target.uid}\0${fileType}\0${clientAddress(req)}`;
+            const authorizedResume = req.method === 'GET'
+                && isRangeContinuation(req)
+                && hasActiveResumeGrant(resumeGrants, grantKey);
+            if (!authorizedResume && link.maxDownloads > 0 && link.downloadCount >= link.maxDownloads) {
+                return sendShareError(res, 410, 'Лимит скачиваний по этой ссылке исчерпан');
             }
             const bookLink = await webWorker.getBookLink(target.uid, restriction);
             const fileName = String(bookLink.link || '').split('/').pop();
@@ -201,7 +247,7 @@ function register(app, config, webWorker, getBookDownloadMimeType) {
                     return sendShareError(res, 404, 'Неподдерживаемый формат скачивания');
                 }
             }
-            if (req.method === 'GET' && !isRangeContinuation(req)) {
+            if (req.method === 'GET' && !authorizedResume) {
                 const consumed = await webWorker.getShareLinksStore().consumeDownload(req.params.token);
                 if (consumed.status === 'limit_reached') {
                     return sendShareError(res, 410, 'Лимит скачиваний по этой ссылке исчерпан');
@@ -209,6 +255,7 @@ function register(app, config, webWorker, getBookDownloadMimeType) {
                 if (consumed.status !== 'allowed') {
                     return sendShareError(res, 404, 'Ссылка больше недействительна');
                 }
+                recordResumeGrant(resumeGrants, grantKey);
             }
             applyShareHeaders(res, false);
             if (gzipped) res.set('Content-Encoding', 'gzip');
@@ -234,10 +281,14 @@ function register(app, config, webWorker, getBookDownloadMimeType) {
             const limits = renderLimitsBadge(link);
 
             if (link.kind === 'book') {
-                const book = await webWorker.getBookRecordByUid(link.targetId);
-                if (!book || !profileGenreFilter.allowsBook(restriction, book)) {
+                const rawBook = await webWorker.getBookRecordByUid(link.targetId);
+                if (!rawBook || !profileGenreFilter.allowsBook(restriction, rawBook)) {
                     return sendShareError(res, 404, 'Книга больше недоступна в каталоге');
                 }
+                const overrideApplied = webWorker.applyMetadataOverridesToSearchResult
+                    ? await webWorker.applyMetadataOverridesToSearchResult({found: [rawBook]})
+                    : {found: [rawBook]};
+                const book = (overrideApplied.found && overrideApplied.found[0]) || rawBook;
                 const title = escapeHtml(book.title || link.title);
                 const author = escapeHtml(formatAuthors(book.author));
                 const ext = escapeHtml(String(book.ext || '').trim().toUpperCase());
@@ -265,9 +316,15 @@ function register(app, config, webWorker, getBookDownloadMimeType) {
             }
 
             const detail = await webWorker.getReadingList(link.ownerId, link.targetId);
-            const books = (detail.books || [])
-                .filter(book => !book.unavailable && profileGenreFilter.allowsBook(restriction, book))
-                .slice(0, 200);
+            const allBooks = (detail.books || [])
+                .filter(book => !book.unavailable && profileGenreFilter.allowsBook(restriction, book));
+            const rawOffset = Number.parseInt(String(req.query.offset || '0'), 10);
+            const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.min(rawOffset, allBooks.length) : 0;
+            const slice = allBooks.slice(offset, offset + SHELF_PAGE_SIZE);
+            const overrideApplied = slice.length && webWorker.applyMetadataOverridesToSearchResult
+                ? await webWorker.applyMetadataOverridesToSearchResult({found: slice})
+                : {found: slice};
+            const books = overrideApplied.found || slice;
             const shelfName = escapeHtml(detail.list?.name || link.title);
             const rows = books.map(book => {
                 const encodedUid = encodeURIComponent(book._uid);
@@ -284,12 +341,23 @@ function register(app, config, webWorker, getBookDownloadMimeType) {
                     + `<div class="shelf-action">${action}</div></li>`;
             }).join('') || '<li class="muted">На полке пока нет доступных книг.</li>';
 
+            const prevLink = offset > 0
+                ? `<a class="btn small" href="${escapeHtml(baseUrl)}?offset=${Math.max(0, offset - SHELF_PAGE_SIZE)}">← Назад</a>`
+                : '<span></span>';
+            const nextOffset = offset + SHELF_PAGE_SIZE;
+            const nextLink = nextOffset < allBooks.length
+                ? `<a class="btn small" href="${escapeHtml(baseUrl)}?offset=${nextOffset}">Дальше →</a>`
+                : '<span></span>';
+            const pager = (offset > 0 || nextOffset < allBooks.length)
+                ? `<nav class="pager">${prevLink}<span class="muted">${offset + 1}–${Math.min(nextOffset, allBooks.length)} из ${allBooks.length}</span>${nextLink}</nav>`
+                : '';
+
             applyShareHeaders(res, true);
             res.type('text/html; charset=utf-8').send(
                 `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">`
                 + `<meta name="robots" content="noindex,nofollow"><title>${shelfName} — Общая полка</title><style>${SHARE_CSS}</style></head>`
-                + `<body><main class="card"><div class="eyebrow">Общая полка · книг: ${books.length}</div><h1>${shelfName}</h1>`
-                + `${limits}<ul class="shelf-list">${rows}</ul></main></body></html>`
+                + `<body><main class="card"><div class="eyebrow">Общая полка · книг: ${allBooks.length}</div><h1>${shelfName}</h1>`
+                + `${limits}<ul class="shelf-list">${rows}</ul>${pager}</main></body></html>`
             );
         } catch (e) {
             sendShareError(res, 404, 'Ссылка не найдена');

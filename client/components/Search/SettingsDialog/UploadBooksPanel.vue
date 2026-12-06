@@ -153,10 +153,12 @@ async function uploadBatch(files) {
 
     let successCount = 0;
     let reindexStarted = false;
+    let reindexAttempted = false;
     try {
+        const singleFile = batch.length === 1;
         for (let index = 0; index < batch.length; index++) {
             const entry = batch[index];
-            const isLast = index === batch.length - 1;
+            const requestAutoReindex = singleFile && autoReindex.value;
             entry.state = 'uploading';
             entry.detail = 'Загрузка…';
             try {
@@ -164,15 +166,26 @@ async function uploadBatch(files) {
                     file: entry.file,
                     sourceId: selectedSourceId.value,
                     subfolder: subfolder.value || '',
-                    autoReindex: autoReindex.value && isLast,
+                    autoReindex: requestAutoReindex,
                 });
                 entry.state = 'done';
                 entry.detail = `Сохранено: ${result.uploaded?.relativePath || entry.name}`;
                 successCount++;
-                if (result.reindexStarted) reindexStarted = true;
+                if (requestAutoReindex) {
+                    reindexAttempted = true;
+                    if (result.reindexStarted) reindexStarted = true;
+                }
             } catch (error) {
                 entry.state = 'error';
                 entry.detail = error?.message || 'Ошибка загрузки';
+            }
+        }
+        if (successCount > 0 && autoReindex.value && !reindexAttempted && typeof root.api.adminReindex === 'function') {
+            try {
+                const reindexResult = await root.api.adminReindex();
+                reindexStarted = reindexResult?.started !== false;
+            } catch (error) {
+                root.notify.warning(error?.message || 'Книги загружены, но запустить переиндексацию не удалось.');
             }
         }
         if (successCount > 0) {

@@ -9,6 +9,11 @@ export const HIGHLIGHT_COLORS = Object.freeze([
 ]);
 
 const HIGHLIGHT_COLOR_SET = new Set(HIGHLIGHT_COLORS.map((item) => item.id));
+const NON_CONTENT_TAGS = new Set(['SCRIPT', 'STYLE', 'TEXTAREA', 'NOSCRIPT']);
+const BLOCK_TAGS = new Set([
+    'P', 'DIV', 'LI', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+    'SECTION', 'ARTICLE', 'TR', 'DT', 'DD', 'PRE', 'FIGCAPTION', 'HEADER', 'FOOTER',
+]);
 
 export function normalizeHighlightColor(value = '') {
     const normalized = String(value || '').trim().toLowerCase();
@@ -20,7 +25,7 @@ export function highlightColorMeta(value = '') {
     return HIGHLIGHT_COLORS.find((item) => item.id === id) || null;
 }
 
-function buildExcerptPattern(excerpt = '') {
+function buildExcerptPattern(excerpt = '', flags = 'gi') {
     const tokens = String(excerpt || '')
         .trim()
         .split(/\s+/)
@@ -29,23 +34,320 @@ function buildExcerptPattern(excerpt = '') {
     if (!tokens.length)
         return null;
     try {
-        return new RegExp(tokens.map((token) => escapeRegExp(token)).join('\\s+'), 'i');
+        return new RegExp(tokens.map((token) => escapeRegExp(token)).join('\\s+'), flags);
     } catch (e) {
         return null;
     }
 }
 
-function isSkippableNode(node) {
+function isNonContentNode(node, root = null) {
     let parent = node && node.parentElement;
-    while (parent) {
+    while (parent && parent !== root) {
         const tag = String(parent.tagName || '').toUpperCase();
-        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'MARK' || tag === 'TEXTAREA' || tag === 'NOSCRIPT')
+        if (NON_CONTENT_TAGS.has(tag))
             return true;
         if (parent.classList && parent.classList.contains('reader-page-footnotes'))
             return true;
         parent = parent.parentElement;
     }
     return false;
+}
+
+function isInsideHighlightMark(node, root = null) {
+    let parent = node && node.parentElement;
+    while (parent && parent !== root) {
+        if (String(parent.tagName || '').toUpperCase() === 'MARK')
+            return true;
+        parent = parent.parentElement;
+    }
+    return false;
+}
+
+function closestBlockElement(node, root = null) {
+    let parent = node && node.parentElement;
+    while (parent && parent !== root) {
+        if (BLOCK_TAGS.has(String(parent.tagName || '').toUpperCase()))
+            return parent;
+        parent = parent.parentElement;
+    }
+    return root;
+}
+
+export function collectHighlightTextMap(root = null) {
+    if (!root || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function')
+        return {text: '', charMap: []};
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const chars = [];
+    const charMap = [];
+    let endsWithSpace = false;
+    let lastBlock = null;
+
+    while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (isNonContentNode(node, root))
+            continue;
+        const raw = String(node.nodeValue || '');
+        if (!raw)
+            continue;
+
+        const block = closestBlockElement(node, root);
+        const inMark = isInsideHighlightMark(node, root);
+        if (chars.length > 0 && !endsWithSpace && block !== lastBlock) {
+            chars.push(' ');
+            charMap.push(null);
+            endsWithSpace = true;
+        }
+        lastBlock = block;
+
+        for (let rawIndex = 0; rawIndex < raw.length; rawIndex += 1) {
+            const ch = raw[rawIndex];
+            if (/\s/.test(ch)) {
+                if (chars.length > 0 && !endsWithSpace) {
+                    chars.push(' ');
+                    charMap.push({node, rawIndex, inMark});
+                    endsWithSpace = true;
+                }
+            } else {
+                chars.push(ch);
+                charMap.push({node, rawIndex, inMark});
+                endsWithSpace = false;
+            }
+        }
+    }
+
+    if (chars.length > 0 && endsWithSpace) {
+        chars.pop();
+        charMap.pop();
+    }
+
+    return {text: chars.join(''), charMap};
+}
+
+export function extractHighlightPlainText(html = '') {
+    const raw = String(html || '');
+    if (!raw)
+        return '';
+    if (typeof document === 'undefined')
+        return raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+    const host = document.createElement('div');
+    host.innerHTML = raw;
+    return collectHighlightTextMap(host).text;
+}
+
+export function computePagedHighlightBaseOffsets(documentText = '', pageTexts = []) {
+    const doc = String(documentText || '');
+    const starts = [];
+    let searchFrom = 0;
+    let estimatedOffset = 0;
+
+    for (let index = 0; index < pageTexts.length; index += 1) {
+        const pageText = String(pageTexts[index] || '');
+        if (!pageText) {
+            starts.push(starts.length ? starts[starts.length - 1] : estimatedOffset);
+            continue;
+        }
+
+        const needles = [
+            pageText.slice(0, 160),
+            pageText.slice(0, 100),
+            pageText.slice(0, 60),
+            pageText.slice(0, 24),
+            pageText,
+        ].filter((needle, idx, arr) => needle.length >= Math.min(12, pageText.length) && arr.indexOf(needle) === idx);
+
+        let foundAt = -1;
+        if (doc) {
+            const minStart = starts.length ? Math.max(starts[starts.length - 1] + 1, searchFrom - 4) : 0;
+            for (const needle of needles) {
+                foundAt = doc.indexOf(needle, Math.max(0, minStart));
+                if (foundAt >= 0)
+                    break;
+            }
+        }
+        if (foundAt < 0)
+            foundAt = Math.max(searchFrom, estimatedOffset);
+
+        starts.push(foundAt);
+        searchFrom = foundAt + Math.max(1, pageText.length);
+        estimatedOffset = Math.max(estimatedOffset, foundAt + pageText.length + 1);
+    }
+
+    return starts;
+}
+
+export function measureSelectionInRoot(root = null, range = null) {
+    if (!root || !range || typeof range.comparePoint !== 'function')
+        return {textOffset: -1, length: 0};
+
+    const {charMap} = collectHighlightTextMap(root);
+    let firstIndex = -1;
+    let lastIndex = -1;
+
+    for (let index = 0; index < charMap.length; index += 1) {
+        const entry = charMap[index];
+        if (!entry)
+            continue;
+        try {
+            const startCmp = range.comparePoint(entry.node, entry.rawIndex);
+            if (startCmp < 0)
+                continue;
+            if (startCmp > 0)
+                break;
+            const endCmp = range.comparePoint(entry.node, entry.rawIndex + 1);
+            if (endCmp <= 0) {
+                if (firstIndex < 0)
+                    firstIndex = index;
+                lastIndex = index;
+            } else if (firstIndex >= 0) {
+                break;
+            }
+        } catch (e) {
+            continue;
+        }
+    }
+
+    if (firstIndex < 0)
+        return {textOffset: -1, length: 0};
+
+    return {
+        textOffset: firstIndex,
+        length: Math.max(1, lastIndex - firstIndex + 1),
+    };
+}
+
+function findSectionElement(host, sectionId = '') {
+    const safeId = String(sectionId || '').trim();
+    if (!safeId || !host || typeof host.querySelectorAll !== 'function')
+        return null;
+
+    if (typeof host.querySelector === 'function' && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        const direct = host.querySelector(`#${CSS.escape(safeId)}`);
+        if (direct)
+            return direct;
+    }
+
+    const candidates = host.querySelectorAll('[id]');
+    for (const element of candidates) {
+        if (element && element.getAttribute('id') === safeId)
+            return element;
+    }
+    return null;
+}
+
+function computeSectionTextRange(charMap, sectionElement) {
+    if (!sectionElement || !Array.isArray(charMap) || !charMap.length)
+        return null;
+
+    let start = -1;
+    let end = -1;
+    for (let index = 0; index < charMap.length; index += 1) {
+        const entry = charMap[index];
+        if (!entry)
+            continue;
+        if (sectionElement.contains(entry.node)) {
+            if (start < 0)
+                start = index;
+            end = index + 1;
+        } else if (start >= 0) {
+            break;
+        }
+    }
+    return start >= 0 ? {start, end} : null;
+}
+
+export function selectHighlightMatch(text = '', excerpt = '', options = {}) {
+    const source = String(text || '');
+    if (!source)
+        return null;
+
+    const pattern = buildExcerptPattern(excerpt, 'gi');
+    if (!pattern)
+        return null;
+
+    const targetOffset = Number(options.textOffset);
+    const hasOffset = Number.isFinite(targetOffset) && targetOffset >= 0;
+    const baseOffset = Math.max(0, Number(options.baseOffset) || 0);
+    const targetLength = Math.max(0, Math.round(Number(options.length) || 0));
+    const paged = Boolean(options.paged);
+    const sectionRange = options.sectionRange || null;
+    const sectionMismatch = Boolean(options.sectionMismatch);
+    const isRangeMarked = typeof options.isRangeMarked === 'function' ? options.isRangeMarked : null;
+
+    if (hasOffset) {
+        const localOffset = targetOffset - baseOffset;
+        if (paged && (localOffset < 0 || localOffset >= source.length))
+            return null;
+
+        let best = null;
+        let iterations = 0;
+        let match;
+        while ((match = pattern.exec(source)) !== null && iterations < 5000) {
+            iterations += 1;
+            const matchText = match[0];
+            if (!matchText) {
+                pattern.lastIndex = match.index + 1;
+                continue;
+            }
+            const start = match.index;
+            const end = start + matchText.length;
+            pattern.lastIndex = start + 1;
+            if (isRangeMarked && isRangeMarked(start, end))
+                continue;
+
+            const distance = Math.abs(start - localOffset);
+            const lengthDiff = targetLength > 0 ? Math.abs(matchText.length - targetLength) : 0;
+            const inSection = Boolean(sectionRange && start >= sectionRange.start && end <= sectionRange.end);
+            if (!best
+                || distance < best.distance
+                || (distance === best.distance && inSection && !best.inSection)
+                || (distance === best.distance && inSection === best.inSection && lengthDiff < best.lengthDiff)) {
+                best = {start, end, distance, lengthDiff, inSection};
+            }
+        }
+
+        if (!best)
+            return null;
+
+        const tolerance = Math.max(64, Math.min(200, targetLength));
+        if (best.distance <= tolerance)
+            return {start: best.start, end: best.end};
+
+        if (!paged && sectionRange && best.inSection && best.distance <= Math.max(tolerance, 256))
+            return {start: best.start, end: best.end};
+
+        return null;
+    }
+
+    if (sectionMismatch)
+        return null;
+
+    const minStart = sectionRange ? sectionRange.start : 0;
+    const maxEnd = sectionRange ? sectionRange.end : source.length;
+    pattern.lastIndex = Math.max(0, minStart);
+    let iterations = 0;
+    let match;
+    while ((match = pattern.exec(source)) !== null && iterations < 5000) {
+        iterations += 1;
+        const matchText = match[0];
+        if (!matchText) {
+            pattern.lastIndex = match.index + 1;
+            continue;
+        }
+        const start = match.index;
+        const end = start + matchText.length;
+        if (start >= maxEnd)
+            break;
+        pattern.lastIndex = start + 1;
+        if (end > maxEnd)
+            continue;
+        if (isRangeMarked && isRangeMarked(start, end))
+            continue;
+        return {start, end};
+    }
+
+    return null;
 }
 
 function wrapTextMatch(textNode, matchIndex, matchLength, color, bookmarkId) {
@@ -70,44 +372,44 @@ function wrapTextMatch(textNode, matchIndex, matchLength, color, bookmarkId) {
         textNode.parentNode.replaceChild(fragment, textNode);
 }
 
-function tryWrapAcrossBlock(block, pattern, color, bookmarkId) {
-    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-    const nodes = [];
-    let combined = '';
-    while (walker.nextNode()) {
-        const node = walker.currentNode;
-        if (isSkippableNode(node))
+function wrapMappedRange(charMap, matchStart, matchEnd, color, bookmarkId) {
+    const spans = [];
+    for (let index = matchStart; index < matchEnd; index += 1) {
+        const entry = charMap[index];
+        if (!entry)
             continue;
-        const text = String(node.nodeValue || '');
-        if (!text)
-            continue;
-        nodes.push({node, start: combined.length, end: combined.length + text.length});
-        combined += text;
+        const last = spans[spans.length - 1];
+        if (last && last.node === entry.node) {
+            last.end = Math.max(last.end, entry.rawIndex + 1);
+        } else {
+            spans.push({
+                node: entry.node,
+                start: entry.rawIndex,
+                end: entry.rawIndex + 1,
+            });
+        }
     }
-    if (!nodes.length || !combined.trim())
+    if (!spans.length)
         return false;
 
-    const match = pattern.exec(combined);
-    if (!match || !match[0])
-        return false;
-
-    const matchStart = match.index;
-    const matchEnd = matchStart + match[0].length;
-    const affected = nodes.filter((entry) => entry.end > matchStart && entry.start < matchEnd);
-    if (!affected.length)
-        return false;
-
-    for (let index = affected.length - 1; index >= 0; index -= 1) {
-        const entry = affected[index];
-        const sliceStart = Math.max(0, matchStart - entry.start);
-        const sliceEnd = Math.min(entry.end - entry.start, matchEnd - entry.start);
-        if (sliceEnd > sliceStart)
-            wrapTextMatch(entry.node, sliceStart, sliceEnd - sliceStart, color, bookmarkId);
+    for (let index = spans.length - 1; index >= 0; index -= 1) {
+        const span = spans[index];
+        if (span.end > span.start)
+            wrapTextMatch(span.node, span.start, span.end - span.start, color, bookmarkId);
     }
     return true;
 }
 
-export function applyHighlightsToHtml(html = '', bookmarks = []) {
+function hasMarkedCharacter(charMap, matchStart, matchEnd) {
+    for (let index = matchStart; index < matchEnd; index += 1) {
+        const entry = charMap[index];
+        if (entry && entry.inMark)
+            return true;
+    }
+    return false;
+}
+
+export function applyHighlightsToHtml(html = '', bookmarks = [], context = {}) {
     if (!html || !Array.isArray(bookmarks) || !bookmarks.length || typeof document === 'undefined')
         return html;
 
@@ -124,41 +426,40 @@ export function applyHighlightsToHtml(html = '', bookmarks = []) {
     const host = document.createElement('div');
     host.innerHTML = String(html || '');
 
+    const paged = Boolean(context && context.paged);
+    const baseOffset = Math.max(0, Number(context && context.baseOffset) || 0);
+    const pageSectionId = String((context && context.sectionId) || '').trim();
+
+    let textMap = collectHighlightTextMap(host);
+    if (!textMap.text)
+        return html;
+
     for (const item of active) {
         const color = normalizeHighlightColor(item.color);
-        const pattern = buildExcerptPattern(item.excerpt);
-        if (!color || !pattern)
+        if (!color)
             continue;
 
-        let matched = false;
-        const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-        const textNodes = [];
-        while (walker.nextNode()) {
-            const node = walker.currentNode;
-            if (!isSkippableNode(node))
-                textNodes.push(node);
-        }
+        const itemSectionId = String(item.sectionId || '').trim();
+        const sectionEl = itemSectionId ? findSectionElement(host, itemSectionId) : null;
+        const sectionRange = sectionEl ? computeSectionTextRange(textMap.charMap, sectionEl) : null;
+        const sectionMismatch = Boolean(
+            paged && itemSectionId && pageSectionId && itemSectionId !== pageSectionId && !sectionEl
+        );
 
-        for (const textNode of textNodes) {
-            const value = String(textNode.nodeValue || '');
-            if (!value.trim())
-                continue;
-            const match = pattern.exec(value);
-            if (match && match[0]) {
-                wrapTextMatch(textNode, match.index, match[0].length, color, String(item.id));
-                matched = true;
-                break;
-            }
-        }
+        const selected = selectHighlightMatch(textMap.text, item.excerpt, {
+            textOffset: item.textOffset,
+            length: item.length,
+            paged,
+            baseOffset,
+            sectionRange,
+            sectionMismatch,
+            isRangeMarked: (start, end) => hasMarkedCharacter(textMap.charMap, start, end),
+        });
+        if (!selected)
+            continue;
 
-        if (!matched) {
-            const blocks = host.querySelectorAll('p, blockquote, li, div.reader-paragraph, div.reader-epigraph, div.reader-cite');
-            for (const block of blocks) {
-                if (tryWrapAcrossBlock(block, pattern, color, String(item.id))) {
-                    matched = true;
-                    break;
-                }
-            }
+        if (wrapMappedRange(textMap.charMap, selected.start, selected.end, color, String(item.id))) {
+            textMap = collectHighlightTextMap(host);
         }
     }
 

@@ -480,6 +480,82 @@ async function testUiThemesContrastModesAndReaderPreferences() {
     assert.equal(sanitizeMarkdownFilename('Книга: "Тест"?'), 'Книга Тест -notes.md'.replace(' -notes.md', '-notes.md'));
 }
 
+async function testReaderHighlightsDisambiguateRepeatedPhrasesAndPages() {
+    const path = require('path');
+    const {loadClient} = require('./catalog-list-filter-tests');
+    const readerRoot = path.resolve(__dirname, '../client/components/Reader');
+    const {
+        selectHighlightMatch,
+        computePagedHighlightBaseOffsets,
+    } = loadClient(path.join(readerRoot, 'readerHighlightsUtils.js'));
+
+    // 1. Scroll mode: repeated phrase highlights ONLY the targeted second occurrence
+    const scrollText = 'Вступление. Важная фраза. Длинный промежуточный абзац без повторений и с разными словами для дистанции. Финал. Важная фраза.';
+    const firstPos = scrollText.indexOf('Важная фраза');
+    const secondPos = scrollText.lastIndexOf('Важная фраза');
+    assert(secondPos > firstPos + 80);
+
+    const pickSecond = selectHighlightMatch(scrollText, 'Важная фраза', {
+        textOffset: secondPos,
+        length: 'Важная фраза'.length,
+        paged: false,
+        baseOffset: 0,
+    });
+    assert.deepEqual(pickSecond, {start: secondPos, end: secondPos + 'Важная фраза'.length});
+
+    const pickFirst = selectHighlightMatch(scrollText, 'Важная фраза', {
+        textOffset: firstPos,
+        length: 'Важная фраза'.length,
+        paged: false,
+        baseOffset: 0,
+    });
+    assert.deepEqual(pickFirst, {start: firstPos, end: firstPos + 'Важная фраза'.length});
+
+    // 2. Paged mode: highlight on page 2 must NOT duplicate onto page 1 even if the same phrase appears on both pages
+    const page0 = 'Первая страница текста. Повторяемая цитата здесь.';
+    const page1 = 'Вторая страница текста. Повторяемая цитата здесь.';
+    const docText = `${page0} ${page1}`;
+    const baseOffsets = computePagedHighlightBaseOffsets(docText, [page0, page1]);
+    assert.deepEqual(baseOffsets, [0, page0.length + 1]);
+
+    const localOnPage1 = page1.indexOf('Повторяемая цитата');
+    const globalOnPage1 = baseOffsets[1] + localOnPage1;
+
+    const matchOnPage0 = selectHighlightMatch(page0, 'Повторяемая цитата', {
+        textOffset: globalOnPage1,
+        length: 'Повторяемая цитата'.length,
+        paged: true,
+        baseOffset: baseOffsets[0],
+    });
+    assert.equal(matchOnPage0, null, 'Page 0 must not highlight a quote whose offset belongs to page 1');
+
+    const matchOnPage1 = selectHighlightMatch(page1, 'Повторяемая цитата', {
+        textOffset: globalOnPage1,
+        length: 'Повторяемая цитата'.length,
+        paged: true,
+        baseOffset: baseOffsets[1],
+    });
+    assert.deepEqual(matchOnPage1, {
+        start: localOnPage1,
+        end: localOnPage1 + 'Повторяемая цитата'.length,
+    });
+
+    // 3. Legacy bookmark without offset respects sectionId filtering
+    const wrongSection = selectHighlightMatch(page0, 'Повторяемая цитата', {
+        textOffset: -1,
+        paged: true,
+        sectionMismatch: true,
+    });
+    assert.equal(wrongSection, null);
+
+    const scopedScroll = selectHighlightMatch(scrollText, 'Важная фраза', {
+        textOffset: -1,
+        paged: false,
+        sectionRange: {start: secondPos - 10, end: scrollText.length},
+    });
+    assert.deepEqual(scopedScroll, {start: secondPos, end: secondPos + 'Важная фраза'.length});
+}
+
 module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndependently, testLibraryHomeCoalescesConcurrentRefreshes,
     testLibraryHomeClearsPrivateDataAndRejectsLateProfileResponses, testLibraryHomeProtectsProfileSwitchBeforeNewConfigArrives,
     testLibraryHomeFallbackDoesNotOpenLoginAndKeepsHistoryWhenListsFail, testLibraryHomeRetainsCachedShelvesOnFailureAndAllowsRetry,
@@ -490,4 +566,4 @@ module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndepe
     testLibrarySearchPreservesMatchingModesAndNeverSearchesBlankWildcards, testOverviewSearchUsesEffectiveCatalogLanguageScope,
     testLibraryDialogsSupportLazyInitialOpening,
     testLibraryPaginationHandlesLargeCatalogsWithoutUnboundedButtons, testLibraryBookActionsHideUnsupportedReadingAndUnknownSize,
-    testUiThemesContrastModesAndReaderPreferences];
+    testUiThemesContrastModesAndReaderPreferences, testReaderHighlightsDisambiguateRepeatedPhrasesAndPages];

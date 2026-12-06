@@ -4364,9 +4364,31 @@ async function verifyUploadAndShareLinks(binary, root) {
 
     await fs.writeFile(join(folderLib, 'tale.fb2'), makeFb2('Стартовая сказка', 'child_tale'));
     await fs.writeFile(join(folderLib, 'space.fb2'), makeFb2('Стартовый космос', 'sf'));
+
+    // Bulk INPX source with 205 detective books to test >200 shared shelves, unreadOnly smart shelves, and random-book sampling
+    const bulkDir = join(root, 'bulk');
+    await fs.mkdir(bulkDir, {recursive: true});
+    const bulkZipEntries = [];
+    const bulkInpRows = [];
+    for (let index = 1; index <= 205; index++) {
+        const padded = String(index).padStart(3, '0');
+        const title = `Детектив ${padded}`;
+        const content = Buffer.from(makeFb2(title, 'detective'), 'utf8');
+        bulkZipEntries.push([`${index}.fb2`, content]);
+        bulkInpRows.push(
+            ['Авторов, Иван:', 'detective:', title, '', '0', String(index), String(content.length), String(10000 + index), '0', 'fb2', '2026-09-14', 'ru', '0', ''].join('\x04')
+        );
+    }
+    await fs.writeFile(join(bulkDir, 'bulk.zip'), await zip(bulkZipEntries));
+    const bulkInpx = join(bulkDir, 'bulk.inpx');
+    await fs.writeFile(bulkInpx, await zip([['bulk.inp', Buffer.from(bulkInpRows.join('\n') + '\n', 'utf8')]]));
+
     await fs.writeFile(config, JSON.stringify({
         server: {host: '127.0.0.1', root: '/reader'},
-        librarySources: [{id: 'own', name: 'Моя папка', type: 'folder', libDir: folderLib, enabled: true}],
+        librarySources: [
+            {id: 'own', name: 'Моя папка', type: 'folder', libDir: folderLib, enabled: true},
+            {id: 'bulk', name: 'Детективы', inpx: bulkInpx, enabled: true},
+        ],
     }));
 
     const args = [
@@ -4476,7 +4498,7 @@ async function verifyUploadAndShareLinks(binary, root) {
         }
         assert(indexedUploaded, 'Uploaded book should appear in catalogue after autoReindex');
 
-        const allBooks = await adminClient.send('bookSearch', {query: {del: '0'}, ...adminAuth});
+        const allBooks = await adminClient.send('bookSearch', {query: {del: '0', sourceId: 'own', limit: 50}, ...adminAuth});
         const byTitle = Object.fromEntries(allBooks.found.map(book => [book.title, book._uid]));
         const taleUid = byTitle['Стартовая сказка'];
         const spaceUid = byTitle['Стартовый космос'];
@@ -4511,6 +4533,94 @@ async function verifyUploadAndShareLinks(binary, root) {
         assert.equal(dl2.status, 200);
         const dl3 = await fetch(server.url + bookShare.url + '/download');
         assert.equal(dl3.status, 410);
+
+        // P1 regression: first partial Range request must NOT bypass maxDownloads quota
+        const rangeBypassLink = await adminClient.send('create-share-link', {
+            kind: 'book', targetId: spaceUid, ttlHours: 24, maxDownloads: 1, ...adminAuth,
+        });
+        assert(!rangeBypassLink.error, rangeBypassLink.error);
+        const partialFirst = await fetch(server.url + rangeBypassLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity', range: 'bytes=1-20'},
+        });
+        assert.equal(partialFirst.status, 206);
+        await partialFirst.arrayBuffer();
+        const afterPartial = await fetch(server.url + rangeBypassLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity'},
+        });
+        assert.equal(afterPartial.status, 410);
+
+        // P1 regression: legitimate Range continuation succeeds even after the last quota slot was consumed
+        const rangeResumeLink = await adminClient.send('create-share-link', {
+            kind: 'book', targetId: spaceUid, ttlHours: 24, maxDownloads: 1, ...adminAuth,
+        });
+        assert(!rangeResumeLink.error, rangeResumeLink.error);
+        const resumePart1 = await fetch(server.url + rangeResumeLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity', range: 'bytes=0-31'},
+        });
+        assert.equal(resumePart1.status, 206);
+        assert.equal((await resumePart1.arrayBuffer()).byteLength, 32);
+        const resumePart2 = await fetch(server.url + rangeResumeLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity', range: 'bytes=32-63'},
+        });
+        assert.equal(resumePart2.status, 206);
+        assert.equal((await resumePart2.arrayBuffer()).byteLength, 32);
+        const resumeFreshGet = await fetch(server.url + rangeResumeLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity'},
+        });
+        assert.equal(resumeFreshGet.status, 410);
+
+        // P2 regression: shared shelf with >200 books (pagination + item #205 download/cover) & unreadOnly smart shelf + rare random book
+        const bulkSearch = await adminClient.send('bookSearch', {
+            query: {del: '0', genre: 'detective', limit: 250}, ...adminAuth,
+        });
+        assert.equal(bulkSearch.found.length, 205);
+        const firstBulkUid = bulkSearch.found[0]._uid;
+        const lastBulkBook = bulkSearch.found[bulkSearch.found.length - 1];
+        const lastBulkUid = lastBulkBook._uid;
+
+        const largeSmartShelf = await adminClient.send('create-reading-list', {
+            name: 'Все детективы', visibility: 'private', filters: {genre: 'detective'}, ...adminAuth,
+        });
+        assert(!largeSmartShelf.error, largeSmartShelf.error);
+        const largeShelfLink = await adminClient.send('create-share-link', {
+            kind: 'shelf', targetId: largeSmartShelf.list.id, ttlHours: 24, maxDownloads: 0, ...adminAuth,
+        });
+        assert(!largeShelfLink.error, largeShelfLink.error);
+        const largePage1 = await (await fetch(server.url + largeShelfLink.link.url)).text();
+        assert(largePage1.includes('книг: 205') && largePage1.includes('?offset=100'));
+        const largePage3 = await (await fetch(server.url + largeShelfLink.link.url + '?offset=200')).text();
+        assert(largePage3.includes(lastBulkBook.title));
+        const item205Dl = await fetch(server.url + largeShelfLink.link.url + '/book/' + encodeURIComponent(lastBulkUid) + '/download');
+        assert.equal(item205Dl.status, 200);
+        const item205Cover = await fetch(server.url + largeShelfLink.link.url + '/book/' + encodeURIComponent(lastBulkUid) + '/cover');
+        assert.equal(item205Cover.status, 200);
+
+        const markedRead = await adminClient.send('mark-reader-books-read', {
+            bookUids: bulkSearch.found.slice(0, 204).map(book => book._uid),
+            read: true,
+            ...adminAuth,
+        });
+        assert(!markedRead.error, markedRead.error);
+        const unreadSmartShelf = await adminClient.send('create-reading-list', {
+            name: 'Непрочитанные детективы', visibility: 'private', filters: {genre: 'detective', unreadOnly: true}, ...adminAuth,
+        });
+        assert(!unreadSmartShelf.error, unreadSmartShelf.error);
+        const unreadShelfLink = await adminClient.send('create-share-link', {
+            kind: 'shelf', targetId: unreadSmartShelf.list.id, ttlHours: 24, maxDownloads: 0, ...adminAuth,
+        });
+        assert(!unreadShelfLink.error, unreadShelfLink.error);
+        const unreadHtml = await (await fetch(server.url + unreadShelfLink.link.url)).text();
+        assert(unreadHtml.includes(lastBulkBook.title), 'unreadOnly smart shelf must not be empty when unread book is past first 200 matches');
+        const unreadAllowedDl = await fetch(server.url + unreadShelfLink.link.url + '/book/' + encodeURIComponent(lastBulkUid) + '/download');
+        assert.equal(unreadAllowedDl.status, 200);
+        const readRejectedDl = await fetch(server.url + unreadShelfLink.link.url + '/book/' + encodeURIComponent(firstBulkUid) + '/download');
+        assert.equal(readRejectedDl.status, 404);
+
+        const randomUnread = await adminClient.send('catalog-random-book', {
+            options: {filters: {genre: 'detective'}, unreadOnly: true}, ...adminAuth,
+        });
+        assert(!randomUnread.error, randomUnread.error);
+        assert.equal(randomUnread.book?._uid, lastBulkUid, 'Random book must find the sole unread match beyond 96 samples');
 
         // Shelf share link (only books on shelf are downloadable)
         const shelf = await adminClient.send('create-reading-list', {name: 'Для друзей', visibility: 'private', ...adminAuth});

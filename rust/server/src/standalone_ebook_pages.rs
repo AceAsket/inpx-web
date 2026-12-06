@@ -608,14 +608,18 @@ impl Page<'_> {
                 ),
             ));
         }
-        let books = self.catalogue(|catalogue| {
-            Ok(self
-                .state
-                .access
-                .with_personal_profile(self.profile_request(), |reader, owner, stamp| {
-                    reader.ebook_recent(owner, stamp, catalogue)
-                })?)
-        })?;
+        let mut loaded = None;
+        self.state.access.with_personal_profile(
+            self.profile_request(),
+            |reader, owner, stamp| {
+                let guard = self.state.index.catalogue.read().expect("open catalogue");
+                if let Some(catalogue) = guard.as_ref() {
+                    loaded = Some(reader.ebook_recent(owner, stamp, catalogue)?);
+                }
+                Ok(Value::Null)
+            },
+        )?;
+        let books = loaded.ok_or_else(Failure::busy)?;
         let mut content = String::new();
         for book in list(&books) {
             content.push_str(&self.row(book, &Params::new()));
@@ -701,15 +705,20 @@ impl Page<'_> {
         {
             return Err(Failure::invalid());
         }
-        let read = || {
-            self.catalogue(|catalogue| {
-                Ok(self.state.access.with_personal_profile(
-                    self.profile_request(),
-                    |reader, owner, stamp| {
-                        reader.ebook_shelf(owner, stamp, id, cursor, size, catalogue)
-                    },
-                )?)
-            })
+        let read = || -> Result<Value> {
+            let mut loaded = None;
+            self.state.access.with_personal_profile(
+                self.profile_request(),
+                |reader, owner, stamp| {
+                    let guard = self.state.index.catalogue.read().expect("open catalogue");
+                    if let Some(catalogue) = guard.as_ref() {
+                        loaded =
+                            Some(reader.ebook_shelf(owner, stamp, id, cursor, size, catalogue)?);
+                    }
+                    Ok(Value::Null)
+                },
+            )?;
+            loaded.ok_or_else(Failure::busy)
         };
         let shelf = match read() {
             Err(error) if error.status == StatusCode::SERVICE_UNAVAILABLE => {

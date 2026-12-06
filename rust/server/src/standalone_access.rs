@@ -722,10 +722,12 @@ impl Access {
             .map(|profile| (profile.genre_filter.clone(), profile.is_admin))
     }
 
-    pub(crate) fn shared_shelf(
+    pub(crate) fn shared_shelf_page(
         &self,
         owner: &str,
         shelf_id: &str,
+        offset: usize,
+        limit: usize,
         catalogue: &std::sync::RwLock<Option<inpx_catalog::standalone_catalogue::Catalogue>>,
     ) -> inpx_catalog::Result<Value> {
         let stamp = self.profile_stamp()?;
@@ -737,7 +739,26 @@ impl Access {
         let catalogue = guard
             .as_ref()
             .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-        reader.ebook_shelf(owner, &stamp, shelf_id, 0, 200, catalogue)
+        reader.shared_shelf_page(owner, &stamp, shelf_id, offset, limit, catalogue)
+    }
+
+    pub(crate) fn shared_shelf_contains(
+        &self,
+        owner: &str,
+        shelf_id: &str,
+        book_uid: &str,
+        catalogue: &std::sync::RwLock<Option<inpx_catalog::standalone_catalogue::Catalogue>>,
+    ) -> inpx_catalog::Result<bool> {
+        let stamp = self.profile_stamp()?;
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?;
+        let guard = catalogue.read().expect("open catalogue");
+        let catalogue = guard
+            .as_ref()
+            .ok_or("Каталог недоступен. Перезапустите сервер.")?;
+        reader.shared_shelf_contains(owner, &stamp, shelf_id, book_uid, catalogue)
     }
 
     pub(crate) fn catalogue_reading(

@@ -1291,7 +1291,17 @@ class ReadingListStore {
         const profile = users.find(item => item.id === userId);
         if (!profile) return null;
         const {id, name, login, passwordHash} = profile;
-        return {id, name, login, passwordHash, otpEnabled:!!profile.profileTotp, blocked:profile.blocked === true};
+        const isAdmin = !!profile.isAdmin;
+        return {
+            id,
+            name,
+            login,
+            passwordHash,
+            isAdmin,
+            otpEnabled: !!profile.profileTotp,
+            blocked: profile.blocked === true,
+            genreFilter: profileGenreFilter.normalizeFilter(profile.genreFilter, {isAdmin}),
+        };
     }
 
     async getProfileCredentials(value, byLogin = false) {

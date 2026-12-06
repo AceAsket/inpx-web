@@ -1,8 +1,7 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
 use crate::Result;
@@ -176,51 +175,220 @@ fn validate_epub(file: &mut File) -> Result<()> {
     Ok(())
 }
 
-fn ensure_target_dir(root: &Path, parts: &[String]) -> Result<PathBuf> {
-    let root_meta = fs::symlink_metadata(root).map_err(|_| "Папка источника недоступна")?;
-    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
-        return Err("Папка источника недоступна".into());
+#[cfg(unix)]
+mod dir_pin {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use crate::{Result, crypto_support};
+
+    fn to_cstring(bytes: &[u8]) -> Result<CString> {
+        CString::new(bytes).map_err(|_| "Некорректное имя файла или папки".into())
     }
-    let mut current = root.to_path_buf();
-    for segment in parts {
-        current.push(segment);
-        match fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                if !meta.is_dir() || meta.file_type().is_symlink() {
-                    return Err("Целевая подпапка недоступна".into());
+
+    pub(super) struct PinnedDir {
+        fd: OwnedFd,
+    }
+
+    struct TempCleanup<'a> {
+        dir: &'a PinnedDir,
+        name: Option<CString>,
+    }
+
+    impl Drop for TempCleanup<'_> {
+        fn drop(&mut self) {
+            if let Some(name) = self.name.take() {
+                unsafe {
+                    libc::unlinkat(self.dir.fd.as_raw_fd(), name.as_ptr(), 0);
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&current)?;
-            }
-            Err(error) => return Err(error.into()),
         }
     }
-    Ok(current)
+
+    impl PinnedDir {
+        pub(super) fn open(root: &Path, parts: &[String]) -> Result<Self> {
+            let root_c = to_cstring(root.as_os_str().as_bytes())?;
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let raw = unsafe { libc::open(root_c.as_ptr(), flags) };
+            if raw < 0 {
+                return Err("Папка источника недоступна".into());
+            }
+            let mut dir = unsafe { OwnedFd::from_raw_fd(raw) };
+            for segment in parts {
+                let seg_c = to_cstring(segment.as_bytes())?;
+                let mk = unsafe { libc::mkdirat(dir.as_raw_fd(), seg_c.as_ptr(), 0o755) };
+                if mk < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(err.into());
+                    }
+                }
+                let next = unsafe { libc::openat(dir.as_raw_fd(), seg_c.as_ptr(), flags) };
+                if next < 0 {
+                    return Err("Целевая подпапка недоступна".into());
+                }
+                dir = unsafe { OwnedFd::from_raw_fd(next) };
+            }
+            Ok(Self { fd: dir })
+        }
+
+        pub(super) fn write_and_publish(
+            &self,
+            stem: &str,
+            ext: &str,
+            write_fn: impl FnOnce(&mut File) -> Result<u64>,
+        ) -> Result<(String, u64)> {
+            let mut temp_file = None;
+            let mut temp_name = None;
+            let open_flags =
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            for _ in 0..32 {
+                let suffix = crypto_support::hex(&crypto_support::random::<8>()?);
+                let name = format!(".inpx-upload-{suffix}.tmp");
+                let c_name = to_cstring(name.as_bytes())?;
+                let fd = unsafe {
+                    libc::openat(
+                        self.fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        open_flags,
+                        0o644 as libc::c_uint,
+                    )
+                };
+                if fd >= 0 {
+                    temp_file = Some(unsafe { File::from_raw_fd(fd) });
+                    temp_name = Some(c_name);
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err.into());
+                }
+            }
+            let mut file = temp_file.ok_or("Не удалось создать временный файл")?;
+            let tmp_c = temp_name.ok_or("Не удалось создать временный файл")?;
+            let cleanup = TempCleanup {
+                dir: self,
+                name: Some(tmp_c.clone()),
+            };
+            let size = write_fn(&mut file)?;
+            file.sync_all()?;
+            drop(file);
+
+            for attempt in 0u32..1000 {
+                let candidate = if attempt == 0 {
+                    format!("{stem}.{ext}")
+                } else {
+                    format!("{stem} ({}).{ext}", attempt + 1)
+                };
+                let target_c = to_cstring(candidate.as_bytes())?;
+                let linked = unsafe {
+                    libc::linkat(
+                        self.fd.as_raw_fd(),
+                        tmp_c.as_ptr(),
+                        self.fd.as_raw_fd(),
+                        target_c.as_ptr(),
+                        0,
+                    )
+                };
+                if linked == 0 {
+                    drop(cleanup);
+                    unsafe {
+                        libc::fsync(self.fd.as_raw_fd());
+                    }
+                    return Ok((candidate, size));
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err.into());
+                }
+            }
+            Err("Слишком много файлов с таким именем в папке".into())
+        }
+    }
 }
 
-fn persist_unique(temp: NamedTempFile, dir: &Path, stem: &str, ext: &str) -> Result<String> {
-    temp.as_file().sync_all()?;
-    let mut temp = temp;
-    for attempt in 0u32..1000 {
-        let candidate = if attempt == 0 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem} ({}).{ext}", attempt + 1)
-        };
-        let target = dir.join(&candidate);
-        match temp.persist_noclobber(&target) {
-            Ok(_) => {
-                let _ = crate::atomic_file::sync_directory(dir);
-                return Ok(candidate);
+#[cfg(not(unix))]
+mod dir_pin {
+    use std::fs::{self, File};
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use tempfile::NamedTempFile;
+
+    use crate::Result;
+
+    pub(super) struct PinnedDir {
+        root_canonical: PathBuf,
+        path: PathBuf,
+    }
+
+    impl PinnedDir {
+        pub(super) fn open(root: &Path, parts: &[String]) -> Result<Self> {
+            let root_meta = fs::symlink_metadata(root).map_err(|_| "Папка источника недоступна")?;
+            if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+                return Err("Папка источника недоступна".into());
             }
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                temp = error.file;
+            let root_canonical = fs::canonicalize(root).map_err(|_| "Папка источника недоступна")?;
+            let mut current = root_canonical.clone();
+            for segment in parts {
+                current.push(segment);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if !meta.is_dir() || meta.file_type().is_symlink() {
+                            return Err("Целевая подпапка недоступна".into());
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&current)?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
-            Err(error) => return Err(error.error.into()),
+            let resolved = fs::canonicalize(&current).map_err(|_| "Целевая подпапка недоступна")?;
+            if !resolved.starts_with(&root_canonical) {
+                return Err("Целевая подпапка выходит за пределы источника".into());
+            }
+            Ok(Self {
+                root_canonical,
+                path: resolved,
+            })
+        }
+
+        pub(super) fn write_and_publish(
+            &self,
+            stem: &str,
+            ext: &str,
+            write_fn: impl FnOnce(&mut File) -> Result<u64>,
+        ) -> Result<(String, u64)> {
+            let checked = fs::canonicalize(&self.path).map_err(|_| "Целевая подпапка недоступна")?;
+            if !checked.starts_with(&self.root_canonical) {
+                return Err("Целевая подпапка выходит за пределы источника".into());
+            }
+            let mut temp = NamedTempFile::new_in(&self.path)?;
+            let size = write_fn(temp.as_file_mut())?;
+            temp.as_file().sync_all()?;
+            for attempt in 0u32..1000 {
+                let candidate = if attempt == 0 {
+                    format!("{stem}.{ext}")
+                } else {
+                    format!("{stem} ({}).{ext}", attempt + 1)
+                };
+                let target = self.path.join(&candidate);
+                match temp.persist_noclobber(&target) {
+                    Ok(_) => return Ok((candidate, size)),
+                    Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                        temp = error.file;
+                    }
+                    Err(error) => return Err(error.error.into()),
+                }
+            }
+            Err("Слишком много файлов с таким именем в папке".into())
         }
     }
-    Err("Слишком много файлов с таким именем в папке".into())
 }
 
 pub fn open_staged_upload() -> io::Result<File> {
@@ -236,25 +404,21 @@ pub fn commit_uploaded_book(
 ) -> Result<UploadedBook> {
     let (stem, kind) = sanitize_filename(original_name)?;
     let parts = sanitize_subfolder(subfolder)?;
-    let target_dir = ensure_target_dir(root, &parts)?;
+    let target_dir = dir_pin::PinnedDir::open(root, &parts)?;
 
     let staged_len = staged.metadata()?.len();
     if staged_len == 0 || staged_len > BOOK_UPLOAD_LIMIT {
         return Err("Некорректный размер файла книги".into());
     }
 
-    let (final_ext, mut temp, size) = match kind {
+    let (file_name, size) = match kind {
         UploadKind::Fb2 => {
             validate_fb2(&mut staged)?;
-            let mut temp = NamedTempFile::new_in(&target_dir)?;
-            let copied = io::copy(&mut staged, &mut temp)?;
-            ("fb2", temp, copied)
+            target_dir.write_and_publish(&stem, "fb2", |out| Ok(io::copy(&mut staged, out)?))?
         }
         UploadKind::Epub => {
             validate_epub(&mut staged)?;
-            let mut temp = NamedTempFile::new_in(&target_dir)?;
-            let copied = io::copy(&mut staged, &mut temp)?;
-            ("epub", temp, copied)
+            target_dir.write_and_publish(&stem, "epub", |out| Ok(io::copy(&mut staged, out)?))?
         }
         UploadKind::Fb2Zip => {
             staged.seek(SeekFrom::Start(0))?;
@@ -275,18 +439,17 @@ pub fn commit_uploaded_book(
             }
             let index = fb2_index.ok_or("В архиве не найден файл FB2")?;
             let entry = archive.by_index(index)?;
-            let mut temp = NamedTempFile::new_in(&target_dir)?;
-            let copied = io::copy(&mut entry.take(BOOK_UPLOAD_LIMIT + 1), &mut temp)?;
-            if copied == 0 || copied > BOOK_UPLOAD_LIMIT {
-                return Err("Распакованный FB2 превышает допустимый размер".into());
-            }
-            temp.flush()?;
-            validate_fb2(temp.as_file_mut())?;
-            ("fb2", temp, copied)
+            target_dir.write_and_publish(&stem, "fb2", |out| {
+                let copied = io::copy(&mut entry.take(BOOK_UPLOAD_LIMIT + 1), out)?;
+                if copied == 0 || copied > BOOK_UPLOAD_LIMIT {
+                    return Err("Распакованный FB2 превышает допустимый размер".into());
+                }
+                out.flush()?;
+                validate_fb2(out)?;
+                Ok(copied)
+            })?
         }
     };
-    temp.flush()?;
-    let file_name = persist_unique(temp, &target_dir, &stem, final_ext)?;
     let relative_path = if parts.is_empty() {
         file_name.clone()
     } else {
@@ -357,5 +520,19 @@ mod tests {
         let mut bad = tempfile::tempfile().unwrap();
         bad.write_all(b"not xml at all").unwrap();
         assert!(commit_uploaded_book(dir.path(), "own", "", "bad.fb2", bad).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_subfolder_with_openat_nofollow() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        symlink(outside.path(), dir.path().join("escape")).unwrap();
+        let mut f = tempfile::tempfile().unwrap();
+        let body = b"<FictionBook><body></body></FictionBook>";
+        f.write_all(body).unwrap();
+        assert!(commit_uploaded_book(dir.path(), "own", "escape", "book.fb2", f).is_err());
     }
 }

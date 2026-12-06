@@ -546,6 +546,178 @@ async function testCatalogRandomBookRespectsFiltersUnreadAndExclusions() {
 
     const restrictedPick = await discovery.randomBook({}, null, {mode: 'allow', genres: ['children'], child: true});
     assert.strictEqual(restrictedPick.book._uid, 'u1');
+
+    // Regression: rare unread match in a large pool (1 unread of 1,000) must still be discovered
+    const largeRows = Array.from({length: 1000}, (_, index) => ({
+        id: index + 1,
+        _uid: index === 777 ? 'u-rare' : `u-read-${index}`,
+        title: `Книга ${index}`,
+        author: 'Автор',
+        genre: 'sf',
+        ext: 'fb2',
+        del: 0,
+        librate: 5,
+    }));
+    const largeById = new Map(largeRows.map(row => [row.id, row]));
+    const largeProgress = {};
+    for (const row of largeRows) {
+        if (row._uid !== 'u-rare')
+            largeProgress[row._uid] = {percent: 1, hidden: false};
+    }
+    const largeDiscovery = new CatalogDiscovery({
+        db: {
+            catalogueBookIds: async() => largeRows.map(row => row.id),
+            booksByIds: async(ids) => ids.map(id => largeById.get(id)).filter(Boolean),
+        },
+        dbSearcher: {
+            selectBookIds: async() => largeRows.map(row => row.id),
+        },
+        applyMetadataOverridesToSearchResult: async(res) => res,
+    });
+    for (let attempt = 0; attempt < 5; attempt++) {
+        const rarePick = await largeDiscovery.randomBook({unreadOnly: true}, {readerProgress: largeProgress}, null);
+        assert.strictEqual(rarePick.book?._uid, 'u-rare');
+    }
+}
+
+async function testShareLinksHttpGenreFilterAndRangeQuota() {
+    const express = require('express');
+    const http = require('http');
+    const zlib = require('zlib');
+    const ShareLinksStore = require('../server/core/ShareLinksStore');
+    const ShareLinksHttp = require('../server/core/ShareLinksHttp');
+    const profileGenreFilter = require('../shared/ProfileGenreFilter');
+
+    await temporary(async dir => {
+        const bookDir = path.join(dir, 'books');
+        await fs.ensureDir(bookDir);
+        const rawPayload = Buffer.from('<FictionBook><body><section><p>' + 'Тестовый текст для докачки. '.repeat(20) + '</p></section></body></FictionBook>', 'utf8');
+        const cacheName = 'deadbeef01234567';
+        await fs.writeFile(path.join(bookDir, cacheName), zlib.gzipSync(rawPayload));
+        await fs.writeFile(path.join(bookDir, `${cacheName}.raw`), rawPayload);
+        await fs.writeJson(path.join(bookDir, `${cacheName}.d.json`), {
+            downFileName: 'cosmos.fb2',
+            size: rawPayload.length,
+        });
+
+        const readingListStore = new ReadingListStore({dataDir: dir, adminPassword: 'fixture-admin-password'});
+        const alice = await readingListStore.createUser({
+            name: 'Алиса', login: 'alice', passwordHash: 'fixture-hash',
+        });
+        const admin = (await readingListStore.load()).users.find(user => user.isAdmin);
+        assert(admin, 'Admin user must exist');
+
+        const shareStore = new ShareLinksStore(dir);
+        const bookRow = {
+            _uid: 'uid-sf-1',
+            title: 'Космический роман',
+            author: 'Иван Авторов',
+            genre: 'sf',
+            ext: 'fb2',
+            size: rawPayload.length,
+            lang: 'ru',
+            del: 0,
+        };
+        const webWorker = {
+            readingListStore,
+            getShareLinksStore: () => shareStore,
+            getBookRecordByUid: async(uid) => (uid === bookRow._uid ? {...bookRow} : null),
+            getBookLink: async(uid, restriction) => {
+                if (uid !== bookRow._uid) throw new Error('Not found');
+                if (!profileGenreFilter.allowsBook(restriction, bookRow)) {
+                    throw new Error(profileGenreFilter.RESTRICTED_BOOK_ERROR);
+                }
+                return {link: `/book/${cacheName}`};
+            },
+            applyMetadataOverridesToSearchResult: async(res) => res,
+        };
+
+        const app = express();
+        const security = {
+            clientIp: (req) => String(req.headers['x-test-client-ip'] || '127.0.0.1'),
+        };
+        ShareLinksHttp.register(
+            app,
+            {rootPathStatic: '/reader', bookDir},
+            webWorker,
+            () => 'application/x-fictionbook+xml',
+            security,
+        );
+
+        const server = http.createServer(app);
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        const baseUrl = `http://127.0.0.1:${server.address().port}`;
+        try {
+            // 1. P1 regression: valid link must return 200 and reflect owner genreFilter updates immediately
+            const link = await shareStore.create({
+                ownerId: alice.id, kind: 'book', targetId: bookRow._uid, title: bookRow.title,
+                ttlHours: 24, maxDownloads: 0, prefix: '/reader',
+            });
+            const okLanding = await fetch(`${baseUrl}${link.url}`);
+            assert.strictEqual(okLanding.status, 200);
+            assert((await okLanding.text()).includes('Космический роман'));
+
+            await readingListStore.setUserGenreFilter(admin.id, alice.id, {
+                mode: 'allow', genres: ['children'],
+            });
+            const blockedLanding = await fetch(`${baseUrl}${link.url}`);
+            assert.strictEqual(blockedLanding.status, 404);
+            const blockedDownload = await fetch(`${baseUrl}${link.url}/download`, {
+                headers: {'accept-encoding': 'identity'},
+            });
+            assert.strictEqual(blockedDownload.status, 404);
+
+            await readingListStore.setUserGenreFilter(admin.id, alice.id, {
+                mode: 'none', genres: [],
+            });
+            const restoredLanding = await fetch(`${baseUrl}${link.url}`);
+            assert.strictEqual(restoredLanding.status, 200);
+
+            // 2. P1 regression: first non-zero Range request must STILL consume quota (no bypass)
+            const bypassLink = await shareStore.create({
+                ownerId: alice.id, kind: 'book', targetId: bookRow._uid, title: bookRow.title,
+                ttlHours: 24, maxDownloads: 1, prefix: '/reader',
+            });
+            const partialFirst = await fetch(`${baseUrl}${bypassLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=1-20', 'x-test-client-ip': '10.0.0.1'},
+            });
+            assert.strictEqual(partialFirst.status, 206);
+            await partialFirst.arrayBuffer();
+            const afterPartialFull = await fetch(`${baseUrl}${bypassLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', 'x-test-client-ip': '10.0.0.1'},
+            });
+            assert.strictEqual(afterPartialFull.status, 410);
+
+            // 3. P1 regression: legitimate Range resume after last quota slot succeeds for same client, fails for others/new GET
+            const resumeLink = await shareStore.create({
+                ownerId: alice.id, kind: 'book', targetId: bookRow._uid, title: bookRow.title,
+                ttlHours: 24, maxDownloads: 1, prefix: '/reader',
+            });
+            const chunk1 = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=0-31', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(chunk1.status, 206);
+            assert.strictEqual((await chunk1.arrayBuffer()).byteLength, 32);
+
+            const chunk2SameIp = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(chunk2SameIp.status, 206);
+            assert.strictEqual((await chunk2SameIp.arrayBuffer()).byteLength, 32);
+
+            const chunk2OtherIp = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'x-test-client-ip': '10.0.0.99'},
+            });
+            assert.strictEqual(chunk2OtherIp.status, 410);
+
+            const freshGetSameIp = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(freshGetSameIp.status, 410);
+        } finally {
+            await new Promise(resolve => server.close(resolve));
+        }
+    });
 }
 
 async function testShareLinksStoreLifecycle() {
@@ -582,7 +754,7 @@ async function testShareLinksStoreLifecycle() {
     });
 }
 
-module.exports = [testReadingAndAudioRevisionConflicts, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions, testShareLinksStoreLifecycle];
+module.exports = [testReadingAndAudioRevisionConflicts, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions, testShareLinksStoreLifecycle, testShareLinksHttpGenreFilterAndRangeQuota];
 if (require.main === module) {
     require('../server/core/Logger');
     (async() => {

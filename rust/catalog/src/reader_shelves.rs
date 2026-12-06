@@ -318,6 +318,106 @@ impl ReaderState {
         ))
     }
 
+    pub fn shared_shelf_name(&self, owner: &str, stamp: &str, id: &str) -> Result<String> {
+        let snapshot = self.snapshot(stamp)?;
+        let _ = super::transfer::user(&snapshot.data, owner)?;
+        let row = items(&snapshot.data["lists"])
+            .iter()
+            .find(|row| row["id"] == id && owned(row, owner))
+            .ok_or(NOT_FOUND)?;
+        Ok(string(&row["name"]).trim().to_owned())
+    }
+
+    pub fn shared_shelf_page(
+        &self,
+        owner: &str,
+        stamp: &str,
+        id: &str,
+        offset: usize,
+        limit: usize,
+        catalogue: &Catalogue,
+    ) -> Result<Value> {
+        let snapshot = self.snapshot(stamp)?;
+        let data = &snapshot.data;
+        let user = super::transfer::user(data, owner)?;
+        let restriction = user_restriction(user);
+        let row = items(&data["lists"])
+            .iter()
+            .find(|row| row["id"] == id && owned(row, owner))
+            .ok_or(NOT_FOUND)?;
+        let selected =
+            computed_entries(row, &read_uids(data, user, owner), catalogue, &restriction)?;
+        let (total, start, end, books) = if row["filters"].is_object() {
+            let total = selected.len();
+            let start = offset.min(total);
+            let end = start.saturating_add(limit).min(total);
+            let slice = &selected[start..end];
+            let mut by_uid: HashMap<_, _> = catalogue
+                .browser_books_by_uid(slice.iter().map(|entry| entry.book_uid.as_str()))?
+                .into_iter()
+                .filter(|book| restriction.allows_book_value(book))
+                .map(|book| (string(&book["_uid"]).to_owned(), book))
+                .collect();
+            let books: Vec<_> = slice
+                .iter()
+                .filter_map(|entry| by_uid.remove(&entry.book_uid))
+                .collect();
+            (total, start, end, books)
+        } else {
+            let mut available = Vec::new();
+            for chunk in selected.chunks(500) {
+                let mut by_uid: HashMap<_, _> = catalogue
+                    .browser_books_by_uid(chunk.iter().map(|entry| entry.book_uid.as_str()))?
+                    .into_iter()
+                    .filter(|book| restriction.allows_book_value(book))
+                    .map(|book| (string(&book["_uid"]).to_owned(), book))
+                    .collect();
+                for entry in chunk {
+                    if let Some(book) = by_uid.remove(&entry.book_uid) {
+                        available.push(book);
+                    }
+                }
+            }
+            let total = available.len();
+            let start = offset.min(total);
+            let end = start.saturating_add(limit).min(total);
+            (total, start, end, available[start..end].to_vec())
+        };
+        Ok(json!({
+            "name": row["name"],
+            "books": books,
+            "total": total,
+            "offset": start,
+            "next": (end < total).then_some(end),
+        }))
+    }
+
+    pub fn shared_shelf_contains(
+        &self,
+        owner: &str,
+        stamp: &str,
+        id: &str,
+        book_uid: &str,
+        catalogue: &Catalogue,
+    ) -> Result<bool> {
+        let snapshot = self.snapshot(stamp)?;
+        let data = &snapshot.data;
+        let user = super::transfer::user(data, owner)?;
+        let restriction = user_restriction(user);
+        let row = items(&data["lists"])
+            .iter()
+            .find(|row| row["id"] == id && owned(row, owner))
+            .ok_or(NOT_FOUND)?;
+        let selected =
+            computed_entries(row, &read_uids(data, user, owner), catalogue, &restriction)?;
+        if !selected.iter().any(|entry| entry.book_uid == book_uid) {
+            return Ok(false);
+        }
+        Ok(catalogue
+            .browser_book(book_uid)?
+            .is_some_and(|book| restriction.allows_book_value(&book)))
+    }
+
     pub fn shelf_request(
         &self,
         owner: &str,

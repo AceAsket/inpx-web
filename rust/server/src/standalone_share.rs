@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use html_escape::encode_text;
 use hyper::body::{Bytes, Incoming};
@@ -20,10 +23,39 @@ const SHARE_HTML_CSP: &str = concat!(
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 );
 const RESTRICTED_BOOK_ERROR: &str = "Книга скрыта настройками фильтра жанров вашего профиля";
+const SHARED_SHELF_PAGE_SIZE: usize = 100;
+const RESUME_GRANT_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_RESUME_GRANTS: usize = 4096;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ResumeKey {
+    token: String,
+    uid: String,
+    format: String,
+    client: IpAddr,
+}
+
+struct DownloadArgs {
+    token: String,
+    shelf_book_uid: Option<String>,
+    query: String,
+    conditions: HeaderMap,
+    client: IpAddr,
+    head: bool,
+}
+
+struct ShelfPage<'a> {
+    name: &'a str,
+    books: &'a [Value],
+    total: usize,
+    offset: usize,
+    next: Option<usize>,
+}
 
 pub(super) struct Shares {
     route: String,
     store: ShareStore,
+    resume_grants: Mutex<HashMap<ResumeKey, Instant>>,
 }
 
 enum ShareRoute<'a> {
@@ -40,7 +72,44 @@ impl Shares {
         Self {
             route: format!("{prefix}/s/"),
             store: ShareStore::new(data),
+            resume_grants: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn has_resume_grant(&self, key: &ResumeKey) -> bool {
+        let now = Instant::now();
+        let Ok(mut grants) = self.resume_grants.lock() else {
+            return false;
+        };
+        if let Some(expires) = grants.get_mut(key) {
+            if *expires > now {
+                *expires = now + RESUME_GRANT_TTL;
+                return true;
+            }
+            grants.remove(key);
+        }
+        false
+    }
+
+    fn record_resume_grant(&self, key: ResumeKey) {
+        let now = Instant::now();
+        let Ok(mut grants) = self.resume_grants.lock() else {
+            return;
+        };
+        if grants.len() >= MAX_RESUME_GRANTS {
+            grants.retain(|_, expires| *expires > now);
+            while grants.len() >= MAX_RESUME_GRANTS {
+                let Some(oldest) = grants
+                    .iter()
+                    .min_by_key(|(_, expires)| **expires)
+                    .map(|(entry, _)| entry.clone())
+                else {
+                    break;
+                };
+                grants.remove(&oldest);
+            }
+        }
+        grants.insert(key, now + RESUME_GRANT_TTL);
     }
 
     pub(super) fn matches(&self, path: &str) -> bool {
@@ -99,8 +168,12 @@ impl Shares {
                     row["title"].as_str().unwrap_or("Книга").trim().to_owned()
                 }
                 "shelf" => {
-                    let shelf = store.ebook_shelf(owner, stamp, target_id, 0, 1, catalogue)?;
-                    shelf["name"].as_str().unwrap_or("Полка").trim().to_owned()
+                    let name = store.shared_shelf_name(owner, stamp, target_id)?;
+                    if name.is_empty() {
+                        "Полка".to_owned()
+                    } else {
+                        name
+                    }
                 }
                 _ => return Err("Укажите тип ссылки: book или shelf".into()),
             }
@@ -133,6 +206,7 @@ impl Shares {
         &self,
         state: &Arc<State>,
         request: Request<Incoming>,
+        client: IpAddr,
         head: bool,
     ) -> Response<Body> {
         let Some(route) = self.parse_route(request.uri().path()) else {
@@ -146,7 +220,7 @@ impl Shares {
                 let base_url = format!("{}{token}", self.route);
                 let state = state.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    state.share.render_landing(&state, &token, &base_url)
+                    state.share.render_landing(&state, &token, &base_url, &query)
                 })
                 .await;
                 match result {
@@ -168,12 +242,32 @@ impl Shares {
                     .await
             }
             ShareRoute::BookDownload(token) => {
-                self.serve_download(state, token.to_owned(), None, query, headers, head)
-                    .await
+                self.serve_download(
+                    state,
+                    DownloadArgs {
+                        token: token.to_owned(),
+                        shelf_book_uid: None,
+                        query,
+                        conditions: headers,
+                        client,
+                        head,
+                    },
+                )
+                .await
             }
             ShareRoute::ShelfBookDownload(token, uid) => {
-                self.serve_download(state, token.to_owned(), Some(uid), query, headers, head)
-                    .await
+                self.serve_download(
+                    state,
+                    DownloadArgs {
+                        token: token.to_owned(),
+                        shelf_book_uid: Some(uid),
+                        query,
+                        conditions: headers,
+                        client,
+                        head,
+                    },
+                )
+                .await
             }
         }
     }
@@ -226,6 +320,7 @@ impl Shares {
         state: &State,
         token: &str,
         base_url: &str,
+        query: &str,
     ) -> Result<String, (StatusCode, &'static str)> {
         let (link, restriction) = self.resolve_active(state, token)?;
         let overrides = state.access.metadata_overrides().ok();
@@ -253,9 +348,19 @@ impl Shares {
             let formats = state.downloads.ebook_formats(ext);
             Ok(render_book_html(&link, &row, base_url, &formats))
         } else {
+            let offset = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "offset")
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
             let shelf = state
                 .access
-                .shared_shelf(&link.owner_id, &link.target_id, &state.index.catalogue)
+                .shared_shelf_page(
+                    &link.owner_id,
+                    &link.target_id,
+                    offset,
+                    SHARED_SHELF_PAGE_SIZE,
+                    &state.index.catalogue,
+                )
                 .map_err(|_| (StatusCode::NOT_FOUND, "Полка не найдена"))?;
             let mut books: Vec<Value> = shelf["books"]
                 .as_array()
@@ -275,7 +380,17 @@ impl Shares {
                 .as_str()
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or(&link.title);
-            Ok(render_shelf_html(&link, shelf_name, &books, base_url))
+            let total = shelf["total"].as_u64().map_or(books.len(), |n| n as usize);
+            let current_offset = shelf["offset"].as_u64().unwrap_or(0) as usize;
+            let next = shelf["next"].as_u64().map(|n| n as usize);
+            let page = ShelfPage {
+                name: shelf_name,
+                books: &books,
+                total,
+                offset: current_offset,
+                next,
+            };
+            Ok(render_shelf_html(&link, &page, base_url))
         }
     }
 
@@ -294,7 +409,7 @@ impl Shares {
         let prepared = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let (link, restriction) = state.share.resolve_active(&state, &token)?;
-            let uid = resolve_target_uid(&state, &link, shelf_book_uid.as_deref(), &restriction)?;
+            let uid = resolve_target_uid(&state, &link, shelf_book_uid.as_deref())?;
             state
                 .downloads
                 .cover(
@@ -319,15 +434,15 @@ impl Shares {
         }
     }
 
-    async fn serve_download(
-        &self,
-        state: &Arc<State>,
-        token: String,
-        shelf_book_uid: Option<String>,
-        query: String,
-        conditions: HeaderMap,
-        head: bool,
-    ) -> Response<Body> {
+    async fn serve_download(&self, state: &Arc<State>, args: DownloadArgs) -> Response<Body> {
+        let DownloadArgs {
+            token,
+            shelf_book_uid,
+            query,
+            conditions,
+            client,
+            head,
+        } = args;
         let Some(permit) = state.download_slots.try_take() else {
             return share_error(StatusCode::SERVICE_UNAVAILABLE, "Сервер занят", head);
         };
@@ -336,15 +451,26 @@ impl Shares {
             .map(|(_, value)| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty());
         let gzip = standalone_download::accepts_gzip(&conditions);
-        let should_consume = !head && !is_range_continuation(&conditions);
+        let range_continuation = is_range_continuation(&conditions);
         let state = state.clone();
         let prepared = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let (link, restriction) = state.share.resolve_active(&state, &token)?;
-            if link.max_downloads > 0 && link.download_count >= link.max_downloads {
+            let uid = resolve_target_uid(&state, &link, shelf_book_uid.as_deref())?;
+            let grant_key = ResumeKey {
+                token: token.clone(),
+                uid: uid.clone(),
+                format: requested_format.clone().unwrap_or_default(),
+                client,
+            };
+            let authorized_resume =
+                !head && range_continuation && state.share.has_resume_grant(&grant_key);
+            if !authorized_resume
+                && link.max_downloads > 0
+                && link.download_count >= link.max_downloads
+            {
                 return Err((StatusCode::GONE, "Лимит скачиваний по этой ссылке исчерпан"));
             }
-            let uid = resolve_target_uid(&state, &link, shelf_book_uid.as_deref(), &restriction)?;
             let request = state
                 .downloads
                 .direct_by_uid_request(uid, requested_format.as_deref(), gzip)
@@ -360,9 +486,11 @@ impl Shares {
                     None,
                 )
                 .map_err(|status| (status, "Книга недоступна для скачивания"))?;
-            if should_consume {
+            if !head && !authorized_resume {
                 match state.share.store.consume_download(&token) {
-                    Ok(ConsumeOutcome::Allowed(_)) => {}
+                    Ok(ConsumeOutcome::Allowed(_)) => {
+                        state.share.record_resume_grant(grant_key);
+                    }
                     Ok(ConsumeOutcome::LimitReached) => {
                         return Err((StatusCode::GONE, "Лимит скачиваний по этой ссылке исчерпан"));
                     }
@@ -401,20 +529,19 @@ fn resolve_target_uid(
     state: &State,
     link: &ShareLink,
     shelf_book_uid: Option<&str>,
-    restriction: &GenreFilter,
 ) -> Result<String, (StatusCode, &'static str)> {
     match (link.kind.as_str(), shelf_book_uid) {
         ("book", None) => Ok(link.target_id.clone()),
         ("shelf", Some(uid)) => {
-            let shelf = state
+            let allowed = state
                 .access
-                .shared_shelf(&link.owner_id, &link.target_id, &state.index.catalogue)
+                .shared_shelf_contains(
+                    &link.owner_id,
+                    &link.target_id,
+                    uid,
+                    &state.index.catalogue,
+                )
                 .map_err(|_| (StatusCode::NOT_FOUND, "Полка не найдена"))?;
-            let allowed = shelf["books"].as_array().into_iter().flatten().any(|book| {
-                book["_uid"].as_str() == Some(uid)
-                    && book["unavailable"] != true
-                    && restriction.allows_book_value(book)
-            });
             if allowed {
                 Ok(uid.to_owned())
             } else {
@@ -430,7 +557,14 @@ fn is_range_continuation(headers: &HeaderMap) -> bool {
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
-        .is_some_and(|range| !range.is_empty() && !range.starts_with("bytes=0-"))
+        .and_then(|range| {
+            let (unit, spec) = range.split_once('=')?;
+            unit.eq_ignore_ascii_case("bytes").then_some(spec.trim())
+        })
+        .and_then(|spec| spec.split(',').next())
+        .and_then(|first| first.trim().split_once('-'))
+        .and_then(|(start, _)| start.trim().parse::<u64>().ok())
+        .is_some_and(|start| start > 0)
 }
 
 fn serialize_link(link: &ShareLink, prefix: &str) -> Value {
@@ -626,19 +760,14 @@ fn render_book_html(link: &ShareLink, row: &Value, base_url: &str, formats: &[&s
     )
 }
 
-fn render_shelf_html(
-    link: &ShareLink,
-    shelf_name: &str,
-    books: &[Value],
-    base_url: &str,
-) -> String {
-    let safe_shelf = encode_text(shelf_name);
+fn render_shelf_html(link: &ShareLink, page: &ShelfPage<'_>, base_url: &str) -> String {
+    let safe_shelf = encode_text(page.name);
     let safe_base = encode_text(base_url);
     let exhausted = link.max_downloads > 0 && link.download_count >= link.max_downloads;
     let limits = render_limits_badge(link);
 
     let mut rows = String::new();
-    for book in books {
+    for book in page.books {
         let uid = book["_uid"].as_str().unwrap_or_default();
         if uid.is_empty() {
             continue;
@@ -688,6 +817,38 @@ fn render_shelf_html(
         rows.push_str("<li class=\"muted\">На полке пока нет доступных книг.</li>");
     }
 
+    let pager = if page.offset > 0 || page.next.is_some() {
+        let prev_btn = if page.offset > 0 {
+            let prev = page.offset.saturating_sub(SHARED_SHELF_PAGE_SIZE);
+            let href = if prev == 0 {
+                safe_base.as_ref().to_owned()
+            } else {
+                format!("{safe_base}?offset={prev}")
+            };
+            format!("<a class=\"btn small\" href=\"{href}\">← Назад</a>")
+        } else {
+            "<span></span>".to_owned()
+        };
+        let range_label = if page.books.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<span class=\"muted\">{}–{} из {}</span>",
+                page.offset + 1,
+                page.offset + page.books.len(),
+                page.total
+            )
+        };
+        let next_btn = if let Some(next) = page.next {
+            format!("<a class=\"btn small\" href=\"{safe_base}?offset={next}\">Далее →</a>")
+        } else {
+            "<span></span>".to_owned()
+        };
+        format!("<nav class=\"pager\">{prev_btn}{range_label}{next_btn}</nav>")
+    } else {
+        String::new()
+    };
+
     format!(
         "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -698,8 +859,9 @@ fn render_shelf_html(
 <h1>{safe_shelf}</h1>\
 {limits}\
 <ul class=\"shelf-list\">{rows}</ul>\
+{pager}\
 </main></body></html>",
-        books.len()
+        page.total
     )
 }
 
@@ -738,5 +900,7 @@ const SHARE_CSS: &str = concat!(
     "background:var(--chip);flex-shrink:0}",
     ".shelf-meta{flex:1;min-width:0}.item-title{font-weight:600;overflow:hidden;",
     "text-overflow:ellipsis;white-space:nowrap}.item-sub{font-size:13px;color:var(--muted);",
-    "overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.shelf-action{flex-shrink:0}"
+    "overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.shelf-action{flex-shrink:0}",
+    ".pager{display:flex;align-items:center;justify-content:space-between;gap:12px;",
+    "margin-top:16px;flex-wrap:wrap}"
 );

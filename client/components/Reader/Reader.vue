@@ -956,6 +956,8 @@
                                                         :key="spreadPage.index"
                                                         class="reader-page-column-sheet"
                                                         :class="[{'reader-page-column-sheet--empty': spreadPage.empty}, pagePaddingPreviewClass]"
+                                                        :data-page-index="spreadPage.index"
+                                                        :data-section-id="spreadPage.sectionId || ''"
                                                     >
                                                         <div class="reader-html" v-html="spreadPage.html"></div>
                                                     </section>
@@ -1881,7 +1883,10 @@ import * as readerSpeechUtils from './readerSpeechUtils';
 import {
     HIGHLIGHT_COLORS,
     applyHighlightsToHtml,
+    computePagedHighlightBaseOffsets,
+    extractHighlightPlainText,
     highlightColorMeta,
+    measureSelectionInRoot,
     normalizeHighlightColor,
 } from './readerHighlightsUtils';
 import {
@@ -2483,6 +2488,7 @@ class Reader {
         this.unbindReaderLinkDelegation();
         if (this.htmlSearchTextCache)
             this.htmlSearchTextCache.clear();
+        this._pagedHighlightBaseOffsetsCache = null;
         this.flushProgress();
         if (this.savePreferencesDebounced && this.savePreferencesDebounced.flush)
             this.savePreferencesDebounced.flush();
@@ -3628,8 +3634,30 @@ class Reader {
         return this.renderPagedPageHtml(page, this.currentPageIndex);
     }
 
+    getPagedHighlightBaseOffsets() {
+        const pages = this.pagedPages || [];
+        const html = this.readerHtml || '';
+        const cache = this._pagedHighlightBaseOffsetsCache;
+        if (cache && cache.pages === pages && cache.html === html && cache.length === pages.length)
+            return cache.offsets;
+
+        const docText = extractHighlightPlainText(html);
+        const pageTexts = pages.map((page) => extractHighlightPlainText(page?.html || ''));
+        const offsets = computePagedHighlightBaseOffsets(docText, pageTexts);
+        this._pagedHighlightBaseOffsetsCache = {pages, html, length: pages.length, offsets};
+        return offsets;
+    }
+
+    getPagedHighlightBaseOffset(pageIndex = 0) {
+        const offsets = this.getPagedHighlightBaseOffsets();
+        return Number(offsets[pageIndex]) || 0;
+    }
+
     get readerRenderedHtml() {
-        return applyHighlightsToHtml(this.hydrateReaderImages(this.readerHtml), this.bookmarks);
+        return applyHighlightsToHtml(this.hydrateReaderImages(this.readerHtml), this.bookmarks, {
+            paged: false,
+            baseOffset: 0,
+        });
     }
 
     renderPagedPageHtml(page = null, pageIndex = 0) {
@@ -3637,7 +3665,11 @@ class Reader {
             return '';
 
         let html = page.html || '';
-        html = applyHighlightsToHtml(html, this.bookmarks);
+        html = applyHighlightsToHtml(html, this.bookmarks, {
+            paged: true,
+            baseOffset: this.getPagedHighlightBaseOffset(pageIndex),
+            sectionId: String(page.sectionId || '').trim(),
+        });
         const activeResult = this.searchResults[this.currentSearchResultIndex];
         if (this.searchQuery.trim() && activeResult?.pageIndex === pageIndex)
             html = this.highlightHtmlMatches(html, this.searchQuery);
@@ -9993,6 +10025,65 @@ class Reader {
         }, 120);
     }
 
+    resolveSelectionAnchor(readerHtmlEl = null, range = null, fallbackLength = 0) {
+        const fallbackPercent = Number(this.progress.percent || 0) || 0;
+        if (!readerHtmlEl || !range) {
+            return {
+                sectionId: this.currentSectionId || '',
+                textOffset: -1,
+                length: fallbackLength,
+                percent: fallbackPercent,
+            };
+        }
+
+        const startContainer = range.startContainer;
+        const startElement = startContainer && startContainer.nodeType === Node.ELEMENT_NODE
+            ? startContainer
+            : startContainer?.parentElement;
+        const sectionEl = startElement && startElement.closest
+            ? startElement.closest('section.reader-section-block[id], [data-section-id]')
+            : null;
+
+        let pageIndex = this.currentPageIndex;
+        let pageSectionId = '';
+        if (this.isPagedMode) {
+            const pageHolder = readerHtmlEl.closest ? readerHtmlEl.closest('[data-page-index]') : null;
+            if (pageHolder) {
+                const parsed = Number(pageHolder.getAttribute('data-page-index'));
+                if (Number.isFinite(parsed) && parsed >= 0)
+                    pageIndex = parsed;
+                pageSectionId = String(pageHolder.getAttribute('data-section-id') || '').trim();
+            }
+            const page = this.pagedPages[pageIndex] || null;
+            if (!pageSectionId && page?.sectionId)
+                pageSectionId = String(page.sectionId || '').trim();
+        }
+
+        const sectionId = String(
+            sectionEl?.getAttribute?.('id')
+            || sectionEl?.getAttribute?.('data-section-id')
+            || pageSectionId
+            || this.currentSectionId
+            || ''
+        ).trim();
+
+        const measured = measureSelectionInRoot(readerHtmlEl, range);
+        let textOffset = -1;
+        let length = fallbackLength;
+        if (measured && measured.textOffset >= 0) {
+            const baseOffset = this.isPagedMode ? this.getPagedHighlightBaseOffset(pageIndex) : 0;
+            textOffset = baseOffset + measured.textOffset;
+            length = measured.length || fallbackLength;
+        }
+
+        let percent = fallbackPercent;
+        if (this.isPagedMode && this.totalPagedLogicalPages > 1) {
+            percent = Math.max(0, Math.min(1, pageIndex / (this.totalPagedLogicalPages - 1)));
+        }
+
+        return {sectionId, textOffset, length, percent};
+    }
+
     updateReaderSelectionToolbar() {
         if (!this.readerActive || !this.bookUid || this.bookmarkComposerOpen || this.controlsOpen) {
             this.dismissSelectionToolbar();
@@ -10025,15 +10116,16 @@ class Reader {
         const y = rect.top >= toolbarHeight + 16 ? (rect.top - toolbarHeight - 10) : (rect.bottom + 10);
         const x = rect.left + rect.width / 2;
         const clipped = text.slice(0, 600);
+        const anchor = this.resolveSelectionAnchor(readerHtmlEl, range, clipped.length);
         this.selectionToolbar = {
             visible: true,
             x,
             y,
             text: clipped,
-            sectionId: this.currentSectionId || '',
-            percent: Number(this.progress.percent || 0) || 0,
-            textOffset: Number.isFinite(Number(this.progress.textOffset)) ? Number(this.progress.textOffset) : -1,
-            length: clipped.length,
+            sectionId: anchor.sectionId,
+            percent: anchor.percent,
+            textOffset: anchor.textOffset,
+            length: anchor.length,
         };
     }
 
@@ -10211,8 +10303,23 @@ class Reader {
         if (!await this.ensureReaderProfileReady())
             return;
 
-        const selection = (window.getSelection ? window.getSelection().toString().trim() : '');
+        const browserSelection = (window.getSelection ? window.getSelection() : null);
+        const selection = (browserSelection ? String(browserSelection.toString() || '').replace(/\s+/g, ' ').trim() : '');
         if (selection) {
+            let anchor = {
+                sectionId: this.currentSectionId || '',
+                textOffset: -1,
+                length: Math.min(600, selection.length),
+                percent: Number(this.progress.percent || 0) || 0,
+            };
+            if (browserSelection && browserSelection.rangeCount > 0) {
+                const range = browserSelection.getRangeAt(0);
+                const common = range.commonAncestorContainer;
+                const hostElement = common && common.nodeType === Node.ELEMENT_NODE ? common : common?.parentElement;
+                const readerHtmlEl = hostElement && hostElement.closest ? hostElement.closest('.reader-html') : null;
+                if (readerHtmlEl && this.$refs.page && this.$refs.page.contains(readerHtmlEl))
+                    anchor = this.resolveSelectionAnchor(readerHtmlEl, range, Math.min(600, selection.length));
+            }
             this.dismissSelectionToolbar();
             this.bookmarkDraft = {
                 id: '',
@@ -10220,10 +10327,10 @@ class Reader {
                 excerpt: selection.slice(0, 600),
                 note: '',
                 color: '',
-                percent: Number(this.progress.percent || 0) || 0,
-                sectionId: this.currentSectionId || '',
-                textOffset: Number.isFinite(Number(this.progress.textOffset)) ? Number(this.progress.textOffset) : -1,
-                length: Math.min(600, selection.length),
+                percent: anchor.percent,
+                sectionId: anchor.sectionId,
+                textOffset: anchor.textOffset,
+                length: anchor.length,
             };
             this.bookmarkComposerOpen = true;
             return;
@@ -10314,6 +10421,24 @@ class Reader {
                 const mark = this.$refs.readerHtml.querySelector(`mark[data-bookmark-id="${escapedId}"]`);
                 if (mark && mark.scrollIntoView) {
                     mark.scrollIntoView({behavior: this.effectiveReaderTheme === 'eink' ? 'auto' : 'smooth', block: 'center'});
+                    return;
+                }
+            }
+
+            if (this.isPagedMode && Number(bookmark.textOffset) >= 0 && this.pagedPages.length) {
+                const targetOffset = Number(bookmark.textOffset);
+                const offsets = this.getPagedHighlightBaseOffsets();
+                let matchedByOffset = -1;
+                for (let index = 0; index < offsets.length; index += 1) {
+                    const start = offsets[index];
+                    const nextStart = index + 1 < offsets.length ? offsets[index + 1] : Infinity;
+                    if (targetOffset >= start && targetOffset < nextStart) {
+                        matchedByOffset = index;
+                        break;
+                    }
+                }
+                if (matchedByOffset >= 0) {
+                    this.setCurrentPagedPage(matchedByOffset, true);
                     return;
                 }
             }

@@ -305,11 +305,12 @@ watch(flatItems, (items) => {
 watch(query, (value) => {
     clearTimeout(suggestTimer);
     const trimmed = String(value || '').trim();
+    remoteGroups.value = [];
+    remoteCorrections.value = [];
+    activeIndex.value = 0;
     if (trimmed.length < 3 || !props.modelValue) {
         suggestSeq++;
         searching.value = false;
-        remoteGroups.value = [];
-        remoteCorrections.value = [];
         return;
     }
     const seq = ++suggestSeq;

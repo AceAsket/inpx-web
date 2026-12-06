@@ -961,7 +961,11 @@ impl State {
                         .serve(self, &policy.services.metadata, &request, &admission)
                         .await
                 }
-                ServiceRoute::Share => self.share.serve(self, request, head).await,
+                ServiceRoute::Share => {
+                    self.share
+                        .serve(self, request, admission.client, head)
+                        .await
+                }
                 _ => self.serve_http(request, admission).await?,
             }
         };

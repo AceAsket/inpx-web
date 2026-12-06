@@ -908,9 +908,10 @@ impl Catalogue {
         };
         let mut remaining = candidates.len();
         let mut sampled = 0usize;
-        let max_samples = remaining.min(96);
+        let max_samples = remaining.min(20_000);
         while sampled < max_samples && remaining > 0 {
-            let batch_size = (max_samples - sampled).min(16).min(remaining);
+            let batch_limit = if sampled < 96 { 16 } else { 128 };
+            let batch_size = (max_samples - sampled).min(batch_limit).min(remaining);
             let mut batch = Vec::with_capacity(batch_size);
             for _ in 0..batch_size {
                 let pick = (next_u64() as usize) % remaining;
