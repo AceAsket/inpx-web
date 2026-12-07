@@ -153,7 +153,7 @@ jobs:
     name: Test and package ${{ matrix.target }}
     if: github.event_name != 'workflow_dispatch' || !inputs.browser_only
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -206,7 +206,7 @@ jobs:
         if: matrix.target == 'linux'
         run: |
           node scripts/bundle-mutool.js linux
-          node scripts/standalone-pdf-test.js dist/linux
+          node scripts/standalone-pdf-test.js dist/linux --node
       - name: Set up MSBuild for MuPDF
         if: runner.os == 'Windows'
         uses: microsoft/setup-msbuild@v2

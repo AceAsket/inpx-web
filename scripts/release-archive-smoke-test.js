@@ -96,7 +96,7 @@ async function main() {
             ...(rust && target.startsWith('linux') ? ['--bundled-djxl'] : []),
             ...(rust ? ['--rust'] : []), ...(rust && converters ? ['--require-converters'] : [])]);
         if (converters) {
-            run('standalone-pdf-test.js', [directory]);
+            run('standalone-pdf-test.js', [directory, ...(rust ? [] : ['--node'])]);
             run('fb2cng-integration-tests.js', ['--fbc', path.join(directory, names[1])]);
             run('mobi-integration-tests.js', ['--fbc', path.join(directory, names[1]), '--kindling', path.join(directory, names[2])]);
         }

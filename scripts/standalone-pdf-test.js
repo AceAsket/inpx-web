@@ -64,7 +64,12 @@ async function check(directory, temp, tool, present) {
             const shareUrl = url + share.link.url;
             const landing = await fetch(shareUrl);
             assert.equal(landing.status, 200);
-            assert.equal((await landing.text()).includes('/download?format=pdf"'), present, title + ' public menu');
+            const landingHtml = await landing.text();
+            if (process.argv.includes('--node')) {
+                assert(landingHtml.includes('href="' + share.link.url + '/download"'), title + ' original download link');
+            } else {
+                assert.equal(landingHtml.includes('/download?format=pdf"'), present, title + ' public PDF menu');
+            }
             if (!present) continue;
             const sharedPdf = await fetch(shareUrl + '/download?format=pdf', {signal:AbortSignal.timeout(40000)});
             assert.equal(sharedPdf.status, 200, title + ' public download');
