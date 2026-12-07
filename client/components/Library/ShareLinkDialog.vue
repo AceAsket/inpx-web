@@ -24,13 +24,43 @@
                 />
                 <q-input
                     v-model.number="maxDownloads"
+                    class="share-dialog__counter"
                     type="number"
+                    inputmode="numeric"
                     min="0"
                     max="1000"
                     outlined
                     dense
                     label="Лимит скачиваний (0 — без ограничений)"
-                />
+                    @blur="clampMaxDownloads"
+                >
+                    <template #append>
+                        <div class="share-dialog__stepper">
+                            <q-btn
+                                flat
+                                dense
+                                round
+                                size="sm"
+                                class="share-dialog__step-btn"
+                                icon="la la-minus"
+                                aria-label="Уменьшить лимит скачиваний"
+                                :disable="normalizedMaxDownloads <= 0"
+                                @click.stop.prevent="stepMaxDownloads(-1)"
+                            />
+                            <q-btn
+                                flat
+                                dense
+                                round
+                                size="sm"
+                                class="share-dialog__step-btn"
+                                icon="la la-plus"
+                                aria-label="Увеличить лимит скачиваний"
+                                :disable="normalizedMaxDownloads >= 1000"
+                                @click.stop.prevent="stepMaxDownloads(1)"
+                            />
+                        </div>
+                    </template>
+                </q-input>
                 <p v-if="error" class="share-dialog__error" role="alert">
                     {{ error }}
                 </p>
@@ -121,6 +151,20 @@ const summaryText = computed(() => {
     return parts.join(' · ');
 });
 
+const normalizedMaxDownloads = computed(() => {
+    const value = Number(maxDownloads.value);
+    if (!Number.isFinite(value)) return 0;
+    return Math.max(0, Math.min(1000, Math.trunc(value)));
+});
+
+function clampMaxDownloads() {
+    maxDownloads.value = normalizedMaxDownloads.value;
+}
+
+function stepMaxDownloads(delta) {
+    maxDownloads.value = Math.max(0, Math.min(1000, normalizedMaxDownloads.value + delta));
+}
+
 function reset() {
     createdLink.value = null;
     error.value = '';
@@ -193,5 +237,28 @@ async function copyUrl(silentError = false) {
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
+}
+.share-dialog__counter :deep(input[type="number"]::-webkit-inner-spin-button),
+.share-dialog__counter :deep(input[type="number"]::-webkit-outer-spin-button) {
+    -webkit-appearance: none;
+    margin: 0;
+}
+.share-dialog__counter :deep(input[type="number"]) {
+    appearance: textfield;
+    -moz-appearance: textfield;
+}
+.share-dialog__stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-right: -4px;
+}
+.share-dialog__step-btn {
+    color: var(--app-muted);
+    transition: color 0.15s ease, background-color 0.15s ease;
+}
+.share-dialog__step-btn:hover:not([disabled]) {
+    color: var(--app-text);
+    background: var(--app-surface-2);
 }
 </style>

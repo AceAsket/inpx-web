@@ -428,6 +428,7 @@ body.body--dark .book-row {
 }
 
 body.body--dark {
+    color-scheme: dark;
     --q-primary: #14b8a6;
     --q-secondary: #f4728b;
     --q-accent: #f4728b;
