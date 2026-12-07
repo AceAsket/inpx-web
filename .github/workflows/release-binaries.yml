@@ -15,7 +15,7 @@ on:
         type: boolean
         default: true
       verify_with_workflow_fixtures:
-        description: 'Validate tagged builds with the EPUB test fixtures from this workflow ref'
+        description: 'Validate tagged builds with the EPUB and MOBI test fixtures from this workflow ref'
         type: boolean
         default: false
 
@@ -57,6 +57,10 @@ jobs:
 
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=moderate
+
+      - name: Use updated MOBI fixture for release verification
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_with_workflow_fixtures
+        run: git restore --source="$GITHUB_SHA" --worktree -- scripts/mobi-tests.js
 
       - name: Run release smoke tests
         run: npm run test:release
