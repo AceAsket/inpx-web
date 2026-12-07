@@ -4,9 +4,9 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 
-const version = '1.28.6';
+const version = '1.28.7';
 const sourceUrl = `https://casper.mupdf.com/downloads/archive/mupdf-${version}-source.tar.gz`;
-const sha256 = 'dc85000640a45d90ca9b77b061f6ca67cce0c4d4fbecf8819647baf573eef101';
+const sha256 = '4052527c5064dc15033f8c2d842665afd409be520c9f52945ef703e5dec9d3ea';
 
 const nativeTarget = {'linux:x64':'linux', 'linux:arm64':'linux-arm64', 'darwin:x64':'macos', 'win32:x64':'win'}[`${process.platform}:${process.arch}`];
 
@@ -38,8 +38,14 @@ async function bundleMutool(target, bin, sourceArchive) {
         } else {
             built = path.join(cwd, 'build/release', file);
             execFileSync('make', [`-j${jobs}`, 'HAVE_X11=no', 'HAVE_GLUT=no', 'HAVE_CURL=no', 'HAVE_LIBCRYPTO=no',
+                ...(target === 'linux' ? ['XCFLAGS=-march=x86-64 -mtune=generic'] : []),
                 ...(target.startsWith('linux') ? ['LDFLAGS=-static'] : []), 'build/release/mutool'], {cwd, stdio:'inherit'});
             execFileSync('strip', [built]);
+            if (target === 'linux') {
+                const notes = execFileSync('readelf', ['-nW', built], {encoding:'utf8', env:{...process.env, LC_ALL:'C'}});
+                if (/x86 ISA needed:[^\n]*\bx86-64-v[234]\b/.test(notes))
+                    throw new Error('Linux x64 mutool requires a newer CPU. Build with an x86-64-baseline toolchain and static libraries.');
+            }
         }
         execFileSync(built, ['-v'], {stdio:'inherit'});
         await fs.mkdir(bin, {recursive:true});

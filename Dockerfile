@@ -93,6 +93,15 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 COPY build/linux-djxl.js /tools/linux-djxl.js
 RUN node /tools/linux-djxl.js /out
 
+FROM ${NODE_IMAGE} AS mupdf-tools
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates curl pkg-config python3
+COPY scripts/bundle-mutool.js /tools/bundle-mutool.js
+RUN node -e "const {bundleMutool,nativeTarget}=require('/tools/bundle-mutool'); bundleMutool(nativeTarget,'/out').catch(e=>{console.error(e);process.exit(1)})"
+
 FROM ${NODE_IMAGE} AS fb2cng-tools
 
 ARG FB2CNG_VERSION
@@ -160,11 +169,13 @@ ENV INPX_FB2CNG_VERSION=${FB2CNG_VERSION}
 COPY --from=fb2cng-tools /fb2cng-runtime/fbc /usr/local/bin/fbc
 COPY --from=kindling-tools /kindling /usr/local/bin/kindling
 COPY --from=kindling-tools /LICENSE.kindling /usr/local/share/licenses/kindling/LICENSE
+COPY --from=mupdf-tools /out/ /opt/mupdf/
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update \
-    && apt-get install -y --no-install-recommends mupdf-tools fonts-dejavu-core \
+    && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && ln -s /opt/mupdf/mutool /usr/bin/mutool \
     && rm -rf /var/lib/apt/lists/*
 
 FROM runtime AS runtime-calibre

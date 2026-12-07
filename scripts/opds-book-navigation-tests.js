@@ -28,6 +28,7 @@ function fixture(options = {}) {
         getGenreMap:async() => new Map([['sf','Фантастика']]),
         getGenreTree:async() => ({genreTree:[]}),
         getBookRecordByUid:async uid => books.find(item => item._uid === uid),
+        getBookPreview:async () => ({bookPreview:{annotation:'Первая строка & продолжение.\n\nТекст <примера>.'}}),
         applyMetadataOverridesToSearchResult:async() => {},
         getBookCardInfo:async(uid,settings) => {assert.deepStrictEqual(settings,{lazyExtras:!options.remote},'Local OPDS skips reviews; remote OPDS retains its existing metadata path'); calls.info++; return {bookInfo:{book:books.find(item => item._uid === uid), fb2:options.fb2 || false}};},
         getAuthorBookList:async(id, name) => {calls.authors.push(name); return {books:books.filter(item => item.author.split(',').includes(name))};},
@@ -58,7 +59,8 @@ async function testOpdsBookDescriptionLinksAndAuthorUris() {
         assert.strictEqual(url.searchParams.get('user'), user);
         assert.strictEqual(url.searchParams.get('uid'), value.book._uid);
     }
-    assert.strictEqual(value.calls.info, 0, 'EPUB description must stay independent of extraction and reviews');
+    assert.strictEqual(value.calls.info, 0, 'EPUB description uses the bounded preview without preparing the full card');
+    assert.ok(result.html.includes('<p>Первая строка &amp; продолжение.</p><p>Текст &lt;примера&gt;.</p>'));
     assert.strictEqual(result.entry.attrs('content').type, 'html');
     assert.deepStrictEqual(result.links.map(link => link.label), ['Стругацкий Аркадий', 'Стругацкий Борис', 'Мир & «Полдень» #2']);
     for (const link of result.links) {

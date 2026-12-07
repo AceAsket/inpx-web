@@ -72,10 +72,15 @@ async function testOpds2FullPublicationKeepsEpubMetadataPathAndRejectsMissingBoo
     const record={...book,ext:'epub',size:2000,date:'2026-11-08',genre:'sf'};
     page.webWorker={getGenreMap:async()=>new Map([['sf','Фантастика']]),getGenreTree:async()=>({genreTree:[]}),
         getBookRecordByUid:async uid=>uid==='one'?record:null,applyMetadataOverridesToSearchResult:async()=>{},
+        getBookPreview:async()=>({bookPreview:{annotation:'Аннотация EPUB'}}),
         getBookCardInfo:async()=>assert.fail('EPUB JSON card must not parse/convert the book')};
     const publication=await page.body({...req,query:{user:'alice',uid:'one'},originalUrl:page.opdsRoot + '/book?uid=one&user=alice'});
     assert.equal(publication.metadata.identifier,'urn:inpx:book:one');assert(!publication.publications);
+    assert.match(publication.metadata.description,/Аннотация EPUB/);
     assert.equal(publication.links.find(link=>link.rel==='self').type,'application/opds-publication+json');
+    page.webWorker.getBookPreview = async () => { throw Object.assign(new Error('Preview queue full'), {code:'INPX_RESOURCE_IO_QUEUE_FULL'}); };
+    const busy = await page.body({...req,query:{uid:'one'}});
+    assert(busy.links.some(link=>link.rel==='http://opds-spec.org/acquisition'));
     await assert.rejects(page.body({...req,query:{uid:'missing'}}),error=>error.status===404);
 }
 

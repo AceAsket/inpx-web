@@ -9,7 +9,7 @@ on:
       tag:
         description: 'Git tag or ref to build'
         required: true
-        default: 'v2.0.6-rc.1'
+        default: 'v2.0.6-rc.2'
       publish:
         description: 'Publish the built artifacts as a GitHub Release'
         type: boolean
@@ -77,7 +77,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Static mutool inherits the builder's libc ISA baseline.
+          - os: ubuntu-24.04
             label: Linux x64
             target: linux
             fbc_asset: fbc-linux-amd64.zip
@@ -210,6 +211,18 @@ jobs:
           version=$(node -p "require('./package.json').version")
           archive="$INPX_BUILD_DIST_DIR/release/inpx-web-$version-${{ matrix.target }}.zip"
           node scripts/release-archive-smoke-test.js ${{ matrix.target }} "$archive" --rust
+
+      - name: Run packaged MuPDF on an older x86-64 CPU
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y qemu-user
+          mutool=(qemu-x86_64 -cpu qemu64 "$RUNNER_TEMP/inpx-rust-release/linux/bin/mutool")
+          "${mutool[@]}" -v
+          cd "$RUNNER_TEMP"
+          printf '%s\n' '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><body><section><p>Проверка PDF</p></section></body></FictionBook>' > baseline.fb2
+          "${mutool[@]}" convert -o baseline.pdf baseline.fb2
+          "${mutool[@]}" info baseline.pdf | grep -Ex 'Pages: [1-9][0-9]*'
 
       - name: Build and test the full Rust Windows installer
         if: matrix.target == 'win'

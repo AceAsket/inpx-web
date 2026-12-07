@@ -158,7 +158,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: linux
             extension: ''
           - os: windows-latest

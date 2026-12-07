@@ -8,7 +8,7 @@ on:
       tag:
         description: Git tag to build and publish
         required: true
-        default: v2.0.6-rc.1
+        default: v2.0.6-rc.2
       test_only:
         description: Build and test a tag or commit without publishing images
         type: boolean
@@ -99,6 +99,7 @@ jobs:
           IMAGE: ${{ steps.version.outputs.image }}
           INPX_SMOKE_EPUB: 'true'
         run: |
+          docker run --rm --entrypoint sh "$IMAGE" -ec 'test "$(mutool -v 2>&1)" = "mutool version $(head -n1 /opt/mupdf/mupdf-source.txt | cut -d" " -f2)"'
           node scripts/binary-smoke-test.js --image "$IMAGE" --rust
           node scripts/rust-proxy-cidr-tests.js "$IMAGE"
           node scripts/rust-conversion-tests.js "$IMAGE"

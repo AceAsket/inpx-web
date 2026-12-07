@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLockReadGuard};
 
 use flate2::{Compression, write::GzEncoder};
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -182,10 +182,11 @@ impl Opds {
     pub(crate) fn serve(
         &self,
         request: &Request<Incoming>,
-        catalogue: &Catalogue,
+        catalogue: RwLockReadGuard<'_, Option<Catalogue>>,
         grant: &Grant,
         reading: Option<&PublishedReading>,
         default_restriction: &GenreFilter,
+        annotation: impl FnOnce(Value) -> Option<String>,
     ) -> Result<Response<Body>> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
@@ -215,7 +216,7 @@ impl Opds {
             profile: grant.scope.as_ref(),
             restriction,
         };
-        let rendered = match self.render(catalogue, &page, reading) {
+        let rendered = match self.render(catalogue, &page, reading, annotation) {
             Err(failure) if failure.is::<shelves::Unavailable>() => {
                 return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
             }
@@ -268,14 +269,19 @@ impl Opds {
 
     fn render(
         &self,
-        catalogue: &Catalogue,
+        guard: RwLockReadGuard<'_, Option<Catalogue>>,
         page: &Page<'_>,
         reading: Option<&PublishedReading>,
+        annotation: impl FnOnce(Value) -> Option<String>,
     ) -> Result<Option<(Vec<u8>, &'static str)>> {
+        let catalogue = guard.as_ref().ok_or(shelves::Unavailable)?;
         if page.route == "/opensearch" && !page.json {
             let model = serde_json::to_vec(&json!({"root":page.root,"scope":page.scope()}))?;
             return Ok(atom::opensearch(&model).map(|body| (body, SEARCH)));
         }
+        let updated = catalogue.index_update["updatedAt"]
+            .as_str()
+            .map(str::to_owned);
         let mut feed = match page.route {
             "" | "/root" => {
                 let mut feed = root(catalogue, page);
@@ -296,9 +302,12 @@ impl Opds {
                 if !page.restriction.allows_book_value(&book) {
                     return Ok(None);
                 }
-                let book = entry(&book, false);
-                let mut feed = Feed::new("book", &book.title);
-                feed.entries.push(book);
+                let mut publication = entry(&book, false);
+                drop(guard);
+                publication.description =
+                    annotation(book).map(|body| Description { body, html: false });
+                let mut feed = Feed::new("book", &publication.title);
+                feed.entries.push(publication);
                 feed
             }
             "/search" => search(catalogue, page)?,
@@ -360,9 +369,6 @@ impl Opds {
                 .unwrap_or_default(),
             fallback_cover: None,
         };
-        let updated = catalogue.index_update["updatedAt"]
-            .as_str()
-            .map(str::to_owned);
         if !page.json {
             return Ok(render_atom(feed, context, updated, self.tolino)?.map(|bytes| (bytes, ATOM)));
         }
@@ -848,6 +854,11 @@ fn render_atom(
             "updated":updated,"link":xml_link(link)})
     }).collect();
     for book in feed.entries {
+        let mut content: Vec<_> = book
+            .description
+            .into_iter()
+            .map(|description| description.body)
+            .collect();
         let authors: Vec<_> = book.authors.iter().map(|name| {
             json!({"name":xml_text(name),"uri":xml_text(&context.catalog("/author", Some(("author", &format!("={name}")))))})
         }).collect();
@@ -861,6 +872,13 @@ fn render_atom(
             links.extend(acquisition(&context, &uid, &edition.extension));
             links.push(context.cover_link(&uid));
             if !edition.series.is_empty() {
+                if feed.id == "book" {
+                    let mut line = format!("Серия: {}", edition.series);
+                    if let Some(position) = edition.position {
+                        line.push_str(&format!(" · Том {position}"));
+                    }
+                    content.push(line);
+                }
                 links.push(Link::new(
                     context.catalog("/series", Some(("series", &format!("={}", edition.series)))),
                     "collection",
@@ -878,8 +896,9 @@ fn render_atom(
         if !book.language.is_empty() {
             item["dc:language"] = json!(xml_text(&book.language));
         }
-        if let Some(description) = book.description {
-            item["content"] = json!({"*ATTRS":{"type":"text"},"*TEXT":xml_text(&description.body)});
+        if !content.is_empty() {
+            item["content"] =
+                json!({"*ATTRS":{"type":"text"},"*TEXT":xml_text(&content.join("\n\n"))});
         }
         entries.push(item);
     }

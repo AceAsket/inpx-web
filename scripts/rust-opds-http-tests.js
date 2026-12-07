@@ -7,8 +7,10 @@ const {tmpdir} = require('node:os');
 const {join,resolve} = require('node:path');
 const {gunzipSync} = require('node:zlib');
 const express = require('express');
+const he = require('he');
 const sax = require('sax');
 const yazl = require('yazl');
+const XmlParser = require('../server/core/xml/XmlParser');
 const {start,opdsModelRequested} = require('../server/core/RustHttpServer');
 const nativeFeed = require('../server/core/opds/RustFeed');
 const {mount} = require('../server/core/opds/Compatibility');
@@ -153,6 +155,52 @@ async function rawRequest(port,path,headers={},method='GET') {
     });
 }
 
+async function zipBuffer(files) {
+    const zip = new yazl.ZipFile();
+    const chunks = [];
+    zip.outputStream.on('data', chunk => chunks.push(chunk));
+    const done = once(zip.outputStream, 'end');
+    for (const [name, data] of files) zip.addBuffer(Buffer.from(data), name);
+    zip.end();
+    await done;
+    return Buffer.concat(chunks);
+}
+
+const standaloneBooks = [
+    {ext:'fb2', series:'Цикл & музыка', position:1, annotation:'Первая & вторая.\n\nАбзац.'},
+    {ext:'epub', series:'Цикл & музыка', position:2, annotation:'Аннотация EPUB'},
+    {ext:'fb2'}, // Empty annotation and no series.
+    {ext:'fb2', series:'Цикл', position:4}, // Missing archive member.
+    {ext:'fb2', series:'Без номера'},
+];
+
+async function checkStandaloneBookCards(port) {
+    for (const [index, book] of standaloneBooks.entries()) {
+        const title = 'Sample Book Title Number ' + index + ' For Gzip Verification';
+        const listing = await rawRequest(port, '/opds/v2/title?' + new URLSearchParams({title:'=' + title}));
+        const [item] = JSON.parse(listing.body).publications;
+        assert.equal(item.metadata.description, undefined);
+        const href = item.links.find(link => link.rel === 'self').href;
+        const json = await rawRequest(port, href);
+        assert.equal(json.status, 200);
+        const card = JSON.parse(json.body);
+        assert.equal(he.decode(card.metadata.description || ''), book.annotation || '');
+        const series = card.metadata.belongsTo?.series?.[0];
+        assert.equal(series?.name, book.series);
+        assert.equal(series?.position, book.position);
+        const atom = await rawRequest(port, '/opds/book' + new URL(href, 'http://localhost').search);
+        assert.equal(atom.status, 200);
+        const xml = atom.body.toString();
+        const nodes = validateXml(xml);
+        assert(nodes.some(node => node.attributes.rel === 'http://opds-spec.org/acquisition'));
+        const document = new XmlParser();
+        document.fromString(xml);
+        const volume = book.position ? ' · Том ' + book.position : '';
+        const expected = [book.annotation, book.series && 'Серия: ' + book.series + volume].filter(Boolean).join('\n\n');
+        assert.equal(he.decode(document.text('feed/entry/content') || ''), expected);
+    }
+}
+
 async function checkStandaloneGzip(binary) {
     const rootDir = await mkdtemp(join(tmpdir(),'inpx-opds-gzip-'));
     const dataDir = join(rootDir,'data');
@@ -161,18 +209,22 @@ async function checkStandaloneGzip(binary) {
     let child;
     try {
         await Promise.all([mkdir(dataDir,{recursive:true}),mkdir(libDir,{recursive:true})]);
-        const lines = Array.from({length:25},(_,i)=>
-            `Author ${i}\x04sf\x04Sample Book Title Number ${i} For Gzip Verification\x04Series ${i%3}\x04${i+1}\x04book-${i}\x0412345\x04${1000+i}\x040\x04fb2\x042026-01-01\x04ru\x04\r\n`
-        ).join('');
-        const zip = new yazl.ZipFile();
-        const chunks = [];
-        zip.outputStream.on('data',chunk=>chunks.push(chunk));
-        const done = once(zip.outputStream,'end');
-        zip.addBuffer(Buffer.from('1\n'),'version.info');
-        zip.addBuffer(Buffer.from(lines),'books.inp');
-        zip.end();
-        await done;
-        await writeFile(inpxPath,Buffer.concat(chunks));
+        const lines = Array.from({length:25}, (_,i) => {
+            const book = standaloneBooks[i] || {ext:'fb2'};
+            return ['Author ' + i, 'sf', 'Sample Book Title Number ' + i + ' For Gzip Verification',
+                book.series || '', book.position || 0, 'book-' + i, 12345, 1000+i, 0, book.ext,
+                '2026-01-01', 'ru', ''].join('\x04');
+        }).join('\r\n') + '\r\n';
+        const fb2 = annotation => '<FictionBook><description><title-info>' + annotation + '</title-info></description></FictionBook>';
+        const epub = await zipBuffer([
+            ['META-INF/container.xml','<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>'],
+            ['content.opf','<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:description>Аннотация EPUB</dc:description></metadata></package>'],
+        ]);
+        await writeFile(inpxPath, await zipBuffer([['version.info','1\n'],['books.inp',lines]]));
+        await writeFile(join(libDir,'books.zip'), await zipBuffer([
+            ['book-0.fb2',fb2('<annotation><p>Первая &amp; вторая.</p><p>Абзац.</p></annotation>')],
+            ['book-1.epub',epub], ['book-2.fb2',fb2('')],
+        ]));
 
         child = spawn(binary,[
             '--standalone','--host=127.0.0.1','--port=0',
@@ -202,6 +254,7 @@ async function checkStandaloneGzip(binary) {
             await new Promise(r=>setTimeout(r,100));
         }
         assert.equal((await rawRequest(port,'/ready')).status,200);
+        await checkStandaloneBookCards(port);
 
         const raw = await rawRequest(port,'/opds/title',{'accept-encoding':'gzip;q=0'});
         assert.equal(raw.status,200);

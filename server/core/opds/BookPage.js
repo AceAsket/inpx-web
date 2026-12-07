@@ -180,8 +180,7 @@ class BookPage extends BasePage {
             let bookInfo;
             if (directDownload) {
                 await this.webWorker.applyMetadataOverridesToSearchResult({books: [record]});
-                // EPUB metadata is already in INPX. Preparing the book and
-                // loading reviews here can time out before Kindle gets a link.
+                // Keep the acquisition links independent of full reader preparation and reviews.
                 bookInfo = {book: record, cover: '', fb2: false};
             } else if (record) {
                 const cardOptions = {
@@ -276,6 +275,17 @@ class BookPage extends BasePage {
                                 return safeHtml(rec.value);
                             return this.escape(he.decode(String(rec.value)));
                         });
+                    }
+                }
+
+                if (String(ext).toLowerCase() === 'epub' && !this.webWorker.remoteLib) {
+                    try {
+                        const {bookPreview} = await this.webWorker.getBookPreview(bookUid, restriction);
+                        if (bookPreview.annotation) {
+                            ann = bookPreview.annotation.split(/\n+/).map(line => `<p>${this.escape(line)}</p>`).join('');
+                        }
+                    } catch (error) {
+                        if (error.code !== 'INPX_RESOURCE_IO_QUEUE_FULL') throw error;
                     }
                 }
 

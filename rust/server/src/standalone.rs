@@ -1088,21 +1088,36 @@ impl State {
                 } else {
                     None
                 };
-                let catalogue = state.index.catalogue.read().expect("open catalogue");
-                let Some(catalogue) = catalogue.as_ref() else {
-                    return error(StatusCode::SERVICE_UNAVAILABLE);
-                };
                 let default_restriction = if grant.scope.is_none() {
                     state.access.profile_genre_filter("default")
                 } else {
                     inpx_catalog::genre_filter::GenreFilter::none()
                 };
+                let catalogue = state.index.catalogue.read().expect("open catalogue");
+                let sources = state.index.sources();
                 match opds.serve(
                     &request,
                     catalogue,
                     &grant,
                     reading.as_ref(),
                     &default_restriction,
+                    |row| {
+                        let book: inpx_catalog::book_delivery::Book =
+                            serde_json::from_value(row).ok()?;
+                        if !book.ext.eq_ignore_ascii_case("fb2")
+                            && !book.ext.eq_ignore_ascii_case("epub")
+                        {
+                            return None;
+                        }
+                        let _slot = state.socket.previews.try_take()?;
+                        let _permit = state.resources.acquire(resources::Kind::Archives).ok()?;
+                        let preview =
+                            inpx_catalog::book_preview::read(&book.uid, Some(&book), &sources);
+                        preview["bookPreview"]["annotation"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    },
                 ) {
                     Ok(response) => response,
                     Err(_) => {
