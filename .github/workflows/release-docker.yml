@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       verify_with_workflow_fixtures:
-        description: Validate tagged builds with the MOBI test fixture from this workflow ref
+        description: Validate tagged builds with the OPDS test fixtures from this workflow ref
         type: boolean
         default: false
       metadata_only:
@@ -64,9 +64,9 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm audit --omit=dev --audit-level=moderate
       - run: sudo apt-get update && sudo apt-get install -y p7zip-full
-      - name: Use updated MOBI fixture for release verification
+      - name: Use updated OPDS fixtures for release verification
         if: github.event_name == 'workflow_dispatch' && inputs.verify_with_workflow_fixtures
-        run: git restore --source="$GITHUB_SHA" --worktree -- scripts/mobi-tests.js
+        run: git restore --source="$GITHUB_SHA" --worktree -- scripts/mobi-tests.js scripts/channel-format-tests.js
       - run: npm run test:release
       - run: npm run test:tts
       - name: Verify release version

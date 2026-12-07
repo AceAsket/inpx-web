@@ -226,6 +226,7 @@ async function testOpdsScopesApplyPreferencesPerRequestWithoutCrossProfileState(
         const b = await store.createUser({name:'PDF', defaultOpdsFormat:'pdf'});
         const hidden = await store.createUser({name:'Hidden', opdsEnabled:false, defaultOpdsFormat:'mobi'});
         const worker = {readingListStore:store, getGenreMap:async() => new Map(), getGenreTree:async() => ({genreTree:[]}),
+            getBookPreview:async() => ({bookPreview:{annotation:''}}),
             getBookRecordByUid:async() => ({_uid:'book', ext:'epub', title:'Book', author:'Author', lang:'ru'}), applyMetadataOverridesToSearchResult:async() => {}};
         const page = Object.create(BookPage.prototype);
         Object.assign(page, {config:{opdsRoot:'/opds', bookPathStatic:'/book', conversionEnabled:true, conversionFormats:['pdf'], converterPaths},

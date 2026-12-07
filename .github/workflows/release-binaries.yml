@@ -58,9 +58,9 @@ jobs:
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=moderate
 
-      - name: Use updated MOBI fixture for release verification
+      - name: Use updated OPDS fixtures for release verification
         if: github.event_name == 'workflow_dispatch' && inputs.verify_with_workflow_fixtures
-        run: git restore --source="$GITHUB_SHA" --worktree -- scripts/mobi-tests.js
+        run: git restore --source="$GITHUB_SHA" --worktree -- scripts/mobi-tests.js scripts/channel-format-tests.js
 
       - name: Run release smoke tests
         run: npm run test:release
