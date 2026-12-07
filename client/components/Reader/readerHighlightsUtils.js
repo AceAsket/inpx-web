@@ -73,18 +73,24 @@ function closestBlockElement(node, root = null) {
     return root;
 }
 
-export function collectHighlightTextMap(root = null) {
+export function collectHighlightTextMap(root = null, lineBreaks = null) {
     if (!root || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function')
         return {text: '', charMap: []};
 
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const walker = document.createTreeWalker(root, lineBreaks ? NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT : NodeFilter.SHOW_TEXT);
     const chars = [];
     const charMap = [];
     let endsWithSpace = false;
     let lastBlock = null;
+    let pendingBreak = false;
 
     while (walker.nextNode()) {
         const node = walker.currentNode;
+        if (node.nodeType === Node.ELEMENT_NODE) {
+            if (node.tagName === 'BR' && !isNonContentNode(node, root))
+                pendingBreak = true;
+            continue;
+        }
         if (isNonContentNode(node, root))
             continue;
         const raw = String(node.nodeValue || '');
@@ -99,6 +105,11 @@ export function collectHighlightTextMap(root = null) {
             endsWithSpace = true;
         }
         lastBlock = block;
+        // Keep persisted offsets in their original coordinate space. A BR is a
+        // separator in the browser's selection string but has no text-node offset.
+        if (pendingBreak && chars.length && !endsWithSpace && !/^\s/.test(raw))
+            lineBreaks.add(chars.length);
+        pendingBreak = false;
 
         for (let rawIndex = 0; rawIndex < raw.length; rawIndex += 1) {
             const ch = raw[rawIndex];
@@ -124,7 +135,7 @@ export function collectHighlightTextMap(root = null) {
     return {text: chars.join(''), charMap};
 }
 
-export function extractHighlightPlainText(html = '') {
+export function extractHighlightPlainText(html = '', lineBreaks = null) {
     const raw = String(html || '');
     if (!raw)
         return '';
@@ -133,7 +144,7 @@ export function extractHighlightPlainText(html = '') {
 
     const host = document.createElement('div');
     host.innerHTML = raw;
-    return collectHighlightTextMap(host).text;
+    return collectHighlightTextMap(host, lineBreaks).text;
 }
 
 export function computePagedHighlightBaseOffsets(documentText = '', pageTexts = []) {
@@ -265,41 +276,44 @@ function computeSectionTextRange(charMap, sectionElement) {
     return start >= 0 ? {start, end} : null;
 }
 
-function prefixMatchesAt(haystackLower, pos, prefixLower) {
-    if (!prefixLower || pos < 0 || pos >= haystackLower.length)
+function prefixMatchesAt(source, pos, prefix, lineBreaks) {
+    if (!prefix || pos < 0 || pos >= source.length)
         return false;
-    const available = haystackLower.length - pos;
-    if (available >= prefixLower.length)
-        return haystackLower.startsWith(prefixLower, pos);
-    const tail = haystackLower.slice(pos);
-    return tail.trim().length > 0 && prefixLower.startsWith(tail);
+    if (lineBreaks?.size && prefix.includes(' ')) {
+        let aligned = '';
+        for (let index = 0; index < prefix.length; index += 1) {
+            if (prefix[index] === ' ' && lineBreaks.has(pos + aligned.length))
+                continue;
+            aligned += prefix[index];
+        }
+        prefix = aligned;
+    }
+    // Slice in UTF-16 document coordinates before case conversion (e.g. İ).
+    const sample = source.slice(pos, pos + prefix.length);
+    const expected = prefix.slice(0, sample.length);
+    return Boolean(sample.trim()) && (sample === expected || sample.toLowerCase() === expected.toLowerCase());
 }
 
-function findPrefixStartNear(haystackLower, targetPos, prefixLower, maxDrift = 0) {
+function findPrefixStartNear(source, targetPos, prefix, maxDrift, lineBreaks) {
     const deltas = [0];
     for (let step = 1; step <= maxDrift; step += 1) {
         deltas.push(-step, step);
     }
     for (const delta of deltas) {
         const pos = targetPos + delta;
-        if (pos < 0 || pos >= haystackLower.length)
-            continue;
-        if (prefixMatchesAt(haystackLower, pos, prefixLower))
+        if (prefixMatchesAt(source, pos, prefix, lineBreaks))
             return pos;
     }
     return -1;
 }
 
-function matchPageBoundaryFragment(source, normExcerpt, spanLength, localStart, localEnd, isRangeMarked) {
+function matchPageBoundaryFragment(source, normExcerpt, spanLength, localStart, localEnd, isRangeMarked, lineBreaks) {
     if (!source || !normExcerpt)
         return null;
 
-    const sourceLower = source.toLowerCase();
-    const prefixLower = normExcerpt.toLowerCase();
-
     // Case A: quote starts near the end of this page and continues onto the next page
     if (localStart >= 0 && localStart < source.length && localEnd > source.length) {
-        if (prefixMatchesAt(sourceLower, localStart, prefixLower)) {
+        if (prefixMatchesAt(source, localStart, normExcerpt, lineBreaks)) {
             if (!isRangeMarked || !isRangeMarked(localStart, source.length))
                 return {start: localStart, end: source.length};
         }
@@ -312,24 +326,22 @@ function matchPageBoundaryFragment(source, normExcerpt, spanLength, localStart, 
         const clipEnd = Math.min(source.length, localEnd);
         if (clipEnd <= 0)
             return null;
-        if (skip >= prefixLower.length) {
-            if (spanLength > prefixLower.length) {
+        if (skip >= normExcerpt.length) {
+            if (spanLength > normExcerpt.length) {
                 if (!isRangeMarked || !isRangeMarked(0, clipEnd))
                     return {start: 0, end: clipEnd};
             }
             return null;
         }
         const candidates = [skip];
-        if (skip > 0 && prefixLower[skip - 1] === ' ')
+        if (skip > 0 && normExcerpt[skip - 1] === ' ')
             candidates.push(skip - 1);
         for (const offset of candidates) {
-            const remaining = prefixLower.slice(offset).trimStart();
+            const remaining = normExcerpt.slice(offset).trimStart();
             if (!remaining)
                 continue;
-            const matchesHead = (remaining.length <= sourceLower.length && sourceLower.startsWith(remaining))
-                || (remaining.length > sourceLower.length && remaining.startsWith(sourceLower) && sourceLower.trim());
-            if (matchesHead) {
-                const end = spanLength > prefixLower.length
+            if (prefixMatchesAt(source, 0, remaining, lineBreaks)) {
+                const end = spanLength > normExcerpt.length
                     ? clipEnd
                     : Math.min(source.length, remaining.length, clipEnd + 1);
                 if (end > 0 && (!isRangeMarked || !isRangeMarked(0, end)))
@@ -367,12 +379,10 @@ export function selectHighlightMatch(text = '', excerpt = '', options = {}) {
         if (paged && (localEnd <= 0 || localOffset >= source.length))
             return null;
 
-        const prefixLower = normExcerpt.toLowerCase();
-        const maxDrift = Math.min(2, Math.max(0, Math.min(spanLength, prefixLower.length) - 1));
+        const maxDrift = Math.min(2, Math.max(0, Math.min(spanLength, normExcerpt.length) - 1));
 
         if (paged && documentText) {
-            const docLower = documentText.toLowerCase();
-            const verifiedDocStart = findPrefixStartNear(docLower, targetOffset, prefixLower, maxDrift);
+            const verifiedDocStart = findPrefixStartNear(documentText, targetOffset, normExcerpt, maxDrift, options.documentLineBreaks);
             if (verifiedDocStart < 0)
                 return null;
             const start = Math.max(0, verifiedDocStart - baseOffset);
@@ -385,11 +395,10 @@ export function selectHighlightMatch(text = '', excerpt = '', options = {}) {
         }
 
         if (paged && (localOffset < 0 || localEnd > source.length)) {
-            return matchPageBoundaryFragment(source, normExcerpt, spanLength, localOffset, localEnd, isRangeMarked);
+            return matchPageBoundaryFragment(source, normExcerpt, spanLength, localOffset, localEnd, isRangeMarked, options.lineBreaks);
         }
 
-        const sourceLower = source.toLowerCase();
-        const matchedStart = findPrefixStartNear(sourceLower, localOffset, prefixLower, maxDrift);
+        const matchedStart = findPrefixStartNear(source, localOffset, normExcerpt, maxDrift, options.lineBreaks);
         if (matchedStart < 0)
             return null;
         const matchedEnd = Math.min(source.length, matchedStart + spanLength);
@@ -515,7 +524,8 @@ export function applyHighlightsToHtml(html = '', bookmarks = [], context = {}) {
     const pageSectionId = String((context && context.sectionId) || '').trim();
     const documentText = typeof (context && context.documentText) === 'string' ? context.documentText : '';
 
-    let textMap = collectHighlightTextMap(host);
+    const lineBreaks = new Set();
+    let textMap = collectHighlightTextMap(host, lineBreaks);
     if (!textMap.text)
         return html;
 
@@ -539,6 +549,8 @@ export function applyHighlightsToHtml(html = '', bookmarks = [], context = {}) {
             sectionRange,
             sectionMismatch,
             documentText,
+            lineBreaks,
+            documentLineBreaks: context?.documentLineBreaks,
             isRangeMarked: (start, end) => hasMarkedCharacter(textMap.charMap, start, end),
         });
         if (!selected)

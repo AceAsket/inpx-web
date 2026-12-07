@@ -12,6 +12,50 @@ const {createFixture, unusedPort} = require('./binary-smoke-test');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const textHash = text => createHash('sha256').update(text.replace(/\s+/g, ' ').trim()).digest('hex');
 
+async function checkHighlightAnchors(browser) {
+    const page = await browser.newPage();
+    try {
+        const origin = 'http://reader.test';
+        const readerDir = path.resolve(__dirname, '../client/components/Reader');
+        await page.route(origin + '/', route => route.fulfill({contentType: 'text/html', body: '<main></main>'}));
+        for (const name of ['readerHighlightsUtils', 'readerTextUtils']) {
+            await page.route(origin + '/' + name, route => route.fulfill({
+                contentType: 'text/javascript', path: path.join(readerDir, name + '.js'),
+            }));
+        }
+        await page.goto(origin);
+        const results = await page.evaluate(async() => {
+            const {applyHighlightsToHtml, extractHighlightPlainText, measureSelectionInRoot} = await import('/readerHighlightsUtils');
+            const root = document.querySelector('main');
+            root.innerHTML = '<p>İstanbul, İzmir, İpek. Son cümle.</p><p>First line<br><em>Second</em> line.</p>';
+            const first = root.firstChild.firstChild;
+            const second = root.lastChild;
+            const result = [];
+            for (const [from, start, to, end] of [
+                [first, first.textContent.indexOf('Son'), first, first.textContent.length],
+                [second.firstChild, 6, second.querySelector('em').firstChild, 6],
+            ]) {
+                const range = document.createRange();
+                range.setStart(from, start);
+                range.setEnd(to, end);
+                const selection = getSelection();
+                selection.removeAllRanges();
+                selection.addRange(range);
+                const bookmark = {id: 'selection', color: 'blue', excerpt: selection.toString(), ...measureSelectionInRoot(root, range)};
+                const documentLineBreaks = new Set();
+                const documentText = extractHighlightPlainText(root.innerHTML, documentLineBreaks);
+                for (const paged of [false, true]) {
+                    const rendered = document.createElement('div');
+                    rendered.innerHTML = applyHighlightsToHtml(root.innerHTML, [bookmark], {paged, documentText, documentLineBreaks});
+                    result.push(Array.from(rendered.querySelectorAll('mark'), mark => mark.textContent));
+                }
+            }
+            return result;
+        });
+        assert.deepEqual(results, [['Son cümle.'], ['Son cümle.'], ['line', 'Second'], ['line', 'Second']]);
+    } finally {await page.close();}
+}
+
 function readRenderedPage(page) {
     return page.evaluate(async() => {
         const html = document.querySelector('.reader-page-sheet--live .reader-html');
@@ -402,6 +446,7 @@ async function checkScrollOpening(browser, url) {
         const encoded = catalog.match(/[?&](?:amp;)?uid=([^"&]+)/)?.[1];
         assert(encoded, 'Fixture book found in the catalog');
         browser = await chromium.launch({headless: true, executablePath: process.env.INPX_CHROMIUM_PATH || undefined});
+        await checkHighlightAnchors(browser);
         const illustratedUrl = `${base}/#/reader?bookUid=${encoded}&debugReader=1`;
         await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 980, height: 740});
         await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 390, height: 620});

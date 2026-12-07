@@ -3641,10 +3641,11 @@ class Reader {
         if (cache && cache.pages === pages && cache.html === html && cache.length === pages.length)
             return cache;
 
-        const docText = extractHighlightPlainText(html);
+        const lineBreaks = new Set();
+        const docText = extractHighlightPlainText(html, lineBreaks);
         const pageTexts = pages.map((page) => extractHighlightPlainText(page?.html || ''));
         const offsets = computePagedHighlightBaseOffsets(docText, pageTexts);
-        const next = {pages, html, length: pages.length, offsets, docText};
+        const next = {pages, html, length: pages.length, offsets, docText, lineBreaks};
         this._pagedHighlightBaseOffsetsCache = next;
         return next;
     }
@@ -3676,6 +3677,7 @@ class Reader {
             baseOffset: Number(highlightState.offsets[pageIndex]) || 0,
             sectionId: String(page.sectionId || '').trim(),
             documentText: highlightState.docText || '',
+            documentLineBreaks: highlightState.lineBreaks,
         });
         const activeResult = this.searchResults[this.currentSearchResultIndex];
         if (this.searchQuery.trim() && activeResult?.pageIndex === pageIndex)
