@@ -21,10 +21,10 @@
                     <q-btn flat round icon="la la-dice" class="library-shell__random-btn" aria-label="Случайная книга" @click="openRandomBook()">
                         <q-tooltip :delay="400">Случайная книга</q-tooltip>
                     </q-btn>
-                    <q-btn v-if="showNews" flat round icon="la la-bell" class="library-shell__news" :class="{'has-news': favoriteCount > 0}" :to="{path:'/my-books', query:{view:'favorites'}}"
-                        :aria-label="favoriteCount > 0 ? 'Уведомления: новых книг — ' + favoriteCount : 'Уведомления о новых книгах'">
-                        <span v-if="favoriteCount > 0" class="library-shell__news-count" aria-hidden="true">{{ favoriteCount > 99 ? '99+' : favoriteCount }}</span>
-                        <q-tooltip :delay="400">Новинки по подпискам</q-tooltip>
+                    <q-btn v-if="showNews" flat round icon="la la-bell" class="library-shell__news" :class="{'has-news': bellCount > 0}" @click="openNews"
+                        :aria-label="bellCount ? 'Уведомления: непросмотренных — ' + bellCount : 'Уведомления'">
+                        <span v-if="bellCount > 0" class="library-shell__news-count" aria-hidden="true">{{ bellCount > 99 ? '99+' : bellCount }}</span>
+                        <q-tooltip :delay="400">Уведомления</q-tooltip>
                     </q-btn>
                     <AppConnection class="library-shell__app-mobile" :root-path="config.rootPathStatic || ''" />
                     <q-btn flat round :icon="isDark ? 'la la-sun' : 'la la-moon'"
@@ -62,6 +62,8 @@
             <ReadingListsDialog v-if="listsVisible" v-model="listsVisible" :book="listsBook" @shelves-changed="shelvesChanged" />
             <BookInfoDialog v-if="detailsVisible" :model-value="detailsVisible" :back-to-book="returnToActions" :book-info="details" :genre-map="genreMap" @update:model-value="detailsVisibilityChanged" @navigate="navigateFromBook" />
             <BookActionsDialog v-if="actionsVisible || returnToActions" v-model="actionsVisible" :book="actionsBook" :genre-map="genreMap" @navigate="navigateFromBook" @details="book => openDetails(book, true)" @list-event="bookActionEvent" @updated="repository.invalidatePinnedShelves(); repository.loadReading(true)" />
+            <NotificationInbox v-if="inboxOpen && showNews" :key="state.revision" :book-count="favoriteCount || 0"
+                @close="inboxOpen = false" @count="noticeCount = $event" @favorites="openFavoriteNews" @settings="inboxOpen = false; settingsVisible = true" />
             <CommandPaletteDialog v-model="commandPaletteVisible" @toggle-dark="toggleDarkTheme" />
             <RandomBookDialog v-if="randomBookVisible" v-model="randomBookVisible" :initial-filters="randomBookFilters" />
             <LibraryTools ref="libraryTools" @follow-count="setFavoriteCount" />
@@ -90,6 +92,7 @@ const BookInfoDialog = defineAsyncComponent(() => import('../Search/BookInfoDial
 const LibraryTools = defineAsyncComponent(() => import('../Search/LibraryTools.vue'));
 const BookActionsDialog = defineAsyncComponent(() => import('./BookActionsDialog.vue'));
 const CommandPaletteDialog = defineAsyncComponent(() => import('./CommandPaletteDialog.vue'));
+const NotificationInbox = defineAsyncComponent(() => import('./NotificationInbox.vue'));
 const RandomBookDialog = defineAsyncComponent(() => import('./RandomBookDialog.vue'));
 const props = defineProps({enabled: Boolean});
 const store = useStore(), route = useRoute(), router = useRouter(), $q = useQuasar();
@@ -98,7 +101,17 @@ const config = computed(() => store.state.config), settings = computed(() => sto
 const isDark = computed(() => $q.dark.isActive);
 const state = reactive(emptyState());
 const repository = new LibraryRepository(root.api, patch => Object.assign(state, patch));
-const favoriteCount = ref(null);
+const favoriteCount = ref(null), noticeCount = ref(0), inboxOpen = ref(false);
+const hasInbox = computed(() => config.value.clientApi?.features?.includes('notificationInbox'));
+const bellCount = computed(() => (favoriteCount.value || 0) + noticeCount.value);
+function openNews() {
+    if (hasInbox.value) inboxOpen.value = true;
+    else openFavoriteNews();
+}
+function openFavoriteNews() {
+    inboxOpen.value = false;
+    router.push({path:'/my-books', query:{view:'favorites'}});
+}
 const showNews = computed(() => props.enabled && config.value.profileAuthorized && !state.locked && !state.readingLoginRequired
     && config.value.clientApi?.features?.includes('libraryFollowNews'));
 let countRequest = 0;
@@ -110,8 +123,13 @@ async function refreshFavoriteCount() {
     if (!showNews.value || document.hidden) return;
     const request = ++countRequest, revision = state.revision;
     try {
-        const result = await root.api.getLibraryFollows({autoRefresh:true, offset:0, limit:0}, {suppressProfileLogin:true});
-        if (request === countRequest && revision === state.revision) setFavoriteCount(Number(result.unseenCount) || 0);
+        const [news, inbox] = await Promise.allSettled([
+            root.api.getLibraryFollows({autoRefresh:true, offset:0, limit:0}, {suppressProfileLogin:true}),
+            hasInbox.value ? root.api.notifications('list',{},true) : null,
+        ]);
+        if (request !== countRequest || revision !== state.revision) return;
+        if (news.status === 'fulfilled') favoriteCount.value = Number(news.value.unseenCount) || 0;
+        if (inbox.status === 'fulfilled') noticeCount.value = Number(inbox.value?.notificationCount) || 0;
     } catch {
         if (request === countRequest) setFavoriteCount(null);
     }
@@ -179,6 +197,8 @@ watch(listsVisible, (visible, previous) => {
 });
 watch([showNews, () => state.revision], ([enabled], _, cleanup) => {
     setFavoriteCount(null);
+    noticeCount.value = 0;
+    inboxOpen.value = false;
     if (!enabled) return;
     refreshFavoriteCount();
     const timer = setInterval(refreshFavoriteCount, 5 * 60 * 1000);
@@ -400,6 +420,11 @@ body[data-catalog-appearance="shelves"] .q-btn.bg-primary {color: var(--library-
 .library-shell__nav-bottom small {display: block; color: var(--app-muted); font-size: 10px; line-height: 1.5; margin-top: 3px; white-space: nowrap;}
 @media (min-width: 600px) and (max-width: 899px) {.library-shell--active {grid-template-columns: 84px minmax(0, 1fr);} .library-shell__nav {padding: 22px 8px;} .library-nav-link {flex-direction: column; justify-content: center; gap: 3px; font-size: 10px; padding: 8px 2px;} .library-shell__nav-bottom {justify-content: center;} .library-shell__nav-bottom > div, .library-shell__nav-bottom > .q-icon {display: none;}}
 @media (max-width: 899px) {.library-shell__app-promo {display: none;} .library-shell__header-actions .library-shell__app-mobile {display: inline-flex;}}
+@media (min-width: 600px) and (max-width: 699px) {
+    .library-shell__header {padding-inline: 16px; gap: 12px;}
+    .library-shell__quick-search {width: 36px; height: 36px; padding: 0; justify-content: center;}
+    .library-shell__quick-search span, .library-shell__quick-search kbd {display: none;}
+}
 @media (max-width: 599px) {
     .library-shell--active {grid-template: 'header' 64px 'main' minmax(0, 1fr) 'nav' auto / minmax(0, 1fr);}
     .library-shell__header {padding: 0 16px; gap: 8px; border-bottom: 0;}

@@ -1800,6 +1800,58 @@ class ReadingListStore {
         };
     }
 
+    async recordAdminNotification(title) {
+        const data = await this.load();
+        const event = {id:'security:'+crypto.randomUUID(), kind:'security',title,at:this.nowIso()};
+        for (const user of data.users.filter(user => user.isAdmin && !user.blocked)) {
+            const state = user.notificationInbox ||= {};
+            state.events = [event,...(state.events || [])].slice(0,100);
+        }
+        await this.save(data);
+    }
+
+    async recordNotification(owner, event) {
+        const data = await this.load();
+        const user = data.users.find(u => u.id === owner && !u.blocked && !(u.id === 'default' && !u.isAdmin && !u.login && !u.passwordHash));
+        if (!user) return;
+        const inbox = user.notificationInbox ||= {};
+        inbox.events = [{...event, at:this.nowIso()}, ...(inbox.events || []).filter(row => row.id !== event.id)].slice(0,100);
+        await this.save(data);
+    }
+
+    async notifications(owner, request, signals, authorize) {
+        const authorized = await authorize();
+        const data = await this.load();
+        const user = data.users.find(u => u.id === owner && !u.blocked);
+        if (!user || authorized.id !== owner) throw Error('need_profile_login');
+        const admin = !!authorized.isAdmin && !!user.isAdmin;
+        const operation = request.action === 'get-notifications' ? 'list' : request.operation;
+        const payload = request.payload || {};
+        const recipients = admin ? data.users.filter(u => !u.blocked && !(u.id === 'default' && !u.isAdmin && !u.login && !u.passwordHash)) : [];
+        if (operation === 'announce') {
+            if (!admin) throw Error('Требуются права администратора');
+            const body = typeof payload.body === 'string' && payload.body.trim();
+            if (!body || body.length > 1000) throw Error('Введите сообщение до 1000 символов');
+            const targets = recipients.filter(u => payload.recipient === '*' || u.id === payload.recipient);
+            if (!targets.length) throw Error('Получатель не найден');
+            const event = {id:'announcement:'+crypto.randomUUID(),kind:'announcement',title:'Сообщение администратора', body,at:this.nowIso()};
+            for (const target of targets) {
+                const state = target.notificationInbox ||= {};
+                state.events = [event,...(state.events || [])].slice(0,100);
+            }
+        } else if (!['list','settings','seen'].includes(operation)) throw Error('Неизвестное действие с уведомлениями');
+        const {state,view} = require('../../shared/NotificationInbox')({
+            stored:user.notificationInbox, earned:user.readingGoals?.earned, badges:require('../../shared/reading-goals.json').badges,
+            signals,admin,summary:request.summary === true,operation:operation === 'announce' ? 'list' : operation,payload
+        });
+        if (operation !== 'list') {
+            user.notificationInbox = state;
+            await this.save(data);
+        }
+        if (admin && !request.summary) view.recipients = recipients.map(({id,name}) => ({id,name}));
+        return view;
+    }
+
     async getLibraryFollows(userId) {
         const user = (await this.loadSnapshot()).users.find(row => row.id === userId);
         if (!user) throw new Error('need_profile_login');

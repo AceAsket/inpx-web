@@ -90,7 +90,10 @@ class WebSocketController {
         let metricOk = false;
         try {
             if (this.isDevelopment || this.config.logQueries) {
-                log(`WebSocket-IN:  ${utils.cutString(JSON.stringify(require('../core/SensitiveLog').redact(JSON.parse(message))))}`);
+                const incoming = JSON.parse(message);
+                const safe = ['get-notifications','change-notifications'].includes(incoming.action)
+                    ? {action:incoming.action,operation:incoming.operation} : require('../core/SensitiveLog').redact(incoming);
+                log(`WebSocket-IN:  ${utils.cutString(JSON.stringify(safe))}`);
             }
 
             req = JSON.parse(message);
@@ -152,6 +155,9 @@ class WebSocketController {
                         : {state:'error',error:'Библиотека ещё не готова'},req,ws); break;
                 case 'get-background-tasks':
                     this.send(await this.webWorker.getBackgroundTasks(req.userId,req.profileAccessToken),req,ws); break;
+                case 'get-notifications':
+                case 'change-notifications':
+                    this.send(await this.webWorker.profileNotifications(req), req, ws); break;
                 case 'get-library-follows': {
                     const user = await this.webWorker.personalLibraryUser(req.userId,req.profileAccessToken);
                     const result = await this.readWithBudget({...req,userId:user.id},ws,
@@ -349,7 +355,11 @@ class WebSocketController {
                 case 'prepare-batch-download': {
                     const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
                     const progress = req.wantProgress === true ? value => this.send({_progress:true, progress:value},req,ws) : null;
-                    this.send(await require('../core/BatchDownload').create(this.webWorker, user.id, req.selection || {}, progress), req, ws);
+                    const result = await require('../core/BatchDownload').create(this.webWorker, user.id, req.selection || {}, progress);
+                    if (result.url && req.selection?.series)
+                        await this.webWorker.recordNotification(user.id,{id:'archive:'+require('crypto').randomUUID(), kind:'archive',
+                            title:'Архив серии готов',body:req.selection.series,series:req.selection.series,url:result.url,expires:Date.now()+900000});
+                    this.send(result, req, ws);
                     break;
                 }
                 case 'delete-reader-progress':
@@ -470,6 +480,13 @@ class WebSocketController {
                     throw new Error(`Action not found: ${req.action}`);
             }
             metricOk = true;
+            const securityNotice = {
+                'set-profile-auth-policy':'Изменены правила входа в библиотеку',
+                'reset-user-profile-totp':'Администратор сбросил двухфакторную защиту профиля',
+                'set-user-profile-blocked':'Изменена блокировка профиля'
+            };
+            if (Object.hasOwn(securityNotice,req.action))
+                await this.webWorker.readingListStore.recordAdminNotification(securityNotice[req.action]).catch(() => log(LM_WARN,'Не удалось сохранить уведомление о доступе'));
             await this.publishClientChanges(req,ws).catch(error=>log(LM_ERR,error));
         } catch (e) {
             this.send({error: e.message, errorCode:e.code || e.message,
@@ -495,7 +512,9 @@ class WebSocketController {
             ws.send(message);
 
             if (this.isDevelopment || this.config.logQueries) {
-                const loggedMessage = JSON.stringify(require('../core/SensitiveLog').redact(r));
+                const loggedMessage = ['get-notifications','change-notifications'].includes(req.action)
+                    ? JSON.stringify({action:req.action,requestId:req.requestId,notificationCount:r.notificationCount})
+                    : JSON.stringify(require('../core/SensitiveLog').redact(r));
                 log(`WebSocket-OUT: ${utils.cutString(loggedMessage)}`);
                 log(`${Date.now() - req.__startTime}ms`);
             }
@@ -510,6 +529,7 @@ class WebSocketController {
             'revoke-share-link',
             'logout',
             'change-library-follow',
+            'change-notifications',
             'get-library-follows',
             'start-library-audit',
             'start-isbn-index',
@@ -985,6 +1005,9 @@ class WebSocketController {
         if (consumer?.cancelled) return this.send({state:'cancelled'}, req, ws);
         const result = req.mode ? await speech.preparePart(user.id, req.bookUid, bookInfo, req.speaker || 'xenia', req.mode, req.chapterIndex, req.options, req.consumerId)
             : await speech.prepare(user.id, req.bookUid, bookInfo, req.speaker || 'xenia', req.options, req.consumerId);
+        if ((!req.mode || req.mode === 'book') && result.id)
+            speech.onBookReady(result.id,user.id, () => this.webWorker.recordNotification(user.id,{
+                id:'audio:'+result.id,kind:'audio',title:'Озвучка книги готова',body:bookInfo.book?.title || '',bookUid:req.bookUid,jobId:result.id}));
         this.send(result, req, ws);
     }
 
@@ -1355,8 +1378,14 @@ class WebSocketController {
             throw new Error(`bookUid is empty`);
 
         const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
-        const result = await this.webWorker.sendBookToTelegram(req.bookUid, req.format, user.id);
-        this.send(result, req, ws);
+        try {
+            const result = await this.webWorker.sendBookToTelegram(req.bookUid, req.format, user.id);
+            this.send(result, req, ws);
+        } catch (error) {
+            await this.webWorker.recordNotification(user.id,{id:'delivery:Telegram:'+req.bookUid,kind:'delivery',title:'Не удалось отправить книгу в Telegram',
+                bookUid:req.bookUid,format:req.format,channel:'Telegram'});
+            throw error;
+        }
     }
 
     async sendBookEmail(req, ws) {
@@ -1364,8 +1393,14 @@ class WebSocketController {
             throw new Error(`bookUid is empty`);
 
         const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
-        const result = await this.webWorker.sendBookToEmail(req.bookUid, req.format, user.id);
-        this.send(result, req, ws);
+        try {
+            const result = await this.webWorker.sendBookToEmail(req.bookUid, req.format, user.id);
+            this.send(result, req, ws);
+        } catch (error) {
+            await this.webWorker.recordNotification(user.id,{id:'delivery:Email:'+req.bookUid,kind:'delivery',title:'Не удалось отправить книгу в Email',
+                bookUid:req.bookUid,format:req.format,channel:'Email'});
+            throw error;
+        }
     }
 
     async getInpxFile(req, ws) {

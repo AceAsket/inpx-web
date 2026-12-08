@@ -456,6 +456,11 @@ class Api {
         return this.request({action: 'telegram-bot-account', operation, options}, 30);
     }
 
+    async notifications(operation = 'list', payload = {}, summary = false) {
+        const action = operation === 'list' ? 'get-notifications' : 'change-notifications';
+        return this.request({action, operation, payload, summary}, 30, {suppressProfileLogin:true});
+    }
+
     async getLibraryFollows(options = {}, requestOptions = {}) {
         return this.request({action: 'get-library-follows', options}, 60, requestOptions);
     }

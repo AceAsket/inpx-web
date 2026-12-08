@@ -159,7 +159,7 @@ impl Socket {
         web_config.extend(json!({
             "name":NAME,"version":VERSION,"branch":"production","dbVersion":"15",
             "rootPathStatic":root,"freeAccess":free_access,
-            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","catalogRandomBook","adminDashboard","adminBackupHttpUpload","adminBookUploadHttp","shareLinks","readerBookHttp"]},
+            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","notificationInbox","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","catalogRandomBook","adminDashboard","adminBackupHttpUpload","adminBookUploadHttp","shareLinks","readerBookHttp"]},
             "libraryProtocol":{"version":1,"features":["metadata","ratings"]},
             "opdsRoot":config["opds"]["root"].as_str().unwrap_or("/opds"),
             "extendedSearch":config["extendedSearch"]!=false,
@@ -379,6 +379,7 @@ impl Socket {
                 | "update-reader-bookmark"
                 | "delete-reader-bookmark"
                 | "change-library-follow"
+                | "change-notifications"
                 | "update-discovery-preferences"
                 | "record-discovery-events"
                 | "reading-goals"
@@ -1035,6 +1036,12 @@ impl Socket {
                     })
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
+            "get-notifications" | "change-notifications" => {
+                let signals = if admin {state.admin_notices()} else {Vec::new()};
+                state.access.with_personal_profile(profile_request, |store,owner,stamp|
+                    store.notifications(owner, stamp, admin, &request, signals))
+                    .unwrap_or_else(|failure|fault(&failure.to_string()))
+            }
             "get-library-follows" | "change-library-follow" => state
                 .access
                 .with_personal_profile(profile_request, |store, owner, stamp| {
@@ -1155,6 +1162,17 @@ impl Socket {
         };
         if permitted_scope {
             state.diagnostics.log_action(state, &action, &response);
+            if admin && response.get("error").is_none() {
+                let title = match action.as_str() {
+                    "update-admin-access" | "set-profile-auth-policy" => Some("Изменены правила входа в библиотеку"),
+                    "reset-user-profile-totp" => Some("Администратор сбросил двухфакторную защиту профиля"),
+                    "set-user-profile-blocked" => Some("Изменена блокировка профиля"),
+                    _ => None,
+                };
+                if let Some(title) = title && state.access.telegram(|s,stamp| s.record_admin_notification(stamp,title)).is_err() {
+                    super::logging::warn_limited("inpx::notifications","write-failed",format_args!("Не удалось сохранить уведомление о доступе"));
+                }
+            }
         }
         let event_kind = if action == "update-audio-position" {
             Some("audio")

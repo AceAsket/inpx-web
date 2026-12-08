@@ -160,6 +160,12 @@ impl Backups {
         result
     }
 
+    pub(super) fn failed_schedule(&self) -> Option<String> {
+        let policy = self.backup.vault.execute(VaultRequest::Policy { window: None }).ok()?;
+        policy["lastError"].as_str().filter(|s| !s.is_empty())?;
+        Some(policy["lastScheduledAt"].as_str().unwrap_or_default().into())
+    }
+
     fn status(&self, limits: TransportLimits) -> Result<Value> {
         let mut policy = self
             .backup

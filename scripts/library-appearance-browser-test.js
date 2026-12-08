@@ -727,7 +727,7 @@ if (require.main === module) (async() => {
         const favoritesTab = page.getByRole('link', {name:/^Новое у любимых/});
         const favoritesBadge = favoritesTab.getByTestId('favorite-books-count');
         await favoritesBadge.waitFor();
-        const cappedBell = page.getByRole('link', {name:'Уведомления: новых книг — 101',exact:true});
+        const cappedBell = page.getByRole('button', {name:'Уведомления: непросмотренных — 101',exact:true});
         await page.setViewportSize({width:320,height:780});
         const badge = cappedBell.locator('.library-shell__news-count');
         assert.equal(await badge.innerText(), '99+');
@@ -737,15 +737,28 @@ if (require.main === module) (async() => {
         await page.locator('.library-shell__header').screenshot({path:path.join(directory,'notifications-320.png')});
         favoritesFixture.books = favoriteBooks;
         await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-        await page.getByRole('link', {name:'Уведомления: новых книг — 2',exact:true}).waitFor();
+        await page.getByRole('button', {name:'Уведомления: непросмотренных — 2',exact:true}).waitFor();
         assert.equal((await favoritesBadge.innerText()).trim(), '2');
         assert(favoritesFixture.reads.some(({offset,limit,autoRefresh}) => offset === 0 && limit === 0 && autoRefresh),
             'The Favorites tab fetches the badge without requesting books');
         await page.setViewportSize({width:390,height:844});
-        const newsBell = page.getByRole('link', {name:'Уведомления: новых книг — 2',exact:true});
+        const newsBell = page.getByRole('button', {name:'Уведомления: непросмотренных — 2',exact:true});
         assert.equal(await newsBell.locator('.library-shell__news-count').innerText(), '2');
         await page.locator('.library-shell__header').screenshot({path:path.join(directory,'notifications-390.png')});
         await newsBell.click();
+        const inbox = page.getByRole('dialog').filter({has:page.locator('.inbox')});
+        await inbox.getByText('Отправить сообщение читателям',{exact:true}).click();
+        await inbox.getByLabel('Получатель').selectOption('*');
+        await inbox.getByLabel('Сообщение',{exact:true}).fill('Проверка уведомлений');
+        await inbox.getByRole('button',{name:'Отправить',exact:true}).click();
+        await inbox.getByText('Проверка уведомлений',{exact:true}).waitFor();
+        await screenshot('notification-inbox-mobile');
+        await inbox.getByRole('button',{name:'Сервер',exact:true}).click();
+        assert.equal(await inbox.getByText('Проверка уведомлений',{exact:true}).count(),0);
+        await inbox.getByRole('button',{name:'Личные',exact:true}).click();
+        await inbox.getByRole('button',{name:'Отметить просмотренным: Сообщение администратора'}).click();
+        await inbox.getByText('Проверка уведомлений',{exact:true}).waitFor({state:'hidden'});
+        await inbox.getByRole('button',{name:/Новинки по подпискам/}).click();
         const favoriteNew = page.getByRole('region', {name: 'Новое у любимых', exact: true});
         await favoriteNew.waitFor();
         const favoriteResults = favoriteNew.locator('.favorite-books__results');
@@ -776,7 +789,7 @@ if (require.main === module) (async() => {
         await screenshot('favorites-new-dark-390');
         await markSeen.click();
         await favoritesBadge.waitFor({state:'hidden'});
-        await page.getByRole('link', {name:'Уведомления о новых книгах',exact:true}).waitFor();
+        await page.getByRole('button', {name:'Уведомления',exact:true}).waitFor();
         await favoriteNew.getByRole('heading', {name: 'Новых книг пока нет', exact: true}).waitFor();
         await assertPosition(markSeen, markBox);
         assert.deepEqual(favoritesFixture.writes, [favoriteBooks.map(book => book._uid)]);
@@ -1123,7 +1136,7 @@ if (require.main === module) (async() => {
         await page.getByRole('link', {name: 'Обзор', exact: true}).click();
         await page.locator('.overview-welcome').waitFor();
         assert.equal(await page.locator('.current-book').count(), 0, 'Logout clears private reading history');
-        assert.equal(await page.locator('.library-shell__header-actions a[aria-label^="Уведомления"]').count(), 0, 'Guests do not see profile notifications');
+        assert.equal(await page.locator('.library-shell__header-actions [aria-label^="Уведомления"]').count(), 0, 'Guests do not see profile notifications');
         assert.equal(await recommendations.count(), 0, 'Logout clears private recommendations');
         assert.equal(await shelves.count(), 0, 'Logout clears pinned private shelves');
         await page.reload(); await page.locator('.overview-welcome').waitFor();

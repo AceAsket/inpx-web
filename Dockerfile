@@ -31,7 +31,7 @@ WORKDIR /src
 COPY rust/ ./rust/
 COPY package.json ./
 COPY server/core/genres/genresText.js ./server/core/genres/
-COPY shared/ebook.css shared/app-reset.html ./shared/
+COPY shared/ebook.css shared/app-reset.html shared/NotificationInbox.js shared/reading-goals.json ./shared/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo build --manifest-path rust/Cargo.toml --locked --release -p inpx-server

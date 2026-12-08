@@ -59,6 +59,8 @@ pub(crate) mod logging;
 pub(crate) mod metadata;
 #[path = "standalone_metrics.rs"]
 pub(crate) mod metrics;
+#[path = "standalone_notifications.rs"]
+mod notifications;
 #[path = "standalone_net.rs"]
 pub(crate) mod net;
 #[path = "standalone_profile_http.rs"]
@@ -123,6 +125,7 @@ struct State {
     exchange: exchange::Exchange,
     isbn_worker_capacity: usize,
     metrics: metrics::Monitor,
+    latest_release: std::sync::RwLock<String>,
     launch: Value,
     lease_lost: tokio::sync::watch::Sender<Option<String>>,
 }
@@ -448,6 +451,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         exchange,
         isbn_worker_capacity: isbn::capacity(cpu, memory),
         metrics,
+        latest_release: Default::default(),
         launch: json!({
             "host":host, "address":listener.local_addr()?.to_string(), "prefix":prefix,
             "dataDir":data, "configFile":file, "dataStorageWarning":storage_warning
@@ -502,6 +506,8 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         drop(listener);
         return Err(handle_lease_loss(&state, &reason).await);
     }
+    state.speech.attach_notifications(&state);
+    notifications::check_releases(&state, &config);
     delivery::Delivery::start(&state);
     tokio::spawn(admin_cache::Cache::schedule(state.clone()));
     tokio::spawn(diagnostics::Diagnostics::collect_lag(state.clone()));

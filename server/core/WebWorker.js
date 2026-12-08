@@ -1037,8 +1037,10 @@ class WebWorker {
                 await this.closeDb();
                 if (!controller.signal.aborted) await this.loadOrCreateDb(true, 0, controller.signal);
             }
+            this.indexFailureAt = null;
         })().catch(error => {
             if (!controller.signal.aborted) {
+                this.indexFailureAt = new Date().toISOString();
                 log(LM_ERR, `Index update failed: ${error.message}`);
                 if (!this.db) asyncExit.exit(1);
             }
@@ -3849,6 +3851,34 @@ class WebWorker {
             || (user.passwordHash || token || this.readingListStore.profileAuthPolicy?.otpRequired) && await this.getProfileSessionUser(token) !== user.id)
             throw new Error('need_profile_login');
         return user;
+    }
+
+    async profileNotifications(request) {
+        const authorize = () => this.personalLibraryUser(request.userId, request.profileAccessToken);
+        const user = await authorize();
+        const signals = [];
+        if (user.isAdmin) {
+            await this.requireAdmin(user.id,request.profileAccessToken);
+            const version = this.config.latestVersion;
+            if (version && compareReleaseVersions(version,this.config.version)>0)
+                signals.push({id:'update:'+version,kind:'update',title:'Доступна версия '+version});
+            const policy = await this.backupVault?.policy();
+            if (policy?.lastError) signals.push({id:'backup:'+(policy.lastScheduledAt||''),kind:'backup',title:'Не удалось создать резервную копию по расписанию',body:'Проверьте хранилище и настройки резервного копирования.'});
+            if (this.indexFailureAt) signals.push({id:'index:'+this.indexFailureAt,kind:'index',title:'Не удалось обновить индекс каталога',body:'Проверьте журнал индексации.'});
+            const bot = this.telegramBot?.status();
+            if (bot?.enabled && bot.error) signals.push({id:'integration:telegram',kind:'integration',title:'Telegram-бот сообщает об ошибке',body:'Проверьте подключение в настройках интеграций.'});
+            this.notificationStorageCheck ||= require('./DataStorageWarning').detect(this.config.dataDir);
+            const storage = await this.notificationStorageCheck;
+            if (storage) signals.push({id:'storage:'+storage.filesystem,kind:'storage',title:'Проверьте хранилище профилей',body:storage.reason});
+        }
+        const reply = await this.readingListStore.notifications(user.id,request,signals,authorize);
+        await authorize();
+        return reply;
+    }
+
+    async recordNotification(owner,event) {
+        try {await this.readingListStore.recordNotification(owner,event);}
+        catch {log(LM_WARN,'Не удалось сохранить уведомление профиля');}
     }
 
     async libraryFollowAction(userId, token, operation, payload = {}) {

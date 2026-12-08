@@ -352,6 +352,16 @@ class ReaderSpeech {
         return job;
     }
 
+    onBookReady(id, owner, notify) {
+        const job = this.jobs.get(id);
+        if (!job?.users.has(owner)) return;
+        job.noticeOwners ||= new Set();
+        if (job.noticeOwners.has(owner)) return;
+        job.noticeOwners.add(owner);
+        if (job.state === 'ready') void notify();
+        else if (['queued','generating'].includes(job.state)) (job.readyNotices ||= []).push(notify);
+    }
+
     status(userId, id) {
         const job = this.jobs.get(String(id));
         if (!job || !job.users.has(userId)) throw new Error('Задание озвучки не найдено.');
@@ -472,6 +482,7 @@ class ReaderSpeech {
                     await fs.move(temp, job.file, {overwrite: true});
                     if (job.state === 'cancelled') { await fs.remove(job.file); continue; }
                     job.state = 'ready';
+                    for (const notify of job.readyNotices || []) void notify();
                 } catch (error) {
                     if (response && response.data) response.data.destroy();
                     if (error.response && error.response.data && error.response.data.destroy) error.response.data.destroy();
@@ -481,7 +492,7 @@ class ReaderSpeech {
                         ? 'Сервис Silero недоступен. Проверьте контейнер озвучки.'
                         : error.code === 'ECONNABORTED' ? 'Истекло время подготовки аудио.' : error.response
                             ? `Ошибка сервиса Silero (HTTP ${error.response.status}). Проверьте его журнал.` : error.message; }
-                } finally { finished = true; clearTimeout(progressTimer); job.text = ''; job.segments = undefined; job.options = undefined; complete(); job.completion = null; }
+                } finally { delete job.readyNotices; finished = true; clearTimeout(progressTimer); job.text = ''; job.segments = undefined; job.options = undefined; complete(); job.completion = null; }
             }
         } finally { this.running = false; }
     }

@@ -153,7 +153,12 @@ impl Downloads {
             .lock()
             .expect("batch tickets")
             .insert(token.clone(), ticket);
-        Ok(json!({"url":format!("{}{token}", self.root),"count":uids.len()}))
+        let url = format!("{}{token}", self.root);
+        if let Some(series) = selection["series"].as_str().filter(|s| !s.is_empty()) && let Ok(id) = super::delivery::random_id() {
+            state.record_notice(owner,json!({"id":format!("archive:{id}"),"kind":"archive",
+                "title":"Архив серии готов","body":series,"series":series,"url":url,"expires":inpx_catalog::access_runtime::now_ms() + 900000}));
+        }
+        Ok(json!({"url":url,"count":uids.len()}))
     }
 
     pub(super) async fn serve(

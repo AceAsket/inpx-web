@@ -298,6 +298,7 @@ impl Index {
             status["updating"] = false.into();
         }
         status["error"] = message.into();
+        status["failedAt"] = inpx_catalog::access_runtime::now_ms().into();
         self.job.store(IDLE, Ordering::Release);
     }
     fn rebuild(

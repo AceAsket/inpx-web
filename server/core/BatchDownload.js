@@ -161,6 +161,7 @@ function register(app, config, recordDownload) {
         if (req.profileAccessIdentity && req.profileAccessIdentity.user && req.profileAccessIdentity.user.id !== ticket.userId)
             return res.sendStatus(403);
         res.set('Cache-Control', 'private, no-store');
+        if (req.method === 'HEAD') return res.type('application/zip').set('Content-Length',String(ticket.bytes)).end();
         ticket.readers++;
         let finished = false;
         const finish = () => {if (finished) return; finished = true; ticket.readers--; cleanup().catch(() => {});};
