@@ -719,18 +719,33 @@ if (require.main === module) (async() => {
         const favoriteBooks = indexedBooks.slice(4,6);
         assert.equal(favoriteBooks.length, 2);
         const favoritesLoad = holdReply();
-        favoritesFixture = {books:favoriteBooks, reads:[], writes:[], hold:favoritesLoad, follows:[
+        const manyNewBooks = Array.from({length:101}, (_, i) => ({...favoriteBooks[0], _uid:`news-${i}`}));
+        favoritesFixture = {books:manyNewBooks, reads:[], writes:[], hold:favoritesLoad, follows:[
             {id:'favorite-author',kind:'author',value:favoriteBooks[0].author,unread:2},
         ]};
         await myBooks.click();
-        const favoritesTab = page.locator('a[href*="view=favorites"]');
+        const favoritesTab = page.getByRole('link', {name:/^Новое у любимых/});
         const favoritesBadge = favoritesTab.getByTestId('favorite-books-count');
         await favoritesBadge.waitFor();
+        const cappedBell = page.getByRole('link', {name:'Уведомления: новых книг — 101',exact:true});
+        await page.setViewportSize({width:320,height:780});
+        const badge = cappedBell.locator('.library-shell__news-count');
+        assert.equal(await badge.innerText(), '99+');
+        const badgeBox = await badge.boundingBox(), qrBox = await page.locator('.library-shell__header-actions .library-shell__app-mobile').boundingBox();
+        assert(badgeBox.x + badgeBox.width <= qrBox.x - 3, 'Notification badge and QR button bounds: ' + JSON.stringify({badgeBox, qrBox}));
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        await page.locator('.library-shell__header').screenshot({path:path.join(directory,'notifications-320.png')});
+        favoritesFixture.books = favoriteBooks;
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+        await page.getByRole('link', {name:'Уведомления: новых книг — 2',exact:true}).waitFor();
         assert.equal((await favoritesBadge.innerText()).trim(), '2');
         assert(favoritesFixture.reads.some(({offset,limit,autoRefresh}) => offset === 0 && limit === 0 && autoRefresh),
             'The Favorites tab fetches the badge without requesting books');
         await page.setViewportSize({width:390,height:844});
-        await favoritesTab.click();
+        const newsBell = page.getByRole('link', {name:'Уведомления: новых книг — 2',exact:true});
+        assert.equal(await newsBell.locator('.library-shell__news-count').innerText(), '2');
+        await page.locator('.library-shell__header').screenshot({path:path.join(directory,'notifications-390.png')});
+        await newsBell.click();
         const favoriteNew = page.getByRole('region', {name: 'Новое у любимых', exact: true});
         await favoriteNew.waitFor();
         const favoriteResults = favoriteNew.locator('.favorite-books__results');
@@ -741,6 +756,19 @@ if (require.main === module) (async() => {
         (await favoritesLoad.wait())();
         for (const book of favoriteBooks)
             await favoriteNew.getByRole('button', {name: `Открыть карточку: ${book.title}`, exact: true}).waitFor();
+        const newsTools = favoriteNew.getByRole('group', {name:'Действия с новинками'});
+        for (const width of [320,390]) {
+            await page.setViewportSize({width,height:844});
+            const rows = await newsTools.getByRole('button').evaluateAll(buttons => buttons.map(button => {
+                const icon = button.querySelector('.q-icon').getBoundingClientRect();
+                const label = button.querySelector('.q-btn__content .block').getBoundingClientRect();
+                return {iconX:icon.x, labelX:label.x, gap:label.left - icon.right,
+                    centered:Math.abs((icon.top + icon.bottom - label.top - label.bottom) / 2)};
+            }));
+            assert.equal(rows.length, 3);
+            assert(rows.every(row => Math.abs(row.iconX - rows[0].iconX) <= 1 && Math.abs(row.labelX - rows[0].labelX) <= 1 && row.gap >= 8 && row.centered <= 1), JSON.stringify(rows));
+            await newsTools.screenshot({path:path.join(directory,`notification-actions-${width}.png`)});
+        }
         await assertPosition(favoriteResults.locator('.book-tile').first(), favoriteBox);
         await assertPosition(markSeen, markBox);
         assert(favoritesFixture.reads.some(({offset,limit,autoRefresh}) => offset === 0 && limit === 40 && autoRefresh),
@@ -748,6 +776,7 @@ if (require.main === module) (async() => {
         await screenshot('favorites-new-dark-390');
         await markSeen.click();
         await favoritesBadge.waitFor({state:'hidden'});
+        await page.getByRole('link', {name:'Уведомления о новых книгах',exact:true}).waitFor();
         await favoriteNew.getByRole('heading', {name: 'Новых книг пока нет', exact: true}).waitFor();
         await assertPosition(markSeen, markBox);
         assert.deepEqual(favoritesFixture.writes, [favoriteBooks.map(book => book._uid)]);
@@ -1094,6 +1123,7 @@ if (require.main === module) (async() => {
         await page.getByRole('link', {name: 'Обзор', exact: true}).click();
         await page.locator('.overview-welcome').waitFor();
         assert.equal(await page.locator('.current-book').count(), 0, 'Logout clears private reading history');
+        assert.equal(await page.locator('.library-shell__header-actions a[aria-label^="Уведомления"]').count(), 0, 'Guests do not see profile notifications');
         assert.equal(await recommendations.count(), 0, 'Logout clears private recommendations');
         assert.equal(await shelves.count(), 0, 'Logout clears pinned private shelves');
         await page.reload(); await page.locator('.overview-welcome').waitFor();

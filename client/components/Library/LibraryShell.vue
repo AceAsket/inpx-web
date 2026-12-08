@@ -21,6 +21,11 @@
                     <q-btn flat round icon="la la-dice" class="library-shell__random-btn" aria-label="Случайная книга" @click="openRandomBook()">
                         <q-tooltip :delay="400">Случайная книга</q-tooltip>
                     </q-btn>
+                    <q-btn v-if="showNews" flat round icon="la la-bell" class="library-shell__news" :class="{'has-news': favoriteCount > 0}" :to="{path:'/my-books', query:{view:'favorites'}}"
+                        :aria-label="favoriteCount > 0 ? 'Уведомления: новых книг — ' + favoriteCount : 'Уведомления о новых книгах'">
+                        <span v-if="favoriteCount > 0" class="library-shell__news-count" aria-hidden="true">{{ favoriteCount > 99 ? '99+' : favoriteCount }}</span>
+                        <q-tooltip :delay="400">Новинки по подпискам</q-tooltip>
+                    </q-btn>
                     <AppConnection class="library-shell__app-mobile" :root-path="config.rootPathStatic || ''" />
                     <q-btn flat round :icon="isDark ? 'la la-sun' : 'la la-moon'"
                         :aria-label="isDark ? 'Включить светлую тему' : 'Включить тёмную тему'"
@@ -59,7 +64,7 @@
             <BookActionsDialog v-if="actionsVisible || returnToActions" v-model="actionsVisible" :book="actionsBook" :genre-map="genreMap" @navigate="navigateFromBook" @details="book => openDetails(book, true)" @list-event="bookActionEvent" @updated="repository.invalidatePinnedShelves(); repository.loadReading(true)" />
             <CommandPaletteDialog v-model="commandPaletteVisible" @toggle-dark="toggleDarkTheme" />
             <RandomBookDialog v-if="randomBookVisible" v-model="randomBookVisible" :initial-filters="randomBookFilters" />
-            <LibraryTools ref="libraryTools" />
+            <LibraryTools ref="libraryTools" @follow-count="setFavoriteCount" />
         </template>
     </div>
 </template>
@@ -93,6 +98,24 @@ const config = computed(() => store.state.config), settings = computed(() => sto
 const isDark = computed(() => $q.dark.isActive);
 const state = reactive(emptyState());
 const repository = new LibraryRepository(root.api, patch => Object.assign(state, patch));
+const favoriteCount = ref(null);
+const showNews = computed(() => props.enabled && config.value.profileAuthorized && !state.locked && !state.readingLoginRequired
+    && config.value.clientApi?.features?.includes('libraryFollowNews'));
+let countRequest = 0;
+function setFavoriteCount(count) {
+    countRequest++;
+    favoriteCount.value = showNews.value ? count : null;
+}
+async function refreshFavoriteCount() {
+    if (!showNews.value || document.hidden) return;
+    const request = ++countRequest, revision = state.revision;
+    try {
+        const result = await root.api.getLibraryFollows({autoRefresh:true, offset:0, limit:0}, {suppressProfileLogin:true});
+        if (request === countRequest && revision === state.revision) setFavoriteCount(Number(result.unseenCount) || 0);
+    } catch {
+        if (request === countRequest) setFavoriteCount(null);
+    }
+}
 const lastCatalog = ref('/books');
 const settingsVisible = ref(false), profilesVisible = ref(false), listsVisible = ref(false), detailsVisible = ref(false);
 const details = ref({}), listsBook = ref(null), genreMap = ref(new Map()), libraryTools = ref(null);
@@ -154,6 +177,18 @@ watch([config, settings], () => {
 watch(listsVisible, (visible, previous) => {
     if (!visible && previous && props.enabled) repository.loadReading(true);
 });
+watch([showNews, () => state.revision], ([enabled], _, cleanup) => {
+    setFavoriteCount(null);
+    if (!enabled) return;
+    refreshFavoriteCount();
+    const timer = setInterval(refreshFavoriteCount, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', refreshFavoriteCount);
+    cleanup(() => {
+        countRequest++;
+        clearInterval(timer);
+        document.removeEventListener('visibilitychange', refreshFavoriteCount);
+    });
+}, {immediate:true});
 watch([() => props.enabled, () => config.value.profileAuthorized, () => config.value.clientApi?.features?.includes('readerEvents'),
     () => config.value.currentUserId, () => settings.value.profileAccessToken, () => settings.value.accessToken,
     () => config.value.profileBoundId], ([enabled, authorized, supported], _, cleanup) => {
@@ -290,6 +325,7 @@ async function login() {
     catch (error) {root.stdDialog.alert(error.message, 'Вход в профиль');}
 }
 provide(libraryContextKey, {state, repository, config, settings, genreMap, ensureGenres, api: root.api, openBook, openDetails, openActions, openCard, login,
+    favoriteCount, setFavoriteCount, refreshFavoriteCount,
     openSettings: () => {settingsVisible.value = true;},
     openProfiles: () => {profilesVisible.value = true;},
     openLists: book => {listsBook.value = book ? {...book, _uid: bookUid(book)} : null; listsVisible.value = true;},
@@ -338,6 +374,9 @@ body[data-catalog-appearance="shelves"] .q-btn.bg-primary {color: var(--library-
 .library-shell__collection {color: var(--app-muted); font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1;}
 .library-shell__header-actions {display: flex; align-items: center; margin-left: auto; gap: 6px;}
 .library-shell__header-actions .q-btn {color: var(--app-text);}
+.library-shell__news {width: 42px; margin-inline: 2px;}
+.library-shell__news.has-news :deep(.q-icon) {transform: translate(-3px, 2px);}
+.library-shell__news-count {position: absolute; inset-block-start: -4px; inset-inline-end: 3px; min-width: 16px; padding: 0 4px; border-radius: 9px; background: var(--app-primary); color: var(--library-on-primary); box-shadow: 0 0 0 2px var(--app-bg); font-size: 10px; font-weight: 700; line-height: 16px; text-align: center; pointer-events: none;}
 .library-shell__quick-search {display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--app-border); background: var(--app-surface); color: var(--app-muted); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap;}
 .library-shell__quick-search:hover {border-color: var(--app-primary); color: var(--app-text);}
 .library-shell__quick-search kbd {font-family: inherit; font-size: 11px; padding: 1px 5px; border-radius: 5px; border: 1px solid var(--app-border); background: var(--app-surface-2); color: var(--app-muted);}
@@ -378,5 +417,9 @@ body[data-catalog-appearance="shelves"] .q-btn.bg-primary {color: var(--library-
     .library-nav-link__icon {display: grid; place-items: center; width: 54px; height: 30px; border-radius: 12px;}
     .is-active .library-nav-link__icon {background: var(--app-surface-2); color: var(--app-primary);}
     .library-shell__nav-footer {display: none;}
+}
+@media (max-width: 359px) {
+    .library-shell__header {padding-inline: 8px; gap: 4px;}
+    .library-brand {font-size: 17px; gap: 5px;}
 }
 </style>

@@ -104,6 +104,7 @@ async function toggleFollow() {
             && entity.kind === kind.value && entity.name === name.value) {
             followRevision++;
             setFollowing(result,entity);
+            library.setFavoriteCount(result.unseenCount);
         }
     }
     catch (e) {root.stdDialog.alert(e.message, 'Избранное');} finally {followBusy.value = false;}

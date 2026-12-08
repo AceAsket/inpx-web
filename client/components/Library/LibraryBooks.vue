@@ -8,7 +8,7 @@
                 <RouterLink v-if="favoritesSupported" :to="{path: '/my-books', query: {view: 'favorites'}}" :class="{'is-active': favoritesView}" :aria-current="favoritesView ? 'page' : undefined">Новое у любимых <span class="books-count"><span v-if="favoriteCount > 0" data-testid="favorite-books-count">{{ favoriteCount }}</span></span></RouterLink>
                 <RouterLink v-for="list in visibleLists" :key="list.id" :to="{path: '/my-books', query: {list: list.id}}" :class="{'is-active': listId === list.id}" :aria-current="listId === list.id ? 'page' : undefined">{{ list.name }} <span>{{ list.bookCount }}</span></RouterLink>
             </div>
-            <LibraryFavoriteBooks v-if="favoritesView" :active="active" @count="favoriteCount = $event" />
+            <LibraryFavoriteBooks v-if="favoritesView" :active="active" @count="library.setFavoriteCount" />
             <LibraryNotice v-else-if="readingLocked" title="Войдите в свой профиль" message="История чтения и личные полки появятся после входа." action-label="Войти в профиль" @action="library.login" />
             <template v-else>
                 <div v-if="!listId" class="books-filters">
@@ -74,7 +74,7 @@ function changePage(next) {
 const favoritesSupported = computed(() => config.value.clientApi?.features?.includes('libraryFollowNews') === true);
 const favoritesView = computed(() => favoritesSupported.value && route.path === '/my-books' && route.query.view === 'favorites');
 const listId = computed(() => route.path === '/my-books' && !favoritesView.value ? String(route.query.list || '') : '');
-const favoriteCount = ref(null);
+const favoriteCount = library.favoriteCount;
 const readingLocked = computed(() => state.locked || state.readingLoginRequired);
 const favoritesAuthorized = computed(() => favoritesSupported.value && config.value.profileAuthorized && !readingLocked.value);
 const visibleLists = computed(() => readingLocked.value ? [] : state.lists);
@@ -142,19 +142,10 @@ watch([listId, favoritesView], ([list, favorites]) => {
     invalidateRequest();
     if (active.value) load();
 });
-watch(() => state.revision, () => {clearResults(); favoriteCount.value = null;});
+watch(() => state.revision, clearResults);
 watch(() => state.readingLoginRequired, required => {if (required) {sequence++; clearResults();}});
-watch([active, favoritesView, () => state.revision, favoritesAuthorized, () => state.readingRevision], async([enabled, favorites, epoch, authorized], _, cleanup) => {
-    if (!authorized) {favoriteCount.value = null; return;}
-    if (!enabled || favorites) return;
-    let current = true;
-    cleanup(() => {current = false;});
-    try {
-        const result = await library.api.getLibraryFollows({autoRefresh:true, offset:0, limit:0}, {suppressProfileLogin:true});
-        if (current && epoch === state.revision) favoriteCount.value = Number(result.unseenCount) || 0;
-    } catch (failure) {
-        if (current && profileLoginError(failure)) favoriteCount.value = null;
-    }
+watch([active, favoritesView, favoritesAuthorized, () => state.readingRevision], ([enabled, favorites, authorized]) => {
+    if (enabled && !favorites && authorized) library.refreshFavoriteCount();
 }, {immediate:true});
 onDeactivated(() => {invalidateRequest(); queued = false;});
 onBeforeUnmount(() => clearTimeout(timer));
