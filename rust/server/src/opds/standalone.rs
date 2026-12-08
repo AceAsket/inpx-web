@@ -26,6 +26,7 @@ mod shelves;
 const ATOM: &str = "application/atom+xml";
 const NAV: &str = "application/atom+xml;profile=opds-catalog;kind=navigation";
 const ACQ_FEED: &str = "application/atom+xml;profile=opds-catalog;kind=acquisition";
+const ATOM_ENTRY: &str = "application/atom+xml;type=entry;profile=opds-catalog";
 const SEARCH: &str = "application/opensearchdescription+xml";
 const UNKNOWN_BOOK: &str = "Без названия";
 const GZIP_MIN_BYTES: usize = 1024;
@@ -282,7 +283,9 @@ impl Opds {
         let updated = catalogue.index_update["updatedAt"]
             .as_str()
             .map(str::to_owned);
-        let mut feed = match page.route {
+        let single_entry = !page.json && page.route == "/book/entry";
+        let route = if single_entry { "/book" } else { page.route };
+        let mut feed = match route {
             "" | "/root" => {
                 let mut feed = root(catalogue, page);
                 self.shared_shelves.append_root(&mut feed, page);
@@ -333,7 +336,7 @@ impl Opds {
             }
             _ => return Ok(None),
         };
-        let is_book = page.route == "/book";
+        let is_book = route == "/book";
         let content_type = if is_book { ACQ_FEED } else { NAV };
         feed.links.extend([
             Link::new(page.scope_url(&page.uri.to_string()), "self", content_type),
@@ -370,7 +373,11 @@ impl Opds {
             fallback_cover: None,
         };
         if !page.json {
-            return Ok(render_atom(feed, context, updated, self.tolino)?.map(|bytes| (bytes, ATOM)));
+            let media = if single_entry { ATOM_ENTRY } else { ATOM };
+            return Ok(
+                render_atom(feed, context, updated, self.tolino, single_entry)?
+                    .map(|bytes| (bytes, media)),
+            );
         }
         let total = feed.entries.len();
         let current = page.number("v2page").min(total.div_ceil(PAGE_SIZE).max(1));
@@ -847,6 +854,7 @@ fn render_atom(
     context: Context,
     updated: Option<String>,
     tolino: bool,
+    single_entry: bool,
 ) -> Result<Option<Vec<u8>>> {
     let updated = updated.as_deref().unwrap_or("1970-01-01T00:00:00Z");
     let mut entries: Vec<_> = feed.navigation.into_iter().map(|link| {
@@ -867,6 +875,11 @@ fn render_atom(
             "subsection",
             ACQ_FEED,
         )];
+        links.push(Link::new(
+            context.catalog("/book/entry", Some(("uid", &book.uid))),
+            if single_entry { "self" } else { "alternate" },
+            ATOM_ENTRY,
+        ));
         if let Some(edition) = book.book {
             let uid = urls::component(&book.uid);
             links.extend(acquisition(&context, &uid, &edition.extension));
@@ -902,12 +915,19 @@ fn render_atom(
         }
         entries.push(item);
     }
+    let namespaces = json!({"xmlns":"http://www.w3.org/2005/Atom","xmlns:dc":"http://purl.org/dc/terms/","xmlns:opds":"http://opds-spec.org/2010/catalog"});
+    let document = if single_entry {
+        let Some(mut entry) = entries.pop() else {
+            return Ok(None);
+        };
+        entry["*ATTRS"] = namespaces;
+        json!({"entry":entry})
+    } else {
+        json!({"feed":{"*ATTRS":namespaces,"id":feed.id,"title":xml_text(&feed.title),
+            "updated":updated,"entry":entries,"link":feed.links.into_iter().map(xml_link).collect::<Vec<_>>()}})
+    };
     let model = serde_json::to_vec(
-        &json!({"root":context.root,"scope":context.scope,"tolino":tolino,"document":{"feed":{
-            "*ATTRS":{"xmlns":"http://www.w3.org/2005/Atom","xmlns:dc":"http://purl.org/dc/terms/","xmlns:opds":"http://opds-spec.org/2010/catalog"},
-            "id":feed.id,"title":xml_text(&feed.title),"updated":updated,"entry":entries,
-            "link":feed.links.into_iter().map(xml_link).collect::<Vec<_>>(),
-        }}}),
+        &json!({"root":context.root,"scope":context.scope,"tolino":tolino,"document":document}),
     )?;
     Ok(atom::render(&model))
 }

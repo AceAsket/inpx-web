@@ -26,11 +26,16 @@ struct ReadingProgress {
 
 pub(super) fn render(input: &[u8]) -> Option<Vec<u8>> {
     let mut model: Atom<'_> = serde_json::from_slice(input).ok()?;
-    let feed = model.document.get_mut("feed")?.object_mut()?;
-    if let Some(links) = feed.get_mut("link") {
-        scope_links(links, &model.root, &model.scope);
-    }
-    if let Some(entries) = feed.get_mut("entry") {
+    let entries = if let Some(feed) = model.document.get_mut("feed") {
+        let feed = feed.object_mut()?;
+        if let Some(links) = feed.get_mut("link") {
+            scope_links(links, &model.root, &model.scope);
+        }
+        feed.get_mut("entry")
+    } else {
+        Some(model.document.get_mut("entry")?)
+    };
+    if let Some(entries) = entries {
         for entry in entries
             .repeated_mut()
             .iter_mut()

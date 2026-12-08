@@ -39,6 +39,7 @@ function fixture(options = {}) {
         Object.assign(page, {config, webWorker:worker, opdsRoot:root, id:name, title:name, rootTag:'feed'});
         return [name, page];
     }));
+    pages.set('book/entry', Object.assign(Object.create(pages.get('book')), {rootTag:'entry'}));
     const request = (name, query) => ({query, originalUrl:`${root}/${name}?${new URLSearchParams(query)}`});
     const detail = async(query = {}) => {
         const source = await pages.get('book').body(request('book', {uid:book._uid, ...query}));
@@ -119,7 +120,18 @@ async function testOpdsBookNavigationPreservesProfileAcrossFeeds() {
         assert.strictEqual(value.calls.series.at(-1), value.book.series);
         const entries = seriesFeed.$$array('feed/entry');
         assert.deepStrictEqual(entries.map(entry => he.decode(entry.text('/title'))), ['2. Первая книга (epub)', '3. Следующая книга (epub)']);
-        for (const entry of entries) await read(he.decode(entry.attrs('/link').href));
+        for (const [index, entry] of entries.entries()) {
+            await read(he.decode(entry.attrs('/link').href));
+            const alternate = entry.$$array('/link').map(link => link.attrs()).find(link => link.rel === 'alternate');
+            assert.strictEqual(alternate.type, 'application/atom+xml;type=entry;profile=opds-catalog');
+            const full = await read(he.decode(alternate.href));
+            assert.strictEqual(full.attrs('entry').xmlns, 'http://www.w3.org/2005/Atom');
+            assert.strictEqual(full.text('entry/id'), entry.text('/id'));
+            const html = he.decode(full.text('entry/content'));
+            assert.ok(html.includes('Первая строка &amp; продолжение.'));
+            const book = value.books[index];
+            assert.ok(anchors(html).some(link => link.label === book.series + ' #' + book.serno));
+        }
         const anonymous = await value.detail();
         assert.ok(anonymous.links.every(link => !new URL(link.href, base).searchParams.has('user')));
         const profiles = await Promise.all(['first', 'second'].map(user => value.detail({user})));

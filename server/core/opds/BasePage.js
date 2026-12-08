@@ -16,6 +16,8 @@ const enru = new Set(enruArr);
 const ruOnly = new Set(ruAlphabet.split(''));
 
 class BasePage {
+    static atomEntryType = 'application/atom+xml;type=entry;profile=opds-catalog';
+
     constructor(config) {        
         this.config = config;
 
@@ -49,7 +51,13 @@ class BasePage {
     makeBookEntry(book, entry) {
         const result = this.makeEntry(entry);
         if (this.config?.opdsVersion === 2) result[require('./JsonFeed').bookRecord] = book;
+        else if (book && entry.link) result.link = [].concat(entry.link, this.atomEntryLink(entry.id));
         return result;
+    }
+
+    atomEntryLink(uid, req, rel = 'alternate') {
+        return this.makeLink({href:this.scopedHref(this.opdsRoot + '/book/entry', req, {uid}),
+            rel, type:BasePage.atomEntryType});
     }
 
     myEntry(req = null) {
@@ -196,13 +204,18 @@ class BasePage {
     }
 
     atomDocument(content,req) {
-        const base = this.makeEntry({id:this.id,title:this.title});
-        base['*ATTRS'] = {
+        const namespaces = {
             'xmlns': 'http://www.w3.org/2005/Atom',
             'xmlns:dc': 'http://purl.org/dc/terms/',
             'xmlns:opds': 'http://opds-spec.org/2010/catalog',
         };
 
+        if (this.rootTag === 'entry') {
+            if (!content.entry.length) throw Object.assign(new Error('Книга не найдена'), {status:404});
+            return {entry:{'*ATTRS':namespaces, ...content.entry[0]}};
+        }
+        const base = this.makeEntry({id:this.id,title:this.title});
+        base['*ATTRS'] = namespaces;
         if (!content.link)
             base.link = this.baseLinks(req);
 

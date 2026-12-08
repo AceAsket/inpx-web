@@ -98,6 +98,7 @@ function mountCatalog(app, config, security, catalogRoot, version) {
     ];
 
     const pages = new Map();
+    if (version === 1) pages.set(opdsRoot + '/book/entry', new BookPage(catalogConfig, 'entry'));
     for (const r of routes) {
         if (version === 2 && r[0] === '/opensearch') continue;
         pages.set(`${opdsRoot}${r[0]}`, r[1]);
@@ -113,6 +114,7 @@ function mountCatalog(app, config, security, catalogRoot, version) {
                     ? (page === book ? 'application/opds-publication+json; charset=utf-8' : 'application/opds+json; charset=utf-8')
                     : req.path === `${opdsRoot}/opensearch`
                     ? 'application/opensearchdescription+xml; charset=utf-8'
+                    : page.rootTag === 'entry' ? BookPage.atomEntryType + '; charset=utf-8'
                     : 'application/atom+xml; charset=utf-8');
 
                 if (version === 2 && page === search && Object.hasOwn(req.query,'query')) {

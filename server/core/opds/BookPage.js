@@ -10,11 +10,12 @@ const acquisitionLinks = require('./AcquisitionLinks');
 const navigationType = 'application/atom+xml;profile=opds-catalog;kind=navigation';
 
 class BookPage extends BasePage {
-    constructor(config) {
+    constructor(config, rootTag = 'feed') {
         super(config);
 
         this.id = 'book';
         this.title = 'Книга';
+        this.rootTag = rootTag;
 
     }
 
@@ -314,6 +315,8 @@ class BookPage extends BasePage {
                 e.link = [];
                 for (const item of links)
                     e.link.push(this.downLink(item));
+                if (this.config.opdsVersion !== 2)
+                    e.link.push(this.atomEntryLink(bookUid, req, this.rootTag === 'entry' ? 'self' : 'alternate'));
                 for (const [kind, title] of [['reviews', 'Отзывы'], ['authors', 'Об авторах']]) {
                     e.link.push(this.makeLink({href:this.scopedHref(`${this.opdsRoot}/book/${kind}`, req, {uid:bookUid}),
                         rel:'related', type:navigationType, title}));

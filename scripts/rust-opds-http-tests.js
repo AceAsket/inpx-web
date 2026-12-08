@@ -198,7 +198,29 @@ async function checkStandaloneBookCards(port) {
         const volume = book.position ? ' · Том ' + book.position : '';
         const expected = [book.annotation, book.series && 'Серия: ' + book.series + volume].filter(Boolean).join('\n\n');
         assert.equal(he.decode(document.text('feed/entry/content') || ''), expected);
+
+        const search = await rawRequest(port, '/opds/search?' + new URLSearchParams({type:'title',term:title}));
+        assert.equal(search.status, 200);
+        const alternates = validateXml(search.body.toString()).filter(node => node.attributes.rel === 'alternate');
+        assert.equal(alternates.length, 1);
+        const [alternate] = alternates;
+        assert.equal(alternate.attributes.type, 'application/atom+xml;type=entry;profile=opds-catalog');
+        const full = await rawRequest(port, alternate.attributes.href);
+        assert.equal(full.status, 200);
+        assert(full.headers['content-type'].startsWith(alternate.attributes.type));
+        const fullXml = full.body.toString();
+        const [entry] = validateXml(fullXml);
+        assert.equal(entry.name, 'entry');
+        assert.equal(entry.attributes.xmlns, 'http://www.w3.org/2005/Atom');
+        const publication = new XmlParser(); publication.fromString(fullXml);
+        assert.equal(publication.text('entry/id'), document.text('feed/entry/id'));
+        assert.equal(he.decode(publication.text('entry/content') || ''), expected);
+        if (index === 0) {
+            const query = new URL(alternate.attributes.href, 'http://localhost').search;
+            assert.equal((await rawRequest(port, '/opds/v2/book/entry' + query)).status, 404);
+        }
     }
+    assert.equal((await rawRequest(port, '/opds/book/entry?uid=missing')).status, 404);
 }
 
 async function checkStandaloneGzip(binary) {

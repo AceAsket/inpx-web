@@ -7,7 +7,7 @@ function prepare(document,req,page,legacy) {
     if (user && String(req.query.user || '') === String(user.id)) {
         const rows = user.readerProgress || {};
         const marks = Object.create(null);
-        for (const entry of document[page.rootTag].entry || []) {
+        for (const entry of document.entry ? [document.entry] : document.feed.entry || []) {
             const id = String(entry.id || '');
             const row = Object.hasOwn(rows,id) ? rows[id] : null;
             if (row) marks[id] = {percent:Number(row.percent),relinked:!!row.relinkedTo};
