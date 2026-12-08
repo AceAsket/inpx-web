@@ -340,10 +340,14 @@ impl Speech {
     }
 
     fn notify_ready(&self, owners: Vec<String>, uid: String, id: String) {
-        let Some(state) = self.notices.get().and_then(std::sync::Weak::upgrade) else {return;};
+        let Some(state) = self.notices.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
         let event = json!({"id":format!("audio:{id}"),"kind":"audio","title":"Озвучка книги готова","bookUid":uid,"jobId":id});
         tokio::task::spawn_blocking(move || {
-            for owner in owners {state.record_notice(&owner,event.clone());}
+            for owner in owners {
+                state.record_notice(&owner, event.clone());
+            }
         });
     }
 
@@ -779,12 +783,19 @@ impl Speech {
         if scheduler.is_cancelled(&key) {
             return Ok(json!({"state":"cancelled"}));
         }
-        let notification_book = (!selection.preview && request["mode"].as_str().is_none_or(|m| m.is_empty() || m=="book")).then(||selection.book.to_owned());
+        let notification_book = (!selection.preview
+            && request["mode"]
+                .as_str()
+                .is_none_or(|m| m.is_empty() || m == "book"))
+        .then(|| selection.book.to_owned());
         let file = self.file(&id);
         if let Some(job) = scheduler.jobs.get_mut(&id)
             && (job.state.active() || job.state == Phase::Ready && file.is_file())
         {
-            if job.state == Phase::Ready && !job.owners.contains(&key.0) && let Some(uid) = &notification_book {
+            if job.state == Phase::Ready
+                && !job.owners.contains(&key.0)
+                && let Some(uid) = &notification_book
+            {
                 self.notify_ready(vec![key.0.clone()], uid.clone(), id.clone());
             }
             job.owners.insert(key.0.clone());
@@ -809,7 +820,9 @@ impl Speech {
         if cached {
             touch(&file);
         }
-        if cached && let Some(uid) = &notification_book {self.notify_ready(vec![key.0.clone()],uid.clone(),id.clone());}
+        if cached && let Some(uid) = &notification_book {
+            self.notify_ready(vec![key.0.clone()], uid.clone(), id.clone());
+        }
         scheduler.jobs.insert(
             id.clone(),
             Job {
@@ -994,7 +1007,13 @@ impl Speech {
                         Ok(()) => {
                             job.state = Phase::Ready;
                             keep_target = true;
-                            if let Some(uid) = &job.notification_book {self.notify_ready(job.owners.iter().cloned().collect(), uid.clone(), id.clone());}
+                            if let Some(uid) = &job.notification_book {
+                                self.notify_ready(
+                                    job.owners.iter().cloned().collect(),
+                                    uid.clone(),
+                                    id.clone(),
+                                );
+                            }
                         }
                         Err(error) => {
                             job.state = Phase::Error;

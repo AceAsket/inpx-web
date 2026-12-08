@@ -59,10 +59,10 @@ pub(crate) mod logging;
 pub(crate) mod metadata;
 #[path = "standalone_metrics.rs"]
 pub(crate) mod metrics;
-#[path = "standalone_notifications.rs"]
-mod notifications;
 #[path = "standalone_net.rs"]
 pub(crate) mod net;
+#[path = "standalone_notifications.rs"]
+mod notifications;
 #[path = "standalone_profile_http.rs"]
 mod profile_http;
 #[path = "standalone_reader_http.rs"]

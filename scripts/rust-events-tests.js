@@ -80,6 +80,30 @@ async function signIn(client, login = 'admin', secret = password) {
     return {userId:reply.userId,profileAccessToken:reply.profileAccessToken};
 }
 
+async function verifyInbox(admin, reader, secondReader) {
+    assert(admin.config.clientApi.features.includes('notificationInbox'));
+    const owner = await signIn(admin);
+    const user = await signIn(reader,'other-reader','events-other-fixture');
+    const second = await signIn(secondReader,'other-reader','events-other-fixture');
+    const inbox = (client, identity, options = {}) => client.send('get-notifications',{...identity,...options});
+    const change = (client, identity, operation, payload) => client.send('change-notifications',{...identity,operation,payload});
+    const personal = await inbox(reader,user);
+    assert.equal(personal.admin,false,personal.error);
+    assert(personal.categories.every(c => c.scope === 'personal'));
+    const body = 'Проверка уведомлений мобильного клиента';
+    const sent = await change(admin,owner,'announce',{body,recipient:user.userId});
+    assert.equal(sent.admin,true,sent.error);
+    assert(sent.notifications.every(item => item.body !== body));
+    const summary = await inbox(secondReader,second,{summary:true});
+    assert.equal(summary.notificationCount,personal.notificationCount + 1);
+    assert.deepEqual(summary.notifications,[]);
+    const item = (await inbox(reader,user)).notifications.find(row => row.body === body);
+    assert.equal(item?.kind,'announcement');
+    const marked = await change(reader,user,'seen',{ids:[item.id]});
+    assert.equal(marked.notificationCount,personal.notificationCount,marked.error);
+    assert.equal((await inbox(secondReader,second,{summary:true})).notificationCount,personal.notificationCount);
+}
+
 async function verify(base, root = '') {
     const sockets = [];
     const open = async cookie=>{
@@ -101,6 +125,7 @@ async function verify(base, root = '') {
         const created = await send('create-user-profile',{profile:{name:'Отдельный читатель',login:'other-reader',password:'events-other-fixture'}});
         assert(created.user?.id,created.error);
         const other = await open(), otherIdentity = await signIn(other,'other-reader','events-other-fixture');
+        await verifyInbox(await open(),await open(),await open());
         const anon = await open();
         assert.equal((await anon.send('subscribe-client-events',{userId:'admin'})).error,'need_profile_login');
         assert.equal((await observer.send('subscribe-client-events',{...watching,csrfToken:''})).error,'bad_csrf_token');

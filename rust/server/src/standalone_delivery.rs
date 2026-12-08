@@ -278,7 +278,7 @@ impl Delivery {
             }
         });
         if result.is_err() {
-            let channel = if telegram {"Telegram"} else {"Email"};
+            let channel = if telegram { "Telegram" } else { "Email" };
             state.record_notice(owner_id,json!({"id":format!("delivery:{channel}:{uid}"),"kind":"delivery",
                 "title":format!("Не удалось отправить книгу в {channel}"),"body":book.title,"channel":channel,"bookUid":uid,"format":request["format"]}));
         }

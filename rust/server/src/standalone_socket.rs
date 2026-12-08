@@ -1037,10 +1037,17 @@ impl Socket {
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
             "get-notifications" | "change-notifications" => {
-                let signals = if admin {state.admin_notices()} else {Vec::new()};
-                state.access.with_personal_profile(profile_request, |store,owner,stamp|
-                    store.notifications(owner, stamp, admin, &request, signals))
-                    .unwrap_or_else(|failure|fault(&failure.to_string()))
+                let signals = if admin {
+                    state.admin_notices()
+                } else {
+                    Vec::new()
+                };
+                state
+                    .access
+                    .with_personal_profile(profile_request, |store, owner, stamp| {
+                        store.notifications(owner, stamp, admin, &request, signals)
+                    })
+                    .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
             "get-library-follows" | "change-library-follow" => state
                 .access
@@ -1164,13 +1171,26 @@ impl Socket {
             state.diagnostics.log_action(state, &action, &response);
             if admin && response.get("error").is_none() {
                 let title = match action.as_str() {
-                    "update-admin-access" | "set-profile-auth-policy" => Some("Изменены правила входа в библиотеку"),
-                    "reset-user-profile-totp" => Some("Администратор сбросил двухфакторную защиту профиля"),
+                    "update-admin-access" | "set-profile-auth-policy" => {
+                        Some("Изменены правила входа в библиотеку")
+                    }
+                    "reset-user-profile-totp" => {
+                        Some("Администратор сбросил двухфакторную защиту профиля")
+                    }
                     "set-user-profile-blocked" => Some("Изменена блокировка профиля"),
                     _ => None,
                 };
-                if let Some(title) = title && state.access.telegram(|s,stamp| s.record_admin_notification(stamp,title)).is_err() {
-                    super::logging::warn_limited("inpx::notifications","write-failed",format_args!("Не удалось сохранить уведомление о доступе"));
+                if let Some(title) = title
+                    && state
+                        .access
+                        .telegram(|s, stamp| s.record_admin_notification(stamp, title))
+                        .is_err()
+                {
+                    super::logging::warn_limited(
+                        "inpx::notifications",
+                        "write-failed",
+                        format_args!("Не удалось сохранить уведомление о доступе"),
+                    );
                 }
             }
         }

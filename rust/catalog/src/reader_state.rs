@@ -17,8 +17,6 @@ mod bookmarks;
 #[path = "reader_discovery.rs"]
 mod discovery;
 pub use discovery::shared_discovery;
-#[path = "reader_notifications.rs"]
-mod notifications;
 #[path = "reader_follows.rs"]
 mod follows;
 #[path = "reader_goals.rs"]
@@ -27,6 +25,8 @@ mod goals;
 mod library;
 #[path = "reader_metadata.rs"]
 mod metadata;
+#[path = "reader_notifications.rs"]
+mod notifications;
 pub use metadata::{apply_metadata_override, apply_search_metadata};
 #[path = "reader_preferences.rs"]
 mod preferences;
