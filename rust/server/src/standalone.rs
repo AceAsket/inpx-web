@@ -110,6 +110,7 @@ struct State {
     assets: Assets,
     legacy: legacy_http::Routes,
     opds_slots: Arc<Semaphore>,
+    opds_annotations: inpx_catalog::book_preview::AnnotationCache,
     access: Access,
     socket: socket::Socket,
     events: events::Events,
@@ -435,6 +436,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         assets,
         legacy: legacy_http::Routes::new(prefix),
         opds_slots: Arc::new(Semaphore::new(8)),
+        opds_annotations: Default::default(),
         access,
         socket,
         events: events::Events::new(),
@@ -1108,21 +1110,16 @@ impl State {
                     reading.as_ref(),
                     &default_restriction,
                     |row| {
-                        let book: inpx_catalog::book_delivery::Book =
-                            serde_json::from_value(row).ok()?;
-                        if !book.ext.eq_ignore_ascii_case("fb2")
-                            && !book.ext.eq_ignore_ascii_case("epub")
-                        {
-                            return None;
-                        }
-                        let _slot = state.socket.previews.try_take()?;
-                        let _permit = state.resources.acquire(resources::Kind::Archives).ok()?;
-                        let preview =
-                            inpx_catalog::book_preview::read(&book.uid, Some(&book), &sources);
-                        preview["bookPreview"]["annotation"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
+                        let Ok(book) = serde_json::from_value(row) else {
+                            return Ok(None);
+                        };
+                        state.opds_annotations.read(&book, &sources, || {
+                            let slot = tokio::runtime::Handle::current()
+                                .block_on(state.socket.previews.take())
+                                .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+                            let permit = state.resources.acquire(resources::Kind::Archives)?;
+                            Ok((slot, permit))
+                        })
                     },
                 ) {
                     Ok(response) => response,

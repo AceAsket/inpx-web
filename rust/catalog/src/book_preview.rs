@@ -13,6 +13,9 @@ use crate::book_metadata::{self, FB2_PREFIX, trim_incomplete_utf8};
 use crate::library_sources::Source;
 use crate::{book_source, fb2_prepare};
 
+mod cache;
+pub use cache::AnnotationCache;
+
 const EPUB_BYTES: u64 = 32 * 1024 * 1024;
 const ANNOTATION_CHARS: usize = 6000;
 
@@ -20,12 +23,10 @@ pub fn read(uid: &str, book: Option<&Book>, sources: &[Source]) -> Value {
     let result = book.map_or_else(
         || Ok(response("unavailable", "")),
         |book| {
-            let ext = book.ext.to_ascii_lowercase();
-            if !matches!(ext.as_str(), "fb2" | "epub") {
+            let Some(ext) = preview_format(&book.ext) else {
                 return Ok(response("unsupported", ""));
-            }
-            let source = book.source(sources).ok_or(Failure::Missing)?;
-            preview(book, source, &ext)
+            };
+            preview(open(book, sources)?, ext)
         },
     );
     let mut result = match result {
@@ -37,13 +38,23 @@ pub fn read(uid: &str, book: Option<&Book>, sources: &[Source]) -> Value {
     json!({"bookPreview":result})
 }
 
-fn preview(book: &Book, source: &Source, ext: &str) -> Result<Value, Failure> {
+fn preview_format(ext: &str) -> Option<&'static str> {
+    ["fb2", "epub"]
+        .into_iter()
+        .find(|format| ext.eq_ignore_ascii_case(format))
+}
+
+fn open(book: &Book, sources: &[Source]) -> Result<book_source::Input, Failure> {
+    let source = book.source(sources).ok_or(Failure::Missing)?;
     let extension = book.extension().ok_or(Failure::InvalidType)?;
-    let input = book_source::resolve(
+    Ok(book_source::resolve(
         &source.lib_dir,
         &book.folder,
         &format!("{}.{extension}", book.file),
-    )?;
+    )?)
+}
+
+fn preview(input: book_source::Input, ext: &str) -> Result<Value, Failure> {
     if ext == "fb2" {
         if let Some(member) = input.member {
             return read_member(&input.path, input.file, &member, |_, reader| {

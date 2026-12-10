@@ -209,7 +209,7 @@ impl Opds {
         grant: &Grant,
         reading: Option<&PublishedReading>,
         default_restriction: &GenreFilter,
-        annotation: impl Fn(Value) -> Option<String>,
+        annotation: impl Fn(Value) -> Result<Option<String>>,
     ) -> Result<Response<Body>> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
@@ -252,6 +252,13 @@ impl Opds {
         };
         let rendered = match self.render(catalogue, &page, reading, annotation) {
             Err(failure) if failure.is::<shelves::Unavailable>() => {
+                return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            Err(failure)
+                if failure
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut) =>
+            {
                 return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
             }
             result => result?,
@@ -306,7 +313,7 @@ impl Opds {
         guard: RwLockReadGuard<'_, Option<Catalogue>>,
         page: &Page<'_>,
         reading: Option<&PublishedReading>,
-        annotation: impl Fn(Value) -> Option<String>,
+        annotation: impl Fn(Value) -> Result<Option<String>>,
     ) -> Result<Option<(Vec<u8>, &'static str)>> {
         let catalogue = guard.as_ref().ok_or(shelves::Unavailable)?;
         if page.route == "/opensearch" && !page.json {
@@ -412,7 +419,10 @@ impl Opds {
                 .map(|row| (field_text(&row, "_uid").to_owned(), row))
                 .collect();
             for item in &mut feed.entries {
-                let Some(mut body) = rows.remove(&item.uid).and_then(&annotation) else {
+                let Some(row) = rows.remove(&item.uid) else {
+                    continue;
+                };
+                let Some(mut body) = annotation(row)? else {
                     continue;
                 };
                 if let Some(existing) = &item.description {

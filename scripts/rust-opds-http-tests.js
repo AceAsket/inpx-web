@@ -246,6 +246,30 @@ async function checkStandaloneBookCards(port) {
     assert.equal(new Set([...bookIds(first), ...bookIds(second)]).size, 25);
 }
 
+async function checkConcurrentAnnotations(port, books) {
+    const readPage = async page => {
+        const path = '/opds/search?type=title&term=Parallel&page=' + page;
+        const response = await rawRequest(port, path, {'user-agent':'AlReaderX'});
+        assert.equal(response.status, 200);
+        const xml = new XmlParser();
+        xml.fromString(response.body.toString());
+        const titles = [];
+        for (const entry of xml.$$array('feed/entry')) {
+            const title = entry.text('/title')?.match(/Parallel Preview \d+/)?.[0];
+            if (!title) continue;
+            assert.equal(entry.text('/content'), 'Annotation for ' + title);
+            titles.push(title);
+        }
+        assert.equal(titles.length, 20);
+        return titles;
+    };
+    // Both cold misses and cache hits must return complete, distinct pages.
+    for (let pass = 0; pass < 2; pass++) {
+        const pages = await Promise.all([readPage(1), readPage(2)]);
+        assert.deepEqual(new Set(pages.flat()), new Set(books));
+    }
+}
+
 async function checkStandaloneGzip(binary) {
     const rootDir = await mkdtemp(join(tmpdir(),'inpx-opds-gzip-'));
     const dataDir = join(rootDir,'data');
@@ -254,9 +278,11 @@ async function checkStandaloneGzip(binary) {
     let child;
     try {
         await Promise.all([mkdir(dataDir,{recursive:true}),mkdir(libDir,{recursive:true})]);
-        const lines = Array.from({length:25}, (_,i) => {
+        const sampleBooks = Array.from({length:25}, (_, i) => 'Sample Book Title Number ' + i + ' For Gzip Verification');
+        const parallelBooks = Array.from({length:40}, (_, i) => 'Parallel Preview ' + i);
+        const lines = [...sampleBooks, ...parallelBooks].map((title, i) => {
             const book = standaloneBooks[i] || {ext:'fb2'};
-            return ['Author ' + i, 'sf', 'Sample Book Title Number ' + i + ' For Gzip Verification',
+            return ['Author ' + i, 'sf', title,
                 book.series || '', book.position || 0, 'book-' + i, 12345, 1000+i, 0, book.ext,
                 '2026-01-01', 'ru', ''].join('\x04');
         }).join('\r\n') + '\r\n';
@@ -269,13 +295,17 @@ async function checkStandaloneGzip(binary) {
         await writeFile(join(libDir,'books.zip'), await zipBuffer([
             ['book-0.fb2',fb2('<annotation><p>Первая &amp; вторая.</p><p>Абзац.</p></annotation>')],
             ['book-1.epub',epub], ['book-2.fb2',fb2('')],
+            ...parallelBooks.map((title, i) => ['book-' + (i + sampleBooks.length) + '.fb2',
+                '<FictionBook><description><title-info><annotation><p>Annotation for ' + title +
+                '</p></annotation></title-info></description><body><section>' +
+                '<p>Book text.</p>'.repeat(8000) + '</section></body></FictionBook>']),
         ]));
 
         child = spawn(binary,[
             '--standalone','--host=127.0.0.1','--port=0',
             `--data-dir=${dataDir}`,`--lib-dir=${libDir}`,`--inpx=${inpxPath}`,
             '--admin-login=admin','--admin-password=fixture-pass',
-        ],{stdio:['ignore','pipe','pipe']});
+        ],{stdio:['ignore','pipe','pipe'], env:{...process.env, INPX_RESOURCE_REVIEWS:'1'}});
 
         let output = '';
         const port = await new Promise((resolvePort,rejectPort)=>{
@@ -299,6 +329,7 @@ async function checkStandaloneGzip(binary) {
             await new Promise(r=>setTimeout(r,100));
         }
         assert.equal((await rawRequest(port,'/ready')).status,200);
+        await checkConcurrentAnnotations(port, parallelBooks);
         await checkStandaloneBookCards(port);
 
         const raw = await rawRequest(port,'/opds/title',{'accept-encoding':'gzip;q=0'});
