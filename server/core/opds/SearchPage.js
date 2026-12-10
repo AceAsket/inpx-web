@@ -56,7 +56,7 @@ class SearchPage extends BasePage {
             if (query.type == 'title') {
                 try {
                     const page = query.page;
-                    const limit = 100;
+                    const limit = this.pageSize(req, 100);
                     const offset = (page - 1)*limit;
                     const end = offset + limit + 1;
                     const needed = offset >= 0 && Number.isSafeInteger(end) ? end : Infinity;

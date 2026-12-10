@@ -110,6 +110,7 @@ function mountCatalog(app, config, security, catalogRoot, version) {
             const page = pages.get(version === 2 ? req.path.replace(/\/$/,'') : req.path);
 
             if (page) {
+                if (version === 1) res.vary('User-Agent');
                 res.set('Content-Type', version === 2
                     ? (page === book ? 'application/opds-publication+json; charset=utf-8' : 'application/opds+json; charset=utf-8')
                     : req.path === `${opdsRoot}/opensearch`

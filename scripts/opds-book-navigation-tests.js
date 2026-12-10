@@ -178,5 +178,35 @@ async function testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues() {
     assert.ok(!sparseResult.html.includes('undefined'));
 }
 
-module.exports = [testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,
+async function testAlReaderXInlinePreview() {
+    const value = fixture();
+    const page = value.pages.get('series');
+    const calls = [];
+    for (let i = 3; i <= 21; i++) value.books.push({...value.book, _uid:'book-' + i, serno:i + 1});
+    page.webWorker.getBookPreview = async uid => {
+        calls.push(uid);
+        return {bookPreview:{annotation:'Описание <' + uid + '> & текст'}};
+    };
+    const req = value.request('series', {series:'=' + value.book.series, user:'reader'});
+    await page.body(req);
+    assert.strictEqual(calls.length, 0);
+    req.headers = {'user-agent':'AlReaderX'};
+    req.opdsUser = {id:'reader'};
+    const first = readXml(await page.body(req));
+    assert.strictEqual(calls.length, 20);
+    const firstBook = first.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
+    assert.strictEqual(he.decode(firstBook.text('/content')), 'Описание <one> & текст\n\nСерия: Мир & «Полдень» · Том 2');
+    const links = firstBook.$$array('/link').map(link => link.attrs());
+    const download = links.find(link => link.rel === 'http://opds-spec.org/acquisition');
+    assert.strictEqual(new URL(he.decode(download.href), 'http://localhost').searchParams.get('user'), 'reader');
+    const next = first.$$array('feed/link').map(link => link.attrs()).find(link => link.rel === 'next');
+    const query = Object.fromEntries(new URL(he.decode(next.href), 'http://localhost').searchParams);
+    assert.strictEqual(query.user, 'reader');
+    const second = readXml(await page.body({...req, ...value.request('series', query)}));
+    assert.strictEqual(calls.length, 21);
+    assert.strictEqual(new Set(calls).size, 21);
+    assert(second.$$array('feed/entry').some(entry => entry.text('/id') === 'book-21'));
+}
+
+module.exports = [testAlReaderXInlinePreview, testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,
     testOpdsFb2AuthorsAndMultipleSeriesAreClickable, testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues];

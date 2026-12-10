@@ -339,14 +339,14 @@ impl Catalogue {
     }
 
     pub fn browser_book(&self, uid: &str) -> Result<Option<Value>> {
-        self.check_lease()?;
         Ok(self.browser_books_by_uid([uid])?.pop())
     }
 
-    pub(crate) fn browser_books_by_uid<'a>(
+    pub fn browser_books_by_uid<'a>(
         &self,
         uids: impl IntoIterator<Item = &'a str>,
     ) -> Result<Vec<Value>> {
+        self.check_lease()?;
         let uids: Vec<_> = uids.into_iter().collect();
         let StoreResponse::Rows(rows) = self.store.query(serde_json::from_value(json!({
             "op":"uids","uids":uids,"generation":self.generation,

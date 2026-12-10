@@ -127,16 +127,16 @@ async function selection(worker, shelf) {
     } finally {cache.pending.delete(promise);}
 }
 
-async function page(worker, shelf, query) {
+async function page(worker, shelf, query, limit = PAGE_SIZE) {
     const selected = await selection(worker, shelf);
     selected.current();
     const number = Math.max(1, Math.min(1000000, Number.parseInt(query.page, 10) || 1));
-    const offset = (number - 1) * PAGE_SIZE;
+    const offset = (number - 1) * limit;
     const group = shelf.grouping === 'books' ? '' : String(query.group || '');
     let groupTitle = '', entries, total;
     if (shelf.grouping !== 'books' && !group) {
         total = selected.groups.length;
-        entries = selected.groups.slice(offset, offset + PAGE_SIZE);
+        entries = selected.groups.slice(offset, offset + limit);
     } else {
         let ids = selected.ids;
         if (group) {
@@ -167,7 +167,7 @@ async function page(worker, shelf, query) {
             }
         }
         total = ids.length;
-        const slice = Array.from(ids.slice(offset, offset + PAGE_SIZE));
+        const slice = Array.from(ids.slice(offset, offset + limit));
         const rows = slice.length ? await require('../CatalogueRows').byIds(selected.db,slice) : [];
         selected.current();
         const byId = new Map(rows.map(row => [row.id, row]));
@@ -175,7 +175,7 @@ async function page(worker, shelf, query) {
         if (worker.applyMetadataOverridesToSearchResult) await worker.applyMetadataOverridesToSearchResult({books:entries});
         selected.current();
     }
-    return {entries, total, number, group, groupTitle, previous:number > 1, next:offset + PAGE_SIZE < total};
+    return {entries, total, number, group, groupTitle, previous:number > 1, next:offset + limit < total};
 }
 
 module.exports = {load, normalize, page};

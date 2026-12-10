@@ -12,7 +12,7 @@ class ReadingListPage extends BasePage {
         const userId = this.getScopeUserId(req), listId = String(req.query.id || '');
         if (!userId || !listId) throw new Error('Укажите профиль и список');
         const {list, books} = await shelfData.load(this.webWorker, userId, listId);
-        const page = shelfData.page(books, list.opds, req.query);
+        const page = shelfData.page(books, list.opds, req.query, this.pageSize(req, 50));
         return this.render(req, list, page);
     }
 

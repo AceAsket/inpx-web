@@ -132,11 +132,6 @@ class BookPage extends BasePage {
         return `<a href="${this.escape(href)}" type="${navigationType}">${this.escape(String(label || value))}</a>`;
     }
 
-    authorNames(value) {
-        return (Array.isArray(value) ? value : String(value || '').split(','))
-            .map(name => String(name || '').trim()).filter(Boolean);
-    }
-
     authorsHtml(value, req) {
         return this.authorNames(value).map(name => this.catalogAnchor('author', name, name, req)).join(', ');
     }

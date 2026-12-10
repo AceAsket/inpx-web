@@ -30,6 +30,7 @@ const ATOM_ENTRY: &str = "application/atom+xml;type=entry;profile=opds-catalog";
 const SEARCH: &str = "application/opensearchdescription+xml";
 const UNKNOWN_BOOK: &str = "Без названия";
 const GZIP_MIN_BYTES: usize = 1024;
+const PREVIEW_PAGE_SIZE: usize = 20;
 
 pub(crate) struct Opds {
     root: String,
@@ -95,11 +96,20 @@ struct Page<'a> {
     uri: &'a Uri,
     query: HashMap<String, String>,
     json: bool,
+    inline_previews: bool,
     profile: Option<&'a Scope>,
     restriction: &'a GenreFilter,
 }
 
 impl Page<'_> {
+    fn page_size(&self, default: usize) -> usize {
+        if self.inline_previews {
+            PREVIEW_PAGE_SIZE
+        } else {
+            default
+        }
+    }
+
     fn text(&self, key: &str) -> &str {
         self.query.get(key).map(String::as_str).unwrap_or_default()
     }
@@ -148,6 +158,18 @@ impl Page<'_> {
                     "",
                     Some((key, &page.to_string())),
                 );
+                if self.inline_previews {
+                    let mut link = Link::new(href.clone(), "subsection", NAV);
+                    link.title = Some(
+                        if rel == "next" {
+                            "[Следующая страница]"
+                        } else {
+                            "[Предыдущая страница]"
+                        }
+                        .into(),
+                    );
+                    feed.navigation.push(link);
+                }
                 feed.links.push(Link::new(href, rel, NAV));
             }
         }
@@ -187,7 +209,7 @@ impl Opds {
         grant: &Grant,
         reading: Option<&PublishedReading>,
         default_restriction: &GenreFilter,
-        annotation: impl FnOnce(Value) -> Option<String>,
+        annotation: impl Fn(Value) -> Option<String>,
     ) -> Result<Response<Body>> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
@@ -214,6 +236,17 @@ impl Opds {
             uri,
             query,
             json,
+            inline_previews: !json
+                && request
+                    .headers()
+                    .get(header::USER_AGENT)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|agent| {
+                        agent
+                            .split(['/', ' '])
+                            .next()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("AlReaderX"))
+                    }),
             profile: grant.scope.as_ref(),
             restriction,
         };
@@ -273,7 +306,7 @@ impl Opds {
         guard: RwLockReadGuard<'_, Option<Catalogue>>,
         page: &Page<'_>,
         reading: Option<&PublishedReading>,
-        annotation: impl FnOnce(Value) -> Option<String>,
+        annotation: impl Fn(Value) -> Option<String>,
     ) -> Result<Option<(Vec<u8>, &'static str)>> {
         let catalogue = guard.as_ref().ok_or(shelves::Unavailable)?;
         if page.route == "/opensearch" && !page.json {
@@ -285,6 +318,7 @@ impl Opds {
             .map(str::to_owned);
         let single_entry = !page.json && page.route == "/book/entry";
         let route = if single_entry { "/book" } else { page.route };
+        let mut detail = None;
         let mut feed = match route {
             "" | "/root" => {
                 let mut feed = root(catalogue, page);
@@ -305,10 +339,8 @@ impl Opds {
                 if !page.restriction.allows_book_value(&book) {
                     return Ok(None);
                 }
-                let mut publication = entry(&book, false);
-                drop(guard);
-                publication.description =
-                    annotation(book).map(|body| Description { body, html: false });
+                let publication = entry(&book, false);
+                detail = Some(book);
                 let mut feed = Feed::new("book", &publication.title);
                 feed.entries.push(publication);
                 feed
@@ -337,6 +369,59 @@ impl Opds {
             _ => return Ok(None),
         };
         let is_book = route == "/book";
+        if page.inline_previews
+            && matches!(
+                route,
+                "/author" | "/series" | "/title" | "/reading-progress"
+            )
+            && !feed.entries.is_empty()
+        {
+            let current = page.number("page");
+            let start = (current - 1).saturating_mul(PREVIEW_PAGE_SIZE);
+            let more = start.saturating_add(PREVIEW_PAGE_SIZE) < feed.entries.len();
+            feed.entries = feed
+                .entries
+                .into_iter()
+                .skip(start)
+                .take(PREVIEW_PAGE_SIZE)
+                .collect();
+            page.pages(&mut feed, "page", current, more);
+        }
+        let books = if let Some(book) = detail {
+            vec![book]
+        } else if page.inline_previews && !feed.entries.is_empty() {
+            let ids = feed
+                .entries
+                .iter()
+                .filter(|item| {
+                    item.book
+                        .as_ref()
+                        .is_some_and(|book| matches!(book.extension.as_str(), "fb2" | "epub"))
+                })
+                .map(|item| item.uid.as_str());
+            catalogue.browser_books_by_uid(ids)?
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        // Archive reads must happen after releasing the catalogue lock.
+        if !books.is_empty() {
+            let mut rows: HashMap<_, _> = books
+                .into_iter()
+                .filter(|row| page.restriction.allows_book_value(row))
+                .map(|row| (field_text(&row, "_uid").to_owned(), row))
+                .collect();
+            for item in &mut feed.entries {
+                let Some(mut body) = rows.remove(&item.uid).and_then(&annotation) else {
+                    continue;
+                };
+                if let Some(existing) = &item.description {
+                    body.push_str("\n\n");
+                    body.push_str(&existing.body);
+                }
+                item.description = Some(Description { body, html: false });
+            }
+        }
         let content_type = if is_book { ACQ_FEED } else { NAV };
         feed.links.extend([
             Link::new(page.scope_url(&page.uri.to_string()), "self", content_type),
@@ -374,10 +459,15 @@ impl Opds {
         };
         if !page.json {
             let media = if single_entry { ATOM_ENTRY } else { ATOM };
-            return Ok(
-                render_atom(feed, context, updated, self.tolino, single_entry)?
-                    .map(|bytes| (bytes, media)),
-            );
+            return Ok(render_atom(
+                feed,
+                context,
+                updated,
+                self.tolino,
+                single_entry,
+                is_book || page.inline_previews,
+            )?
+            .map(|bytes| (bytes, media)));
         }
         let total = feed.entries.len();
         let current = page.number("v2page").min(total.div_ceil(PAGE_SIZE).max(1));
@@ -446,8 +536,9 @@ fn search(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
         (page.text("type"), page.text("term"))
     };
     let current = page.number("page");
-    let start = (current - 1).saturating_mul(PAGE_SIZE);
-    let end = start.saturating_add(PAGE_SIZE);
+    let size = page.page_size(PAGE_SIZE);
+    let start = (current - 1).saturating_mul(size);
+    let end = start.saturating_add(size);
     let genre = page.text("genre");
     match kind {
         "title" => {
@@ -461,7 +552,7 @@ fn search(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
             feed.entries = rows
                 .into_iter()
                 .skip(start)
-                .take(PAGE_SIZE)
+                .take(size)
                 .map(|row| entry(&Value::Object(row), true))
                 .collect();
         }
@@ -855,6 +946,7 @@ fn render_atom(
     updated: Option<String>,
     tolino: bool,
     single_entry: bool,
+    show_series: bool,
 ) -> Result<Option<Vec<u8>>> {
     let updated = updated.as_deref().unwrap_or("1970-01-01T00:00:00Z");
     let mut entries: Vec<_> = feed.navigation.into_iter().map(|link| {
@@ -885,7 +977,7 @@ fn render_atom(
             links.extend(acquisition(&context, &uid, &edition.extension));
             links.push(context.cover_link(&uid));
             if !edition.series.is_empty() {
-                if feed.id == "book" {
+                if show_series {
                     let mut line = format!("Серия: {}", edition.series);
                     if let Some(position) = edition.position {
                         line.push_str(&format!(" · Том {position}"));
@@ -960,6 +1052,9 @@ fn finish_document(
         parts
             .headers
             .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        parts
+            .headers
+            .append(header::VARY, HeaderValue::from_static("User-Agent"));
     }
     let (payload, gzipped) =
         if !json && data.len() > GZIP_MIN_BYTES && crate::assets::accepts_gzip(request_headers) {

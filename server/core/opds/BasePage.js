@@ -4,6 +4,7 @@ const utils = require('../utils');
 
 const WebWorker = require('../WebWorker');//singleton
 const XmlParser = require('../xml/XmlParser');
+const inlinePreviews = require('./InlinePreviews');
 const {match: catalogMatch} = require('../../../shared/CatalogSearch');
 
 const spaceChar = String.fromCodePoint(0x00B7);
@@ -50,8 +51,8 @@ class BasePage {
 
     makeBookEntry(book, entry) {
         const result = this.makeEntry(entry);
-        if (this.config?.opdsVersion === 2) result[require('./JsonFeed').bookRecord] = book;
-        else if (book && entry.link) result.link = [].concat(entry.link, this.atomEntryLink(entry.id));
+        result[require('./JsonFeed').bookRecord] = book;
+        if (this.config?.opdsVersion !== 2 && book && entry.link) result.link = [].concat(entry.link, this.atomEntryLink(entry.id));
         return result;
     }
 
@@ -166,11 +167,23 @@ class BasePage {
         return result;
     }
 
-    makeBody(content, req, legacy = false) {
+    pageSize(req, fallback) {
+        return inlinePreviews.enabled(req, this.config?.opdsVersion) ? inlinePreviews.pageSize : fallback;
+    }
+
+    makeBody(content, req) {
+        if (inlinePreviews.enabled(req, this.config?.opdsVersion) && this.id !== 'book'
+            && content.entry?.some(entry => entry[require('./JsonFeed').bookRecord])) {
+            return inlinePreviews.prepare(content, req, this).then(prepared => this.renderBody(prepared, req));
+        }
+        return this.renderBody(content, req);
+    }
+
+    renderBody(content, req, legacy = false) {
         if (!legacy) {
             const native = require('./RustFeed');
             if (req?.[native.requested]) {
-                const fallback = ()=>this.makeBody(content,req,true);
+                const fallback = ()=>this.renderBody(content,req,true);
                 if (this.config?.opdsVersion === 2) {
                     const base = this.makeEntry({id:this.id,title:this.title});
                     return native.prepare(Object.assign(base,content),req,this,fallback);
@@ -445,6 +458,11 @@ class BasePage {
         }
 
         return '';
+    }
+
+    authorNames(value) {
+        return (Array.isArray(value) ? value : String(value || '').split(','))
+            .map(name => String(name || '').trim()).filter(Boolean);
     }
 
     async getGenres(restriction = null) {

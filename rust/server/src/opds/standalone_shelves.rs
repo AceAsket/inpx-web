@@ -150,21 +150,22 @@ impl SharedShelves {
         };
         let selection = self.select(catalogue, shelf, page.restriction)?;
         let number = shelf_page(page);
-        let offset = (number - 1) * MAX_PAGE_ITEMS;
+        let size = page.page_size(MAX_PAGE_ITEMS);
+        let offset = (number - 1) * size;
         let group = match shelf.grouping {
             Grouping::Books => "",
             _ => page.text("group"),
         };
         let mut feed = Feed::new("catalog-shelf", &shelf.name);
         let more = if shelf.grouping != Grouping::Books && group.is_empty() {
-            for item in selection.groups.iter().skip(offset).take(MAX_PAGE_ITEMS) {
+            for item in selection.groups.iter().skip(offset).take(size) {
                 feed.navigation.push(page.nav(
                     format!("{} ({})", item.name, item.count()),
                     SHARED,
                     &[("id", &shelf.id), ("group", &item.id.to_string())],
                 ));
             }
-            offset + MAX_PAGE_ITEMS < selection.groups.len()
+            offset + size < selection.groups.len()
         } else {
             let item = if group.is_empty() {
                 None
@@ -179,9 +180,11 @@ impl SharedShelves {
                 use_group(&mut feed, page, &shelf.id, &shelf.name, &item.name);
                 Some(item)
             };
-            let (rows, more) = selection.page(catalogue, item, offset, MAX_PAGE_ITEMS)?;
-            feed.entries
-                .extend(rows.iter().map(|row| book_entry(row, None)));
+            let (rows, more) = selection.page(catalogue, item, offset, size)?;
+            feed.entries.extend(
+                rows.iter()
+                    .map(|row| book_entry(row, None, page.inline_previews)),
+            );
             more
         };
         finish_shelf(&mut feed, page, &shelf.id, group, number, more, "/root");
@@ -278,7 +281,8 @@ fn personal_shelf(page: &Page<'_>, id: &str, detail: &Value) -> Feed {
     let group = page.text("group");
     let grouping = list["opds"]["grouping"].as_str().unwrap_or("books");
     let number = shelf_page(page);
-    let offset = (number - 1) * MAX_PAGE_ITEMS;
+    let size = page.page_size(MAX_PAGE_ITEMS);
+    let offset = (number - 1) * size;
     let more = if matches!(grouping, "authors" | "series") && group.is_empty() {
         let mut by_name = HashMap::new();
         for book in books {
@@ -288,14 +292,14 @@ fn personal_shelf(page: &Page<'_>, id: &str, detail: &Value) -> Feed {
         }
         let mut groups: Vec<_> = by_name.into_iter().collect();
         groups.sort_by_cached_key(|(label, _)| label.to_lowercase());
-        for (label, count) in groups.iter().skip(offset).take(MAX_PAGE_ITEMS) {
+        for (label, count) in groups.iter().skip(offset).take(size) {
             feed.navigation.push(page.nav(
                 format!("{label} ({count})"),
                 LIST,
                 &[("id", id), ("group", label)],
             ));
         }
-        offset + MAX_PAGE_ITEMS < groups.len()
+        offset + size < groups.len()
     } else {
         if !group.is_empty() {
             use_group(&mut feed, page, id, name, group);
@@ -304,12 +308,13 @@ fn personal_shelf(page: &Page<'_>, id: &str, detail: &Value) -> Feed {
             .iter()
             .filter(|book| grouping == "books" || labels(book, grouping).contains(&group))
             .skip(offset);
-        feed.entries.extend(
-            selected
-                .by_ref()
-                .take(MAX_PAGE_ITEMS)
-                .map(|row| book_entry(row, Some(row["_readingListRead"] == true))),
-        );
+        feed.entries.extend(selected.by_ref().take(size).map(|row| {
+            book_entry(
+                row,
+                Some(row["_readingListRead"] == true),
+                page.inline_previews,
+            )
+        }));
         selected.next().is_some()
     };
     finish_shelf(&mut feed, page, id, group, number, more, LISTS);
@@ -375,7 +380,15 @@ fn finish_shelf(
             let href = page.href(page.route, &args);
             feed.links.push(Link::new(href.clone(), rel, super::NAV));
             if !page.json {
-                let mut link = Link::new(href, rel, super::NAV);
+                let mut link = Link::new(
+                    href,
+                    if page.inline_previews {
+                        "subsection"
+                    } else {
+                        rel
+                    },
+                    super::NAV,
+                );
                 link.title = Some(title.into());
                 feed.navigation.push(link);
             }
@@ -398,7 +411,7 @@ fn progress_feed(page: &Page<'_>, progress: &Value) -> Feed {
         }
         let mut row = book.clone();
         row["_uid"] = book["bookUid"].clone();
-        let mut publication = book_entry(&row, None);
+        let mut publication = entry(&row, true);
         if book["state"] == "read" {
             publication.title.insert_str(0, "✓ ");
         }
@@ -415,13 +428,13 @@ fn progress_feed(page: &Page<'_>, progress: &Value) -> Feed {
     feed
 }
 
-fn book_entry(row: &Value, read: Option<bool>) -> super::Entry {
+fn book_entry(row: &Value, read: Option<bool>, inline_previews: bool) -> super::Entry {
     let mut publication = entry(row, true);
     if read == Some(true) {
         publication.title.insert_str(0, "✓ ");
     }
     let series = field_text(row, "series");
-    let series = (!series.is_empty()).then(|| format!("Серия: {series}"));
+    let series = (!series.is_empty() && !inline_previews).then(|| format!("Серия: {series}"));
     let read_status = read.map(|read| {
         if read {
             "Прочитано"

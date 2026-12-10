@@ -201,6 +201,13 @@ async function checkStandaloneBookCards(port) {
 
         const search = await rawRequest(port, '/opds/search?' + new URLSearchParams({type:'title',term:title}));
         assert.equal(search.status, 200);
+        const reader = await rawRequest(port, '/opds/search?' + new URLSearchParams({type:'title',term:title}), {'user-agent':'AlReaderX'});
+        assert.equal(reader.status, 200);
+        assert.match(reader.headers.vary, /User-Agent/i);
+        const preview = new XmlParser();
+        preview.fromString(reader.body.toString());
+        assert.equal(he.decode(preview.text('feed/entry/content') || ''), expected);
+        assert(validateXml(reader.body.toString()).some(node => node.attributes.rel === 'http://opds-spec.org/acquisition'));
         const alternates = validateXml(search.body.toString()).filter(node => node.attributes.rel === 'alternate');
         assert.equal(alternates.length, 1);
         const [alternate] = alternates;
@@ -221,6 +228,22 @@ async function checkStandaloneBookCards(port) {
         }
     }
     assert.equal((await rawRequest(port, '/opds/book/entry?uid=missing')).status, 404);
+    const fetchListing = async path => {
+        const result = await rawRequest(port, path, {'user-agent':'AlReaderX/1.33'});
+        assert.equal(result.status, 200);
+        const xml = new XmlParser();
+        xml.fromString(result.body.toString());
+        return xml;
+    };
+    const first = await fetchListing('/opds/search?type=title&term=Sample');
+    const next = first.$$array('feed/link').map(link => link.attrs()).find(link => link.rel === 'next');
+    assert(next);
+    const second = await fetchListing(he.decode(next.href));
+    const bookIds = xml => xml.$$array('feed/entry').filter(entry => entry.$$array('/link')
+        .some(link => link.attrs().rel === 'http://opds-spec.org/acquisition')).map(entry => entry.text('/id'));
+    assert.equal(bookIds(first).length, 20);
+    assert.equal(bookIds(second).length, 5);
+    assert.equal(new Set([...bookIds(first), ...bookIds(second)]).size, 25);
 }
 
 async function checkStandaloneGzip(binary) {
