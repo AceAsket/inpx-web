@@ -772,43 +772,6 @@ impl BookStore {
             .collect()
     }
 
-    pub(crate) fn opds_ranked(
-        &self,
-        generation: &str,
-        ids: Vec<u32>,
-        field: &str,
-        term: &str,
-        limit: usize,
-    ) -> Result<Vec<u32>> {
-        if ids.is_empty() {
-            return Ok(ids);
-        }
-        let StoreResponse::Matches(mut matches) = self.query(StoreRequest {
-            generation: generation.into(),
-            query: StoreQuery::Search {
-                ids,
-                terms: [vec![], vec![], vec![]],
-                deleted: Some(0),
-                source: None,
-                filters: vec![Filter::Contains {
-                    field: field.into(),
-                    value: term.into(),
-                    special: false,
-                }],
-                copies: Copies::Physical,
-            },
-        })?
-        else {
-            unreachable!("search returns ranked candidates");
-        };
-        matches.sort_unstable_by(Match::catalogue_order);
-        Ok(matches
-            .into_iter()
-            .take(limit)
-            .map(|book| book.id)
-            .collect())
-    }
-
     pub fn open(directory: &Path) -> Result<Self> {
         Self::open_with_cache(directory, READ_CACHE_BYTES)
     }

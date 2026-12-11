@@ -4409,6 +4409,7 @@ class WebWorker {
         const hasPassword = !!String(opds.password || '').trim();
         return {
             enabled: opds.enabled !== false,
+            listAnnotations: opds.listAnnotations !== false,
             root: String(opds.root || '/opds'),
             user: String(opds.user || ''),
             password: hasPassword ? '__KEEP__' : '',
@@ -5086,6 +5087,10 @@ class WebWorker {
 
         if (utils.hasProp(patch, 'enabled'))
             normalized.enabled = (patch.enabled !== false);
+        if (utils.hasProp(patch, 'listAnnotations')) {
+            if (typeof patch.listAnnotations !== 'boolean') throw new Error('opds.listAnnotations: true или false');
+            normalized.listAnnotations = patch.listAnnotations;
+        }
         if (utils.hasProp(patch, 'root')) {
             let root = String(patch.root || '/opds').trim() || '/opds';
             if (!root.startsWith('/'))

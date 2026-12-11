@@ -10,34 +10,11 @@ class SearchPage extends BasePage {
         this.title = 'Поиск';
     }
 
-    async searchBooks(term = '', genre = '', needed = Infinity, restriction = null) {
+    async searchBooks(term, genre, offset, limit, restriction) {
         const normalized = String(term || '').trim();
         if (!normalized)
-            return [];
-
-        const queries = [
-            {title: `*${normalized}`, genre, del: '0', limit: 120, offset: 0},
-            {series: `*${normalized}`, genre, del: '0', limit: 120, offset: 0},
-            {author: `*${normalized}`, genre, del: '0', limit: 120, offset: 0},
-        ];
-
-        const result = [];
-        const seen = new Set();
-
-        for (const query of queries) {
-            const res = await this.webWorker.bookSearch(query, restriction);
-            for (const book of (res.found || [])) {
-                if (!book || seen.has(book._uid))
-                    continue;
-
-                seen.add(book._uid);
-                result.push(book);
-            }
-            // The next link only needs one match beyond the requested window.
-            if (result.length >= needed) break;
-        }
-
-        return result;
+            return {found:[], totalFound:0};
+        return this.webWorker.bookSearch({title:`*${normalized}`, genre, del:'0', offset, limit}, restriction);
     }
 
     async body(req) {
@@ -55,21 +32,18 @@ class SearchPage extends BasePage {
         if (query.type) {
             if (query.type == 'title') {
                 try {
-                    const page = query.page;
+                    const page = Math.max(1, query.page);
                     const limit = this.pageSize(req, 100);
                     const offset = (page - 1)*limit;
-                    const end = offset + limit + 1;
-                    const needed = offset >= 0 && Number.isSafeInteger(end) ? end : Infinity;
-                    let found = await this.searchBooks(query.term, query.genre, needed, restriction);
+                    let resultPage = await this.searchBooks(query.term, query.genre, offset, limit, restriction);
 
-                    if (!found.length) {
+                    if (!resultPage.totalFound && !resultPage.found.length) {
                         const fallbackTerm = iconv.encode(query.term, 'ISO-8859-1').toString();
-                        found = await this.searchBooks(fallbackTerm, query.genre, needed, restriction);
+                        if (fallbackTerm !== query.term)
+                            resultPage = await this.searchBooks(fallbackTerm, query.genre, offset, limit, restriction);
                     }
 
-                    const pageItems = found.slice(offset, offset + limit);
-
-                    for (const book of pageItems) {
+                    for (const book of resultPage.found) {
                         const title = `${book.serno ? `${book.serno}. ` : ''}${book.title || 'Без названия'} (${book.ext})`;
                         const subtitle = [this.bookAuthor(book.author), book.series ? `Серия: ${book.series}` : ''].filter(Boolean).join(' · ');
 
@@ -86,7 +60,7 @@ class SearchPage extends BasePage {
                         );
                     }
 
-                    if (found.length > offset + pageItems.length) {
+                    if (resultPage.totalFound > offset + limit) {
                         entry.push(
                             this.makeEntry({
                                 id: 'next_page',

@@ -523,6 +523,7 @@
                     <p v-if="!config.adminCache" class="admin-mail-subtitle">{{ opdsUi.subtitle }}</p>
                     <div class="admin-mail-grid">
                         <q-checkbox v-model="opdsSettings.enabled" size="34px" :label="opdsUi.enabled" />
+                        <q-checkbox v-model="opdsSettings.listAnnotations" size="34px" label="Загружать аннотации в списках AlReaderX" />
                         <q-input v-model="opdsSettings.root" outlined dense clearable :label="opdsUi.root" />
                         <q-input v-model="opdsSettings.user" outlined dense clearable :label="opdsUi.user" />
                         <template v-if="config.adminRuntime">
@@ -1141,6 +1142,7 @@ class SettingsDialog {
     makeDefaultOpdsSettings() {
         return {
             enabled: true,
+            listAnnotations: true,
             root: '/opds',
             user: '',
             password: '',

@@ -655,6 +655,15 @@ impl Catalogue {
         query: &Map<String, Value>,
         restriction: &GenreFilter,
     ) -> Result<Value> {
+        let (found, total) = self.browser_book_page(query, restriction)?;
+        Ok(json!({"found":found,"totalFound":total}))
+    }
+
+    pub(crate) fn browser_book_page(
+        &self,
+        query: &Map<String, Value>,
+        restriction: &GenreFilter,
+    ) -> Result<(Vec<Record>, usize)> {
         self.check_lease()?;
         let search = Search::with_restriction(query, "", restriction)?;
         let ordered;
@@ -673,7 +682,7 @@ impl Catalogue {
             .copied()
             .collect();
         let found = self.store.catalogue_rows(&self.generation, page)?;
-        Ok(json!({"found":found,"totalFound":total}))
+        Ok((found, total))
     }
 
     pub fn browser_browse(&self, options: &Value) -> Result<Value> {

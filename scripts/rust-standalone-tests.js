@@ -4080,7 +4080,7 @@ async function verifyProfileGenreFilters(binary, root) {
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
     const makeFb2 = title =>
         '<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">'
-        + `<description><title-info><book-title>${title}</book-title><coverpage><image l:href="#cover"/></coverpage><lang>ru</lang></title-info></description>`
+        + `<description><title-info><book-title>${title}</book-title><annotation><p>Описание книги «${title}»</p></annotation><coverpage><image l:href="#cover"/></coverpage><lang>ru</lang></title-info></description>`
         + `<body><section><p>Текст книги ${title}</p></section></body><binary id="cover" content-type="image/png">${png}</binary></FictionBook>`;
     const books = [
         {id: '1', author: 'Сказочник,Иван:', genre: 'child_tale:', title: 'Книга сказок', body: makeFb2('Книга сказок')},
@@ -4226,6 +4226,32 @@ async function verifyProfileGenreFilters(binary, root) {
         assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
 
         const kidOpdsAuth = {authorization: 'Basic ' + Buffer.from('kid:kid-password-1').toString('base64')};
+        const readerHeaders = {...kidOpdsAuth, 'user-agent': 'AlReaderX'};
+        const term = 'НИГА';
+        const webPage = await kidClient.send('bookSearch', {query: {title: '*' + term, del: '0'}, ...kidAuth});
+        assert.deepEqual(webPage.found.map(book => book._uid), [childUid]);
+        const searchPathAtom = '/opds/search?' + new URLSearchParams({type: 'title', term, user: 'kid'});
+        const readAtom = async path => {
+            const response = await fetch(server.url + path, {headers: readerHeaders});
+            assert.equal(response.status, 200);
+            const xml = new (require('../server/core/xml/XmlParser'))();
+            xml.fromString(await response.text());
+            return xml;
+        };
+        for (const listAnnotations of [false, true]) {
+            const saved = await adminClient.send('update-admin-opds', {...adminAuth, opds: {listAnnotations}});
+            assert.equal(saved.opds?.listAnnotations, listAnnotations, saved.error);
+            assert.equal((await readJson(config)).opds.listAnnotations, listAnnotations);
+            const feed = await readAtom(searchPathAtom);
+            const alternates = feed.$$array('feed/entry').flatMap(entry => entry.$$array('/link'))
+                .map(link => link.attrs()).filter(link => link.rel === 'alternate')
+                .map(link => new URL(require('he').decode(link.href), server.url));
+            assert.deepEqual(alternates.map(link => link.searchParams.get('uid')), webPage.found.map(book => book._uid));
+            assert.equal(alternates[0].searchParams.get('user'), kidId);
+            assert.equal((feed.text('feed/entry/content') || '').includes('Описание книги'), listAnnotations);
+            const full = await readAtom(alternates[0].pathname + alternates[0].search);
+            assert.match(full.text('entry/content'), /Описание книги/);
+        }
         const opdsSearch = await fetch(`${server.url}/opds/v2/search?type=title&term=${encodeURIComponent('Книга')}&user=kid`, {headers: kidOpdsAuth});
         assert.equal(opdsSearch.status, 200);
         const opdsSearchBody = await opdsSearch.json();

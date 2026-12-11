@@ -251,6 +251,12 @@ impl Settings {
 
     pub(super) fn build_opds(&self, config: &Value, formats: &[&str]) -> Result<LiveOpds> {
         let opds = &config["opds"];
+        let list_annotations = match opds.get("listAnnotations") {
+            Some(value) => value
+                .as_bool()
+                .ok_or("opds.listAnnotations: true или false")?,
+            None => true,
+        };
         let tolino = match std::env::var("INPX_OPDS_COMPATIBILITY") {
             Ok(value) if value == "tolino" => true,
             Ok(value) if value == "standard" => false,
@@ -276,6 +282,7 @@ impl Settings {
                 &self.prefix,
                 &format!("{}/book", self.prefix),
                 tolino,
+                list_annotations,
                 formats,
                 feeds,
             )
@@ -933,7 +940,7 @@ pub(super) fn diagnose(source: &Value) -> Result<Value> {
 pub(super) fn opds_view(opds: &Value, placeholder: bool) -> Value {
     let password = !str_value(opds, "password").is_empty();
     let mut result = json!({"enabled":opds["enabled"]!=false,"root":opds["root"].as_str().unwrap_or("/opds"),
-        "user":str_value(opds,"user"),"passwordSet":password});
+        "user":str_value(opds,"user"),"passwordSet":password,"listAnnotations":opds["listAnnotations"]!=false});
     if let Some(mode) = opds.get("compatibility") {
         result["compatibility"] = mode.clone();
     }
@@ -972,6 +979,12 @@ fn opds_patch(current: &Value, patch: &Value) -> Result<Value> {
     };
     if let Some(enabled) = patch.get("enabled") {
         next["enabled"] = (enabled != false).into();
+    }
+    if let Some(value) = patch.get("listAnnotations") {
+        next["listAnnotations"] = value
+            .as_bool()
+            .ok_or("opds.listAnnotations: true или false")?
+            .into();
     }
     if let Some(root) = patch.get("root") {
         let input = root

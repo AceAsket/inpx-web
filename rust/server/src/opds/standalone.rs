@@ -38,6 +38,7 @@ pub(crate) struct Opds {
     static_root: String,
     book_path: String,
     tolino: bool,
+    list_annotations: bool,
     formats: Vec<String>,
     shared_shelves: shelves::SharedShelves,
 }
@@ -182,6 +183,7 @@ impl Opds {
         static_root: &str,
         book_path: &str,
         tolino: bool,
+        list_annotations: bool,
         formats: &[&str],
         shelves_file: Option<(PathBuf, Option<PathBuf>)>,
     ) -> Self {
@@ -192,6 +194,7 @@ impl Opds {
             static_root: static_root.into(),
             book_path: book_path.into(),
             tolino,
+            list_annotations,
             formats: formats.iter().map(|value| (*value).to_owned()).collect(),
             shared_shelves: shelves::SharedShelves::new(shelves_file),
         }
@@ -396,7 +399,7 @@ impl Opds {
         }
         let books = if let Some(book) = detail {
             vec![book]
-        } else if page.inline_previews && !feed.entries.is_empty() {
+        } else if self.list_annotations && page.inline_previews && !feed.entries.is_empty() {
             let ids = feed
                 .entries
                 .iter()
@@ -552,17 +555,11 @@ fn search(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
     let genre = page.text("genre");
     match kind {
         "title" => {
-            let rows = catalogue.opds_search_restricted(
-                term,
-                genre,
-                end.saturating_add(1),
-                page.restriction,
-            )?;
-            page.pages(&mut feed, "page", current, rows.len() > end);
+            let (rows, total) =
+                catalogue.opds_search_restricted(term, genre, start, size, page.restriction)?;
+            page.pages(&mut feed, "page", current, total > end);
             feed.entries = rows
                 .into_iter()
-                .skip(start)
-                .take(size)
                 .map(|row| entry(&Value::Object(row), true))
                 .collect();
         }

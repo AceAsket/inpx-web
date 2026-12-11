@@ -37,7 +37,7 @@ async function prepare(content, req, page) {
         }
         if (!profileGenres.allowsBook(restriction, book)) continue;
         let annotation = '';
-        if (!page.webWorker.remoteLib && /^(fb2|epub)$/i.test(book.ext)) {
+        if (page.config.opds?.listAnnotations !== false && !page.webWorker.remoteLib && /^(fb2|epub)$/i.test(book.ext)) {
             try {
                 const {bookPreview} = await page.webWorker.getBookPreview(entry.id, restriction);
                 annotation = bookPreview.annotation;

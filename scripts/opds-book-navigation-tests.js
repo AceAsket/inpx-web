@@ -206,6 +206,12 @@ async function testAlReaderXInlinePreview() {
     assert.strictEqual(calls.length, 21);
     assert.strictEqual(new Set(calls).size, 21);
     assert(second.$$array('feed/entry').some(entry => entry.text('/id') === 'book-21'));
+    page.config.opds = {...page.config.opds, listAnnotations:false};
+    const light = readXml(await page.body(req));
+    assert.equal(calls.length, 21);
+    const lightBook = light.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
+    assert.equal(he.decode(lightBook.text('/content')), 'Серия: Мир & «Полдень» · Том 2');
+    assert.deepEqual(lightBook.$$array('/link').map(link => link.attrs()), links);
 }
 
 module.exports = [testAlReaderXInlinePreview, testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,

@@ -84,36 +84,33 @@ async function testOpds2FullPublicationKeepsEpubMetadataPathAndRejectsMissingBoo
     await assert.rejects(page.body({...req,query:{uid:'missing'}}),error=>error.status===404);
 }
 
-async function testOpdsSearchOnlyFetchesGroupsNeededForThePage() {
+async function testOpdsBookSearchPagesByTitle() {
     const SearchPage = require('../server/core/opds/SearchPage');
     const {page,req,book} = fixture();
     Object.setPrototypeOf(page,SearchPage.prototype);
     page.id = 'search';
-    const first = Array.from({length:120},(_,index)=>({...book,_uid:String(index)}));
-    const second = Array.from({length:120},(_,index)=>({...book,_uid:String(index+100)}));
-    const seen = [];
+    const titles = Array.from({length:220},(_,index)=>({...book,_uid:String(index)}));
+    const offsets = [];
     page.webWorker = {bookSearch:async query=>{
-        const order = ['title','series','author'].find(key=>Object.hasOwn(query,key));
-        seen.push(order);
-        return {found:order==='title' ? first : order==='series' ? second : []};
+        assert.deepEqual(query,{title:'*Книга',genre:'',del:'0',offset:query.offset,limit:100});
+        offsets.push(query.offset);
+        return {found:titles.slice(query.offset, query.offset + query.limit), totalFound:titles.length};
     }};
     const run = number=>page.body({...req,query:{type:'title',term:'Книга',page:number}});
     const one = await run(1);
     assert.equal(one.publications.length,100);
     assert(one.links.some(link=>link.rel==='next'));
-    assert.deepEqual(seen.splice(0),['title']);
     const two = await run(2);
     assert.equal(two.publications.length,100);
     assert.equal(two.publications[0].metadata.identifier,'urn:inpx:book:100');
     assert(two.links.some(link=>link.rel==='next'));
-    assert.deepEqual(seen.splice(0),['title','series']);
     const three = await run(3);
     assert.equal(three.publications.length,20);
     assert(!three.links.some(link=>link.rel==='next'));
-    assert.deepEqual(seen,['title','series','author']);
+    assert.deepEqual(offsets,[0,100,200]);
 }
 
 module.exports=[testOpds2NativePublicationsPreserveProfileFormatsProgressAndMetadata,testOpds2SearchAndPaginationStayInJsonCatalogAndBoundPublicationWork,
     testOpds2EntrySanitizesDescriptionsAndLeavesAtomUnchanged,testOpds2FullPublicationKeepsEpubMetadataPathAndRejectsMissingBooks,
-    testOpdsSearchOnlyFetchesGroupsNeededForThePage];
+    testOpdsBookSearchPagesByTitle];
 module.exports.fixture=fixture;

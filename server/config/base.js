@@ -127,6 +127,7 @@ module.exports = {
         user: '',
         password: '',
         root: '/opds',
+        listAnnotations: true,
         compatibility: process.env.INPX_OPDS_COMPATIBILITY === 'tolino' ? 'tolino' : 'standard',
     },
 

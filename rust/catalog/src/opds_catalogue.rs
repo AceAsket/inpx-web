@@ -15,7 +15,6 @@ pub use crate::lookup::Table as Field;
 
 const INITIALS: &str = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяabcdefghijklmnopqrstuvwxyz";
 const GROUP_THRESHOLD: usize = 50;
-const SEARCH_LIMIT: usize = 120;
 
 pub enum NameQuery {
     Prefix(String),
@@ -222,42 +221,26 @@ impl Catalogue {
         Ok(self.opds_matching_books(field, query, &selected)?.len())
     }
 
-    pub fn opds_search(&self, term: &str, genre: &str, needed: usize) -> Result<Vec<Record>> {
-        self.opds_search_restricted(term, genre, needed, &GenreFilter::none())
-    }
-
     pub fn opds_search_restricted(
         &self,
         term: &str,
         genre: &str,
-        needed: usize,
+        offset: usize,
+        limit: usize,
         restriction: &GenreFilter,
-    ) -> Result<Vec<Record>> {
-        self.check_lease()?;
+    ) -> Result<(Vec<Record>, usize)> {
         let term = term.trim();
         if term.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
-        let term = catalog_text::lower(term);
-        let query = NameQuery::Contains(term.to_string());
-        let selected = self.opds_selection(genre, restriction)?;
-        let mut seen = HashSet::new();
-        let mut ids = Vec::new();
-        for field in [Field::Title, Field::Series, Field::Author] {
-            let candidates = self.opds_matching_books(field, &query, &selected)?;
-            let matched = self.store.opds_ranked(
-                &self.generation,
-                candidates,
-                field.name(),
-                &term,
-                SEARCH_LIMIT,
-            )?;
-            ids.extend(matched.into_iter().filter(|id| seen.insert(*id)));
-            if ids.len() >= needed {
-                break;
-            }
-        }
-        self.store.catalogue_rows(&self.generation, ids)
+        let query = serde_json::Map::from_iter([
+            ("title".into(), format!("*{term}").into()),
+            ("genre".into(), genre.into()),
+            ("del".into(), "0".into()),
+            ("offset".into(), offset.into()),
+            ("limit".into(), limit.into()),
+        ]);
+        self.browser_book_page(&query, restriction)
     }
 
     fn opds_matching_books(
