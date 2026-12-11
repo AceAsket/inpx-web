@@ -25,6 +25,13 @@ pub enum NameQuery {
 }
 
 impl NameQuery {
+    pub(crate) fn prefix(&self) -> Option<&str> {
+        match self {
+            Self::Prefix(s) | Self::Exact(s) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn parse(query: &str) -> Result<Self> {
         let (prefix, value) = query.split_at_checked(1).unwrap_or(("", query));
         Ok(match prefix {
@@ -130,6 +137,7 @@ impl Catalogue {
         self.lookup.visit_names(
             &self.lookup_generation,
             field,
+            query.prefix(),
             |label| query.matches(label),
             |_, key, label, count, books| {
                 let count = match &scope {
@@ -257,6 +265,7 @@ impl Catalogue {
         self.lookup.visit_names(
             &self.lookup_generation,
             field,
+            query.prefix(),
             |label| query.matches(label),
             |_, _, _, _, books| {
                 ids.extend(active_ids(books, scope).filter(|id| seen.insert(*id)));

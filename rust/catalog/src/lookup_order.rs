@@ -4,17 +4,100 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use indexmap::IndexSet;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Result, jemba_identity::snapshot};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct LabelOrder {
     // The label list retains insertion order for predicates that iterate the index.
-    labels: Vec<(u32, String)>,
+    labels: Labels,
     runs: Vec<Vec<u32>>,
     #[serde(skip)]
     utf16_ordered: OnceLock<bool>,
+    #[serde(skip)]
+    insertion_order: OnceLock<bool>,
+}
+
+// Keep the persisted sequence of (id, label) pairs unchanged. Decode directly
+// into a UTF-8 pool instead of retaining a heap allocation per catalogue name.
+#[derive(Clone, Default)]
+pub(crate) struct Labels {
+    text: String,
+    entries: Vec<(u32, u32)>,
+}
+
+impl Labels {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, id: u32, label: &str) -> Result<()> {
+        self.text.push_str(label);
+        self.entries.push((id, self.text.len().try_into()?));
+        Ok(())
+    }
+
+    fn pack(rows: Vec<(u32, String)>) -> Result<Self> {
+        let mut labels = Self {
+            text: String::with_capacity(rows.iter().map(|(_, label)| label.len()).sum()),
+            entries: Vec::with_capacity(rows.len()),
+        };
+        for (id, label) in rows {
+            labels.push(id, &label)?;
+        }
+        Ok(labels)
+    }
+
+    fn get(&self, index: usize) -> Option<(u32, &str)> {
+        let &(id, end) = self.entries.get(index)?;
+        let start = if index == 0 {
+            0
+        } else {
+            self.entries[index - 1].1
+        };
+        Some((id, &self.text[start as usize..end as usize]))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, &str)> {
+        let mut start = 0;
+        self.entries.iter().map(move |&(id, end)| {
+            let label = &self.text[start..end as usize];
+            start = end as usize;
+            (id, label)
+        })
+    }
+}
+
+impl Serialize for Labels {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for Labels {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Labels;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("catalogue labels")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Labels, A::Error> {
+                #[derive(Deserialize)]
+                struct Label<'a>(u32, #[serde(borrow)] std::borrow::Cow<'a, str>);
+                let mut labels = Labels::default();
+                while let Some(Label(id, label)) = seq.next_element()? {
+                    labels.push(id, &label).map_err(serde::de::Error::custom)?;
+                }
+                Ok(labels)
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
 }
 
 /// A bounded directory of comparison points in the saved order. The application
@@ -49,13 +132,14 @@ const NAME_PAGE: usize = 128;
 const ORDINARY_INITIALS: &str = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяabcdefghijklmnopqrstuvwxyz";
 
 impl LabelOrder {
-    pub(crate) fn sorted(labels: Vec<(u32, String)>) -> Self {
-        let indices = (0..labels.len() as u32).collect();
-        Self {
+    pub(crate) fn sorted(labels: Labels) -> Result<Self> {
+        let indices = (0..u32::try_from(labels.entries.len())?).collect();
+        Ok(Self {
             labels,
             runs: vec![indices],
             utf16_ordered: OnceLock::new(),
-        }
+            insertion_order: OnceLock::new(),
+        })
     }
 
     pub(crate) fn directory(&self) -> Result<Vec<NameRunDirectory>> {
@@ -69,7 +153,7 @@ impl LabelOrder {
                         continue;
                     }
                     let middle = left + (right - left) / 2;
-                    pivots.push((middle, self.label(run[middle])?.1.clone()));
+                    pivots.push((middle, self.label(run[middle])?.1.to_owned()));
                     intervals.push((middle + 1, right));
                     intervals.push((left, middle));
                 }
@@ -81,16 +165,32 @@ impl LabelOrder {
             .collect()
     }
 
-    fn label(&self, position: u32) -> Result<&(u32, String)> {
+    fn label(&self, position: u32) -> Result<(u32, &str)> {
         self.labels
             .get(position as usize)
             .ok_or_else(|| "invalid name index position".into())
     }
 
+    pub(crate) fn visit_in_order(
+        &self,
+        prefix: Option<&str>,
+        visit: impl FnMut((u32, &str)) -> Result<()>,
+    ) -> Result<()> {
+        // Legacy indexes may use a permutation even for a single sorted run.
+        // Pagination of name lists follows insertion order, including ties.
+        if let Some(prefix) = prefix
+            && *self.insertion_order.get_or_init(|| matches!(&self.runs[..], [run]
+                if run.len() == self.labels.entries.len() && run.iter().copied().eq(0..run.len() as u32)))
+        {
+            return self.visit_prefix(prefix, visit);
+        }
+        self.visit_selected(NameSelection::All, visit)
+    }
+
     pub(crate) fn visit_prefix(
         &self,
         prefix: &str,
-        mut visit: impl FnMut(&(u32, String)) -> Result<()>,
+        mut visit: impl FnMut((u32, &str)) -> Result<()>,
     ) -> Result<()> {
         if let Some(run) = self.native_run() {
             for &position in self.prefix_run(run, prefix)? {
@@ -157,7 +257,7 @@ impl LabelOrder {
                 if label != key {
                     break;
                 }
-                ids.insert(*id);
+                ids.insert(id);
                 if ids.len() > limit {
                     return Ok((ids.into_iter().take(limit).collect(), true));
                 }
@@ -170,7 +270,7 @@ impl LabelOrder {
                     if !label.starts_with(key) {
                         break;
                     }
-                    ids.insert(*id);
+                    ids.insert(id);
                     if ids.len() > limit {
                         return Ok((ids.into_iter().take(limit).collect(), true));
                     }
@@ -197,7 +297,7 @@ impl LabelOrder {
                 }
                 labels
                     .iter()
-                    .map(|&position| Ok(self.label(position)?.1.clone()))
+                    .map(|&position| Ok(self.label(position)?.1.to_owned()))
                     .collect()
             })
             .collect()
@@ -205,12 +305,12 @@ impl LabelOrder {
 
     pub(crate) fn select(&self, selection: NameSelection) -> Result<Vec<u32>> {
         let mut ids = Vec::with_capacity(if matches!(selection, NameSelection::All) {
-            self.labels.len()
+            self.labels.entries.len()
         } else {
             0
         });
         self.visit_selected(selection, |(id, _)| {
-            ids.push(*id);
+            ids.push(id);
             Ok(())
         })?;
         Ok(ids)
@@ -219,7 +319,7 @@ impl LabelOrder {
     pub(crate) fn visit_selected(
         &self,
         selection: NameSelection,
-        mut visit: impl FnMut(&(u32, String)) -> Result<()>,
+        mut visit: impl FnMut((u32, &str)) -> Result<()>,
     ) -> Result<()> {
         match selection {
             NameSelection::All => self.labels.iter().try_for_each(visit),
@@ -227,7 +327,7 @@ impl LabelOrder {
                 .labels
                 .iter()
                 .filter(|(_, label)| {
-                    label != "?"
+                    *label != "?"
                         && (!symbol
                             || label
                                 .chars()
@@ -242,7 +342,7 @@ impl LabelOrder {
                     if range.len() != self.runs.len() {
                         return Err("name run count differs".into());
                     }
-                    let mut groups: Vec<Vec<&(u32, String)>> = Vec::with_capacity(range.len());
+                    let mut groups: Vec<Vec<(u32, &str)>> = Vec::with_capacity(range.len());
                     let mut largest = 0;
                     for (run, [start, end]) in self.runs.iter().zip(range) {
                         if start > run.len() || end > run.len() {
@@ -417,8 +517,9 @@ pub(crate) fn load_order(table: &Path) -> Result<LabelOrder> {
         return Err("name index runs are incomplete".into());
     }
     Ok(LabelOrder {
-        labels,
+        labels: Labels::pack(labels)?,
         runs,
         utf16_ordered: OnceLock::new(),
+        insertion_order: OnceLock::new(),
     })
 }

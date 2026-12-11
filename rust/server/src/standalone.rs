@@ -1109,11 +1109,12 @@ impl State {
                     &grant,
                     reading.as_ref(),
                     &default_restriction,
-                    |row| {
-                        let Ok(book) = serde_json::from_value(row) else {
-                            return Ok(None);
-                        };
-                        state.opds_annotations.read(&book, &sources, || {
+                    |rows| {
+                        let books: Vec<_> = rows
+                            .into_iter()
+                            .filter_map(|row| serde_json::from_value(row).ok())
+                            .collect();
+                        state.opds_annotations.read_page(&books, &sources, || {
                             let slot = tokio::runtime::Handle::current()
                                 .block_on(state.socket.previews.take())
                                 .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;

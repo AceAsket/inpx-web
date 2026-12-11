@@ -246,6 +246,7 @@ fn groups(catalogue: &Catalogue, books: &[u32], grouping: Grouping) -> Result<Ve
     catalogue.lookup.visit_names(
         &catalogue.lookup_generation,
         table,
+        None,
         |_| true,
         |id, key, name, _, entries| {
             if id == 0

@@ -15,7 +15,7 @@ use crate::index::{check_generation, publish_with_cache};
 use crate::jemba_identity::BookRows;
 use crate::lookup_discovery::{BrowseFilter, BrowseResult, BrowseResults, SelectedBooks};
 use crate::lookup_order::{
-    LabelOrder, NameRunDirectory, NameSelection, SuggestionWindows, load_order,
+    LabelOrder, Labels, NameRunDirectory, NameSelection, SuggestionWindows, load_order,
 };
 
 const POSTINGS: TableDefinition<(u8, u32), &[u8]> = TableDefinition::new("lookup_v1");
@@ -113,7 +113,7 @@ pub fn build_lookup_with_cache(
         let mut data = transaction.open_table(POSTINGS)?;
         let mut deletions = transaction.open_table(LABEL_DELETIONS)?;
         let mut maps: Option<[BookIds; 3]> = book_maps.then(Default::default);
-        let mut labels: [Vec<(u32, String)>; 4] = Default::default();
+        let mut labels: [Labels; 4] = Default::default();
         let mut count = 0;
         let mut bytes = Vec::new();
         for row in rows {
@@ -130,7 +130,7 @@ pub fn build_lookup_with_cache(
             if let Some(value) = row.value
                 && !row.omit_from_book_map
             {
-                labels[key.0 as usize].push((row.id, value));
+                labels[key.0 as usize].push(row.id, &value)?;
             }
             if let Some(deleted) = row.deleted {
                 deletions.insert(key, deleted)?;
@@ -157,7 +157,7 @@ pub fn build_lookup_with_cache(
         let ordered = expected == 0 || labels.iter().any(|labels| !labels.is_empty());
         for (table, labels) in labels.into_iter().enumerate() {
             if ordered {
-                let data = serde_json::to_vec(&LabelOrder::sorted(labels))?;
+                let data = serde_json::to_vec(&LabelOrder::sorted(labels)?)?;
                 orders.insert(table as u8, data.as_slice())?;
             }
         }
@@ -363,6 +363,11 @@ struct OldNameCount {
     deleted: u32,
 }
 
+enum NameScan<'a> {
+    InOrder(Option<&'a str>),
+    Candidates(&'a [&'a str]),
+}
+
 pub struct LookupIndex {
     db: ReadOnlyDatabase,
     directory: PathBuf,
@@ -464,10 +469,11 @@ impl LookupIndex {
         &self,
         generation: &str,
         table: Table,
+        prefix: Option<&str>,
         matches: impl Fn(&str) -> bool,
         visit: impl FnMut(u32, &str, &str, u32, &[[u8; 4]]) -> Result<()>,
     ) -> Result<()> {
-        self.visit_name_candidates(generation, table, &[], matches, visit)
+        self.visit_labels(generation, table, NameScan::InOrder(prefix), matches, visit)
     }
 
     pub(crate) fn browser_candidates(
@@ -517,6 +523,23 @@ impl LookupIndex {
         table: Table,
         prefixes: &[&str],
         matches: impl Fn(&str) -> bool,
+        visit: impl FnMut(u32, &str, &str, u32, &[[u8; 4]]) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_labels(
+            generation,
+            table,
+            NameScan::Candidates(prefixes),
+            matches,
+            visit,
+        )
+    }
+
+    fn visit_labels(
+        &self,
+        generation: &str,
+        table: Table,
+        scan: NameScan<'_>,
+        matches: impl Fn(&str) -> bool,
         mut visit: impl FnMut(u32, &str, &str, u32, &[[u8; 4]]) -> Result<()>,
     ) -> Result<()> {
         let transaction = self.db.begin_read()?;
@@ -524,23 +547,25 @@ impl LookupIndex {
         let data = transaction.open_table(POSTINGS)?;
         self.with_order(&transaction, table, |order| {
             let order = order.ok_or("missing catalogue name order")?;
-            let mut read = |(id, label): &(u32, String)| {
+            let mut read = |(id, label): (u32, &str)| {
                 if matches(label)
-                    && let Some(raw) = data.get(table.key(*id))?
+                    && let Some(raw) = data.get(table.key(id))?
                 {
                     let row = Entry::decode(raw.value())?;
-                    visit(*id, label, row.name, row.count, row.books)?;
+                    visit(id, label, row.name, row.count, row.books)?;
                 }
                 Ok(())
             };
-            if prefixes.is_empty() {
-                order.visit_selected(NameSelection::All, read)?;
-            } else {
-                for prefix in prefixes {
-                    order.visit_prefix(prefix, &mut read)?;
+            match scan {
+                NameScan::InOrder(prefix) => order.visit_in_order(prefix, read),
+                NameScan::Candidates([]) => order.visit_selected(NameSelection::All, read),
+                NameScan::Candidates(prefixes) => {
+                    for prefix in prefixes {
+                        order.visit_prefix(prefix, &mut read)?;
+                    }
+                    Ok(())
                 }
             }
-            Ok(())
         })
     }
 
@@ -628,13 +653,13 @@ impl LookupIndex {
                     };
                     let mut results = BrowseResults::default();
                     order.visit_selected(selection, |(id, label)| {
-                        if *id == 0 || label == "?" {
+                        if id == 0 || label == "?" {
                             return Ok(());
                         }
                         let Some(suffix) = label.strip_prefix(&prefix) else {
                             return Ok(());
                         };
-                        let Some(raw) = data.get(table.key(*id))? else {
+                        let Some(raw) = data.get(table.key(id))? else {
                             return Ok(());
                         };
                         let row = Entry::decode(raw.value())?;

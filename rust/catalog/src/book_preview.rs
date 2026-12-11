@@ -92,19 +92,41 @@ fn preview(input: book_source::Input, ext: &str) -> Result<Value, Failure> {
 }
 
 fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
-    let mut bytes = Vec::new();
     if input.fill_buf()?.starts_with(b"\x1f\x8b") {
-        MultiGzDecoder::new(input)
-            .take(FB2_PREFIX)
-            .read_to_end(&mut bytes)?;
+        fb2_prefix(MultiGzDecoder::new(input))
     } else {
-        input.take(FB2_PREFIX).read_to_end(&mut bytes)?;
+        fb2_prefix(input)
     }
-    let xml = fb2_prepare::decode(trim_incomplete_utf8(&bytes)).ok_or(Failure::Unsupported)?;
-    let mut reader = Reader::from_str(&xml);
+}
+
+fn fb2_prefix(mut input: impl Read) -> Result<Value, Failure> {
+    let mut bytes = Vec::with_capacity(8192);
+    // A closing tag in a comment or CDATA is not enough. Stop only when
+    // the XML parser has actually reached the end of the description.
+    loop {
+        let chunk = bytes.len().max(8192).min(FB2_PREFIX as usize - bytes.len());
+        let read = input.by_ref().take(chunk as u64).read_to_end(&mut bytes)?;
+        let done = read < chunk || bytes.len() == FB2_PREFIX as usize;
+        if (done || memchr::memmem::find(&bytes, b"description").is_some())
+            && let Some(xml) = fb2_prepare::decode(trim_incomplete_utf8(&bytes))
+        {
+            let (preview, complete) = parse_fb2(&xml);
+            if complete || done {
+                return Ok(preview);
+            }
+        }
+        if done {
+            return Err(Failure::Unsupported);
+        }
+    }
+}
+
+fn parse_fb2(xml: &str) -> (Value, bool) {
+    let mut reader = Reader::from_str(xml);
     reader.config_mut().expand_empty_elements = true;
     let mut path = Vec::<String>::new();
     let mut preview = Fb2Preview::default();
+    let mut complete = false;
     loop {
         match reader.read_event() {
             Ok(Event::Start(tag) | Event::Empty(tag)) => {
@@ -118,6 +140,7 @@ fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
                 }
                 if path.len() == 2 && preview.root && matches!(path[1].as_str(), "body" | "binary")
                 {
+                    complete = true;
                     preview.finished = !preview.found;
                     break;
                 }
@@ -167,6 +190,7 @@ fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
                     preview.genre.clear();
                 }
                 if path.len() == 2 && preview.root && path[1] == "description" {
+                    complete = true;
                     preview.finished |= !preview.found;
                     break;
                 }
@@ -186,7 +210,7 @@ fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
         }
     }
     if !preview.root {
-        return Ok(response("unavailable", ""));
+        return (response("unavailable", ""), false);
     }
     let mut result = annotation(&preview.annotation, !preview.finished || preview.limited);
     let year = [&preview.publication, &preview.date_value, &preview.date]
@@ -200,7 +224,7 @@ fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
         tokens(preview.keywords.split([',', ';', '\n'])),
         tokens(preview.genres.iter().map(String::as_str)),
     );
-    Ok(result)
+    (result, complete)
 }
 
 #[derive(Default)]

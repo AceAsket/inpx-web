@@ -212,7 +212,7 @@ impl Opds {
         grant: &Grant,
         reading: Option<&PublishedReading>,
         default_restriction: &GenreFilter,
-        annotation: impl Fn(Value) -> Result<Option<String>>,
+        annotation: impl Fn(Vec<Value>) -> Result<HashMap<String, String>>,
     ) -> Result<Response<Body>> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
@@ -316,7 +316,7 @@ impl Opds {
         guard: RwLockReadGuard<'_, Option<Catalogue>>,
         page: &Page<'_>,
         reading: Option<&PublishedReading>,
-        annotation: impl Fn(Value) -> Result<Option<String>>,
+        annotation: impl Fn(Vec<Value>) -> Result<HashMap<String, String>>,
     ) -> Result<Option<(Vec<u8>, &'static str)>> {
         let catalogue = guard.as_ref().ok_or(shelves::Unavailable)?;
         if page.route == "/opensearch" && !page.json {
@@ -416,16 +416,13 @@ impl Opds {
         drop(guard);
         // Archive reads must happen after releasing the catalogue lock.
         if !books.is_empty() {
-            let mut rows: HashMap<_, _> = books
+            let rows = books
                 .into_iter()
                 .filter(|row| page.restriction.allows_book_value(row))
-                .map(|row| (field_text(&row, "_uid").to_owned(), row))
                 .collect();
+            let mut annotations = annotation(rows)?;
             for item in &mut feed.entries {
-                let Some(row) = rows.remove(&item.uid) else {
-                    continue;
-                };
-                let Some(mut body) = annotation(row)? else {
+                let Some(mut body) = annotations.remove(&item.uid) else {
                     continue;
                 };
                 if let Some(existing) = &item.description {

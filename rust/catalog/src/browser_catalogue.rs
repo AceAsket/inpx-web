@@ -44,6 +44,38 @@ struct FacetSearch<'a> {
     source_exact: bool,
 }
 
+enum NameScope<'a> {
+    All,
+    Active(Cow<'a, SelectedBooks>),
+    Filtered(SelectedBooks),
+    Checked(HashMap<u32, bool>),
+}
+
+impl NameScope<'_> {
+    fn contains(&self, id: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active(active) => active.contains(id),
+            Self::Filtered(selected) => selected.contains(id),
+            Self::Checked(matches) => matches.contains_key(&id),
+        }
+    }
+
+    fn counts(&self, ids: &[[u8; 4]], active: usize) -> (usize, usize) {
+        match self {
+            Self::All => (active, ids.len().saturating_sub(active)),
+            Self::Active(_) => (active, 0),
+            Self::Filtered(selected) => (
+                ids.iter()
+                    .filter(|id| selected.contains(u32::from_le_bytes(**id)))
+                    .count(),
+                0,
+            ),
+            Self::Checked(matching) => count_matching(ids, matching),
+        }
+    }
+}
+
 // Order belongs to one published catalogue. A cell shares an in-flight search
 // across pages without holding the cache mutex while reading the store.
 pub(crate) type SearchOrders = VecDeque<(String, Arc<OnceCell<Arc<Vec<u32>>>>)>;
@@ -144,8 +176,11 @@ impl Search {
                     })
                 }
                 "title" | "author" | "series" | "keywords" if !expression && text != "?" => {
-                    let mut terms = Vec::new();
+                    let mut terms: Vec<[String; 2]> = Vec::new();
                     words(text, |word, root| terms.push([word.into(), root.into()]));
+                    // Prefer a selective prefix before reading postings for short words.
+                    // Every term is still checked against each remaining record.
+                    terms.sort_by_key(|pair| std::cmp::Reverse(pair[1].len()));
                     filters.push(Filter::Terms {
                         field: key.clone(),
                         terms,
@@ -272,17 +307,10 @@ impl Catalogue {
                     // Empty values share a marker, and the series index omits it.
                     continue;
                 }
-                let prefix = match query {
-                    NameQuery::Exact(value) | NameQuery::Prefix(value) => {
-                        std::slice::from_ref(value)
-                    }
-                    _ => &[],
-                };
-                let prefixes: Vec<_> = prefix.iter().map(String::as_str).collect();
                 let books = self.lookup.browser_candidates(
                     &self.lookup_generation,
                     table,
-                    &prefixes,
+                    query.prefix().as_slice(),
                     |label| query.matches(label),
                 )?;
                 if narrow(books) {
@@ -1134,33 +1162,20 @@ impl Catalogue {
         let table = name_table(field)?;
         let term = NameQuery::parse(query.get(field).and_then(Value::as_str).unwrap_or_default())?;
         let search = Search::with_restriction(query, field, restriction)?;
-        let non_deleted = (search.source.is_empty()
-            && search.ratings.is_none()
-            && search.isbn.is_none()
-            && search.only_active_filter())
-        .then(|| self.store.opds_books(&[]))
-        .transpose()?;
-        let matching = (non_deleted.is_none() && search.constrained())
-            .then(|| self.matching(&search, table, &term))
-            .transpose()?;
+        let scope = self.name_scope(&search, table, &term)?;
         let mut found = Vec::new();
         let mut book_groups = Vec::new();
         let mut count = 0;
         self.lookup.visit_names(
             &self.lookup_generation,
             table,
+            term.prefix(),
             |key| term.matches(key),
             |id, _, name, active, ids| {
                 if name.is_empty() {
                     return Ok(());
                 }
-                let (book_count, deleted) = if let Some(matching) = &matching {
-                    count_matching(ids, matching)
-                } else if non_deleted.is_some() {
-                    (active as usize, 0)
-                } else {
-                    (active as usize, ids.len().saturating_sub(active as usize))
-                };
+                let (book_count, deleted) = scope.counts(ids, active as usize);
                 if book_count == 0 && deleted == 0 {
                     return Ok(());
                 }
@@ -1173,14 +1188,7 @@ impl Catalogue {
                             .iter()
                             .copied()
                             .map(u32::from_le_bytes)
-                            .filter(|id| {
-                                matching
-                                    .as_ref()
-                                    .is_none_or(|selected| selected.contains_key(id))
-                                    && non_deleted
-                                        .as_ref()
-                                        .is_none_or(|selected| selected.contains(*id))
-                            })
+                            .filter(|id| scope.contains(*id))
                             .collect();
                         book_groups.push(ids);
                     }
@@ -1195,6 +1203,44 @@ impl Catalogue {
         Ok(json!({"found":found,"totalFound":count}))
     }
 
+    fn name_scope(&self, search: &Search, table: Table, term: &NameQuery) -> Result<NameScope<'_>> {
+        if !search.constrained() {
+            return Ok(NameScope::All);
+        }
+        if search.ratings.is_none() && search.isbn.is_none() {
+            if search.source.is_empty() && search.only_active_filter() {
+                return Ok(NameScope::Active(self.store.opds_books(&[])?));
+            }
+            // Only use posting counts when every condition is exact. In particular,
+            // case-folded source IDs and ambiguous empty labels may need the record.
+            if search.filters.iter().all(|f| match f {
+                // The facet stores both an absent genre and a literal "?" as "?".
+                Filter::ProfileGenre(profile) => !profile.contains_genre("?"),
+                _ => f.browser_facet().is_some(),
+            }) && search
+                .comparisons
+                .iter()
+                .all(|(field, _)| matches!(field.as_str(), "lang" | "ext"))
+            {
+                let plan = self.facet_search(search, true)?;
+                if plan.active_only
+                    && plan.source_exact
+                    && plan.filters.is_empty()
+                    && plan.comparisons.is_empty()
+                    && let Some(selected) = plan.selected
+                    && let Some(filtered) =
+                        self.store
+                            .try_select_facet(Facet::Del, Some(&selected), |label| {
+                                label == &Label::Number(0)
+                            })?
+                {
+                    return Ok(NameScope::Filtered(filtered));
+                }
+            }
+        }
+        Ok(NameScope::Checked(self.matching(search, table, term)?))
+    }
+
     fn matching(
         &self,
         search: &Search,
@@ -1204,15 +1250,11 @@ impl Catalogue {
         let mut candidates = self.search_candidates(search)?;
         if candidates.is_none() && !term.matches("") {
             // Use the group's postings when metadata filters alone would scan the catalogue.
-            let prefix = match term {
-                NameQuery::Exact(name) | NameQuery::Prefix(name) => Some(name.as_str()),
-                _ => None,
-            };
             let mut ids = Vec::new();
             self.lookup.visit_name_candidates(
                 &self.lookup_generation,
                 table,
-                prefix.as_slice(),
+                term.prefix().as_slice(),
                 |key| term.matches(key),
                 |_, _, _, _, books| {
                     ids.extend(books.iter().copied().map(u32::from_le_bytes));
@@ -1288,6 +1330,7 @@ impl Catalogue {
         self.lookup.visit_names(
             &self.lookup_generation,
             Table::Series,
+            None,
             |key| label_counts.contains_key(key),
             |id, key, name, active, ids| {
                 let (book_count, book_del_count) = if restriction.is_active() {

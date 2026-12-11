@@ -27,6 +27,7 @@ const SEVEN_ZIP_MEMORY_KIB: usize = 128 * 1024;
 const LARGE_DECODER_KIB: usize = 256 * 1024;
 static LARGE_DECODER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const ARCHIVES_PER_WORKER: usize = 4;
+const MAX_SOLID_SCAN: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,6 +187,54 @@ pub(crate) fn read_member<T>(
     ArchiveReader::open(path, file)?
         .directory
         .read(member, legacy.as_deref(), process)
+}
+
+// FB2 previews never open nested archives. Keep the decoder permit and walk
+// each requested solid block once, even when the page is in a different order.
+pub(crate) fn visit_fb2_members(
+    path: &Path,
+    file: File,
+    members: &[&str],
+    mut visit: impl FnMut(usize, &mut dyn Read),
+) -> Extraction<()> {
+    let mut directory = input_directory(path, file)?;
+    let Directory::SevenZip(source, seven) = &mut directory else {
+        for (i, name) in members.iter().enumerate() {
+            let legacy = legacy_zip_name(name);
+            let _ = directory.read(name, legacy.as_deref(), |_, reader| {
+                visit(i, reader);
+                Ok(())
+            });
+        }
+        return Ok(());
+    };
+    let mut blocks = std::collections::BTreeMap::<usize, HashMap<usize, usize>>::new();
+    for (i, name) in members.iter().enumerate() {
+        let Some(&index) = seven.names.get(&name.replace('\\', "/")) else {
+            continue;
+        };
+        let entry = &seven.archive.files[index];
+        if regular_7z(entry)
+            && entry.has_stream
+            && let Some(block) = seven.archive.stream_map.file_block_index[index]
+        {
+            blocks.entry(block).or_default().insert(index, i);
+        }
+    }
+    for (block, mut targets) in blocks {
+        let mut index = seven.archive.stream_map.block_first_file_index[block];
+        let mut scanned = 0u64;
+        // A corrupt block should not hide annotations in independent blocks.
+        let _ = seven.visit_block(source, block, |entry, reader, _| {
+            if let Some(i) = targets.remove(&index) {
+                visit(i, reader);
+            }
+            index += 1;
+            scanned = scanned.saturating_add(entry.size);
+            Ok(!targets.is_empty() && scanned <= MAX_SOLID_SCAN)
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn metadata_input(
@@ -988,7 +1037,6 @@ impl SevenZip {
         if !entry.has_stream {
             return process(entry.size, &mut io::empty());
         }
-        const MAX_SOLID_SCAN: u64 = 2 * 1024 * 1024 * 1024;
         let block = self.archive.stream_map.file_block_index[index].ok_or(Failure::Missing)?;
         let mut result = Err(Failure::Missing);
         let mut scanned = 0u64;

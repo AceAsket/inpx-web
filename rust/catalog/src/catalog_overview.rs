@@ -1,3 +1,8 @@
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::fmt::Write;
+
+use indexmap::IndexSet;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -18,64 +23,186 @@ const TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 pub(crate) struct ShelfCache {
+    pool: Option<Pool>,
     variants: HashMap<(usize, usize, Date, String), (Instant, Value)>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Candidate {
-    id: u32,
-    #[serde(rename = "_uid")]
-    uid: String,
-    date: String,
-    author: String,
-    title: String,
-    series: String,
+struct Candidate<'a> {
+    #[serde(borrow, rename = "_uid")]
+    uid: Cow<'a, str>,
+    #[serde(borrow)]
+    date: Cow<'a, str>,
+    #[serde(borrow)]
+    title: Cow<'a, str>,
     librate: i64,
-    source_id: String,
-    libid: String,
-    folder: String,
-    file: String,
-    ext: String,
+    #[serde(borrow)]
+    source_id: Cow<'a, str>,
+    #[serde(borrow)]
+    libid: Cow<'a, str>,
+    #[serde(borrow)]
+    folder: Cow<'a, str>,
+    #[serde(borrow)]
+    file: Cow<'a, str>,
+    #[serde(borrow)]
+    ext: Cow<'a, str>,
     insno: i64,
     size: i64,
 }
 
-struct Ranked {
-    book: Candidate,
-    copy: String,
-    author: String,
-    series: String,
+struct Rank {
+    id: u32,
+    group: u32,
+    date: u32,
+    rating: i64,
     quality: i64,
-    activity: u64,
 }
 
-impl Ranked {
-    fn new(book: Candidate, activity: u64) -> Self {
-        let copy = if book.libid.is_empty() {
-            format!(
-                "file:{}|{}|{}|{}|{}",
-                book.source_id, book.folder, book.file, book.ext, book.insno
-            )
-        } else {
-            format!("libid:{}:{}", book.source_id, book.libid)
-        };
-        let format = match book.ext.as_str() {
-            "fb2" => 120,
-            "epub" => 90,
-            "mobi" => 70,
-            "pdf" => 50,
-            _ => 0,
-        };
-        let quality = (format + book.librate * 10) * 1_000_000 + book.size.min(50_000_000);
-        Self {
-            author: book.author.trim().to_lowercase(),
-            series: book.series.trim().to_lowercase(),
-            book,
-            copy,
-            quality,
-            activity,
+struct Pool {
+    day: Date,
+    restriction: String,
+    activity: HashMap<u32, u64>,
+    dates: IndexSet<Box<str>>,
+    groups: usize,
+    rows: Vec<Rank>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Card {
+    id: u32,
+    title: String,
+    author: String,
+    series: String,
+    date: String,
+}
+
+impl Pool {
+    fn build(
+        catalogue: &Catalogue,
+        today: Date,
+        scores: &HashMap<String, u64>,
+        restriction: &GenreFilter,
+    ) -> Result<Self> {
+        let last = (today - time::Duration::days(WINDOWS[WINDOWS.len() - 1])).to_string();
+        let latest = today.to_string();
+        let active = catalogue
+            .store
+            .apply_genre_restriction(catalogue.store.opds_books(&[])?, restriction)?;
+        let mut ids = Vec::new();
+        catalogue
+            .store
+            .select_facet(
+                Facet::Date,
+                Some(&active),
+                |label| matches!(label, Label::Text(date) if date >= &last && date <= &latest),
+            )?
+            .extend_ids(&mut ids);
+        catalogue
+            .store
+            .select_facet(
+                Facet::Librate,
+                Some(&active),
+                |label| matches!(label, Label::Number(rating) if *rating > 0),
+            )?
+            .extend_ids(&mut ids);
+        let scored: Vec<_> = scores.keys().map(String::as_str).collect();
+        for batch in scored.chunks(1000) {
+            ids.extend(
+                catalogue
+                    .browser_books_by_uid(batch.iter().copied())?
+                    .into_iter()
+                    .filter_map(|book| book["id"].as_u64().and_then(|id| u32::try_from(id).ok()))
+                    .filter(|id| active.contains(*id)),
+            );
         }
+        ids.sort_unstable();
+        ids.dedup();
+
+        let mut rows = Vec::with_capacity(ids.len());
+        let mut groups = HashMap::<Box<str>, u32>::new();
+        let mut dates = IndexSet::<Box<str>>::new();
+        let mut activity = HashMap::new();
+        let mut key = String::new();
+        catalogue
+            .store
+            .visit_search_rows(&catalogue.generation, Some(&ids), |id, bytes| {
+                let book: Candidate = serde_json::from_slice(bytes)?;
+                if book.uid.is_empty() || book.title.is_empty() {
+                    return Ok(());
+                }
+                if let Some(&score) = scores.get(book.uid.as_ref()) {
+                    activity.insert(id, score);
+                }
+                key.clear();
+                if book.libid.is_empty() {
+                    write!(
+                        key,
+                        "file:{}|{}|{}|{}|{}",
+                        book.source_id, book.folder, book.file, book.ext, book.insno
+                    )?;
+                } else {
+                    write!(key, "libid:{}:{}", book.source_id, book.libid)?;
+                }
+                let group = match groups.get(key.as_str()) {
+                    Some(&group) => group,
+                    None => {
+                        let group = u32::try_from(groups.len())?;
+                        groups.insert(key.as_str().into(), group);
+                        group
+                    }
+                };
+                let date = dates
+                    .get_index_of(book.date.as_ref())
+                    .unwrap_or_else(|| dates.insert_full(book.date.as_ref().into()).0);
+                let format = match book.ext.as_ref() {
+                    "fb2" => 120,
+                    "epub" => 90,
+                    "mobi" => 70,
+                    "pdf" => 50,
+                    _ => 0,
+                };
+                rows.push(Rank {
+                    id,
+                    group,
+                    date: date.try_into()?,
+                    rating: book.librate,
+                    quality: (format + book.librate * 10) * 1_000_000 + book.size.min(50_000_000),
+                });
+                Ok(())
+            })?;
+        Ok(Self {
+            day: today,
+            restriction: restriction.cache_key(),
+            groups: groups.len(),
+            dates,
+            activity,
+            rows,
+        })
+    }
+
+    fn score(&self, id: u32) -> u64 {
+        self.activity.get(&id).copied().unwrap_or_default()
+    }
+
+    fn date(&self, row: &Rank) -> &str {
+        &self.dates[row.date as usize]
+    }
+
+    // Filter before choosing a copy. A previous shelf can exclude the best
+    // edition without excluding other editions with the same library ID.
+    fn winners(&self, include: impl Fn(&Rank) -> bool) -> Vec<&Rank> {
+        let mut groups: Vec<Option<&Rank>> = vec![None; self.groups];
+        for row in self.rows.iter().filter(|row| include(row)) {
+            let current = &mut groups[row.group as usize];
+            if current
+                .is_none_or(|old| (row.quality, Reverse(row.id)) > (old.quality, Reverse(old.id)))
+            {
+                *current = Some(row);
+            }
+        }
+        groups.into_iter().flatten().collect()
     }
 }
 
@@ -113,85 +240,48 @@ impl Catalogue {
             .iter()
             .map(|days| (today - time::Duration::days(*days)).to_string())
             .collect();
-        let last = limits.last().expect("newest windows");
-        let latest = today.to_string();
-        let active = self
-            .store
-            .apply_genre_restriction(self.store.opds_books(&[])?, restriction)?;
-        let mut ids = Vec::new();
-        self.store
-            .select_facet(
-                Facet::Date,
-                Some(&active),
-                |label| matches!(label, Label::Text(date) if date >= last && date <= &latest),
-            )?
-            .extend_ids(&mut ids);
-        self.store
-            .select_facet(
-                Facet::Librate,
-                Some(&active),
-                |label| matches!(label, Label::Number(rating) if *rating > 0),
-            )?
-            .extend_ids(&mut ids);
-        let scored: Vec<_> = scores.keys().map(String::as_str).collect();
-        for batch in scored.chunks(1000) {
-            ids.extend(
-                self.browser_books_by_uid(batch.iter().copied())?
-                    .into_iter()
-                    .filter_map(|book| book["id"].as_u64().and_then(|id| u32::try_from(id).ok()))
-                    .filter(|id| active.contains(*id)),
-            );
-        }
-        ids.sort_unstable();
-        ids.dedup();
 
-        let mut rows = Vec::with_capacity(ids.len());
-        self.store
-            .visit_search_rows(&self.generation, Some(&ids), |id, bytes| {
-                let mut book: Candidate = serde_json::from_slice(bytes)?;
-                if !book.uid.is_empty() && !book.title.is_empty() {
-                    let activity = scores.get(&book.uid).copied().unwrap_or_default();
-                    book.id = id;
-                    rows.push(Ranked::new(book, activity));
-                }
-                Ok(())
-            })?;
+        let latest = today.to_string();
+        // Keep at most one compact set for resizing the shelves. Rebuild when
+        // access changes and never cache a pool calculated with activity scores.
+        let fresh;
+        let pool = if scores.is_empty()
+            && cache
+                .pool
+                .as_ref()
+                .is_some_and(|pool| pool.day == today && pool.restriction == key.3)
+        {
+            cache.pool.as_ref().unwrap()
+        } else {
+            cache.pool = None;
+            fresh = Pool::build(self, today, scores, restriction)?;
+            if scores.is_empty()
+                && fresh.rows.capacity() * size_of::<Rank>() <= 16 * 1024 * 1024
+                && fresh.dates.len() <= 65536
+                && fresh.dates.iter().map(|d| d.len()).sum::<usize>() <= 1024 * 1024
+            {
+                cache.pool.insert(fresh)
+            } else {
+                &fresh
+            }
+        };
         let russian = Collator::try_new(icu_locale_core::locale!("ru").into(), Default::default())?;
-        let ties = |a: &Ranked, b: &Ranked| {
-            russian
-                .compare(&a.book.author, &b.book.author)
-                .then_with(|| russian.compare(&a.book.title, &b.book.title))
-                .then_with(|| a.book.id.cmp(&b.book.id))
-        };
-        let recent = |a: &Ranked, b: &Ranked| {
-            b.book
-                .date
-                .cmp(&a.book.date)
-                .then_with(|| b.book.librate.cmp(&a.book.librate))
-                .then_with(|| ties(a, b))
-        };
-        let popular = |a: &Ranked, b: &Ranked| {
-            b.activity
-                .cmp(&a.activity)
-                .then_with(|| b.book.librate.cmp(&a.book.librate))
-                .then_with(|| b.book.date.cmp(&a.book.date))
-                .then_with(|| ties(a, b))
-        };
         let mut seen = HashSet::new();
         let mut shelves = Vec::new();
         for (days, limit) in WINDOWS.into_iter().zip(limits) {
-            let window = rows.iter().filter(|row| {
-                row.book.date >= limit
-                    && row.book.date <= latest
-                    && !seen.contains(row.book.uid.as_str())
+            let window = pool.winners(|row| {
+                let date = pool.date(row);
+                date >= limit.as_str() && date <= latest.as_str() && !seen.contains(&row.id)
             });
-            let selected = select(window, newest_limit, recent);
+            let selected = self.select_overview(window, newest_limit, &russian, |a, b| {
+                (pool.date(b), b.rating).cmp(&(pool.date(a), a.rating))
+            })?;
             if selected.is_empty() {
                 continue;
             }
-            seen.extend(selected.iter().map(|row| row.book.uid.as_str()));
+            seen.extend(selected.iter().map(|row| row.id));
             let items = self.overview_books(&selected, |book, _, row| {
-                let age = Date::parse(&row.book.date, &Iso8601::PARSING)
+                let age = Date::parse(&row.date, &Iso8601::PARSING)
                     .map_or(0, |date| (today - date).whole_days());
                 book["discoveryReason"] = match age {
                     0 => "Добавлена сегодня".into(),
@@ -213,14 +303,19 @@ impl Catalogue {
                 "emptyMessage":"Нет книг с датой поступления за последний год. Обновите индекс или используйте раздел «Книги».",
             }));
         }
-        let ranked = rows
-            .iter()
-            .filter(|row| row.activity > 0 || row.book.librate > 0);
-        let selected = select(ranked, popular_limit, popular);
+
+        let ranked = pool.winners(|row| row.rating > 0 || pool.score(row.id) > 0);
+        let selected = self.select_overview(ranked, popular_limit, &russian, |a, b| {
+            (pool.score(b.id), b.rating, pool.date(b)).cmp(&(
+                pool.score(a.id),
+                a.rating,
+                pool.date(a),
+            ))
+        })?;
         if !selected.is_empty() {
             let items = self.overview_books(&selected, |book, rating, row| {
                 let mut reasons = Vec::new();
-                if row.activity > 0 {
+                if pool.score(row.id) > 0 {
                     reasons.push("Популярно у читателей".into());
                 }
                 if rating > 0.0 {
@@ -244,10 +339,10 @@ impl Catalogue {
 
     fn overview_books(
         &self,
-        selected: &[&Ranked],
-        decorate: impl Fn(&mut Value, f64, &Ranked),
+        selected: &[Card],
+        decorate: impl Fn(&mut Value, f64, &Card),
     ) -> Result<Vec<Value>> {
-        let ids = selected.iter().map(|row| row.book.id).collect();
+        let ids = selected.iter().map(|row| row.id).collect();
         let mut books: HashMap<_, _> = self
             .store
             .catalogue_rows(&self.generation, ids)?
@@ -257,57 +352,102 @@ impl Catalogue {
         Ok(selected
             .iter()
             .filter_map(|row| {
-                let mut book =
-                    serde_json::to_value(books.remove(&row.book.id)?).expect("catalogue row");
+                let mut book = serde_json::to_value(books.remove(&row.id)?).expect("catalogue row");
                 let rating = number(&book["librate"]);
                 decorate(&mut book, rating, row);
                 Some(book)
             })
             .collect())
     }
-}
 
-fn select<'a>(
-    rows: impl Iterator<Item = &'a Ranked>,
-    limit: usize,
-    compare: impl Fn(&Ranked, &Ranked) -> Ordering,
-) -> Vec<&'a Ranked> {
-    let mut copies: HashMap<&str, &Ranked> = HashMap::new();
-    for row in rows {
-        let current = copies.entry(row.copy.as_str()).or_insert(row);
-        if (row.quality, std::cmp::Reverse(row.book.id))
-            > (current.quality, std::cmp::Reverse(current.book.id))
-        {
-            *current = row;
-        }
-    }
-    let mut rows: Vec<_> = copies.into_values().collect();
-    let mut count = rows.len().min(64.max(limit * 8));
-    loop {
-        if count < rows.len() {
-            rows.select_nth_unstable_by(count, |a, b| compare(a, b));
-        }
-        rows[..count].sort_unstable_by(|a, b| compare(a, b));
-        let mut authors = HashMap::new();
-        let mut series = HashMap::new();
+    fn select_overview(
+        &self,
+        mut rows: Vec<&Rank>,
+        limit: usize,
+        russian: &icu_collator::CollatorBorrowed<'_>,
+        compare: impl Fn(&Rank, &Rank) -> Ordering,
+    ) -> Result<Vec<Card>> {
+        // Load strings only for the leading ranks, including the entire tie
+        // at the boundary. Keep a bounded top set even for identical dates.
+        let batch = 64.max(limit.saturating_mul(8));
         let mut selected = Vec::new();
-        for &row in &rows[..count] {
-            let author = authors.entry(row.author.as_str()).or_insert(0);
-            let series = series.entry(row.series.as_str()).or_insert(0);
-            if (!row.author.is_empty() && *author >= 2) || (!row.series.is_empty() && *series >= 2)
-            {
-                continue;
+        let mut authors = HashMap::<String, usize>::new();
+        let mut series = HashMap::<String, usize>::new();
+        let mut start = 0usize;
+        let mut span = batch;
+        while start < rows.len() {
+            let mut end = rows.len().min(start.saturating_add(span));
+            if end < rows.len() {
+                rows[start..].select_nth_unstable_by(span - 1, |a, b| compare(a, b));
+                let boundary = rows[end - 1];
+                let tail = end..rows.len();
+                for i in tail {
+                    if compare(rows[i], boundary).is_eq() {
+                        rows.swap(end, i);
+                        end += 1;
+                    }
+                }
             }
-            *author += 1;
-            *series += 1;
-            selected.push(row);
-            if selected.len() == limit {
-                return selected;
+            let mut leaders = Vec::<(&Rank, Card)>::new();
+            let order = |(a, x): &(&Rank, Card), (b, y): &(&Rank, Card)| {
+                compare(a, b)
+                    .then_with(|| russian.compare(&x.author, &y.author))
+                    .then_with(|| russian.compare(&x.title, &y.title))
+                    .then_with(|| a.id.cmp(&b.id))
+            };
+            rows[start..end].sort_unstable_by_key(|row| row.id);
+            let ids: Vec<_> = rows[start..end].iter().map(|row| row.id).collect();
+            let mut candidates = rows[start..end].iter();
+            let mut eligible = 0;
+            self.store
+                .visit_search_rows(&self.generation, Some(&ids), |id, bytes| {
+                    let row = *candidates
+                        .next()
+                        .filter(|row| row.id == id)
+                        .ok_or("missing overview candidate")?;
+                    if selected.iter().any(|card: &Card| card.id == id) {
+                        return Ok(());
+                    }
+                    let mut card: Card = serde_json::from_slice(bytes)?;
+                    if !authors.is_empty()
+                        && authors.get(&card.author.trim().to_lowercase()) == Some(&2)
+                        || !series.is_empty()
+                            && series.get(&card.series.trim().to_lowercase()) == Some(&2)
+                    {
+                        return Ok(());
+                    }
+                    card.id = id;
+                    eligible += 1;
+                    leaders.push((row, card));
+                    if leaders.len() >= batch.saturating_mul(2) {
+                        leaders.select_nth_unstable_by(batch, order);
+                        leaders.truncate(batch);
+                    }
+                    Ok(())
+                })?;
+            leaders.sort_unstable_by(order);
+            for (_, row) in leaders.into_iter().take(batch) {
+                let author = row.author.trim().to_lowercase();
+                let collection = row.series.trim().to_lowercase();
+                if authors.get(&author) == Some(&2) || series.get(&collection) == Some(&2) {
+                    continue;
+                }
+                if !author.is_empty() {
+                    *authors.entry(author).or_default() += 1;
+                }
+                if !collection.is_empty() {
+                    *series.entry(collection).or_default() += 1;
+                }
+                selected.push(row);
+                if selected.len() == limit {
+                    return Ok(selected);
+                }
+            }
+            if eligible <= batch {
+                start = end;
+                span = span.saturating_mul(2);
             }
         }
-        if count == rows.len() {
-            return selected;
-        }
-        count = rows.len().min(count * 2);
+        Ok(selected)
     }
 }
