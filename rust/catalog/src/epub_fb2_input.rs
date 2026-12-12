@@ -428,7 +428,8 @@ impl<R: Read + Seek> Source<R> {
         let mut files = HashMap::new();
         for i in 0..zip.len() {
             let entry = zip.by_index_raw(i)?;
-            let name = entry.name().trim_end_matches('/');
+            let name = entry.name()?;
+            let name = name.trim_end_matches('/');
             if name.starts_with('/')
                 || name
                     .bytes()

@@ -769,12 +769,12 @@ fn zip_member_index<R: Read + Seek>(
         // from the central directory only, when a legacy lookup is actually needed.
         let index = decoded.get_or_insert_with(|| {
             let mut index = HashMap::new();
-            for (i, display) in archive
-                .file_names()
-                .enumerate()
-                .filter(|(_, n)| !n.is_ascii())
-            {
-                index.entry(display.to_owned()).or_insert(i);
+            for (i, display) in archive.file_names().enumerate() {
+                if let Ok(display) = display
+                    && !display.is_ascii()
+                {
+                    index.entry(display.into_owned()).or_insert(i);
+                }
             }
             index
         });
@@ -819,8 +819,9 @@ impl<R: Read + Seek> Directory<R> {
         match self {
             Self::Zip(zip, _) => (0..zip.len()).find_map(|index| {
                 let entry = zip.by_index_raw(index).ok()?;
-                (!entry.is_dir() && !entry.is_symlink() && predicate(entry.name()))
-                    .then(|| entry.name().to_owned())
+                let name = entry.name().ok()?;
+                (!entry.is_dir() && !entry.is_symlink() && predicate(&name))
+                    .then(|| name.into_owned())
             }),
             Self::SevenZip(_, archive) => archive
                 .archive
@@ -911,7 +912,8 @@ impl<R: Read + Seek> Directory<R> {
                     if let Ok(entry) = archive.by_index_raw(index)
                         && !entry.is_dir()
                         && !entry.is_symlink()
-                        && !visit(entry.name())
+                        && let Ok(name) = entry.name()
+                        && !visit(&name)
                     {
                         break;
                     }

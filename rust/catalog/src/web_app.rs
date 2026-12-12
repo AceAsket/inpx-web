@@ -66,11 +66,11 @@ pub fn install(options: Install) -> Result<()> {
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name();
-        if !safe_name(name) || !unique.insert(comparison_key(name)) || entry.is_symlink() {
+        let name = entry.name().map_err(|_| INVALID_BUNDLE)?;
+        if !safe_name(&name) || !unique.insert(comparison_key(&name)) || entry.is_symlink() {
             return Err(INVALID_BUNDLE.into());
         }
-        files.push((name.to_owned(), index));
+        files.push((name.into_owned(), index));
     }
     if files.is_empty() {
         return Err(INVALID_BUNDLE.into());

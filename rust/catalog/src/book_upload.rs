@@ -695,7 +695,7 @@ pub fn commit_uploaded_book(
                 if entry.is_dir() {
                     continue;
                 }
-                if entry.name().to_ascii_lowercase().ends_with(".fb2") {
+                if entry.name()?.to_ascii_lowercase().ends_with(".fb2") {
                     if fb2_index.is_some() {
                         return Err("В архиве FB2.ZIP должен быть один файл FB2".into());
                     }

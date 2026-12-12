@@ -33,7 +33,7 @@ tempfile = "3"
 time = { version = "0.3", default-features = false, features = ["formatting", "large-dates", "parsing"] }
 unicode-general-category = "1.1"
 unicode-normalization = "0.1"
-zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs", "ppmd"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs", "ppmd"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

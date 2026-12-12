@@ -228,7 +228,7 @@ impl<R: BufRead + Seek> Source<R> {
                             CompressionMethod::Stored | CompressionMethod::Deflated
                         );
                     entries.push(Entry::new(
-                        entry.name(),
+                        &entry.name()?,
                         entry.size(),
                         entry.is_dir(),
                         entry.is_symlink(),

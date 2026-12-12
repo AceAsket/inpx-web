@@ -64,7 +64,10 @@ async function checkMobileCatalogFilters(browser, base) {
             return body.scrollTop > 0 && lastField.getBoundingClientRect().bottom <= body.getBoundingClientRect().bottom;
         });
         assert.equal(await card.evaluate(element => element.scrollTop), 0, 'Only the filter fields should scroll');
+        // Stop any residual momentum on a non-interactive target before the first control tap.
+        await card.getByRole('heading', {name: 'Фильтры поиска'}).tap();
         await card.getByRole('checkbox', {name: 'Скрывать повторные издания'}).tap();
+        await card.getByRole('checkbox', {name: 'Скрывать повторные издания', checked: true}).waitFor();
         await apply.tap();
         await page.waitForURL(url => new URLSearchParams(url.hash.split('?')[1]).has('hideCopies'));
     } finally {

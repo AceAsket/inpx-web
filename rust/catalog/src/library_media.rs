@@ -705,7 +705,7 @@ pub fn install_remote_inpx(path: &Path, encoded: &str, limit: u64) -> Result<()>
     let archive = zip::ZipArchive::new(file.reopen()?)?;
     if !archive
         .file_names()
-        .any(|name| name.to_ascii_lowercase().ends_with(".inp"))
+        .any(|name| name.is_ok_and(|name| name.to_ascii_lowercase().ends_with(".inp")))
     {
         return Err("Удалённый INPX не содержит записей каталога".into());
     }
