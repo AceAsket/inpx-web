@@ -58,7 +58,7 @@ struct Filter {
 
 pub struct Catalogue {
     pub store: Arc<BookStore>,
-    pub(crate) lookup: LookupIndex,
+    pub(crate) lookup: Arc<LookupIndex>,
     pub(crate) lookup_generation: String,
     pub generation: String,
     pub info: Value,
@@ -66,8 +66,9 @@ pub struct Catalogue {
     pub inpx_hash: String,
     pub index_update: Value,
     pub created: bool,
-    pub(crate) overview_cache: Mutex<crate::catalog_overview::ShelfCache>,
+    pub(crate) overview_cache: crate::catalog_overview::ShelfCache,
     pub(crate) search_orders: Mutex<crate::browser_catalogue::SearchOrders>,
+    pub(crate) opds_order: Mutex<Option<crate::opds_catalogue::CachedEntity>>,
     pub(crate) prepared_browse: Option<PreparedBrowse>,
     pub(crate) recommendation_cache: Mutex<crate::catalog_personal_overview::RecommendationCache>,
     pub(crate) rating_filter: Mutex<Option<Arc<crate::library_media::RatingIndex>>>,
@@ -515,9 +516,10 @@ impl Catalogue {
             inpx_hash: header.inpx_hash,
             index_update: header.index_update,
             created,
-            overview_cache: Mutex::default(),
+            overview_cache: Default::default(),
             recommendation_cache: Mutex::default(),
             search_orders: Mutex::default(),
+            opds_order: Mutex::default(),
             prepared_browse: None,
             rating_filter: Mutex::default(),
             isbn_index: None,
@@ -548,7 +550,7 @@ impl Catalogue {
         Ok(catalogue)
     }
 
-    fn load(directory: &Path, cache_bytes: usize) -> Result<(BookStore, LookupIndex, Header)> {
+    fn load(directory: &Path, cache_bytes: usize) -> Result<(BookStore, Arc<LookupIndex>, Header)> {
         let header_file = File::open(directory.join(METADATA)).map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
                 io::Error::other("Missing native catalogue metadata or legacy JembaDB book table")
@@ -567,7 +569,7 @@ impl Catalogue {
         store.query(serde_json::from_value(
             json!({"generation":header.rust_book_store_generation,"op":"probe"}),
         )?)?;
-        let lookup = LookupIndex::open(&directory.join(LOOKUP))?;
+        let lookup = Arc::clone(store.lookup_index()?);
         lookup.query(LookupRequest {
             generation: header.rust_lookup_generation.clone(),
             query: crate::lookup::LookupQuery::Probe {

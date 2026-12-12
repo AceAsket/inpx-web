@@ -7,9 +7,10 @@ use flate2::{Compression, write::GzEncoder};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming};
 use inpx_catalog::Result;
+use inpx_catalog::book_preview::{OpdsPreview, publication_year};
 use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::opds_access::{Grant, Scope};
-use inpx_catalog::opds_catalogue::{Field, NameQuery};
+use inpx_catalog::opds_catalogue::{EntityRequest, Field, NameQuery};
 use inpx_catalog::reader_state::PublishedReading;
 use inpx_catalog::standalone_catalogue::Catalogue;
 use serde_json::{Value, json};
@@ -212,7 +213,7 @@ impl Opds {
         grant: &Grant,
         reading: Option<&PublishedReading>,
         default_restriction: &GenreFilter,
-        annotation: impl Fn(Vec<Value>) -> Result<HashMap<String, String>>,
+        previews: impl Fn(Vec<Value>) -> Result<HashMap<String, OpdsPreview>>,
     ) -> Result<Response<Body>> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
@@ -253,7 +254,7 @@ impl Opds {
             profile: grant.scope.as_ref(),
             restriction,
         };
-        let rendered = match self.render(catalogue, &page, reading, annotation) {
+        let rendered = match self.render(catalogue, &page, reading, previews) {
             Err(failure) if failure.is::<shelves::Unavailable>() => {
                 return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
             }
@@ -316,7 +317,7 @@ impl Opds {
         guard: RwLockReadGuard<'_, Option<Catalogue>>,
         page: &Page<'_>,
         reading: Option<&PublishedReading>,
-        annotation: impl Fn(Vec<Value>) -> Result<HashMap<String, String>>,
+        previews: impl Fn(Vec<Value>) -> Result<HashMap<String, OpdsPreview>>,
     ) -> Result<Option<(Vec<u8>, &'static str)>> {
         let catalogue = guard.as_ref().ok_or(shelves::Unavailable)?;
         if page.route == "/opensearch" && !page.json {
@@ -379,13 +380,7 @@ impl Opds {
             _ => return Ok(None),
         };
         let is_book = route == "/book";
-        if page.inline_previews
-            && matches!(
-                route,
-                "/author" | "/series" | "/title" | "/reading-progress"
-            )
-            && !feed.entries.is_empty()
-        {
+        if page.inline_previews && route == "/reading-progress" && !feed.entries.is_empty() {
             let current = page.number("page");
             let start = (current - 1).saturating_mul(PREVIEW_PAGE_SIZE);
             let more = start.saturating_add(PREVIEW_PAGE_SIZE) < feed.entries.len();
@@ -420,11 +415,18 @@ impl Opds {
                 .into_iter()
                 .filter(|row| page.restriction.allows_book_value(row))
                 .collect();
-            let mut annotations = annotation(rows)?;
+            let previews = previews(rows)?;
             for item in &mut feed.entries {
-                let Some(mut body) = annotations.remove(&item.uid) else {
+                let Some(preview) = previews.get(&item.uid) else {
                     continue;
                 };
+                if let Some(book) = &mut item.book {
+                    book.published_year = preview.published_year.or(book.published_year);
+                }
+                if preview.annotation.is_empty() {
+                    continue;
+                }
+                let mut body = preview.annotation.clone();
                 if let Some(existing) = &item.description {
                     body.push_str("\n\n");
                     body.push_str(&existing.body);
@@ -613,41 +615,27 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
     };
     let all = !page.text("all").is_empty();
     if !series.is_empty() || raw.starts_with('=') {
-        let key = if series.is_empty() {
-            raw.to_owned()
+        let current = page.number("page");
+        let range = if page.inline_previews {
+            let start = (current - 1).saturating_mul(PREVIEW_PAGE_SIZE);
+            start..start.saturating_add(PREVIEW_PAGE_SIZE)
         } else {
-            format!("={series}")
+            0..usize::MAX
         };
-        let query = NameQuery::parse(&key)?;
-        let field = if series.is_empty() {
-            kind.field
-        } else {
-            Field::Series
+        let request = EntityRequest {
+            field: if series.is_empty() {
+                kind.field
+            } else {
+                Field::Series
+            },
+            name: if series.is_empty() { &raw[1..] } else { series },
+            genre: if all { "" } else { genre },
+            author: (!series.is_empty() && !all && !raw.is_empty())
+                .then(|| raw.trim_start_matches('=')),
+            restriction: page.restriction,
         };
-        let rows = catalogue.opds_entity_restricted(
-            field,
-            &query,
-            if all { "" } else { genre },
-            page.restriction,
-        )?;
-        let mut books: Vec<_> = rows.into_iter().map(Value::Object).collect();
-        let series_listing = kind.key == "series" || !series.is_empty();
-        let initial = books.len();
-        if !series.is_empty() && !all && !raw.is_empty() {
-            let author = raw.trim_start_matches('=').to_lowercase();
-            books.retain(|book| {
-                authors(book)
-                    .iter()
-                    .any(|name| name.to_lowercase() == author)
-            });
-        }
-        if series_listing
-            && !all
-            && (initial > books.len()
-                || !genre.is_empty()
-                    && catalogue.opds_entity_count_restricted(field, &query, page.restriction)?
-                        > books.len())
-        {
+        let listing = catalogue.opds_entity_page(request, range.clone())?;
+        if listing.filtered_series {
             let mut args = vec![(kind.key, raw), ("all", "1")];
             if !series.is_empty() {
                 args.push(("series", series));
@@ -655,35 +643,21 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
             feed.navigation
                 .push(page.nav("[Все книги серии]", route, &args));
         }
-        books.sort_by(|a, b| {
-            let order = if series_listing {
-                number(a).total_cmp(&number(b))
-            } else {
-                std::cmp::Ordering::Equal
-            };
-            order
-                .then_with(|| {
-                    field_text(a, "title")
-                        .to_lowercase()
-                        .cmp(&field_text(b, "title").to_lowercase())
-                })
-                .then_with(|| field_text(a, "ext").cmp(field_text(b, "ext")))
-        });
-        let mut shown_series = HashSet::new();
-        for book in &books {
-            let collection = field_text(book, "series");
-            if kind.key == "author" && series.is_empty() && !collection.is_empty() {
-                if shown_series.insert(collection) {
-                    feed.navigation.push(page.nav(
-                        format!("Серия: {collection}"),
-                        route,
-                        &[("author", raw), ("series", collection), ("genre", genre)],
-                    ));
-                }
-            } else {
-                feed.entries
-                    .push(entry(book, kind.key != "author" || !series.is_empty()));
-            }
+        for collection in listing.series {
+            feed.navigation.push(page.nav(
+                format!("Серия: {collection}"),
+                route,
+                &[("author", raw), ("series", &collection), ("genre", genre)],
+            ));
+        }
+        for book in listing.books {
+            feed.entries.push(entry(
+                &Value::Object(book),
+                kind.key != "author" || !series.is_empty(),
+            ));
+        }
+        if page.inline_previews && listing.total > 0 {
+            page.pages(&mut feed, "page", current, range.end < listing.total);
         }
         return Ok(feed);
     }
@@ -714,13 +688,6 @@ fn entity_label(kind: Entity, label: String, grouped: bool) -> String {
     } else {
         label
     }
-}
-
-fn number(row: &Value) -> f64 {
-    row["serno"]
-        .as_f64()
-        .filter(|value| *value > 0.0)
-        .unwrap_or(f64::MAX)
 }
 
 fn authors(row: &Value) -> Vec<String> {
@@ -760,6 +727,7 @@ fn entry(row: &Value, listing: bool) -> Entry {
         extension,
         series: series.into(),
         position,
+        published_year: publication_year(row),
     });
     let subjects = field_text(row, "genre")
         .split([':', ','])
@@ -976,6 +944,10 @@ fn render_atom(
             if single_entry { "self" } else { "alternate" },
             ATOM_ENTRY,
         ));
+        let published_year = book
+            .book
+            .as_ref()
+            .and_then(|edition| edition.published_year);
         if let Some(edition) = book.book {
             let uid = urls::component(&book.uid);
             links.extend(acquisition(&context, &uid, &edition.extension));
@@ -986,7 +958,11 @@ fn render_atom(
                     if let Some(position) = edition.position {
                         line.push_str(&format!(" · Том {position}"));
                     }
-                    content.push(line);
+                    if published_year.is_some() {
+                        content.insert(0, line);
+                    } else {
+                        content.push(line);
+                    }
                 }
                 links.push(Link::new(
                     context.catalog("/series", Some(("series", &format!("={}", edition.series)))),
@@ -1004,6 +980,10 @@ fn render_atom(
             "updated":updated,"category":subjects,"link":links.into_iter().map(xml_link).collect::<Vec<_>>()});
         if !book.language.is_empty() {
             item["dc:language"] = json!(xml_text(&book.language));
+        }
+        if let Some(year) = published_year {
+            item["dc:issued"] = json!(xml_text(&year.to_string()));
+            content.insert(0, format!("Год: {year}"));
         }
         if !content.is_empty() {
             item["content"] =

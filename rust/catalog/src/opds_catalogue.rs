@@ -1,9 +1,13 @@
 //! Public catalogue queries over the same book, name and facet indexes as the API.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 use inpx_reader::Record;
+use once_cell::sync::OnceCell;
 use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
 
 use crate::Result;
 use crate::catalog_text;
@@ -12,6 +16,56 @@ use crate::lookup_discovery::SelectedBooks;
 use crate::standalone_catalogue::Catalogue;
 
 pub use crate::lookup::Table as Field;
+
+pub struct EntityRequest<'a> {
+    pub field: Field,
+    pub name: &'a str,
+    pub genre: &'a str,
+    pub author: Option<&'a str>,
+    pub restriction: &'a GenreFilter,
+}
+
+pub struct EntityPage {
+    pub books: Vec<Record>,
+    pub series: Vec<String>,
+    pub total: usize,
+    pub filtered_series: bool,
+}
+
+// Keep only the last listing per catalogue. Adjacent pages share its ranking.
+pub(crate) struct CachedEntity {
+    key: String,
+    order: Arc<OnceCell<EntityOrder>>,
+}
+
+struct EntityOrder {
+    ids: Vec<u32>,
+    series: Vec<String>,
+    filtered_series: bool,
+}
+
+struct EntityRank {
+    volume: f64,
+    title: Box<str>,
+    ext: Box<str>,
+    position: usize,
+    id: u32,
+    collection: Option<Box<str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EntityRow<'a> {
+    #[serde(borrow)]
+    title: Cow<'a, str>,
+    #[serde(borrow)]
+    ext: Cow<'a, str>,
+    #[serde(borrow)]
+    author: Cow<'a, str>,
+    #[serde(borrow)]
+    series: Cow<'a, str>,
+    serno: Option<f64>,
+}
 
 const INITIALS: &str = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяabcdefghijklmnopqrstuvwxyz";
 const GROUP_THRESHOLD: usize = 50;
@@ -212,6 +266,135 @@ impl Catalogue {
         let selected = self.opds_selection(genre, restriction)?;
         let ids = self.opds_matching_books(field, query, &selected)?;
         self.store.catalogue_rows(&self.generation, ids)
+    }
+
+    pub fn opds_entity_page(
+        &self,
+        request: EntityRequest<'_>,
+        range: Range<usize>,
+    ) -> Result<EntityPage> {
+        self.check_lease()?;
+        let key = serde_json::to_string(&(
+            request.field.name(),
+            request.name,
+            request.genre,
+            request.author,
+            request.restriction.cache_key(),
+        ))?;
+        let cell = {
+            let mut last = self
+                .opds_order
+                .lock()
+                .map_err(|_| "OPDS order unavailable")?;
+            if last.as_ref().is_none_or(|old| old.key != key) {
+                *last = Some(CachedEntity {
+                    key,
+                    order: Arc::default(),
+                });
+            }
+            last.as_ref().unwrap().order.clone()
+        };
+        let order = cell.get_or_try_init(|| self.rank_entity(&request))?;
+        let total = order.ids.len();
+        let ids = order
+            .ids
+            .get(range.start..range.end.min(total))
+            .unwrap_or_default();
+        let page = EntityPage {
+            books: self.store.catalogue_rows(&self.generation, ids.to_vec())?,
+            total,
+            series: order.series.clone(),
+            filtered_series: order.filtered_series,
+        };
+        let bytes = order.ids.capacity() * size_of::<u32>()
+            + order.series.capacity() * size_of::<String>()
+            + order.series.iter().map(String::capacity).sum::<usize>();
+        if bytes > self.store.budget.opds {
+            let mut last = self
+                .opds_order
+                .lock()
+                .map_err(|_| "OPDS order unavailable")?;
+            if last
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(&old.order, &cell))
+            {
+                *last = None;
+            }
+        }
+        Ok(page)
+    }
+
+    fn rank_entity(&self, request: &EntityRequest<'_>) -> Result<EntityOrder> {
+        let EntityRequest {
+            field,
+            name,
+            genre,
+            author,
+            restriction,
+        } = *request;
+        let query = NameQuery::Exact(name.to_lowercase());
+        let selected = self.opds_selection(genre, restriction)?;
+        let mut ids = self.opds_matching_books(field, &query, &selected)?;
+        let mut ranked = Vec::with_capacity(ids.len());
+        let mut filtered_series = false;
+        let author = author.map(str::to_lowercase);
+        // Read only sort and grouping fields. Preserve posting order for exact ties.
+        self.store
+            .visit_search_rows(&self.generation, Some(&ids), |id, bytes| {
+                let row: EntityRow = serde_json::from_slice(bytes)?;
+                if let Some(author) = &author
+                    && !row
+                        .author
+                        .split([':', ','])
+                        .map(str::trim)
+                        .any(|s| !s.is_empty() && s.to_lowercase() == *author)
+                {
+                    filtered_series = true;
+                    return Ok(());
+                }
+                let volume = if field == Field::Series {
+                    row.serno.filter(|n| *n > 0.0).unwrap_or(f64::MAX)
+                } else {
+                    0.0
+                };
+                let collection = (field == Field::Author && !row.series.is_empty())
+                    .then(|| row.series.into_owned().into_boxed_str());
+                ranked.push(EntityRank {
+                    volume,
+                    title: row.title.to_lowercase().into_boxed_str(),
+                    ext: row.ext.into_owned().into_boxed_str(),
+                    position: ranked.len(),
+                    id,
+                    collection,
+                });
+                Ok(())
+            })?;
+        if field == Field::Series && !filtered_series && !genre.is_empty() {
+            filtered_series =
+                self.opds_entity_count_restricted(field, &query, restriction)? > ranked.len();
+        }
+        ranked.sort_unstable_by(|a, b| {
+            a.volume
+                .total_cmp(&b.volume)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.ext.cmp(&b.ext))
+                .then_with(|| a.position.cmp(&b.position))
+        });
+        ids.clear();
+        let mut series = indexmap::IndexSet::new();
+        for book in ranked {
+            if let Some(name) = book.collection {
+                series.insert(name.into_string());
+            } else {
+                ids.push(book.id);
+            }
+        }
+        ids.shrink_to_fit();
+        Ok(EntityOrder {
+            ids,
+            series: series.into_iter().collect(),
+            filtered_series,
+        })
     }
 
     pub fn opds_entity_count(&self, field: Field, query: &NameQuery) -> Result<usize> {

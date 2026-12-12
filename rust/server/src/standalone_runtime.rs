@@ -207,6 +207,7 @@ pub(super) fn patch(value: &Value) -> Result<Value> {
                 .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
         };
         let checked = match key.as_str() {
+            "lowMemoryMode" if value.is_null() => Some(Value::Null),
             "conversionEnabled"
             | "logToFile"
             | "extendedSearch"
@@ -391,7 +392,8 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
     }
     let logging = super::logging::view();
     let active_index = state.index.files();
-    let next_index = state.settings.index_files(config);
+    let policy = state.resources.policy();
+    let next_index = state.settings.index_files(config, policy.selected.id);
     let limits = state.socket.limits();
     settings["wsMessageLimitMb"] = ((limits.message as u64) / MIB).into();
     settings["importLimitMb"] = ((limits.import as u64) / MIB).into();
@@ -477,7 +479,7 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
         "indexOptions":{"filter":active_index.filter,"lowMemory":active_index.low_memory,
             "pending":active_index.filter != next_index.filter || active_index.low_memory != next_index.low_memory},
         "djxl":state.downloads.covers.has_djxl(), "ttsActive":state.speech.enabled(), "tools":tools,
-        "limits":state.resources.policy().selected.limits
+        "limits":policy.selected.limits
     })
 }
 

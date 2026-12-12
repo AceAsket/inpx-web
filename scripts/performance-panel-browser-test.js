@@ -34,6 +34,7 @@ const MiB=1024**2;
         },preferenceKey);
         page=await context.newPage();
         const errors=[],requests=[];let storedProfile=null,reads=0,sourceIds=['one','two'],legacy=false,compare=false,jobState='idle';
+        let lowMemoryMode=null, memoryLocked=false;
         const report=()=>({schema:legacy ? 1:2,legacy,mode:'custom',measuredAt:'2026-11-07T10:00:00.000Z',source:{id:'one',name:'Первое хранилище'},
             machine:{memoryScope:'cgroup'},confidence:'partial',criteria:{probeP95Ms:100,timerLagP95Ms:100,memoryRatio:.85,minProbeSamples:5},
             recommendation:{profile:'balanced',measured:false},rows:[{profile:'custom',completed:true,limits:{total:8,images:4,reviews:8,conversions:3},
@@ -54,6 +55,7 @@ const MiB=1024**2;
                             probeP95Ms:[12,8,19][i],peakMemory:[429,470,526][i]*MiB}));
                     }
                     value={machine:{cpu:4,memoryLimit:2048*MiB,memoryUsed:700*MiB,memoryScope:'cgroup',cpuUsageUs:reads*100000},
+                        indexMemory:{active:false,selected:lowMemoryMode,byProfile:false,next:memoryLocked || !!lowMemoryMode,locked:memoryLocked},
                         processMemory:{rss:100*MiB},runtime:{active:0,queued:0},databaseCache:{available:true},report:saved,
                         job:jobState==='idle' ? null:{state:jobState,stage:'Готово',progress:0,message:jobState==='failed' ? 'Предыдущая попытка не завершилась':''},
                         recommendation:{profile:'balanced',measured:false,reason:'Рекомендация не меняет параметры теста.'},
@@ -65,6 +67,11 @@ const MiB=1024**2;
                                 {id:'performance',name:'Производительный',limits:{total:6,images:3,reviews:6,conversions:3}},
                                 {id:'unlimited',name:'Без ограничений',limits:{total:null,images:null,reviews:null,conversions:null}}]}};
                 } else if(request.action==='set-admin-resource-profile') {storedProfile=request.profile;value={success:true};}
+                else if(request.action==='update-admin-runtime' && Object.hasOwn(request.settings,'lowMemoryMode')) {
+                    assert(!memoryLocked);
+                    lowMemoryMode=request.settings.lowMemoryMode;
+                    value={runtime:{}};
+                }
                 else if(request.action==='start-admin-benchmark') {requests.push(request.options);value={job:{state:'completed'}};}
                 else if(request.action==='cancel-admin-benchmark')value={job:{state:'cancelled'}};
                 else {server.send(message);return;}
@@ -88,6 +95,24 @@ const MiB=1024**2;
         const choice=panel.getByLabel('Режим проверки',{exact:true}), source=panel.getByLabel('Хранилище',{exact:true});
         const close=()=>page.getByRole('button',{name:'OK',exact:true}).click();
         await open();
+        const memory=panel.getByLabel('Экономия памяти при индексации',{exact:true});
+        assert.equal(await memory.inputValue(),'auto');
+        for(const [choice,expected] of [['on',true],['off',false],['auto',null]]) {
+            await memory.selectOption(choice);
+            await page.waitForFunction(()=>document.querySelector('#performance-index-memory')?.disabled===false);
+            assert.equal(lowMemoryMode,expected);
+            assert.equal(await memory.inputValue(),choice);
+            assert.equal(await panel.getByText(/Новый режим применится/).count(),Number(expected===true));
+        }
+        memoryLocked=true;
+        const refreshMemory=panel.getByRole('button',{name:'Обновить показатели производительности'});
+        await refreshMemory.click();
+        await panel.getByText('INPX_LOW_MEMORY_MODE',{exact:true}).waitFor();
+        assert(await memory.isDisabled());
+        assert.equal(await memory.inputValue(),'on');
+        memoryLocked=false;
+        await refreshMemory.click();
+        await page.waitForFunction(()=>document.querySelector('#performance-index-memory')?.disabled===false);
         assert.equal(await choice.inputValue(),'balanced','Another profile draft must not become the admin test selection');
         await choice.selectOption('economy');await panel.getByTestId('performance-start').click();
         assert.deepEqual(requests.at(-1),{sourceId:'one',mode:'profile',profileId:'economy'});

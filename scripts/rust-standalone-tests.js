@@ -2826,6 +2826,17 @@ async function verifyRuntimeSettings(binary, root) {
             } finally {reconnected.close();}
 
             const filter = join(data,'test-filter.json');
+            const memory = async() => (await admin.send('get-admin-performance',identity)).indexMemory;
+            assert.equal((await memory()).selected,null);
+            assert.match((await save({lowMemoryMode:'false'})).error,/lowMemoryMode/);
+            assert((await admin.send('set-admin-resource-profile',{...identity,profile:'economy'})).success);
+            assert.deepEqual(await memory(), {active:false,byProfile:true,selected:null,next:true,locked:false});
+            await save({lowMemoryMode:false});
+            assert.equal((await memory()).next,false);
+            await save({lowMemoryMode:null});
+            assert.equal((await memory()).next,true);
+            assert((await admin.send('set-admin-resource-profile',{...identity,profile:'balanced'})).success);
+            assert.equal((await memory()).next,false);
             await fs.writeFile(filter, '{');
             assert.match((await save({inpxFilterFile:filter})).error, /Фильтр INPX/);
             await fs.writeFile(filter, JSON.stringify({includeAuthors:['Несуществующий автор для теста']}));
@@ -2838,10 +2849,11 @@ async function verifyRuntimeSettings(binary, root) {
                 config => config.adminRuntime?.indexOptions?.filter === filter
                     && config.adminRuntime.indexOptions.lowMemory && !config.adminRuntime.indexOptions.pending,
                 'The new index options did not become active');
+            assert.deepEqual(await memory(), {active:true,byProfile:false,selected:true,next:true,locked:false});
             assert.equal((await search()).totalFound, 0);
         } finally { guest.close(); admin.close(); }
     } finally { await server.stop(); }
-    const lockedLog = await start(binary, [...args,'--log-level=error'], {INPX_LOG_LEVEL:'warn',INPX_WS_MESSAGE_LIMIT_MB:'3'});
+    const lockedLog = await start(binary, [...args,'--log-level=error'], {INPX_LOG_LEVEL:'warn',INPX_WS_MESSAGE_LIMIT_MB:'3',INPX_LOW_MEMORY_MODE:'false'});
     try {
         const admin = await connect(lockedLog.url);
         try {
@@ -2850,6 +2862,9 @@ async function verifyRuntimeSettings(binary, root) {
             assert.equal(config.adminRuntime.logging.effectiveLevel,'error');
             assert.equal(config.adminRuntime.locked.logLevel,'--log-level');
             assert.equal(config.adminRuntime.settings.wsMessageLimitMb,3);
+            const memory = (await admin.send('get-admin-performance',identity)).indexMemory;
+            assert.deepEqual(memory, {active:false,byProfile:false,selected:true,next:false,locked:true});
+            assert.match((await admin.send('update-admin-runtime',{...identity,settings:{lowMemoryMode:true}})).error,/INPX_LOW_MEMORY_MODE/);
             assert.match((await admin.send('update-admin-runtime',{...identity,settings:{},debugLogging:true})).error,/--log-level/);
         } finally {admin.close();}
     } finally { await lockedLog.stop(); }

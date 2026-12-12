@@ -1,16 +1,16 @@
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use super::{Book, Source, open, preview, preview_format};
+use super::{Book, Failure, Source, open, preview, preview_format, publication_year};
 use crate::Result;
-use crate::book_source::Input;
+use crate::book_source::{Folder, Input, member_name};
 use crate::file_stamp::{FileStamp, stamp};
 
 // Each annotation already has a 6000 UTF-16 code unit limit in the parser.
 const CAPACITY: usize = 256;
+const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(PartialEq, Eq)]
 struct Key {
@@ -20,19 +20,108 @@ struct Key {
     format: &'static str,
 }
 
-// None means the book still needs reading. An empty string is a verified empty annotation.
-type Entry = Arc<Mutex<Option<String>>>;
-
-struct ArchivePage {
-    path: PathBuf,
-    version: FileStamp,
-    file: File,
-    members: Vec<(String, Entry)>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpdsPreview {
+    pub annotation: String,
+    pub published_year: Option<u16>,
 }
 
-fn annotation(value: &serde_json::Value) -> Option<String> {
-    let text = value["annotation"].as_str().unwrap_or_default();
-    (!text.is_empty() || value["annotationStatus"] == "empty").then(|| text.to_owned())
+#[derive(Default)]
+enum Cached {
+    #[default]
+    Pending,
+    Ready(OpdsPreview),
+    RetryAfter(Instant),
+}
+
+type Entry = Arc<Mutex<Cached>>;
+
+struct Member<'a> {
+    uid: &'a str,
+    name: String,
+    format: &'static str,
+}
+
+impl Cached {
+    fn needs_read(&self) -> bool {
+        match self {
+            Self::Pending => true,
+            Self::Ready(_) => false,
+            Self::RetryAfter(until) => Instant::now() >= *until,
+        }
+    }
+
+    fn result(&self) -> Option<OpdsPreview> {
+        match self {
+            Self::Ready(value)
+                if !value.annotation.is_empty() || value.published_year.is_some() =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn from_read(result: std::result::Result<serde_json::Value, Failure>) -> Self {
+        match result {
+            Ok(value) if value["annotationStatus"] == "unavailable" => Self::retry_later(),
+            Ok(value) => {
+                let annotation = value["annotation"].as_str().unwrap_or_default();
+                let published_year = publication_year(&value);
+                if annotation.is_empty()
+                    && published_year.is_none()
+                    && value["annotationStatus"] != "empty"
+                {
+                    return Self::Pending;
+                }
+                Self::Ready(OpdsPreview {
+                    annotation: annotation.into(),
+                    published_year,
+                })
+            }
+            Err(error) => Self::failed(&error),
+        }
+    }
+
+    fn retry_later() -> Self {
+        Self::RetryAfter(Instant::now() + RETRY_DELAY)
+    }
+
+    // Only failures tied to the stamped file/member should suppress another extraction.
+    // Busy slots, memory pressure and transient filesystem errors must remain retryable.
+    fn failed(error: &Failure) -> Self {
+        use sevenz_rust2::Error as SevenError;
+        use std::io::{Error, ErrorKind};
+        use zip::result::ZipError;
+        let corrupt =
+            |io: &Error| matches!(io.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof);
+        let permanent = match error {
+            Failure::Missing | Failure::InvalidType | Failure::Unsupported => true,
+            Failure::DecoderMemory { .. } | Failure::Limit => false,
+            Failure::Other(error) => {
+                if let Some(io) = error.downcast_ref::<Error>() {
+                    corrupt(io)
+                } else if let Some(zip) = error.downcast_ref::<ZipError>() {
+                    match zip {
+                        ZipError::Io(io) => corrupt(io),
+                        _ => true,
+                    }
+                } else if let Some(seven) = error.downcast_ref::<SevenError>() {
+                    match seven {
+                        SevenError::Io(io, _) | SevenError::FileOpen(io, _) => corrupt(io),
+                        _ => true,
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if permanent {
+            Self::retry_later()
+        } else {
+            Self::Pending
+        }
+    }
 }
 
 #[derive(Default)]
@@ -41,13 +130,7 @@ pub struct AnnotationCache {
 }
 
 impl AnnotationCache {
-    fn entry(&self, input: &Input, format: &'static str, version: FileStamp) -> Entry {
-        let key = Key {
-            path: input.path.clone(),
-            member: input.member.clone(),
-            version,
-            format,
-        };
+    fn entry(&self, key: Key) -> Entry {
         let mut entries = self.entries.lock().expect("annotation cache");
         let entry = if let Some(i) = entries.iter().position(|(existing, _)| existing == &key) {
             entries.remove(i).unwrap().1
@@ -66,7 +149,7 @@ impl AnnotationCache {
         book: &Book,
         sources: &[Source],
         acquire: impl FnOnce() -> Result<P>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<OpdsPreview>> {
         let Some(format) = preview_format(&book.ext) else {
             return Ok(None);
         };
@@ -81,21 +164,24 @@ impl AnnotationCache {
         input: Input,
         format: &'static str,
         acquire: impl FnOnce() -> Result<P>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<OpdsPreview>> {
         let entry = stamp(&input.file)
-            .map(|version| self.entry(&input, format, version))
+            .map(|version| {
+                self.entry(Key {
+                    path: input.path.clone(),
+                    member: input.member.clone(),
+                    version,
+                    format,
+                })
+            })
             .unwrap_or_default();
         // Only readers of this particular book wait for its first extraction.
         let mut cached = entry.lock().expect("cached annotation");
-        if let Some(text) = cached.as_ref() {
-            return Ok((!text.is_empty()).then(|| text.clone()));
+        if cached.needs_read() {
+            let _permit = acquire()?;
+            *cached = Cached::from_read(preview(input, format));
         }
-        let _permit = acquire()?;
-        let Ok(value) = preview(input, format) else {
-            return Ok(None);
-        };
-        *cached = annotation(&value);
-        Ok(cached.clone().filter(|text| !text.is_empty()))
+        Ok(cached.result())
     }
 
     pub fn read_page<P>(
@@ -103,79 +189,107 @@ impl AnnotationCache {
         books: &[Book],
         sources: &[Source],
         acquire: impl Fn() -> Result<P>,
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<HashMap<String, OpdsPreview>> {
         let mut result = HashMap::new();
-        let mut archives: Vec<ArchivePage> = Vec::new();
-        let mut pending = Vec::new();
+        let mut folders = HashMap::new();
         for book in books {
-            if books.len() == 1 || preview_format(&book.ext) != Some("fb2") {
-                if let Some(text) = self.read(book, sources, &acquire)? {
-                    result.insert(book.uid.clone(), text);
-                }
-                continue;
-            }
-            let Ok(input) = open(book, sources) else {
+            let (Some(format), Some(source)) = (preview_format(&book.ext), book.source(sources))
+            else {
                 continue;
             };
-            let (Some(member), Ok(version)) = (input.member.as_ref(), stamp(&input.file)) else {
-                if let Some(text) = self.read_input(input, "fb2", &acquire)? {
-                    result.insert(book.uid.clone(), text);
-                }
+            let Ok(name) = member_name(&format!("{}.{}", book.file, book.ext)) else {
                 continue;
             };
-            let entry = self.entry(&input, "fb2", version.clone());
-            pending.push((&book.uid, entry.clone()));
-            if entry.lock().expect("cached annotation").is_some() {
-                continue;
-            }
-            if let Some(page) = archives
-                .iter_mut()
-                .find(|p| p.path == input.path && p.version == version)
-            {
-                page.members.push((member.clone(), entry));
-            } else {
-                archives.push(ArchivePage {
-                    path: input.path,
-                    version,
-                    file: input.file,
-                    members: vec![(member.clone(), entry)],
+            folders
+                .entry((&source.lib_dir, &book.folder))
+                .or_insert_with(Vec::new)
+                .push(Member {
+                    uid: &book.uid,
+                    name,
+                    format,
                 });
+        }
+        let mut archives = HashMap::new();
+        for ((root, name), members) in folders {
+            let Ok(folder) = Folder::resolve(root, name) else {
+                continue;
+            };
+            if folder.archived {
+                // Use canonical paths so ZIP-to-7z aliases share one open file too.
+                archives
+                    .entry(folder.path.clone())
+                    .or_insert_with(|| (folder, Vec::new()))
+                    .1
+                    .extend(members);
+            } else {
+                for member in members {
+                    if let Ok(input) = folder.open(member.name)
+                        && let Some(data) = self.read_input(input, member.format, &acquire)?
+                    {
+                        result.insert(member.uid.to_owned(), data);
+                    }
+                }
             }
         }
-        for mut page in archives {
-            // Concurrent pages can overlap in arbitrary order, and a book can
-            // appear twice. Lock each entry once and always in the same order.
-            page.members
-                .sort_unstable_by_key(|(_, entry)| Arc::as_ptr(entry));
-            page.members.dedup_by_key(|(_, entry)| Arc::as_ptr(entry));
-            let (members, mut slots): (Vec<_>, Vec<_>) = page
-                .members
+        let mut pending = Vec::new();
+        for (path, (folder, books)) in archives {
+            let Ok(file) = folder.open_archive() else {
+                continue;
+            };
+            let version = stamp(&file).ok();
+            let mut reads = Vec::new();
+            for member in books {
+                let entry = version
+                    .as_ref()
+                    .map(|version| {
+                        self.entry(Key {
+                            path: path.clone(),
+                            member: Some(member.name.clone()),
+                            version: version.clone(),
+                            format: member.format,
+                        })
+                    })
+                    .unwrap_or_default();
+                pending.push((member.uid, entry.clone()));
+                if entry.lock().expect("cached annotation").needs_read() {
+                    reads.push((member, entry));
+                }
+            }
+            // Overlapping pages must acquire locks in the same order, once per entry.
+            reads.sort_unstable_by_key(|(_, entry)| Arc::as_ptr(entry));
+            reads.dedup_by_key(|(_, entry)| Arc::as_ptr(entry));
+            let (members, mut slots): (Vec<_>, Vec<_>) = reads
                 .iter()
-                .filter_map(|(name, entry)| {
+                .filter_map(|(member, entry)| {
                     let slot = entry.lock().expect("cached annotation");
-                    slot.is_none().then_some((name.as_str(), slot))
+                    slot.needs_read()
+                        .then_some((member.name.as_str(), (member.format, slot)))
                 })
                 .unzip();
             if members.is_empty() {
                 continue;
             }
             let _permit = acquire()?;
-            let _ = crate::book_archive::visit_fb2_members(
-                &page.path,
-                page.file,
-                &members,
-                |i, reader| {
-                    if let Ok(value) = super::fb2(BufReader::new(reader)) {
-                        *slots[i] = annotation(&value);
+            let extraction =
+                crate::book_archive::visit_preview_members(&path, file, &members, |i, reader| {
+                    let (format, slot) = &mut slots[i];
+                    **slot = match reader {
+                        Ok((size, reader)) => {
+                            Cached::from_read(super::member_preview(format, size, reader))
+                        }
+                        Err(error) => Cached::failed(error),
                     }
-                },
-            );
+                });
+            if let Err(error) = extraction {
+                // The archive directory itself could not be opened.
+                for (_, mut slot) in slots {
+                    *slot = Cached::failed(&error);
+                }
+            }
         }
         for (uid, entry) in pending {
-            if let Some(text) = entry.lock().expect("cached annotation").as_ref()
-                && !text.is_empty()
-            {
-                result.insert(uid.clone(), text.clone());
+            if let Some(preview) = entry.lock().expect("cached annotation").result() {
+                result.insert(uid.to_owned(), preview);
             }
         }
         Ok(result)
@@ -187,6 +301,28 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn retries_expire_and_do_not_hide_transient_failures() {
+        use std::io::{Error, ErrorKind};
+        assert!(!Cached::failed(&Failure::Missing).needs_read());
+        assert!(Cached::RetryAfter(Instant::now()).needs_read());
+        for error in [
+            Failure::Limit,
+            Failure::DecoderMemory {
+                needed: 2,
+                limit: 1,
+            },
+            Error::from(ErrorKind::TimedOut).into(),
+            Error::from(ErrorKind::PermissionDenied).into(),
+            zip::result::ZipError::Io(Error::from(ErrorKind::Interrupted)).into(),
+        ] {
+            assert!(Cached::failed(&error).needs_read());
+        }
+        assert!(
+            !Cached::failed(&sevenz_rust2::Error::ChecksumVerificationFailed.into()).needs_read()
+        );
+    }
 
     #[test]
     fn retries_busy_reads_and_reuses_only_the_current_file_version() -> Result<()> {
@@ -218,7 +354,10 @@ mod tests {
                     .read(&book, &sources, || Err::<(), _>("busy".into()))
                     .is_err()
             );
-            let expected = (!text.is_empty()).then(|| text.to_owned());
+            let expected = (!text.is_empty()).then(|| OpdsPreview {
+                annotation: text.into(),
+                published_year: None,
+            });
             assert_eq!(cache.read(&book, &sources, || Ok(()))?, expected);
             assert_eq!(
                 cache.read::<()>(&book, &sources, || panic!("cache hit took an archive slot"))?,

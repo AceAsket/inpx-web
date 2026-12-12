@@ -25,7 +25,20 @@ pub(crate) fn write_table<'a>(
     name: &str,
     rows: impl ExactSizeIterator<Item = StagedPosting<'a>>,
 ) -> Result<()> {
-    let count = rows.len();
+    write_stream(directory, name, rows.len(), |emit| {
+        for row in rows {
+            emit(row)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn write_stream(
+    directory: &Path,
+    name: &str,
+    count: usize,
+    produce: impl FnOnce(&mut dyn FnMut(StagedPosting<'_>) -> Result<()>) -> Result<()>,
+) -> Result<()> {
     let mut packed = BufWriter::with_capacity(128 * 1024, File::create_new(directory.join(name))?);
     packed.write_all(MAGIC)?;
     packed.write_all(&u32::try_from(count)?.to_le_bytes())?;
@@ -35,7 +48,8 @@ pub(crate) fn write_table<'a>(
     );
     let mut json = serde_json::Serializer::new(&mut labels);
     let mut sequence = json.serialize_seq(Some(count))?;
-    for row in rows {
+    let mut written = 0;
+    produce(&mut |row| {
         let lengths = [
             u32::try_from(row.id)?,
             u32::try_from(row.label.len())?,
@@ -53,6 +67,11 @@ pub(crate) fn write_table<'a>(
             packed.write_all(&book.to_le_bytes())?;
         }
         sequence.serialize_element(row.label)?;
+        written += 1;
+        Ok(())
+    })?;
+    if written != count {
+        return Err("incomplete staged posting table".into());
     }
     sequence.end()?;
     labels.flush()?;

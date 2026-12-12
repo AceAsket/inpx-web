@@ -241,7 +241,16 @@ impl Benchmark {
 
     pub(super) fn snapshot(&self, state: &State) -> Result<Value> {
         let machine = Machine::sample();
-        let settings = Settings::new(&state.resources, &state.settings.snapshot());
+        let config = state.settings.snapshot();
+        let settings = Settings::new(&state.resources, &config);
+        let profile = settings.budget.selected.id;
+        let memory = json!({
+            "selected":config["lowMemoryMode"].as_bool(),
+            "byProfile":profile == "economy",
+            "active":state.index.files().low_memory,
+            "next":crate::standalone::settings::low_memory(&config, profile),
+            "locked":std::env::var("INPX_LOW_MEMORY_MODE").is_ok()
+        });
         let sources = state.index.sources();
         let mut report = self.report.lock().expect("benchmark report").clone();
         let mut recommendation = provisional(
@@ -282,7 +291,7 @@ impl Benchmark {
         let process_cpu = process::cpu()
             .map(|(user, system)| json!({"user":user*1_000_000.0,"system":system*1_000_000.0}));
         Ok(
-            json!({"settings":settings.view(),"benchmarkSampleSize":ITEMS,"machine":machine.view(),"runtime":state.resources.runtime(),
+            json!({"settings":settings.view(),"indexMemory":memory,"benchmarkSampleSize":ITEMS,"machine":machine.view(),"runtime":state.resources.runtime(),
             "sources":sources.iter().filter(|source| !source.lib_dir.as_os_str().is_empty())
                 .map(|source| json!({"id":source.id,"name":source.name})).collect::<Vec<_>>(),
             "job":self.view(),"report":report,"recommendation":recommendation,"databaseCache":cache,

@@ -6,6 +6,7 @@ const Fb2Parser = require('../fb2/Fb2Parser');
 const {safeHtml} = require('../../../shared/safeHtml');
 const he = require('he');
 const acquisitionLinks = require('./AcquisitionLinks');
+const {year} = require('../../../shared/BookPreview');
 
 const navigationType = 'application/atom+xml;profile=opds-catalog;kind=navigation';
 
@@ -233,11 +234,14 @@ class BookPage extends BasePage {
                 let content = '';
                 let ann = '';
                 let info = '';
+                let issued = year(bookInfo.book.publishedYear) || year(bookInfo.book.year);
                 const collections = new Map();
                 //fb2 info
                 if (bookInfo.fb2) {
                     const parser = new Fb2Parser(bookInfo.fb2);
                     const infoObj = parser.bookInfo();
+                    issued = year(infoObj.publishInfo?.year) || year(parser.attrs('/description/title-info/date')?.value)
+                        || year(infoObj.titleInfo?.date) || issued;
 
                     if (infoObj.titleInfo) {
                         for (const series of infoObj.titleInfo.sequence || []) {
@@ -277,6 +281,7 @@ class BookPage extends BasePage {
                 if (String(ext).toLowerCase() === 'epub' && !this.webWorker.remoteLib) {
                     try {
                         const {bookPreview} = await this.webWorker.getBookPreview(bookUid, restriction);
+                        issued = year(bookPreview.publishedYear) || issued;
                         if (bookPreview.annotation) {
                             ann = bookPreview.annotation.split(/\n+/).map(line => `<p>${this.escape(line)}</p>`).join('');
                         }
@@ -295,6 +300,10 @@ class BookPage extends BasePage {
                 });
 
                 content = `${ann}${info}`;
+                if (issued && this.config.opdsVersion !== 2) {
+                    e['dc:issued'] = issued;
+                    content = `<p>Год: ${issued}</p>${content}`;
+                }
                 for (const [kind, label] of [['reviews', 'Отзывы'], ['authors', 'Об авторах']]) {
                     const href = this.scopedHref(`${this.opdsRoot}/book/${kind}`, req, {uid:bookUid});
                     content += `<p><a href="${this.escape(href)}">${label}</a></p>`;

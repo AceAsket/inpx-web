@@ -14,7 +14,7 @@ use crate::library_sources::Source;
 use crate::{book_source, fb2_prepare};
 
 mod cache;
-pub use cache::AnnotationCache;
+pub use cache::{AnnotationCache, OpdsPreview};
 
 const EPUB_BYTES: u64 = 32 * 1024 * 1024;
 const ANNOTATION_CHARS: usize = 6000;
@@ -55,25 +55,35 @@ fn open(book: &Book, sources: &[Source]) -> Result<book_source::Input, Failure> 
 }
 
 fn preview(input: book_source::Input, ext: &str) -> Result<Value, Failure> {
+    if let Some(member) = input.member {
+        return read_member(&input.path, input.file, &member, |size, reader| {
+            member_preview(ext, size, reader)
+        });
+    }
     if ext == "fb2" {
-        if let Some(member) = input.member {
-            return read_member(&input.path, input.file, &member, |_, reader| {
-                fb2(BufReader::new(reader))
-            });
-        }
         return fb2(BufReader::new(input.file));
     }
-    let data = if let Some(member) = input.member {
-        let bytes = read_member(&input.path, input.file, &member, |size, reader| {
-            book_metadata::bounded(size, EPUB_BYTES, reader)
-        })?;
-        book_metadata::read_epub(std::io::Cursor::new(bytes), false)?
-    } else {
-        if input.file.metadata()?.len() > EPUB_BYTES {
-            return Err(Failure::Limit);
-        }
-        book_metadata::read_epub(BufReader::new(input.file), false)?
-    };
+    if input.file.metadata()?.len() > EPUB_BYTES {
+        return Err(Failure::Limit);
+    }
+    Ok(epub_preview(book_metadata::read_epub(
+        BufReader::new(input.file),
+        false,
+    )?))
+}
+
+fn member_preview(ext: &str, size: u64, reader: &mut dyn Read) -> Result<Value, Failure> {
+    if ext == "fb2" {
+        return fb2(BufReader::new(reader));
+    }
+    let bytes = book_metadata::bounded(size, EPUB_BYTES, reader)?;
+    Ok(epub_preview(book_metadata::read_epub(
+        std::io::Cursor::new(bytes),
+        false,
+    )?))
+}
+
+fn epub_preview(data: Value) -> Value {
     let mut result = annotation(data["description"].as_str().unwrap_or_default(), false);
     let tags = tokens(
         data["tags"]
@@ -88,7 +98,7 @@ fn preview(input: book_source::Input, ext: &str) -> Result<Value, Failure> {
         tags,
         Vec::new(),
     );
-    Ok(result)
+    result
 }
 
 fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
@@ -335,6 +345,16 @@ fn tokens<'a>(values: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         .filter(|value| !value.is_empty() && seen.insert(*value))
         .take(12)
         .collect()
+}
+
+pub fn publication_year(row: &Value) -> Option<u16> {
+    ["publishedYear", "year"].iter().find_map(|field| {
+        let value = &row[*field];
+        if let Some(number) = value.as_u64() {
+            return (1000..=9999).contains(&number).then_some(number as u16);
+        }
+        year(value.as_str()?).parse().ok()
+    })
 }
 
 fn year(value: &str) -> &str {

@@ -80,10 +80,17 @@ pub(super) struct Settings {
     pub(super) index_interval: tokio::sync::watch::Sender<Option<Duration>>,
 }
 
+pub(super) fn low_memory(config: &Value, profile: &str) -> bool {
+    super::env_bool("INPX_LOW_MEMORY_MODE")
+        .or_else(|| config["lowMemoryMode"].as_bool())
+        .unwrap_or(profile == "economy")
+}
+
 impl Settings {
     pub(super) fn index_files(
         &self,
         config: &Value,
+        profile: &str,
     ) -> inpx_catalog::standalone_catalogue::CatalogueFiles {
         inpx_catalog::standalone_catalogue::CatalogueFiles {
             data: self.data.clone(),
@@ -91,8 +98,7 @@ impl Settings {
                 .as_str()
                 .filter(|path| !path.is_empty())
                 .map_or_else(|| self.file.with_file_name("filter.json"), PathBuf::from),
-            low_memory: super::env_bool("INPX_LOW_MEMORY_MODE")
-                .unwrap_or(config["lowMemoryMode"] == true),
+            low_memory: low_memory(config, profile),
         }
     }
 

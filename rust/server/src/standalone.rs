@@ -347,7 +347,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     }
 
     let sources = settings.sources(&config)?;
-    let index_files = settings.index_files(&config);
+    let index_files = settings.index_files(&config, policy.selected.id);
     let read_cache = index::read_cache_bytes(&config, index_files.low_memory, memory);
     let index = index::Index::new(
         index_files,
@@ -818,21 +818,32 @@ impl State {
         self.index.start(force).then(|| {
             let state = self.clone();
             tokio::task::spawn_blocking(move || {
-                state.refresh_index(state.index.sources(), force, state.index.files());
+                let mut files = state.index.files();
+                let config = state.settings.snapshot();
+                files.low_memory =
+                    settings::low_memory(&config, state.resources.policy().selected.id);
+                state.update_read_cache(&config, files.low_memory);
+                state.refresh_index(state.index.sources(), force, files);
             })
         })
+    }
+
+    fn update_read_cache(&self, config: &Value, low_memory: bool) {
+        let (_, memory) = diagnostics::hardware();
+        self.index
+            .set_cache_bytes(index::read_cache_bytes(config, low_memory, memory));
     }
 
     fn reindex(self: &Arc<Self>) -> Result<Value> {
         let config = self.settings.snapshot();
         let sources = self.settings.sources(&config)?;
-        let files = self.settings.index_files(&config);
-        let (_, memory) = diagnostics::hardware();
-        self.index
-            .set_cache_bytes(index::read_cache_bytes(&config, files.low_memory, memory));
+        let files = self
+            .settings
+            .index_files(&config, self.resources.policy().selected.id);
         if !self.index.start(true) {
             return Ok(json!({"started":false}));
         }
+        self.update_read_cache(&config, files.low_memory);
         let state = self.clone();
         tokio::task::spawn_blocking(move || state.refresh_index(sources, true, files));
         Ok(json!({"started":true}))

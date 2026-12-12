@@ -6,6 +6,7 @@ use std::path::Path;
 use inpx_catalog::Result;
 use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::library_sources::{Kind, Source};
+use inpx_catalog::opds_catalogue::{EntityRequest, Field};
 use inpx_catalog::standalone_catalogue::{Catalogue, CatalogueFiles};
 use redb::ReadableTable;
 use serde_json::{Value, json};
@@ -124,6 +125,128 @@ fn indexed_counts_pages_and_title_books_match_record_checks() -> Result<()> {
         let page = catalogue.browser_books(q.as_object().unwrap())?;
         assert_eq!(page["totalFound"], 4);
     }
+    Ok(())
+}
+
+#[test]
+fn wide_text_pages_match_full_checks_for_copies_profiles_and_deleted_rows() -> Result<()> {
+    use std::fmt::Write as _;
+    let root = tempfile::tempdir()?;
+    let mut lines = String::new();
+    for i in 0..4250 {
+        let genre = if i % 53 == 0 { "det" } else { "sf" };
+        let del = i32::from(i % 149 == 0);
+        let title = if i % 2 == 0 {
+            "Учениям"
+        } else {
+            "Учения"
+        };
+        writeln!(
+            lines,
+            "Лев:Анна:|{genre}:|Книга {title} {}|Цикл|{}|{i}|100|{i}|{del}|fb2|2024-01-01|ru|4|",
+            i / 4,
+            i % 13
+        )?;
+    }
+    let input = source(root.path(), "books", &lines)?;
+    let catalog = files(root.path()).open_or_create(&[input], |_| Ok(()))?;
+    let sf = GenreFilter::from_input(&json!({"mode":"allow","genres":["sf"]}), false)?;
+    let unrestricted = GenreFilter::none();
+    for (mut query, profile) in [
+        (
+            json!({"del":"0","title":"*нига","offset":4077}),
+            &unrestricted,
+        ),
+        (json!({"title":"*Книга","offset":4200}), &unrestricted),
+        (json!({"title":"Книга","hideCopies":true,"del":0}), &sf),
+        (
+            json!({"title":"Книга","series":"=Цикл","del":0,"sourceId":"books","lang":"ru"}),
+            &sf,
+        ),
+        (json!({"title":"Учениям","del":0}), &unrestricted),
+        (json!({"author":"=Анна","del":0}), &unrestricted),
+    ] {
+        let indexed = catalog.browser_books_restricted(query.as_object().unwrap(), profile)?;
+        // A non-indexed, always true size check forces complete record verification.
+        query["size"] = "0..".into();
+        let checked = catalog.browser_books_restricted(query.as_object().unwrap(), profile)?;
+        assert_eq!(indexed["totalFound"], checked["totalFound"], "{query}");
+        let uids = |page: &Value| {
+            page["found"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["_uid"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(uids(&indexed), uids(&checked), "{query}");
+    }
+    Ok(())
+}
+
+#[test]
+fn opds_pages_filter_before_sorting_and_isolate_profile_and_author() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let input = source(
+        root.path(),
+        "books",
+        concat!(
+            "Лев:|sf:|Том без номера|Мир|0|1|100|11|0|fb2|2024-01-01|ru|4|\n",
+            "Анна:|det:|Том второй|Мир|2|2|100|12|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:Анна:|sf:|Том первый|Мир|1|3|100|13|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Том первый|Мир|1|4|100|14|0|epub|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Удалён|Мир|1|5|100|15|1|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Отдельная||0|6|100|16|0|fb2|2024-01-01|ru|4|\n",
+        ),
+    )?;
+    let catalog = files(root.path()).open_or_create(&[input], |_| Ok(()))?;
+    let sf = GenreFilter::from_input(&json!({"mode":"exclude","genres":["det"]}), false)?;
+    let all = GenreFilter::none();
+    let page = |author, genre, restriction, range| {
+        catalog.opds_entity_page(
+            EntityRequest {
+                field: Field::Series,
+                name: "МИР",
+                author,
+                genre,
+                restriction,
+            },
+            range,
+        )
+    };
+    let first = page(None, "", &all, 0..2)?;
+    assert_eq!(first.total, 4);
+    assert_eq!(first.books[0]["ext"], "epub");
+    assert_eq!(first.books[1]["ext"], "fb2");
+    let second = page(None, "", &all, 2..4)?;
+    assert_eq!(second.books[0]["title"], "Том второй");
+    assert_eq!(second.books[1]["title"], "Том без номера");
+    assert!(
+        page(None, "", &all, usize::MAX..usize::MAX)?
+            .books
+            .is_empty()
+    );
+    let visible = page(None, "", &sf, 0..20)?;
+    assert_eq!(visible.total, 3);
+    assert!(!visible.filtered_series);
+    assert!(page(None, "sf", &all, 0..20)?.filtered_series);
+    let author = page(Some("анна"), "", &sf, 0..20)?;
+    assert_eq!(author.total, 1);
+    assert!(author.filtered_series);
+    assert_eq!(page(None, "", &all, 0..20)?.total, 4);
+    let grouped = catalog.opds_entity_page(
+        EntityRequest {
+            field: Field::Author,
+            name: "Лев",
+            author: None,
+            genre: "",
+            restriction: &all,
+        },
+        0..1,
+    )?;
+    assert_eq!(grouped.series, ["Мир"]);
+    assert_eq!(grouped.total, 1);
+    assert_eq!(grouped.books[0]["title"], "Отдельная");
     Ok(())
 }
 

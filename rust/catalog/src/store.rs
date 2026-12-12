@@ -405,6 +405,34 @@ fn check_snapshot(
     Ok(())
 }
 
+// One catalogue budget, including the optional patch and cached query results.
+// The lookup and data stores have independent redb page caches.
+pub(crate) struct ReadBudget {
+    base: usize,
+    patch: usize,
+    lookup: usize,
+    pub(crate) search: usize,
+    pub(crate) opds: usize,
+}
+
+impl ReadBudget {
+    fn new(bytes: usize, patched: bool) -> Self {
+        let bytes = bytes.clamp(MIN_READ_CACHE_BYTES, MAX_READ_CACHE_BYTES);
+        let search = (bytes / 8).min(16 * MIB);
+        let opds = (bytes / 16).min(2 * MIB);
+        let lookup = (bytes / 3).min(32 * MIB);
+        let books = bytes - search - opds - lookup;
+        let patch = if patched { (books / 4).max(MIB) } else { 0 };
+        Self {
+            base: books - patch,
+            patch,
+            lookup,
+            search,
+            opds,
+        }
+    }
+}
+
 pub struct BookStore {
     base: ReadOnlyDatabase,
     patch: Option<ReadOnlyDatabase>,
@@ -412,12 +440,17 @@ pub struct BookStore {
     facets: [OnceCell<Postings>; Facet::Source as usize + 1],
     active_books: OnceCell<SelectedBooks>,
     wide_order: Mutex<Option<(String, Arc<WideOrder>)>>,
-    lookup: OnceCell<LookupIndex>,
+    lookup: OnceCell<Arc<LookupIndex>>,
+    pub(crate) budget: ReadBudget,
 }
 
 impl BookStore {
     pub fn read_cache_bytes(&self) -> usize {
         self.base.cache_stats().used_bytes()
+            + self
+                .lookup
+                .get()
+                .map_or(0, |index| index.read_cache_bytes())
             + self
                 .patch
                 .as_ref()
@@ -552,14 +585,14 @@ pub struct BookGroup {
 #[derive(Serialize)]
 pub struct Match {
     id: u32,
-    author: String,
-    series: String,
-    title: String,
+    author: Box<str>,
+    series: Box<str>,
+    title: Box<str>,
     serno: f64,
     order: usize,
     score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    copy: Option<String>,
+    copy: Option<Box<str>>,
 }
 
 impl Match {
@@ -630,9 +663,9 @@ impl SearchRow<'_> {
             id,
             order,
             score,
-            author: self.author,
-            title: self.title,
-            series: self.series,
+            author: self.author.into_boxed_str(),
+            title: self.title.into_boxed_str(),
+            series: self.series.into_boxed_str(),
             serno: self.serno,
             copy: None,
         }
@@ -647,12 +680,12 @@ struct SearchRank {
 
 #[derive(Default)]
 struct CopyGroups {
-    first: HashMap<String, usize>,
+    first: HashMap<Box<str>, usize>,
     repeats: HashMap<usize, Vec<usize>>,
 }
 
 impl CopyGroups {
-    fn add(&mut self, key: String, position: usize) {
+    fn add(&mut self, key: Box<str>, position: usize) {
         use std::collections::hash_map::Entry;
         match self.first.entry(key) {
             Entry::Vacant(entry) => {
@@ -804,12 +837,12 @@ impl BookStore {
     }
 
     pub fn open_with_cache(directory: &Path, cache_bytes: usize) -> Result<Self> {
-        let cache_bytes = cache_bytes.clamp(MIN_READ_CACHE_BYTES, MAX_READ_CACHE_BYTES);
         let patch = directory.join(PATCH_FILE);
+        let budget = ReadBudget::new(cache_bytes, patch.try_exists()?);
         Ok(Self {
-            base: open_read(&directory.join(BASE_FILE), cache_bytes)?,
-            patch: if patch.try_exists()? {
-                Some(open_read(&patch, cache_bytes)?)
+            base: open_read(&directory.join(BASE_FILE), budget.base)?,
+            patch: if budget.patch > 0 {
+                Some(open_read(&patch, budget.patch)?)
             } else {
                 None
             },
@@ -818,6 +851,7 @@ impl BookStore {
             active_books: OnceCell::new(),
             wide_order: Mutex::default(),
             lookup: OnceCell::new(),
+            budget,
         })
     }
 
@@ -1099,15 +1133,15 @@ impl BookStore {
     pub(crate) fn active_facet_order(
         &self,
         generation: &str,
+        active_lower_bound: usize,
     ) -> Result<(
         crate::catalogue_browse_cache::FacetOrder,
         crate::catalogue_browse_cache::KeywordPostings,
         IsbnInputs,
     )> {
         use crate::catalogue_browse_cache::{FacetOrder, KeywordPostings};
-        let mut books = Vec::<Match>::new();
+        let mut books = Vec::<Match>::with_capacity(active_lower_bound);
         let mut physical = CopyGroups::default();
-        let mut merged = CopyGroups::default();
         let mut keywords = KeywordPostings::default();
         let mut isbn = IsbnInputBuilder::default();
         self.visit_stored_rows(Some(generation), None, |id, bytes| {
@@ -1123,13 +1157,21 @@ impl BookStore {
             if row.del == Some(0) {
                 let rank: SearchRank = serde_json::from_slice(projection)?;
                 let position = books.len();
-                physical.add(rank.physical, position);
-                merged.add(row.merged_key(record)?, position);
-                books.push(row.rank(id, position, rank.score));
+                physical.add(rank.physical.into_boxed_str(), position);
+                let key = row.merged_key(record)?.into_boxed_str();
+                let mut book = row.rank(id, position, rank.score);
+                book.copy = Some(key);
+                books.push(book);
             }
             Ok(())
         })?;
         let physical_copies = physical.ranked(&books);
+        // The second grouping needs the same input order, but not the physical
+        // key table. Move edition keys out of the rank rows after it is freed.
+        let mut merged = CopyGroups::default();
+        for (position, book) in books.iter_mut().enumerate() {
+            merged.add(book.copy.take().expect("prepared edition key"), position);
+        }
         let merged_copies = Some(merged.ranked(&books));
         books.sort_unstable_by(Match::catalogue_order);
         let mut ties = Vec::new();
@@ -1222,11 +1264,15 @@ impl BookStore {
         Ok(candidates)
     }
 
+    pub(crate) fn lookup_index(&self) -> Result<&Arc<LookupIndex>> {
+        self.lookup.get_or_try_init(|| {
+            LookupIndex::open_with_cache(&self.directory.join("lookup.redb"), self.budget.lookup)
+                .map(Arc::new)
+        })
+    }
+
     fn with_lookup<T>(&self, read: impl FnOnce(&LookupIndex) -> Result<T>) -> Result<T> {
-        let lookup = self
-            .lookup
-            .get_or_try_init(|| LookupIndex::open(&self.directory.join("lookup.redb")))?;
-        read(lookup)
+        read(self.lookup_index()?)
     }
 
     fn entity_rows(
@@ -1515,14 +1561,14 @@ impl BookStore {
                         id,
                         order,
                         score: fields.score,
-                        author: book.author,
-                        title: book.title,
-                        series: book.series,
+                        author: book.author.into_boxed_str(),
+                        title: book.title.into_boxed_str(),
+                        series: book.series.into_boxed_str(),
                         serno: book.serno,
                         copy: full
                             .as_ref()
                             .filter(|_| copies == Copies::Ranked)
-                            .map(merged_key),
+                            .map(|row| merged_key(row).into_boxed_str()),
                     };
                     let key = if copies == Copies::Merge {
                         merged_key(full.as_ref().expect("complete row when merging copies"))
@@ -1539,7 +1585,19 @@ impl BookStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{BookStore, GIB, MIB};
+    use super::{BookStore, GIB, MIB, ReadBudget};
+
+    #[test]
+    fn shares_read_budget_with_and_without_updates() {
+        for mb in [4, 8, 16, 32, 96, 1024] {
+            for patched in [true, false] {
+                let b = ReadBudget::new(mb * MIB, patched);
+                assert_eq!(b.base + b.patch + b.lookup + b.search + b.opds, mb * MIB);
+                assert_eq!(b.patch > 0, patched);
+                assert!(b.base > 0 && b.lookup > 0);
+            }
+        }
+    }
 
     #[test]
     fn read_cache_scales_with_memory_low_memory_and_budget() {

@@ -28,7 +28,7 @@ function fixture(options = {}) {
         getGenreMap:async() => new Map([['sf','Фантастика']]),
         getGenreTree:async() => ({genreTree:[]}),
         getBookRecordByUid:async uid => books.find(item => item._uid === uid),
-        getBookPreview:async () => ({bookPreview:{annotation:'Первая строка & продолжение.\n\nТекст <примера>.'}}),
+        getBookPreview:async () => ({bookPreview:{annotation:'Первая строка & продолжение.\n\nТекст <примера>.',publishedYear:'2013'}}),
         applyMetadataOverridesToSearchResult:async() => {},
         getBookCardInfo:async(uid,settings) => {assert.deepStrictEqual(settings,{lazyExtras:!options.remote},'Local OPDS skips reviews; remote OPDS retains its existing metadata path'); calls.info++; return {bookInfo:{book:books.find(item => item._uid === uid), fb2:options.fb2 || false}};},
         getAuthorBookList:async(id, name) => {calls.authors.push(name); return {books:books.filter(item => item.author.split(',').includes(name))};},
@@ -61,6 +61,8 @@ async function testOpdsBookDescriptionLinksAndAuthorUris() {
         assert.strictEqual(url.searchParams.get('uid'), value.book._uid);
     }
     assert.strictEqual(value.calls.info, 0, 'EPUB description uses the bounded preview without preparing the full card');
+    assert.equal(result.entry.text('dc:issued'), '2013');
+    assert.ok(result.html.startsWith('<p>Год: 2013</p>'));
     assert.ok(result.html.includes('<p>Первая строка &amp; продолжение.</p><p>Текст &lt;примера&gt;.</p>'));
     assert.strictEqual(result.entry.attrs('content').type, 'html');
     assert.deepStrictEqual(result.links.map(link => link.label), ['Стругацкий Аркадий', 'Стругацкий Борис', 'Мир & «Полдень» #2']);
@@ -142,7 +144,7 @@ async function testOpdsBookNavigationPreservesProfileAcrossFeeds() {
 async function testOpdsFb2AuthorsAndMultipleSeriesAreClickable() {
     const parser = readXml('<FictionBook><description><title-info><genre>sf</genre><author><last-name>Тестов</last-name><first-name>Автор</first-name></author>' +
         '<book-title>Книга</book-title><annotation><p>Аннотация <strong>жирная</strong><a href="javascript:bad()">ссылка</a></p></annotation>' +
-        '<sequence name="Цикл &amp; первый" number="4"/><sequence name="Вторая серия" number="7"/><lang>ru</lang></title-info></description></FictionBook>');
+        '<sequence name="Цикл &amp; первый" number="4"/><sequence name="Вторая серия" number="7"/><lang>ru</lang><date value="1989-12-01"/></title-info><publish-info><year>2018</year></publish-info></description></FictionBook>');
     for(const remote of [false,true]){
     const value = fixture({book:{ext:'fb2', author:'', series:'', serno:0}, fb2:parser.rawNodes,remote});
     const result = await value.detail({user:'reader'});
@@ -151,10 +153,26 @@ async function testOpdsFb2AuthorsAndMultipleSeriesAreClickable() {
     const firstSeries = new URL(result.links[1].href, 'http://example.test');
     assert.strictEqual(firstSeries.searchParams.get('series'), '=Цикл & первый', 'Decode FB2 XML entities before looking up catalogue names');
     assert.ok(result.html.includes('<b>жирная</b>'), 'Annotation formatting retained');
+    assert.equal(result.entry.text('dc:issued'), '2018');
     assert.ok(!result.html.includes('javascript:'));
     assert.strictEqual(he.decode(result.entry.$$array('author')[0].text('/name')), 'Тестов Автор');
     const related = result.entry.$$array('link').map(link => link.attrs()).filter(link => link.rel === 'related' && /\/(author|series)\?/.test(he.decode(link.href)));
     assert.deepStrictEqual(new Set(related.map(link => he.decode(link.href))), new Set(result.links.map(link => link.href)));
+    }
+}
+
+async function testOpdsFb2YearWithoutPublicationInfo() {
+    for (const [date, expected] of [
+        ['<date value="1989-12-01">Весна 1990</date>', '1989'],
+        ['<date>2007</date>', '2007'],
+        ['<date value="0000-00-00">нет данных</date>', ''],
+    ]) {
+        const parser = readXml('<FictionBook><description><title-info><book-title>Книга</book-title>' +
+            date + '</title-info></description></FictionBook>');
+        const value = fixture({book:{ext:'fb2'}, fb2:parser.rawNodes});
+        const {entry, html} = await value.detail();
+        assert.strictEqual(entry.text('dc:issued') || '', expected);
+        assert.strictEqual(html.startsWith('<p>Год: '), Boolean(expected));
     }
 }
 
@@ -185,7 +203,7 @@ async function testAlReaderXInlinePreview() {
     for (let i = 3; i <= 21; i++) value.books.push({...value.book, _uid:'book-' + i, serno:i + 1});
     page.webWorker.getBookPreview = async uid => {
         calls.push(uid);
-        return {bookPreview:{annotation:'Описание <' + uid + '> & текст'}};
+        return {bookPreview:{annotation:'Описание <' + uid + '> & текст', publishedYear:uid === 'one' ? '2018' : ''}};
     };
     const req = value.request('series', {series:'=' + value.book.series, user:'reader'});
     await page.body(req);
@@ -195,7 +213,8 @@ async function testAlReaderXInlinePreview() {
     const first = readXml(await page.body(req));
     assert.strictEqual(calls.length, 20);
     const firstBook = first.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
-    assert.strictEqual(he.decode(firstBook.text('/content')), 'Описание <one> & текст\n\nСерия: Мир & «Полдень» · Том 2');
+    assert.strictEqual(he.decode(firstBook.text('/content')), 'Год: 2018\n\nСерия: Мир & «Полдень» · Том 2\n\nОписание <one> & текст');
+    assert.equal(firstBook.text('/dc:issued'), '2018');
     const links = firstBook.$$array('/link').map(link => link.attrs());
     const download = links.find(link => link.rel === 'http://opds-spec.org/acquisition');
     assert.strictEqual(new URL(he.decode(download.href), 'http://localhost').searchParams.get('user'), 'reader');
@@ -210,9 +229,11 @@ async function testAlReaderXInlinePreview() {
     const light = readXml(await page.body(req));
     assert.equal(calls.length, 21);
     const lightBook = light.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
+    assert.ok(!lightBook.text('/dc:issued'), 'The INPX addition date is not the publication year');
     assert.equal(he.decode(lightBook.text('/content')), 'Серия: Мир & «Полдень» · Том 2');
     assert.deepEqual(lightBook.$$array('/link').map(link => link.attrs()), links);
 }
 
 module.exports = [testAlReaderXInlinePreview, testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,
-    testOpdsFb2AuthorsAndMultipleSeriesAreClickable, testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues];
+    testOpdsFb2AuthorsAndMultipleSeriesAreClickable, testOpdsFb2YearWithoutPublicationInfo,
+    testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues];

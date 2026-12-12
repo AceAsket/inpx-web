@@ -184,8 +184,9 @@ impl PreparedBrowse {
         let orders = catalogue
             .store
             .active_browser_orders(&catalogue.generation)?;
-        let (facet_order, keywords, isbn_inputs) =
-            catalogue.store.active_facet_order(&catalogue.generation)?;
+        let (facet_order, keywords, isbn_inputs) = catalogue
+            .store
+            .active_facet_order(&catalogue.generation, orders.all.ids("").len())?;
         Ok(Self {
             generation: catalogue.generation.clone(),
             active: orders.all,

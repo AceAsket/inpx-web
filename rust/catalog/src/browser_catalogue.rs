@@ -44,6 +44,26 @@ struct FacetSearch<'a> {
     source_exact: bool,
 }
 
+impl FacetSearch<'_> {
+    // At PREPARED_ORDER_MIN the candidate intersection cannot have stopped at
+    // the short-list threshold. Only omit checks the postings prove exactly.
+    fn proven_by_postings(&self) -> bool {
+        self.source_exact
+            && self.comparisons.iter().all(|(field, name)| {
+                // Author labels also include individual co-authors.
+                matches!(field.as_str(), "title" | "series")
+                    && !name.matches("")
+                    && !name.matches("?")
+            })
+            && self.filters.iter().all(|filter| {
+                matches!(filter, Filter::Terms { field, terms }
+                    if matches!(field.as_str(), "author" | "title" | "series")
+                        && terms.iter().all(|[word, stem]|
+                            shorter_search_roots(word, stem).next().is_none()))
+            })
+    }
+}
+
 enum NameScope<'a> {
     All,
     Active(Cow<'a, SelectedBooks>),
@@ -495,6 +515,28 @@ impl Catalogue {
                     candidates = Some(ids);
                 }
             }
+            if let Some(ids) = &candidates
+                && ids.len() >= PREPARED_ORDER_MIN
+                && plan.proven_by_postings()
+                && let Some(order) = self
+                    .prepared_browse
+                    .as_ref()
+                    .and_then(|b| b.facet_order.as_ref())
+            {
+                let selected = SelectedBooks::from_postings(vec![ids], None);
+                // A query without del=0 may include deleted records. The prepared
+                // order covers active rows only, so prove coverage or fall back.
+                if plan.active_only
+                    || order
+                        .rows
+                        .iter()
+                        .filter(|&&id| selected.contains(id))
+                        .count()
+                        == ids.len()
+                {
+                    return Ok(Arc::new(order.select(Some(selected), search.hide_copies)));
+                }
+            }
             self.store
                 .browser_search_order(
                     &self.generation,
@@ -550,7 +592,27 @@ impl Catalogue {
             orders.truncate(6);
             cell
         };
-        cell.get_or_try_init(compute).cloned()
+        if let Some(order) = cell.get() {
+            return Ok(order.clone());
+        }
+        let order = cell.get_or_try_init(compute)?.clone();
+        // Do not hold the LRU lock while computing or waiting for another search.
+        let mut orders = self
+            .search_orders
+            .lock()
+            .map_err(|_| "Search cache unavailable")?;
+        let mut remaining = self.store.budget.search;
+        orders.retain(|(_, slot)| {
+            let bytes = slot
+                .get()
+                .map_or(0, |ids| ids.capacity() * size_of::<u32>());
+            if bytes > remaining {
+                return false;
+            }
+            remaining -= bytes;
+            true
+        });
+        Ok(order)
     }
 
     fn facet_search<'a>(&self, search: &'a Search, indexed: bool) -> Result<FacetSearch<'a>> {

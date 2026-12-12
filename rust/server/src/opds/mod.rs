@@ -80,6 +80,8 @@ struct Book {
     extension: String,
     series: String,
     position: Option<f64>,
+    #[serde(skip)]
+    published_year: Option<u16>,
 }
 
 #[derive(Deserialize, Serialize)]

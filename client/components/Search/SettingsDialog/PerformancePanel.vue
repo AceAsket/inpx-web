@@ -11,11 +11,29 @@
                         <option v-for="profile in info.settings.profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
                     </select>
                 </div>
+                <div v-if="info.indexMemory" class="performance-server-profile">
+                    <label for="performance-index-memory">Экономия памяти при индексации</label>
+                    <select id="performance-index-memory" :value="memoryChoice"
+                        :disabled="busy || info.indexMemory.locked" aria-describedby="performance-memory-note"
+                        @change="setIndexMemory($event.target.value, $event.target)">
+                        <option value="auto">По профилю ({{ info.indexMemory.byProfile ? 'включена' : 'выключена' }})</option>
+                        <option value="on">Включена</option>
+                        <option value="off">Выключена</option>
+                    </select>
+                </div>
                 <span>В работе <b>{{ info.runtime.active }}</b> · в очереди <b>{{ info.runtime.queued }}</b></span>
             </template>
             <q-btn flat dense round icon="la la-sync" aria-label="Обновить показатели производительности" :disable="busy" @click="refresh" />
         </div>
         <template v-if="info">
+            <div v-if="info.indexMemory" id="performance-memory-note" class="performance-memory performance-muted" role="status">
+                <b>Сейчас экономия памяти {{ info.indexMemory.active ? 'включена' : 'выключена' }}.</b>
+                <span v-if="info.indexMemory.locked"> Режим задан через <code>INPX_LOW_MEMORY_MODE</code>.</span>
+                <span v-if="info.indexMemory.active !== info.indexMemory.next">
+                    Новый режим применится при следующей индексации или перезапуске сервера.
+                </span>
+                При экономии памяти сервер собирает индекс частями. Потребуется место на диске, индексация может занять больше времени.
+            </div>
             <details class="performance-details">
                 <summary>Ресурсы и лимиты</summary>
                 <q-btn v-if="info.settings.storedProfile" flat dense no-caps color="primary" label="Вернуть режим из настроек запуска"
@@ -135,6 +153,11 @@ export default {
         preferenceStatus:'',sourceNotice:'',
         customFields:[{key:'total', label:'Всего одновременно'}, {key:'images', label:'Изображения'}, {key:'reviews', label:'Архивы'}, {key:'conversions', label:'Конвертация'}]}),
     computed: {
+        memoryChoice() {
+            const mode = this.info?.indexMemory;
+            const value = mode?.locked ? mode.next : mode?.selected;
+            return value == null ? 'auto' : value ? 'on' : 'off';
+        },
         conversionLimitSource() {
             const settings = this.info?.settings;
             if (settings?.selected !== 'unlimited' || settings.limits.conversions == null) return '';
@@ -247,6 +270,11 @@ export default {
             await this.performAction(() => this.$root.api.setAdminResourceProfile(profile));
             if (select && this.info) select.value = this.info.settings.requested || this.info.settings.selected;
         },
+        async setIndexMemory(choice, select) {
+            const lowMemoryMode = choice === 'auto' ? null : choice === 'on';
+            await this.performAction(() => this.$root.api.saveAdminRuntime({lowMemoryMode}));
+            select.value = this.memoryChoice;
+        },
         start() {
             if(this.busy || this.running || !this.sourceId || this.customError)return;
             this.sourceNotice = '';
@@ -284,6 +312,8 @@ export default {
 .performance-panel h3,.performance-panel h4 {margin:0; font-weight:700; line-height:1.3; letter-spacing:normal;}
 .performance-panel h3 {font-size:18px;} .performance-panel h4 {font-size:15px; margin:20px 0 10px;}
 .performance-muted {color:var(--app-muted); font-size:13px; line-height:1.45;}
+.performance-memory {margin:8px 0; overflow-wrap:anywhere;}
+.performance-memory b {color:var(--app-text);}
 .performance-active,.performance-result {padding:12px 14px; margin-top:8px; background:var(--app-surface-2); border-radius:8px;}
 .performance-active div,.performance-result {display:grid; gap:3px;}
 .performance-active > span {font-size:13px; color:var(--app-muted);}

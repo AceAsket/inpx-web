@@ -4,7 +4,8 @@ use std::fmt::Write;
 
 use indexmap::IndexSet;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icu_collator::Collator;
@@ -20,11 +21,106 @@ use crate::standalone_catalogue::Catalogue;
 
 const WINDOWS: [i64; 5] = [7, 30, 90, 180, 365];
 const TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_VARIANTS: usize = 16;
+const MAX_VARIANT_BYTES: usize = 2 * 1024 * 1024;
+type ShelfKey = (usize, usize, Date, String);
+
+struct Variant {
+    key: ShelfKey,
+    created: Instant,
+    json: Arc<[u8]>,
+}
 
 #[derive(Default)]
 pub(crate) struct ShelfCache {
-    pool: Option<Pool>,
-    variants: HashMap<(usize, usize, Date, String), (Instant, Value)>,
+    // Serialize cold builds, but let warm requests use a different lock.
+    pool: Mutex<Option<Pool>>,
+    variants: Mutex<VecDeque<Variant>>,
+}
+
+impl ShelfCache {
+    fn get(&self, key: &ShelfKey) -> Result<Option<Arc<[u8]>>> {
+        let mut variants = self.variants.lock().map_err(|_| "Кэш Обзора недоступен")?;
+        let Some(index) = variants.iter().position(|v| &v.key == key) else {
+            return Ok(None);
+        };
+        let variant = variants.remove(index).unwrap();
+        if variant.created.elapsed() >= TTL {
+            return Ok(None);
+        }
+        let json = Arc::clone(&variant.json);
+        variants.push_front(variant);
+        Ok(Some(json))
+    }
+
+    fn insert(&self, key: ShelfKey, result: &Value) -> Result<()> {
+        // Store compact bytes so that large cards cannot multiply the memory budget.
+        let json = serde_json::to_vec(result)?;
+        if json.len() > MAX_VARIANT_BYTES {
+            return Ok(());
+        }
+        let mut variants = self.variants.lock().map_err(|_| "Кэш Обзора недоступен")?;
+        variants.retain(|v| v.key.2 == key.2 && v.key != key && v.created.elapsed() < TTL);
+        let mut bytes = variants.iter().map(|v| v.json.len()).sum::<usize>() + json.len();
+        while variants.len() >= MAX_VARIANTS || bytes > MAX_VARIANT_BYTES {
+            bytes -= variants.pop_back().unwrap().json.len();
+        }
+        variants.push_front(Variant {
+            key,
+            created: Instant::now(),
+            json: json.into(),
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(limit: usize) -> ShelfKey {
+        (limit, limit, Date::MIN, "allowed".into())
+    }
+
+    #[test]
+    fn retains_recent_widths_and_separates_profiles_and_dates() -> Result<()> {
+        let cache = ShelfCache::default();
+        for limit in 1..=MAX_VARIANTS {
+            cache.insert(key(limit), &json!({"width":limit}))?;
+        }
+        let first = cache.get(&key(1))?.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&first)?["width"], 1);
+        cache.insert(key(17), &json!(17))?;
+        assert!(cache.get(&key(2))?.is_none());
+        assert!(cache.get(&key(1))?.is_some());
+        for limit in 8..=16 {
+            assert!(cache.get(&key(limit))?.is_some());
+        }
+        assert!(
+            cache
+                .get(&(1, 1, Date::MIN, "restricted".into()))?
+                .is_none()
+        );
+        assert!(cache.get(&(1, 1, Date::MAX, "allowed".into()))?.is_none());
+        cache.variants.lock().unwrap()[0].created -= TTL;
+        assert!(cache.get(&key(16))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn payload_budget_evicts_only_as_much_as_needed() -> Result<()> {
+        let cache = ShelfCache::default();
+        let half = Value::String("x".repeat(MAX_VARIANT_BYTES / 2));
+        cache.insert(key(1), &half)?;
+        cache.insert(key(2), &json!("small"))?;
+        cache.insert(key(3), &half)?;
+        cache.insert(key(4), &Value::String("x".repeat(MAX_VARIANT_BYTES)))?;
+        assert!(cache.get(&key(1))?.is_none());
+        assert!(cache.get(&key(2))?.is_some());
+        assert!(cache.get(&key(3))?.is_some());
+        assert!(cache.get(&key(4))?.is_none());
+        Ok(())
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -227,14 +323,15 @@ impl Catalogue {
         let updated = crate::access_runtime::now_ms();
         let today = OffsetDateTime::from_unix_timestamp(updated / 1000)?.date();
         let key = (newest_limit, popular_limit, today, restriction.cache_key());
-        let mut cache = self
-            .overview_cache
-            .lock()
-            .map_err(|_| "Кэш Обзора недоступен")?;
-        if let Some((saved, shelves)) = cache.variants.get(&key)
-            && saved.elapsed() < TTL
-        {
-            return Ok(shelves.clone());
+        let cache = &self.overview_cache;
+        if let Some(json) = cache.get(&key)? {
+            return Ok(serde_json::from_slice(&json)?);
+        }
+        let mut saved_pool = cache.pool.lock().map_err(|_| "Кэш Обзора недоступен")?;
+        // A concurrent request may have finished the same variant while we waited.
+        if let Some(json) = cache.get(&key)? {
+            drop(saved_pool);
+            return Ok(serde_json::from_slice(&json)?);
         }
         let limits: Vec<_> = WINDOWS
             .iter()
@@ -246,21 +343,20 @@ impl Catalogue {
         // access changes and never cache a pool calculated with activity scores.
         let fresh;
         let pool = if scores.is_empty()
-            && cache
-                .pool
+            && saved_pool
                 .as_ref()
                 .is_some_and(|pool| pool.day == today && pool.restriction == key.3)
         {
-            cache.pool.as_ref().unwrap()
+            saved_pool.as_ref().unwrap()
         } else {
-            cache.pool = None;
+            *saved_pool = None;
             fresh = Pool::build(self, today, scores, restriction)?;
             if scores.is_empty()
                 && fresh.rows.capacity() * size_of::<Rank>() <= 16 * 1024 * 1024
                 && fresh.dates.len() <= 65536
                 && fresh.dates.iter().map(|d| d.len()).sum::<usize>() <= 1024 * 1024
             {
-                cache.pool.insert(fresh)
+                saved_pool.insert(fresh)
             } else {
                 &fresh
             }
@@ -330,10 +426,7 @@ impl Catalogue {
             }));
         }
         let result = json!({"shelves":shelves});
-        if cache.variants.len() >= 8 {
-            cache.variants.clear();
-        }
-        cache.variants.insert(key, (Instant::now(), result.clone()));
+        cache.insert(key, &result)?;
         Ok(result)
     }
 

@@ -24,10 +24,11 @@ percent-encoding = "2"
 regex = "1"
 rquickjs = "0.14.0"
 scrypt = { version = "0.12", default-features = false }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 sevenz-rust2 = { version = "0.25", default-features = false, features = ["deflate", "ppmd"] }
 sha2 = "0.10"
+smallvec = { version = "1", features = ["serde"] }
 tempfile = "3"
 time = { version = "0.3", default-features = false, features = ["formatting", "large-dates", "parsing"] }
 unicode-general-category = "1.1"

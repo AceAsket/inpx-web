@@ -1,6 +1,7 @@
 const profileGenres = require('../../../shared/ProfileGenreFilter');
 const acquisition = require('./AcquisitionLinks');
 const {bookRecord} = require('./JsonFeed');
+const {year} = require('../../../shared/BookPreview');
 
 const pageSize = 20;
 
@@ -37,19 +38,22 @@ async function prepare(content, req, page) {
         }
         if (!profileGenres.allowsBook(restriction, book)) continue;
         let annotation = '';
+        let issued = year(book.publishedYear) || year(book.year);
         if (page.config.opds?.listAnnotations !== false && !page.webWorker.remoteLib && /^(fb2|epub)$/i.test(book.ext)) {
             try {
                 const {bookPreview} = await page.webWorker.getBookPreview(entry.id, restriction);
                 annotation = bookPreview.annotation;
+                issued = year(bookPreview.publishedYear) || issued;
             } catch (error) {
                 if (error.code !== 'INPX_RESOURCE_IO_QUEUE_FULL') throw error;
             }
         }
-        const details = [annotation];
+        const details = issued ? ['Год: ' + issued] : [annotation];
         if (book.series) {
             const volume = Number(book.serno) > 0 ? ' · Том ' + book.serno : '';
             details.push('Серия: ' + book.series + volume);
         }
+        if (issued) details.push(annotation);
         if (page.id === 'reading-list') details.push(book._readingListRead ? 'Прочитано' : 'Не прочитано');
         if (page.id === 'reading-progress') {
             details.push(Math.round(100 * Math.max(0, Math.min(1, Number(book.percent) || 0))) + '%');
@@ -60,6 +64,7 @@ async function prepare(content, req, page) {
         const cover = acquisition.coverForBook(entry.id, page.config, req.opdsUser);
         const item = {...entry, link:[...entry.link, ...download.map(link => page.downLink(link)), page.imgLink({href:cover})]};
         if (text) item.content = {'*ATTRS':{type:'text'}, '*TEXT':page.escape(text)};
+        if (issued) item['dc:issued'] = issued;
         if (book.author) item.author = page.authorNames(book.author).map(name => ({name:page.escape(name)}));
         if (book.lang) item['dc:language'] = page.escape(book.lang);
         item.category = String(book.genre || '').split(',').map(code => genreMap.get(code)).filter(Boolean)

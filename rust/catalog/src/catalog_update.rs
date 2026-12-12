@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::Result;
 use crate::catalog_postings::{CountsSummary, Postings};
 use crate::catalog_text::{SearchProjection, field, lower, number, supported_text};
-use crate::crypto_support::hex;
+use crate::crypto_support::{hex, parse_hex};
 use crate::folder_index::{CacheStaging, FolderCache};
 use crate::folder_inventory::Entry;
 use crate::inpx_filter::Filter;
@@ -153,14 +153,18 @@ struct OldBook {
     uid: Rc<str>,
     identity: Rc<str>,
     legacy_uid: Option<String>,
-    hash: Option<String>,
+    hash: Option<[u8; 32]>,
     retained: bool,
     changed: bool,
 }
 
 enum ByIdentity {
     Unique(usize),
-    Ambiguous(HashMap<String, Option<usize>>),
+    #[expect(
+        clippy::box_collection,
+        reason = "Keep each common Unique entry at two machine words"
+    )]
+    Ambiguous(Box<HashMap<String, Option<usize>>>),
 }
 
 struct Previous {
@@ -269,7 +273,7 @@ impl Previous {
                             *owner,
                         );
                         remember(&mut map, legacy_uid.as_deref(), index);
-                        entry.insert(ByIdentity::Ambiguous(map));
+                        entry.insert(ByIdentity::Ambiguous(Box::new(map)));
                     }
                     ByIdentity::Ambiguous(map) => remember(map, legacy_uid.as_deref(), index),
                 },
@@ -283,7 +287,7 @@ impl Previous {
             .hash
             .as_ref()
             .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+            .and_then(parse_hex);
         previous.max_id = previous.max_id.max(id);
         previous.books.push(OldBook {
             id,
@@ -320,6 +324,10 @@ impl Previous {
     ) -> Result<()> {
         if self.books.is_empty() {
             return Ok(());
+        }
+        // All ambiguities have been resolved into the physical identity map.
+        for book in &mut self.books {
+            book.legacy_uid = None;
         }
         self.reserved_exact = vec![false; self.books.len()];
         let mut seen_libid = HashMap::new();
@@ -424,6 +432,11 @@ impl Previous {
             &mut self.fallback_folder,
         ] {
             map.retain(|_, slot| slot.is_some_and(|index| !self.reserved_exact[index]));
+            if map.is_empty() {
+                *map = HashMap::new();
+            } else if request.low_memory && map.len() < map.capacity() / 4 {
+                map.shrink_to_fit();
+            }
         }
         Ok(())
     }
@@ -576,15 +589,22 @@ impl Import<'_> {
                 field(&row, "sourcelib"),
             )?
         };
-        let fallbacks = fallback_keys(
-            &source.id,
-            field(&row, "folder"),
-            field(&row, "file"),
-            field(&row, "ext"),
-            number(&row, "size"),
-            field(&row, "libid"),
-            field(&row, "sourcelib"),
-        )?;
+        let fallbacks = if self.previous.fallback_file.is_empty()
+            && self.previous.fallback_libid.is_empty()
+            && self.previous.fallback_folder.is_empty()
+        {
+            FallbackKeys::default()
+        } else {
+            fallback_keys(
+                &source.id,
+                field(&row, "folder"),
+                field(&row, "file"),
+                field(&row, "ext"),
+                number(&row, "size"),
+                field(&row, "libid"),
+                field(&row, "sourcelib"),
+            )?
+        };
         row.insert("sourceId".into(), source.id.as_str().into());
         row.insert("sourceName".into(), source.name.as_str().into());
         row.insert("sourceLibDir".into(), source.lib_dir.as_str().into());
@@ -629,9 +649,8 @@ impl Import<'_> {
         } else {
             serde_json::to_string(&row)?
         };
-        let hash = hex(&Sha256::digest(serialized.as_bytes()));
-        let changed =
-            prior.is_none_or(|i| self.previous.books[i].hash.as_deref() != Some(hash.as_str()));
+        let hash: [u8; 32] = Sha256::digest(serialized.as_bytes()).into();
+        let changed = prior.is_none_or(|i| self.previous.books[i].hash != Some(hash));
         if changed {
             if let Some(position) = prior {
                 self.previous.books[position].changed = true;
@@ -642,7 +661,7 @@ impl Import<'_> {
             .then(|| projection.unwrap_or_else(|| SearchProjection::from_book(&row)));
         if let Some(projection) = &projection {
             serialized.pop();
-            write_json_suffix(&mut serialized, &hash, id)?;
+            write_json_suffix(&mut serialized, &hex(&hash), id)?;
             store.add(id, &uid, &serialized, projection)?;
             if changed && !self.request.native_catalogue {
                 let raw = RawValue::from_string(serialized)?;
@@ -942,7 +961,7 @@ pub(crate) fn prepare_update_reporting<'a>(
         changed_ids: Vec::new(),
         seen: HashSet::with_capacity(previous_count),
         changes: HashMap::new(),
-        postings: Postings::new(directory, request.low_memory)?,
+        postings: Postings::new(directory, request.low_memory, request.native_catalogue)?,
     };
     let (parser_infos, recs_loaded, records_removed) = write_store(
         directory,
@@ -1067,6 +1086,9 @@ pub(crate) fn prepare_update_reporting<'a>(
             return Err("book change count or row count differs from prepared snapshot".into());
         }
     }
+    // The disk-backed index can now aggregate its partitions without the old UIDs.
+    drop(books);
+    drop(changes);
     let posting_path = directory.join(".postings");
     output(
         json!({"job":"postings","jobMessage":"Сохранение списков поискового индекса","jobStep":1,"progress":0}),

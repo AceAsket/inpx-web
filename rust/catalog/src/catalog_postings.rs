@@ -3,6 +3,12 @@ use std::fs::File;
 use std::hash::Hash;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::rc::Rc;
+
+#[path = "catalog_posting_partitions.rs"]
+mod partitions;
+use partitions::Partitions;
+use smallvec::SmallVec;
 
 use inpx_reader::Record;
 use serde::Serialize;
@@ -14,7 +20,7 @@ use crate::lookup_staging::{StagedPosting, write_table};
 
 const EMPTY: &str = "?";
 
-#[derive(Serialize)]
+#[derive(serde::Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Counts {
     name: String,
@@ -27,7 +33,7 @@ struct Counts {
 struct Posting<K> {
     id: usize,
     value: K,
-    book_ids: Vec<u32>,
+    book_ids: SmallVec<[u32; 1]>,
     #[serde(flatten)]
     counts: Option<Counts>,
 }
@@ -58,7 +64,7 @@ impl<K: Eq + Hash + Clone> Table<K> {
             self.rows.push(Posting {
                 id,
                 value,
-                book_ids: Vec::new(),
+                book_ids: SmallVec::new(),
                 counts,
             });
             id
@@ -78,13 +84,13 @@ impl<K: Eq + Hash + Clone> Table<K> {
     }
 }
 
-impl Table<String> {
+impl Table<Rc<str>> {
     fn text(&mut self, value: &str, name: Option<&str>) -> usize {
         let key = lower(if value.is_empty() { EMPTY } else { value });
         if let Some(&position) = self.positions.get(key.as_ref()) {
             return position;
         }
-        self.position(key.into_owned(), name)
+        self.position(key.as_ref().into(), name)
     }
 
     fn add_named(&mut self, name: &str, id: u32, deleted: bool, omit_empty: bool) {
@@ -112,17 +118,17 @@ impl Table<String> {
 
 #[derive(Default)]
 pub(crate) struct Postings {
-    author: Table<String>,
-    series: Table<String>,
-    title: Table<String>,
-    word: Table<String>,
-    genre: Table<String>,
-    lang: Table<String>,
+    author: Table<Rc<str>>,
+    series: Table<Rc<str>>,
+    title: Table<Rc<str>>,
+    word: Table<Rc<str>>,
+    genre: Table<Rc<str>>,
+    lang: Table<Rc<str>>,
     del: Table<i64>,
-    date: Table<String>,
+    date: Table<Rc<str>>,
     librate: Table<i64>,
-    ext: Table<String>,
-    source: Table<String>,
+    ext: Table<Rc<str>>,
+    source: Table<Rc<str>>,
     word_cache: [HashMap<String, Vec<usize>>; 2],
     files: FileCounter,
     author_count: usize,
@@ -130,6 +136,7 @@ pub(crate) struct Postings {
     deleted_count: usize,
     no_author_count: usize,
     low_memory: bool,
+    partitions: Option<Partitions>,
 }
 
 #[derive(Serialize)]
@@ -147,10 +154,13 @@ pub(crate) struct CountsSummary {
 }
 
 impl Postings {
-    pub fn new(directory: &Path, low_memory: bool) -> Result<Self> {
+    pub fn new(directory: &Path, low_memory: bool, native: bool) -> Result<Self> {
         Ok(Self {
             files: FileCounter::new(directory, low_memory)?,
             low_memory,
+            partitions: (low_memory && native)
+                .then(|| Partitions::new(directory))
+                .transpose()?,
             ..Default::default()
         })
     }
@@ -210,31 +220,35 @@ impl Postings {
         self.files
             .add(field(row, "folder"), field(row, "file"), ext, deleted)?;
 
-        if let Some(projection) = projection {
-            let mut key = String::new();
-            for root in projection.title_roots() {
-                key.clear();
-                key.push_str("title:");
-                key.push_str(root);
-                self.word.add_text(&key, id);
-            }
+        if let Some(partitions) = &mut self.partitions {
+            partitions.add(id, deleted, author, series, title, projection)?;
         } else {
-            self.add_words("title", title, id, None);
-        }
-        self.add_words("author", author, id, Some(0));
-        self.add_words("series", series, id, Some(1));
-        let author = if author.is_empty() { EMPTY } else { author };
-        for name in author.split(',') {
-            if !self.author.positions.contains_key(lower(name).as_ref()) {
-                self.author_count += 1;
+            if let Some(projection) = projection {
+                let mut key = String::new();
+                for root in projection.title_roots() {
+                    key.clear();
+                    key.push_str("title:");
+                    key.push_str(root);
+                    self.word.add_text(&key, id);
+                }
+            } else {
+                self.add_words("title", title, id, None);
             }
-            self.author.add_named(name, id, deleted, false);
+            self.add_words("author", author, id, Some(0));
+            self.add_words("series", series, id, Some(1));
+            let author = if author.is_empty() { EMPTY } else { author };
+            for name in author.split(',') {
+                if !self.author.positions.contains_key(lower(name).as_ref()) {
+                    self.author_count += 1;
+                }
+                self.author.add_named(name, id, deleted, false);
+            }
+            if author.contains(',') {
+                self.author.add_named(author, id, deleted, false);
+            }
+            self.series.add_named(series, id, deleted, true);
+            self.title.add_named(title, id, deleted, false);
         }
-        if author.contains(',') {
-            self.author.add_named(author, id, deleted, false);
-        }
-        self.series.add_named(series, id, deleted, true);
-        self.title.add_named(title, id, deleted, false);
         for genre in field(row, "genre").split(',') {
             self.genre.add_text(genre, id);
         }
@@ -253,10 +267,11 @@ impl Postings {
         facets: &Path,
         packed_lookup: bool,
     ) -> Result<CountsSummary> {
+        let mut author_count = self.author_count;
         let files = self.files.finish()?;
         let genre_count = self.genre.rows.len();
         let lang_count = self.lang.rows.len();
-        let name_counts = [
+        let mut name_counts = [
             self.author.rows.len(),
             self.series.rows.len(),
             self.title.rows.len(),
@@ -269,30 +284,34 @@ impl Postings {
             output.flush()?;
             Ok(())
         }
-        for (name, table) in [
-            ("author", self.author),
-            ("series", self.series),
-            ("title", self.title),
-            ("word", self.word),
-        ] {
-            if packed_lookup {
-                write_table(
-                    directory,
-                    name,
-                    table.rows.iter().map(|row| {
-                        let counts = row.counts.as_ref();
-                        StagedPosting {
-                            id: row.id,
-                            label: &row.value,
-                            name: counts.map_or("", |row| row.name.as_str()),
-                            active: counts.map_or(0, |row| row.book_count),
-                            deleted: counts.map_or(0, |row| row.book_del_count),
-                            books: &row.book_ids,
-                        }
-                    }),
-                )?;
-            } else {
-                write(directory, name, &table.rows)?;
+        if let Some(partitions) = self.partitions {
+            (name_counts, author_count) = partitions.finish(directory)?;
+        } else {
+            for (name, table) in [
+                ("author", self.author),
+                ("series", self.series),
+                ("title", self.title),
+                ("word", self.word),
+            ] {
+                if packed_lookup {
+                    write_table(
+                        directory,
+                        name,
+                        table.rows.iter().map(|row| {
+                            let counts = row.counts.as_ref();
+                            StagedPosting {
+                                id: row.id,
+                                label: &row.value,
+                                name: counts.map_or("", |row| row.name.as_str()),
+                                active: counts.map_or(0, |row| row.book_count),
+                                deleted: counts.map_or(0, |row| row.book_del_count),
+                                books: &row.book_ids,
+                            }
+                        }),
+                    )?;
+                } else {
+                    write(directory, name, &table.rows)?;
+                }
             }
         }
         for (name, table) in [
@@ -308,7 +327,7 @@ impl Postings {
         write(facets, "librate", &self.librate.rows)?;
         Ok(CountsSummary {
             files,
-            author_count: self.author_count,
+            author_count,
             book_count: self.book_count,
             book_del_count: self.deleted_count,
             no_author_book_count: self.no_author_count,
@@ -316,5 +335,61 @@ impl Postings {
             lang_count,
             name_counts,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn snapshot(low_memory: bool, count: u32) -> (serde_json::Value, BTreeMap<String, Vec<u8>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut postings = Postings::new(dir.path(), low_memory, true).unwrap();
+        for i in 0..count {
+            let id = (i * 13) % 1009 + 1;
+            let mut row: Record = serde_json::from_value(json!({
+                "file":(i/2).to_string(),"folder":"a","ext":"fb2","lang":"ru",
+                "title":format!("Книга № {} — ёж Ёж",i % 115),
+                "author":(["Имя,Соавтор","имя","", "Соавтор,Соавтор", "A,,B"][i as usize % 5]),
+                "series":(["", "?", "Том", "том"][i as usize % 4]),
+                "del":i % 3, "genre":"prose,prose", "librate":i % 5
+            }))
+            .unwrap();
+            if i % 11 == 0 {
+                row.insert("title".into(), json!("Строка\nс \"кавычками\""));
+            }
+            let projection = (i % 2 == 0).then(|| SearchProjection::from_book(&row));
+            postings.add(&row, id, projection.as_ref()).unwrap();
+        }
+        let counts = postings.save(dir.path(), dir.path(), true).unwrap();
+        let files = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|file| {
+                let file = file.unwrap();
+                (
+                    file.file_name().into_string().unwrap(),
+                    std::fs::read(file.path()).unwrap(),
+                )
+            })
+            .collect();
+        (serde_json::to_value(counts).unwrap(), files)
+    }
+
+    #[test]
+    fn partitioned_and_memory_indexes_are_byte_identical() {
+        for count in [0, 1, 1000] {
+            let (expected, files) = snapshot(false, count);
+            let (actual, mut parts) = snapshot(true, count);
+            assert_eq!(actual, expected);
+            for (file, bytes) in files {
+                assert!(
+                    parts.remove(&file).unwrap() == bytes,
+                    "different index file {file}"
+                );
+            }
+            assert!(parts.is_empty());
+        }
     }
 }

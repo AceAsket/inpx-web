@@ -189,28 +189,31 @@ pub(crate) fn read_member<T>(
         .read(member, legacy.as_deref(), process)
 }
 
-// FB2 previews never open nested archives. Keep the decoder permit and walk
-// each requested solid block once, even when the page is in a different order.
-pub(crate) fn visit_fb2_members(
+// Keep the decoder permit and walk each requested solid block once, even
+// when the page is in a different order or mixes FB2 and EPUB files.
+pub(crate) fn visit_preview_members(
     path: &Path,
     file: File,
     members: &[&str],
-    mut visit: impl FnMut(usize, &mut dyn Read),
+    mut visit: impl FnMut(usize, std::result::Result<(u64, &mut dyn Read), &Failure>),
 ) -> Extraction<()> {
     let mut directory = input_directory(path, file)?;
     let Directory::SevenZip(source, seven) = &mut directory else {
         for (i, name) in members.iter().enumerate() {
             let legacy = legacy_zip_name(name);
-            let _ = directory.read(name, legacy.as_deref(), |_, reader| {
-                visit(i, reader);
+            if let Err(error) = directory.read(name, legacy.as_deref(), |size, reader| {
+                visit(i, Ok((size, reader)));
                 Ok(())
-            });
+            }) {
+                visit(i, Err(&error));
+            }
         }
         return Ok(());
     };
     let mut blocks = std::collections::BTreeMap::<usize, HashMap<usize, usize>>::new();
     for (i, name) in members.iter().enumerate() {
         let Some(&index) = seven.names.get(&name.replace('\\', "/")) else {
+            visit(i, Err(&Failure::Missing));
             continue;
         };
         let entry = &seven.archive.files[index];
@@ -219,20 +222,28 @@ pub(crate) fn visit_fb2_members(
             && let Some(block) = seven.archive.stream_map.file_block_index[index]
         {
             blocks.entry(block).or_default().insert(index, i);
+        } else {
+            visit(i, Err(&Failure::InvalidType));
         }
     }
     for (block, mut targets) in blocks {
         let mut index = seven.archive.stream_map.block_first_file_index[block];
         let mut scanned = 0u64;
         // A corrupt block should not hide annotations in independent blocks.
-        let _ = seven.visit_block(source, block, |entry, reader, _| {
+        let result = seven.visit_block(source, block, |entry, reader, _| {
             if let Some(i) = targets.remove(&index) {
-                visit(i, reader);
+                visit(i, Ok((entry.size, reader)));
             }
             index += 1;
             scanned = scanned.saturating_add(entry.size);
             Ok(!targets.is_empty() && scanned <= MAX_SOLID_SCAN)
         });
+        if let Err(error) = result {
+            // Report only unread entries of this block. A scan limit is not a read error.
+            for i in targets.into_values() {
+                visit(i, Err(&error));
+            }
+        }
     }
     Ok(())
 }

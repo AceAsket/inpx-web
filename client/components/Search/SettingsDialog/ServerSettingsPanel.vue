@@ -69,6 +69,7 @@
             <p v-if="group.id === 'maintenance' && runtime.indexOptions" class="hint">
                 Действует · {{ runtime.indexOptions.filter }} · {{ runtime.indexOptions.lowMemory ? 'экономия памяти' : 'обычный режим' }}
                 <span v-if="runtime.indexOptions.pending"> · Применится после переиндексации</span>
+                <br />Режим экономии памяти можно изменить в разделе «Производительность».
             </p>
             <div class="server-fields">
                 <div v-for="field in group.fields" :key="field.key" class="server-field">
@@ -137,7 +138,6 @@ const groups = [
     ]},
     {id: 'maintenance', title: 'Проверка INPX и ISBN', icon: 'la la-barcode', fields: [
         {key: 'inpxFilterFile', label: 'JSON-файл фильтра INPX', hint: 'Пусто — filter.json рядом с конфигурацией'},
-        toggle('lowMemoryMode', 'Экономить память при переиндексации'),
         number('inpxCheckInterval', 'Проверять изменения INPX каждые, мин', 0, 10080, '0 отключает проверку'),
         number('isbnMaxBookMb', 'Максимальный размер книги для ISBN, МиБ', 1, 16384, 'Применится при следующей подготовке в разделе «Задачи → Индекс ISBN»'),
     ]},

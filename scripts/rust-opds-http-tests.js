@@ -167,11 +167,13 @@ async function zipBuffer(files) {
 }
 
 const standaloneBooks = [
-    {ext:'fb2', series:'Цикл & музыка', position:1, annotation:'Первая & вторая.\n\nАбзац.'},
-    {ext:'epub', series:'Цикл & музыка', position:2, annotation:'Аннотация EPUB'},
+    {ext:'fb2', series:'Цикл & музыка', position:1, year:'2018', annotation:'Первая & вторая.\n\nАбзац.'},
+    {ext:'epub', series:'Цикл & музыка', position:2, year:'2013', annotation:'Аннотация EPUB'},
     {ext:'fb2'}, // Empty annotation and no series.
     {ext:'fb2', series:'Цикл', position:4}, // Missing archive member.
     {ext:'fb2', series:'Без номера'},
+    {ext:'fb2', year:'1997'}, // A date attribute but no annotation.
+    {ext:'fb2', annotation:'Без года'},
 ];
 
 async function checkStandaloneBookCards(port, listAnnotations) {
@@ -196,7 +198,10 @@ async function checkStandaloneBookCards(port, listAnnotations) {
         const document = new XmlParser();
         document.fromString(xml);
         const volume = book.position ? ' · Том ' + book.position : '';
-        const expected = [book.annotation, book.series && 'Серия: ' + book.series + volume].filter(Boolean).join('\n\n');
+        const seriesLine = book.series && 'Серия: ' + book.series + volume;
+        const expected = (book.year ? ['Год: ' + book.year, seriesLine, book.annotation] : [book.annotation, seriesLine])
+            .filter(Boolean).join('\n\n');
+        assert.equal(document.text('feed/entry/dc:issued') || '', book.year || '');
         assert.equal(he.decode(document.text('feed/entry/content') || ''), expected);
 
         const search = await rawRequest(port, '/opds/search?' + new URLSearchParams({type:'title',term:title}));
@@ -206,7 +211,7 @@ async function checkStandaloneBookCards(port, listAnnotations) {
         assert.match(reader.headers.vary, /User-Agent/i);
         const preview = new XmlParser();
         preview.fromString(reader.body.toString());
-        const seriesLine = book.series && 'Серия: ' + book.series + volume;
+        assert.equal(preview.text('feed/entry/dc:issued') || '', listAnnotations && book.year || '');
         assert.equal(he.decode(preview.text('feed/entry/content') || ''), listAnnotations ? expected : seriesLine || '');
         assert(validateXml(reader.body.toString()).some(node => node.attributes.rel === 'http://opds-spec.org/acquisition'));
         const alternates = validateXml(search.body.toString()).filter(node => node.attributes.rel === 'alternate');
@@ -222,6 +227,7 @@ async function checkStandaloneBookCards(port, listAnnotations) {
         assert.equal(entry.attributes.xmlns, 'http://www.w3.org/2005/Atom');
         const publication = new XmlParser(); publication.fromString(fullXml);
         assert.equal(publication.text('entry/id'), document.text('feed/entry/id'));
+        assert.equal(publication.text('entry/dc:issued') || '', book.year || '');
         assert.equal(he.decode(publication.text('entry/content') || ''), expected);
         if (index === 0) {
             const query = new URL(alternate.attributes.href, 'http://localhost').search;
@@ -245,6 +251,24 @@ async function checkStandaloneBookCards(port, listAnnotations) {
     assert.equal(bookIds(first).length, 20);
     assert.equal(bookIds(second).length, 5);
     assert.equal(new Set([...bookIds(first), ...bookIds(second)]).size, 25);
+
+    // The series is stored backwards, with a deleted volume before the first page.
+    const seriesPath = '/opds/series?' + new URLSearchParams({series:'=Тома'});
+    const pages = await Promise.all([1, 2, 3].map(page => fetchListing(seriesPath + '&page=' + page)));
+    assert.deepEqual(pages.map(xml => bookIds(xml).length), [20, 20, 1]);
+    assert.equal(new Set(pages.flatMap(bookIds)).size, 41);
+    for (const [i, xml] of pages.entries()) {
+        const links = xml.$$array('feed/link').map(link => link.attrs());
+        assert.equal(links.some(link => link.rel === 'previous'), i > 0);
+        assert.equal(links.some(link => link.rel === 'next'), i < 2);
+    }
+    const volumes = pages.flatMap(xml => xml.$$array('feed/entry')
+        .map(entry => entry.text('/title')?.match(/Volume (\d+)/)?.[1]).filter(Boolean).map(Number));
+    assert.deepEqual(volumes, Array.from({length:41}, (_, i) => i + 1));
+    const unpaged = await rawRequest(port, seriesPath);
+    const ordinary = new XmlParser();
+    ordinary.fromString(unpaged.body.toString());
+    assert.equal(ordinary.$$array('feed/entry').length, 41);
 }
 
 async function checkConcurrentAnnotations(port, books, listAnnotations) {
@@ -302,8 +326,14 @@ async function checkStandaloneGzip(binary, listAnnotations = true) {
         const parallelBooks = Array.from({length:40}, (_, i) => 'Parallel Preview ' + i);
         const riverBooks = Array.from({length:121}, (_, i) => 'На берегу великой реки ' + i);
         const deletedTitle = 'На берегу великой реки (удалена)';
-        const lines = [...sampleBooks, ...parallelBooks, ...riverBooks, deletedTitle].map((title, i) => {
+        const volumes = Array.from({length:42}, (_, i) => 'Volume ' + (41-i));
+        const lines = [...sampleBooks, ...parallelBooks, ...riverBooks, deletedTitle, ...volumes].map((title, i) => {
             const book = standaloneBooks[i] || {ext:'fb2'};
+            if (title.startsWith('Volume ')) {
+                const volume = Number(title.slice(7));
+                return ['Test', 'sf', title, 'Тома', volume + 1, 'vol-' + volume, 12345, 1000+i,
+                    Number(volume === 0), 'fb2', '2026-01-01', 'ru', ''].join('\x04');
+            }
             return [i === 7 ? 'Parallel Author' : 'Author ' + i, 'sf', title,
                 i === 8 ? 'Parallel Series' : book.series || '', book.position || 0, 'book-' + i, 12345, 1000+i, Number(title === deletedTitle), book.ext,
                 '2026-01-01', 'ru', ''].join('\x04');
@@ -311,12 +341,15 @@ async function checkStandaloneGzip(binary, listAnnotations = true) {
         const fb2 = annotation => '<FictionBook><description><title-info>' + annotation + '</title-info></description></FictionBook>';
         const epub = await zipBuffer([
             ['META-INF/container.xml','<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>'],
-            ['content.opf','<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:description>Аннотация EPUB</dc:description></metadata></package>'],
+            ['content.opf','<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:date>2013-04-07</dc:date><dc:description>Аннотация EPUB</dc:description></metadata></package>'],
         ]);
         await writeFile(inpxPath, await zipBuffer([['version.info','1\n'],['books.inp',lines]]));
         await writeFile(join(libDir,'books.zip'), await zipBuffer([
-            ['book-0.fb2',fb2('<annotation><p>Первая &amp; вторая.</p><p>Абзац.</p></annotation>')],
+            ['book-0.fb2',fb2('<date value="1989-12-01"/><annotation><p>Первая &amp; вторая.</p><p>Абзац.</p></annotation>')
+                .replace('</description>', '<publish-info><year>2018</year></publish-info></description>')],
             ['book-1.epub',epub], ['book-2.fb2',fb2('')],
+            ['book-5.fb2',fb2('<date value="1997-02-01"/>')],
+            ['book-6.fb2',fb2('<date>0000</date><annotation>Без года</annotation>')],
             ...parallelBooks.map((title, i) => ['book-' + (i + sampleBooks.length) + '.fb2',
                 '<FictionBook><description><title-info><annotation><p>Annotation for ' + title +
                 '</p></annotation></title-info></description><body><section>' +

@@ -391,9 +391,17 @@ impl LookupIndex {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_cache(path, 32 * 1024 * 1024)
+    }
+
+    pub(crate) fn read_cache_bytes(&self) -> usize {
+        self.db.cache_stats().used_bytes()
+    }
+
+    pub(crate) fn open_with_cache(path: &Path, cache_bytes: usize) -> Result<Self> {
         Ok(Self {
             db: Database::builder()
-                .set_cache_size(32 * 1024 * 1024)
+                .set_cache_size(cache_bytes)
                 .open_read_only(path)?,
             directory: path.parent().unwrap_or_else(|| Path::new(".")).into(),
             old_counts: Mutex::default(),
