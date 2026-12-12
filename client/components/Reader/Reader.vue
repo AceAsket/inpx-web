@@ -338,7 +338,7 @@
                             </div>
                         </section>
 
-                        <section v-if="effectiveReaderTheme === 'eink'" class="reader-controls-group">
+                        <section v-if="effectiveReaderTheme === 'eink' && !readerFollowAppTheme" class="reader-controls-group">
                             <div class="reader-controls-group-title">{{ uiText.controlsInk }}</div>
 
                             <div class="reader-control-field">
@@ -2687,17 +2687,17 @@ class Reader {
     }
 
     get effectiveReaderTheme() {
-        const settings = (this.$store && this.$store.state && this.$store.state.settings) || {};
-        const appIsDark = !!(this.$q && this.$q.dark && this.$q.dark.isActive);
         return uiThemes.resolveReaderThemeForApp(
             this.preferences.theme,
             this.readerFollowAppTheme,
-            appIsDark,
-            settings.uiTheme,
+            !!this.$q?.dark?.isActive,
+            this.settings.uiTheme,
         );
     }
 
     get isDarkReaderTheme() {
+        if (this.readerFollowAppTheme)
+            return !!this.$q?.dark?.isActive;
         return uiThemes.DARK_READER_THEMES.has(this.effectiveReaderTheme);
     }
 
@@ -2840,8 +2840,25 @@ class Reader {
         }
     }
 
+    get readerAppPaletteStyle() {
+        // The reader route has no catalog CSS variables. Use the same palette for the page and its dialogs.
+        const {palette} = uiThemes.resolveThemeTokens(this.settings.uiTheme, this.isDarkReaderTheme, this.settings.uiAccent);
+        return {
+            '--reader-bg': palette.bg,
+            '--reader-surface': palette.surface,
+            '--reader-surface-2': palette.surface2,
+            '--reader-text': palette.text,
+            '--reader-muted': palette.muted,
+            '--reader-border': palette.border,
+            '--reader-accent': palette.primary,
+            '--reader-accent-soft': 'color-mix(in srgb, var(--reader-accent) 12%, transparent)',
+        };
+    }
+
     get readerThemeStyle() {
         const backgroundStyle = this.readerBackgroundStyle;
+        if (this.readerFollowAppTheme)
+            return {...this.readerAppPaletteStyle, ...backgroundStyle};
         if (this.effectiveReaderTheme !== 'eink')
             return backgroundStyle;
 
@@ -2882,6 +2899,8 @@ class Reader {
     }
 
     get readerDialogStyle() {
+        if (this.readerFollowAppTheme)
+            return this.readerAppPaletteStyle;
         const theme = this.effectiveReaderTheme;
         if (theme === 'eink') {
             const themeStyle = this.readerThemeStyle;

@@ -364,13 +364,18 @@ async function testUiThemesContrastModesAndReaderPreferences() {
     assert.equal(uiThemes.normalizeBookClickAction('details'), 'details');
     assert.equal(uiThemes.normalizeBookClickAction('invalid'), 'actions');
 
-    assert.equal(uiThemes.resolveReaderThemeForApp('sepia', false, true, 'oled'), 'sepia');
-    assert.equal(uiThemes.resolveReaderThemeForApp('light', true, true, 'oled'), 'oled');
-    assert.equal(uiThemes.resolveReaderThemeForApp('light', true, true, 'sepia'), 'warm-dark');
-    assert.equal(uiThemes.resolveReaderThemeForApp('oled', true, true, 'emerald'), 'oled');
-    assert.equal(uiThemes.resolveReaderThemeForApp('oled', true, false, 'sepia'), 'sepia');
-    assert.equal(uiThemes.resolveReaderThemeForApp('dark', true, false, 'emerald'), 'light');
-    assert.equal(uiThemes.resolveReaderThemeForApp('eink', true, true, 'oled'), 'eink');
+    const readerModes = {
+        emerald: ['light', 'dark'], graphite: ['light', 'dark'], indigo: ['light', 'dark'],
+        sepia: ['sepia', 'warm-dark'], oled: ['light', 'oled'], eink: ['eink', 'eink'],
+    };
+    for (const {id} of uiThemes.UI_THEMES) {
+        for (const saved of uiThemes.READER_THEMES) {
+            for (const dark of [false, true]) {
+                assert.equal(uiThemes.resolveReaderThemeForApp(saved, true, dark, id), readerModes[id][Number(dark)]);
+                assert.equal(uiThemes.resolveReaderThemeForApp(saved, false, dark, id), saved);
+            }
+        }
+    }
 
     const store = Object.create(ReadingListStore.prototype);
     const oledPrefs = store.normalizeReaderPreferences({theme: 'oled', followAppTheme: true});

@@ -194,6 +194,42 @@ async function testRc13ReaderAcceptsCanonicalBackgroundWithoutPersistingAccessTo
     assert.equal(alerts, 1, 'New uploads accept only the raster formats supported by the asset route');
 }
 
+async function testReaderFollowsAppPaletteUntilManualSelection() {
+    const Type = loadClient(path.join(clientRoot, 'components/Reader/Reader.vue')).default;
+    const {UI_THEMES, resolveThemeTokens} = require('../shared/UiThemes');
+    const reader = new Type();
+    reader.$route = {query: {}, params: {}};
+    const settings = {readerFollowAppTheme: true, uiAccent: '#ffee00'};
+    reader.$store = {state: {settings, config: {}}, commit: (key, patch) => {
+        assert.equal(key, 'setSettings');
+        Object.assign(settings, patch);
+    }};
+    reader.savePreferencesDebounced = () => {};
+    reader.preferences.theme = 'eink';
+    for (const {id} of UI_THEMES) {
+        settings.uiTheme = id;
+        for (const dark of [false, true]) {
+            reader.$q = {dark: {isActive: dark}};
+            const {palette} = resolveThemeTokens(id, dark, settings.uiAccent);
+            assert.equal(reader.isDarkReaderTheme, dark);
+            for (const style of [reader.readerThemeStyle, reader.readerDialogStyle]) {
+                assert.equal(style['--reader-bg'], palette.bg);
+                assert.equal(style['--reader-text'], palette.text);
+                assert.equal(style['--reader-accent'], palette.primary);
+            }
+        }
+    }
+    settings.uiTheme = 'sepia';
+    assert.equal(reader.effectiveReaderTheme, 'warm-dark');
+    await reader.setFollowAppTheme(false);
+    assert.equal(reader.effectiveReaderTheme, 'eink');
+    await reader.setFollowAppTheme(true);
+    await reader.setTheme('oled');
+    assert.equal(reader.readerFollowAppTheme, false);
+    assert.equal(reader.effectiveReaderTheme, 'oled');
+    assert.equal(reader.readerDialogStyle['--reader-bg'], '#000000');
+}
+
 async function testReaderThemeStaysLocalWithoutAnAuthorizedProfile() {
     const Type = loadClient(path.join(clientRoot, 'components/Reader/Reader.vue')).default;
     for (const [authorized, anonymous] of [[false, false], [true, true], [true, false]]) {
@@ -286,7 +322,7 @@ async function testRc13ServiceWorkerBoundsEntriesAndPayloadBytes() {
     assert(bytes <= 16 * 1024 * 1024); assert(worker.entries.size <= 96);
 }
 
-module.exports = [testReaderThemeStaysLocalWithoutAnAuthorizedProfile,
+module.exports = [testReaderFollowsAppPaletteUntilManualSelection, testReaderThemeStaysLocalWithoutAnAuthorizedProfile,
     testRc13KeywordFiltersApplyToRestoredGroupBooks, testRc13CatalogCacheEnforcesBudgetAndLinearStartupCleanup,
     testRc13CacheQuotaFailuresPreserveServerResultsAndAuthorKeyScope, testRc13ReaderProgressIsScopedAcrossFreshInstancesAndClears,
     testRc13ReaderPreferencesMigrateImagesOnceAndRestoreOfflineByProfile, testRc13ReaderAcceptsCanonicalBackgroundWithoutPersistingAccessToken,

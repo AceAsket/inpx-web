@@ -238,7 +238,6 @@ const BOOK_CLICK_ACTIONS = [
 
 const READER_THEMES = ['dark', 'oled', 'warm-dark', 'sepia', 'light', 'eink'];
 const DARK_READER_THEMES = new Set(['dark', 'oled', 'warm-dark']);
-const LIGHT_READER_THEMES = new Set(['light', 'sepia']);
 const ALLOWED_SECTION_PATHS = new Set(['/overview', '/books', '/my-books', '/profile']);
 
 const themeById = new Map(UI_THEMES.map(theme => [theme.id, theme]));
@@ -405,29 +404,17 @@ function normalizeReaderTheme(theme) {
 }
 
 function resolveReaderThemeForApp(savedTheme, followAppTheme, appIsDark, appUiTheme = 'emerald') {
-    const normalized = normalizeReaderTheme(savedTheme);
     if (!followAppTheme)
-        return normalized;
+        return normalizeReaderTheme(savedTheme);
 
     const uiTheme = normalizeUiTheme(appUiTheme);
-    if (uiTheme === 'eink' || normalized === 'eink')
+    if (uiTheme === 'eink')
         return 'eink';
-
-    if (appIsDark) {
-        if (DARK_READER_THEMES.has(normalized))
-            return normalized;
-        if (uiTheme === 'oled')
-            return 'oled';
-        if (uiTheme === 'sepia')
-            return 'warm-dark';
-        return 'dark';
-    }
-
-    if (LIGHT_READER_THEMES.has(normalized))
-        return normalized;
     if (uiTheme === 'sepia')
-        return 'sepia';
-    return 'light';
+        return appIsDark ? 'warm-dark' : 'sepia';
+    if (uiTheme === 'oled' && appIsDark)
+        return 'oled';
+    return appIsDark ? 'dark' : 'light';
 }
 
 function resolveThemeTokens(themeId, isDark, customAccentHex = '') {
@@ -494,7 +481,6 @@ module.exports = {
     BOOK_CLICK_ACTIONS,
     READER_THEMES,
     DARK_READER_THEMES,
-    LIGHT_READER_THEMES,
     minWcagRatio,
     normalizeHex,
     hexToRgb,
