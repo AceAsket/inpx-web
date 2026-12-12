@@ -31,7 +31,6 @@
                         </div>
                     </div>
                     <div class="settings-checks">
-                        <q-checkbox v-model="darkTheme" size="36px" label="Ночная тема" />
                         <q-checkbox v-model="showDeleted" size="36px" label="Показывать удалённые книги" />
                         <q-checkbox v-model="showCounts" size="36px" label="Показывать количество книг" />
                         <q-checkbox v-model="showRates" size="36px" label="Показывать оценки" />
@@ -729,10 +728,6 @@ const componentOptions = {
         showNewReleaseAvailable(newValue) {
             this.commit('setSettings', {showNewReleaseAvailable: newValue});
         },
-        darkTheme(newValue) {
-            if (!!newValue !== !!this.settings.darkTheme)
-                this.commit('setSettings', {darkTheme: newValue});
-        },
         startPage(newValue) {
             const normalized = uiThemes.normalizeStartPage(newValue);
             if (normalized !== uiThemes.normalizeStartPage(this.settings.startPage))
@@ -799,7 +794,6 @@ class SettingsDialog {
     showDeleted = false;
     abCacheEnabled = true;
     showNewReleaseAvailable = true;
-    darkTheme = false;
     startPage = 'overview';
     bookClickAction = 'actions';
     showDiscoveryNewest = true;
@@ -1213,7 +1207,6 @@ class SettingsDialog {
         this.showDeleted = settings.showDeleted;
         this.abCacheEnabled = settings.abCacheEnabled;
         this.showNewReleaseAvailable = settings.showNewReleaseAvailable;
-        this.darkTheme = settings.darkTheme;
         this.startPage = uiThemes.normalizeStartPage(settings.startPage);
         this.bookClickAction = uiThemes.normalizeBookClickAction(settings.bookClickAction);
         this.showDiscoveryNewest = (settings.showDiscoveryNewest !== false);

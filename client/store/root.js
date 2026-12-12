@@ -69,6 +69,13 @@ const mutations = {
     setConfig(state, value) {
         state.config = value;
     },
+    setProfileFollowAppTheme(state, {userId, value}) {
+        const profile = state.config.currentUserProfile;
+        if (state.config.profileAuthorized && profile?.id === userId && !profile.anonymousProfile) {
+            profile.readerPreferences ||= {};
+            profile.readerPreferences.followAppTheme = value;
+        }
+    },
     setSettings(state, value) {
         const patch = Object.assign({}, value);
         if (Object.prototype.hasOwnProperty.call(patch, 'darkTheme')

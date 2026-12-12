@@ -115,6 +115,71 @@ async function fixture(directory) {
         allowAnonymousAccess: true, onlineReaderEnabled: true, discovery: {enabled: true}});
 }
 
+async function assertPersonalization(browser, base) {
+    const page = await browser.newPage({serviceWorkers: 'block', viewport: {width: 1440, height: 1000}});
+    try {
+        await page.addInitScript(() => {
+            if (!localStorage.getItem('vuex'))
+                localStorage.setItem('vuex', JSON.stringify({settings: {bookClickAction: 'reader'}}));
+        });
+        await page.goto(base + '/#/profile');
+        const panel = page.locator('.profile-section .theme-panel');
+        const follow = panel.getByRole('switch', {name: 'Тема читалки следует за приложением'});
+        await panel.getByRole('button', {name: 'Светлая', exact: true}).click();
+        await panel.getByRole('button', {name: 'AMOLED', exact: true}).click();
+        const {rgbToHex, contrastRatio} = require('../shared/UiThemes');
+        for (const accent of ['', '#ffee00']) {
+            if (accent) await panel.locator('input[type=color]').fill(accent);
+            const colors = await page.locator('.library-nav-link.is-active:visible').first().evaluate(node => {
+                const style = getComputedStyle(node);
+                return [style.color, style.backgroundColor];
+            });
+            const hex = colors.map(color => {
+                const [r, g, b] = color.match(/\d+/g).map(Number);
+                return rgbToHex({r, g, b});
+            });
+            assert(contrastRatio(...hex) >= 4.5, `Active link contrast for ${colors}`);
+        }
+        await panel.getByRole('button', {name: 'E-Ink', exact: true}).click();
+        await panel.getByRole('button', {name: 'Тёмная', exact: true}).click();
+        await follow.click();
+        await page.getByRole('link', {name: 'Каталог', exact: true}).click();
+        await page.locator('.library-result-card').getByRole('button', {name: 'Читать', exact: true}).first().click();
+        await page.waitForURL(/#\/reader\?bookUid=/);
+        await page.locator('.reader-theme-eink').waitFor();
+        await page.locator('button').filter({has: page.locator('.la-sliders-h')}).click();
+        await page.getByRole('button', {name: 'AMOLED', exact: true}).click();
+        await page.locator('.reader-theme-oled').waitFor();
+        await page.goto(base + '/#/profile');
+        await follow.waitFor();
+        assert.equal(await follow.getAttribute('aria-checked'), 'false');
+        await follow.click();
+
+        await page.getByRole('region', {name: 'Текущий профиль'}).getByRole('button', {name: 'Войти'}).click();
+        await page.getByRole('textbox', {name: 'Логин', exact: true}).fill('admin');
+        await page.getByRole('textbox', {name: 'Пароль', exact: true}).fill('appearance-local-test');
+        await page.getByRole('button', {name: 'OK', exact: true}).click();
+        await page.locator('.profile-bottom .profile-logout').waitFor();
+        assert.equal(await follow.getAttribute('aria-checked'), 'false', 'Guest theme must stay scoped to the guest');
+        await follow.click();
+        await panel.locator('[role="switch"][aria-checked="true"]').waitFor();
+        await page.reload();
+        await page.locator('.profile-bottom .profile-logout').waitFor();
+        assert.equal(await follow.getAttribute('aria-checked'), 'true');
+        await page.goto(base + '/#/reader');
+        await page.locator('.reader-theme-eink').waitFor();
+        await page.locator('.reader-home-theme').getByRole('button', {name: 'AMOLED', exact: true}).click();
+        await page.locator('.reader-theme-oled').waitFor();
+        await page.goto(base + '/#/profile');
+        await panel.locator('[role="switch"][aria-checked="false"]').waitFor();
+        await page.reload();
+        await page.locator('.profile-bottom .profile-logout').waitFor();
+        assert.equal(await follow.getAttribute('aria-checked'), 'false', 'Manual reader theme persists in the profile');
+    } finally {
+        await page.close();
+    }
+}
+
 if (require.main === module) (async() => {
     const directory = process.env.INPX_ARTIFACT_DIR || await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-appearance-'));
     await fs.ensureDir(directory);
@@ -1154,6 +1219,7 @@ if (require.main === module) (async() => {
         await fresh.reload(); await fresh.locator('.library-shell--active').waitFor();
         assert.equal(await fresh.locator('.appearance-hint').count(), 0);
         await fresh.close();
+        await assertPersonalization(browser, base);
         assert.deepEqual(errors, []);
         await fs.writeJson(path.join(directory, 'result.json'), {base, artifacts, errors, actions}, {spaces: 2});
         console.log(`Library appearance: shelves, saved settings, mobile/tablet/desktop, light/dark, reading progress, catalog query, pinned shelves, favorites and logout passed. Artifacts: ${directory}`);
@@ -1162,4 +1228,4 @@ if (require.main === module) (async() => {
         console.error(output); throw error;
     } finally {if (browser) await browser.close(); if (child) child.kill();}
 })().catch(error => {console.error(error); process.exitCode = 1;});
-module.exports = {fixture, archive, assertCoverRecovery};
+module.exports = {fixture, archive, assertCoverRecovery, assertPersonalization};

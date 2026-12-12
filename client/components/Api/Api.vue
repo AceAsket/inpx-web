@@ -1027,7 +1027,11 @@ class Api {
     }
 
     async updateReaderPreferences(preferences = {}, options = {}) {
-        return await this.request({action: 'update-reader-preferences', preferences}, 120, options);
+        const userId = options.userId ?? (this.settings.currentUserId || this.currentUserId);
+        const result = await this.request({action: 'update-reader-preferences', preferences}, 120, {...options, userId});
+        if (typeof result?.preferences?.followAppTheme === 'boolean')
+            this.commit('setProfileFollowAppTheme', {userId, value: result.preferences.followAppTheme});
+        return result;
     }
 
     async addReaderBookmark(bookUid, bookmark = {}) {

@@ -2538,12 +2538,9 @@ class Reader {
     }
 
     get currentProfileReaderPreferences() {
-        const current = this.currentSelectedProfile || null;
-        if (!current || current.anonymousProfile)
-            return null;
-        if (current.requiresLogin && !this.config.profileAuthorized)
-            return null;
-        return current.readerPreferences || null;
+        const current = this.config.currentUserProfile;
+        return this.config.profileAuthorized && current?.id === this.currentUserId
+            ? current.readerPreferences || null : null;
     }
 
     get readerProfileNeedsLogin() {
@@ -2684,8 +2681,9 @@ class Reader {
     }
 
     get readerFollowAppTheme() {
-        const settings = (this.$store && this.$store.state && this.$store.state.settings) || {};
-        return !!(this.preferences.followAppTheme || settings.readerFollowAppTheme);
+        if (this.config.profileAuthorized && !this.readerAnonymousProfile)
+            return !!this.preferences.followAppTheme;
+        return !!this.settings.readerFollowAppTheme;
     }
 
     get effectiveReaderTheme() {
@@ -2744,14 +2742,6 @@ class Reader {
             this.getDeviceScopedReaderPreferences(basePreferences),
             this.readerDebugPreferenceOverrides,
         );
-    }
-
-    getActivePreferencesForTheme(theme = '', basePreferences = null) {
-        const source = Object.assign({}, (basePreferences || this.preferences || {}), {theme});
-        const themedPreferences = (theme === 'eink')
-            ? Object.assign({}, source, source.einkProfile || {})
-            : source;
-        return Object.assign({}, themedPreferences, this.getDeviceScopedReaderPreferences(themedPreferences));
     }
 
     get activeReaderDeviceProfileKey() {
@@ -10670,15 +10660,16 @@ class Reader {
 
     async persistPreferences() {
         const userId = this.currentUserId;
+        const saveToProfile = this.config.profileAuthorized && !this.readerAnonymousProfile;
         const submitted = _.cloneDeep(this.preferences);
         await this.writeStoredReaderPreferences();
 
         const api = this.$root.api;
-        if (!api)
+        if (!api || !saveToProfile || userId !== this.currentUserId || !this.config.profileAuthorized)
             return;
 
         try {
-            const result = await api.updateReaderPreferences(submitted, {suppressProfileLogin: true});
+            const result = await api.updateReaderPreferences(submitted, {suppressProfileLogin: true, userId});
             if (userId !== this.currentUserId || !result?.preferences) return;
             const canonical = result.preferences;
             if (this.preferences.backgroundImage === submitted.backgroundImage) {
@@ -11089,37 +11080,25 @@ class Reader {
     }
 
     setFollowAppTheme(enabled) {
-        const value = !!enabled;
-        this.preferences = Object.assign({}, this.preferences, {followAppTheme: value});
-        if (this.$store)
-            this.$store.commit('setSettings', {readerFollowAppTheme: value});
-        this.savePreferencesDebounced();
+        return this.applyThemeChoice({followAppTheme: !!enabled});
     }
 
-    async setTheme(theme) {
-        const nextPatch = {theme};
-        if (this.readerFollowAppTheme) {
-            const appIsDark = !!(this.$q && this.$q.dark && this.$q.dark.isActive);
-            const wantsDark = uiThemes.DARK_READER_THEMES.has(theme);
-            const wantsLight = uiThemes.LIGHT_READER_THEMES.has(theme);
-            if ((appIsDark && wantsLight) || (!appIsDark && wantsDark)) {
-                nextPatch.followAppTheme = false;
-                if (this.$store)
-                    this.$store.commit('setSettings', {readerFollowAppTheme: false});
-            }
-        }
-        if (!this.bookUid) {
-            this.preferences = Object.assign({}, this.preferences, nextPatch);
-            this.savePreferencesDebounced();
-            return;
-        }
+    setTheme(theme) {
+        return this.applyThemeChoice({theme, followAppTheme: false});
+    }
 
-        const previousSignature = this.layoutSignatureForPreferences(this.activePreferences);
-        this.beginLayoutRefresh();
-        await this.afterLayoutRefreshPaint();
-        this.preferences = Object.assign({}, this.preferences, nextPatch);
+    async applyThemeChoice(patch) {
+        const previousSignature = this.bookUid && this.layoutSignatureForPreferences(this.activePreferences);
+        if (this.bookUid) {
+            this.beginLayoutRefresh();
+            await this.afterLayoutRefreshPaint();
+        }
+        this.preferences = {...this.preferences, ...patch};
+        if (!this.config.profileAuthorized || this.readerAnonymousProfile)
+            this.$store.commit('setSettings', {readerFollowAppTheme: patch.followAppTheme});
         this.savePreferencesDebounced();
-        const nextSignature = this.layoutSignatureForPreferences(this.getActivePreferencesForTheme(this.effectiveReaderTheme, this.preferences));
+        if (!this.bookUid) return;
+        const nextSignature = this.layoutSignatureForPreferences(this.activePreferences);
         if (previousSignature !== nextSignature) {
             this.reflowReaderLayout();
         } else {

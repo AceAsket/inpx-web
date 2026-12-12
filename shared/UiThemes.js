@@ -307,6 +307,8 @@ function contrastRatio(hexA, hexB) {
 function bestTextOn(bgHex) {
     const whiteContrast = contrastRatio('#ffffff', bgHex);
     const darkContrast = contrastRatio('#11161c', bgHex);
+    if (Math.max(whiteContrast, darkContrast) < minWcagRatio)
+        return '#000000';
     return whiteContrast >= darkContrast ? '#ffffff' : '#11161c';
 }
 
@@ -435,31 +437,25 @@ function resolveThemeTokens(themeId, isDark, customAccentHex = '') {
     const palette = Object.assign({}, base);
     const requestedAccent = normalizeHex(customAccentHex);
 
-    let accentInfo = {
-        requested: '',
-        effective: palette.primary,
-        adjusted: false,
-        rawRatio: contrastRatio(palette.primary, palette.surface),
-        finalRatio: contrastRatio(palette.primary, palette.surface),
-        passesAA: contrastRatio(palette.primary, palette.surface) >= minWcagRatio,
-    };
-
     if (requestedAccent) {
-        const checked = ensureMinContrast(requestedAccent, [base.surface, base.bg], Boolean(isDark), minWcagRatio);
-        palette.primary = checked.hex;
-        palette.onPrimary = bestTextOn(checked.hex);
-        palette.surface2 = mixHex(base.surface, checked.hex, isDark ? 0.24 : 0.14);
+        palette.surface2 = mixHex(base.surface, requestedAccent, isDark ? 0.24 : 0.14);
         palette.hero = palette.surface2;
-        palette.onHero = ensureMinContrast(checked.hex, [palette.hero], Boolean(isDark), minWcagRatio).hex;
-        accentInfo = {
-            requested: requestedAccent,
-            effective: checked.hex,
-            adjusted: checked.adjusted,
-            rawRatio: checked.rawRatio,
-            finalRatio: checked.finalRatio,
-            passesAA: checked.finalRatio >= minWcagRatio,
-        };
     }
+    const surfaces = [palette.bg, palette.surface, palette.surface2, palette.surface3, palette.fieldBg];
+    const checked = ensureMinContrast(requestedAccent || base.primary, surfaces, isDark);
+    palette.primary = checked.hex;
+    if (requestedAccent || contrastRatio(palette.onPrimary, palette.primary) < minWcagRatio)
+        palette.onPrimary = bestTextOn(palette.primary);
+    if (requestedAccent)
+        palette.onHero = palette.primary;
+    const accentInfo = {
+        requested: requestedAccent,
+        effective: checked.hex,
+        adjusted: checked.adjusted,
+        rawRatio: checked.rawRatio,
+        finalRatio: checked.finalRatio,
+        passesAA: checked.finalRatio >= minWcagRatio,
+    };
 
     const cssVars = {
         '--app-bg': palette.bg,

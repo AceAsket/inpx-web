@@ -325,12 +325,16 @@ async function testUiThemesContrastModesAndReaderPreferences() {
         for (const isDark of [false, true]) {
             const resolved = uiThemes.resolveThemeTokens(theme.id, isDark, '');
             assert.equal(resolved.id, theme.id);
-            assert(uiThemes.contrastRatio(resolved.palette.primary, resolved.palette.surface) >= 4.5,
-                `${theme.id} (${isDark ? 'dark' : 'light'}) primary must pass WCAG AA on surface`);
-            assert(uiThemes.contrastRatio(resolved.palette.onPrimary, resolved.palette.primary) >= 4.5,
-                `${theme.id} (${isDark ? 'dark' : 'light'}) onPrimary must pass WCAG AA on primary`);
             assert(uiThemes.contrastRatio(resolved.palette.text, resolved.palette.bg) >= 7,
                 `${theme.id} (${isDark ? 'dark' : 'light'}) text must have high contrast on bg`);
+            for (const accent of [...uiThemes.ACCENT_PRESETS.map(item => item.hex), '#ffee00', '#111830', '#777777']) {
+                const {palette, accentInfo} = uiThemes.resolveThemeTokens(theme.id, isDark, accent);
+                const ratios = [palette.bg, palette.surface, palette.surface2, palette.surface3, palette.fieldBg]
+                    .filter(Boolean).map(bg => uiThemes.contrastRatio(palette.primary, bg));
+                assert.equal(accentInfo.finalRatio, Math.min(...ratios));
+                assert(accentInfo.finalRatio >= 4.5, `${theme.id}, dark=${isDark}, accent=${accent}: ${ratios}`);
+                assert(uiThemes.contrastRatio(palette.onPrimary, palette.primary) >= 4.5);
+            }
         }
     }
 
@@ -340,7 +344,7 @@ async function testUiThemesContrastModesAndReaderPreferences() {
     const darkNavy = uiThemes.resolveThemeTokens('oled', true, '#111830');
     assert.equal(darkNavy.accentInfo.adjusted, true);
     assert(darkNavy.accentInfo.finalRatio >= 4.5, 'Low-contrast dark accent must be auto-adjusted to >= 4.5:1');
-    const goodAccent = uiThemes.resolveThemeTokens('emerald', false, '#00796f');
+    const goodAccent = uiThemes.resolveThemeTokens('emerald', false, '#005148');
     assert.equal(goodAccent.accentInfo.adjusted, false);
     assert(goodAccent.accentInfo.finalRatio >= 4.5);
 

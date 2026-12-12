@@ -494,6 +494,8 @@ class StdDialog {
     }
 
     okClick() {
+        // A visible form can be submitted before the dialog's show transition ends.
+        this.enableValidator = true;
         if (['prompt', 'password', 'profileOtp'].includes(this.type) && !this.validate(this.inputValue)) {
             this.$refs.dialog.shake();
             return;

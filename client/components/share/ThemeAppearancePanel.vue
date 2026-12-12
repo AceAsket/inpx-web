@@ -45,7 +45,7 @@
         <div class="theme-panel__block">
             <div class="theme-panel__head">
                 <span class="theme-panel__label">Акцентный цвет</span>
-                <span v-if="customAccent" class="theme-contrast-badge" :class="{'is-adjusted': resolved.accentInfo.adjusted}">
+                <span v-if="customAccent" class="theme-contrast-badge">
                     {{ contrastLabel }}
                 </span>
             </div>
@@ -98,17 +98,18 @@
 
         <q-toggle
             class="theme-panel__toggle"
-            :model-value="!!settings.readerFollowAppTheme"
+            :model-value="followAppTheme"
+            :disable="savingFollow"
             color="primary"
             dense
             label="Тема читалки следует за приложением"
-            @update:model-value="store.commit('setSettings', {readerFollowAppTheme: !!$event})"
+            @update:model-value="setFollowAppTheme"
         />
     </div>
 </template>
 
 <script setup>
-import {computed} from 'vue';
+import {computed, getCurrentInstance, ref} from 'vue';
 import {useStore} from 'vuex';
 import {useQuasar} from 'quasar';
 import uiThemes from '../../../shared/UiThemes';
@@ -117,12 +118,20 @@ defineProps({compact: {type: Boolean, default: false}});
 
 const store = useStore();
 const $q = useQuasar();
+const root = getCurrentInstance().proxy.$root;
 
 const modes = uiThemes.THEME_MODES;
 const accentPresets = uiThemes.ACCENT_PRESETS;
 const densities = uiThemes.UI_DENSITIES;
 
 const settings = computed(() => store.state.settings || {});
+const profile = computed(() => {
+    const config = store.state.config;
+    return config.profileAuthorized && !config.currentUserProfile?.anonymousProfile ? config.currentUserProfile : null;
+});
+const followAppTheme = computed(() => profile.value
+    ? !!profile.value.readerPreferences?.followAppTheme : !!settings.value.readerFollowAppTheme);
+const savingFollow = ref(false);
 const isDark = computed(() => $q.dark.isActive);
 const currentMode = computed(() => uiThemes.effectiveThemeMode(settings.value.themeMode, settings.value.darkTheme));
 const currentTheme = computed(() => uiThemes.normalizeUiTheme(settings.value.uiTheme));
@@ -195,6 +204,22 @@ function onCustomAccentInput(event) {
 function selectDensity(density) {
     store.commit('setSettings', {uiDensity: uiThemes.normalizeUiDensity(density)});
 }
+
+async function setFollowAppTheme(value) {
+    if (!profile.value) {
+        store.commit('setSettings', {readerFollowAppTheme: value});
+        return;
+    }
+    if (savingFollow.value) return;
+    savingFollow.value = true;
+    try {
+        await root.api.updateReaderPreferences({followAppTheme: value}, {userId: profile.value.id, suppressProfileLogin: true});
+    } catch (error) {
+        root.stdDialog.alert(error.message, 'Не удалось сохранить тему читалки');
+    } finally {
+        savingFollow.value = false;
+    }
+}
 </script>
 
 <style scoped>
@@ -216,7 +241,6 @@ function selectDensity(density) {
 .theme-card__line {height: 5px; flex: 1; border-radius: 3px; opacity: .75;}
 .theme-card__name {font-size: 12px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;}
 .theme-contrast-badge {font-size: 11px; font-weight: 550; padding: 2px 8px; border-radius: 999px; background: var(--app-surface-2); color: var(--app-primary);}
-.theme-contrast-badge.is-adjusted {opacity: .92;}
 .accent-row {display: flex; align-items: center; flex-wrap: wrap; gap: 8px;}
 .accent-chip {display: inline-flex; align-items: center; justify-content: center; height: 32px; min-width: 32px; padding: 0; border-radius: 999px; border: 1px solid var(--app-border); background: var(--app-surface); color: var(--app-text); font: inherit; font-size: 12px; font-weight: 550; cursor: pointer;}
 .accent-chip--auto {padding: 0 12px;}
