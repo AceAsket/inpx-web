@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{Book, Failure, Source, open, preview, preview_format, publication_year};
+use super::{Book, Failure, Preview, Source, open, preview, preview_format, publication_year};
 use crate::Result;
 use crate::book_source::{Folder, Input, member_name};
 use crate::file_stamp::{FileStamp, stamp};
@@ -30,7 +31,7 @@ pub struct OpdsPreview {
 enum Cached {
     #[default]
     Pending,
-    Ready(OpdsPreview),
+    Ready(Preview),
     RetryAfter(Instant),
 }
 
@@ -52,32 +53,31 @@ impl Cached {
     }
 
     fn result(&self) -> Option<OpdsPreview> {
-        match self {
-            Self::Ready(value)
-                if !value.annotation.is_empty() || value.published_year.is_some() =>
-            {
-                Some(value.clone())
-            }
-            _ => None,
-        }
+        let Self::Ready(value) = self else {
+            return None;
+        };
+        let annotation = value.data["annotation"].as_str().unwrap_or_default();
+        let published_year = publication_year(&value.data);
+        (!annotation.is_empty() || published_year.is_some()).then(|| OpdsPreview {
+            annotation: annotation.into(),
+            published_year,
+        })
     }
 
-    fn from_read(result: std::result::Result<serde_json::Value, Failure>) -> Self {
+    fn from_read(result: std::result::Result<Preview, Failure>) -> Self {
         match result {
-            Ok(value) if value["annotationStatus"] == "unavailable" => Self::retry_later(),
-            Ok(value) => {
+            Ok(value) if value.data["annotationStatus"] == "unavailable" => Self::retry_later(),
+            Ok(preview) => {
+                let value = &preview.data;
                 let annotation = value["annotation"].as_str().unwrap_or_default();
-                let published_year = publication_year(&value);
+                let published_year = publication_year(value);
                 if annotation.is_empty()
                     && published_year.is_none()
                     && value["annotationStatus"] != "empty"
                 {
                     return Self::Pending;
                 }
-                Self::Ready(OpdsPreview {
-                    annotation: annotation.into(),
-                    published_year,
-                })
+                Self::Ready(preview)
             }
             Err(error) => Self::failed(&error),
         }
@@ -130,6 +130,13 @@ pub struct AnnotationCache {
 }
 
 impl AnnotationCache {
+    pub(crate) fn release_idle(&self) {
+        if let Ok(mut entries) = self.entries.try_lock() {
+            entries.retain(|(_, entry)| Arc::strong_count(entry) > 1);
+            entries.shrink_to_fit();
+        }
+    }
+
     fn entry(&self, key: Key) -> Entry {
         let mut entries = self.entries.lock().expect("annotation cache");
         let entry = if let Some(i) = entries.iter().position(|(existing, _)| existing == &key) {
@@ -142,6 +149,81 @@ impl AnnotationCache {
         };
         entries.push_front((key, entry.clone()));
         entry
+    }
+
+    fn input_entry(&self, input: &Input, format: &'static str) -> Entry {
+        stamp(&input.file)
+            .map(|version| {
+                self.entry(Key {
+                    path: input.path.clone(),
+                    member: input.member.clone(),
+                    version,
+                    format,
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn read_web(
+        &self,
+        uid: &str,
+        book: Option<&Book>,
+        sources: &[Source],
+    ) -> serde_json::Value {
+        super::web_response(uid, book, sources, |input, format| {
+            let entry = self.input_entry(&input, format);
+            let mut cached = entry.lock().expect("cached annotation");
+            if let Cached::Ready(value) = &*cached {
+                return Ok(value.data.clone());
+            }
+            if !cached.needs_read() {
+                return Ok(super::response("unavailable", ""));
+            }
+            match preview(input, format) {
+                Ok(value) => {
+                    let data = value.data.clone();
+                    *cached = Cached::from_read(Ok(value));
+                    Ok(data)
+                }
+                Err(error) => {
+                    *cached = Cached::failed(&error);
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    // Called only for a local FB2 after the separate cover lookup missed.
+    // A missing annotation says nothing about the presence of a cover.
+    pub(crate) fn extract_for_cover(
+        &self,
+        input: Input,
+        output: &mut impl Write,
+        limit: u64,
+    ) -> Result<bool> {
+        let entry = self.input_entry(&input, "fb2");
+        let mut cached = entry.lock().expect("cached annotation");
+        if let Cached::Ready(value) = &*cached {
+            if value.no_cover {
+                return Ok(false);
+            }
+            drop(cached);
+            crate::book_archive::extract_input(input, output, limit)?;
+            return Ok(true);
+        }
+        Ok(crate::book_archive::extract_if(
+            input,
+            output,
+            limit,
+            |reader| {
+                let Ok(value) = super::fb2(BufReader::new(reader.take(super::FB2_PREFIX))) else {
+                    return true;
+                };
+                let need_book = !value.no_cover;
+                *cached = Cached::from_read(Ok(value));
+                need_book
+            },
+        )?)
     }
 
     pub fn read<P>(
@@ -165,20 +247,19 @@ impl AnnotationCache {
         format: &'static str,
         acquire: impl FnOnce() -> Result<P>,
     ) -> Result<Option<OpdsPreview>> {
-        let entry = stamp(&input.file)
-            .map(|version| {
-                self.entry(Key {
-                    path: input.path.clone(),
-                    member: input.member.clone(),
-                    version,
-                    format,
-                })
-            })
-            .unwrap_or_default();
+        let entry = self.input_entry(&input, format);
+        {
+            let cached = entry.lock().expect("cached annotation");
+            if !cached.needs_read() {
+                return Ok(cached.result());
+            }
+        }
+        // Web previews already hold a resource permit when consulting this cache.
+        // Never wait for a permit with a book locked.
+        let _permit = acquire()?;
         // Only readers of this particular book wait for its first extraction.
         let mut cached = entry.lock().expect("cached annotation");
         if cached.needs_read() {
-            let _permit = acquire()?;
             *cached = Cached::from_read(preview(input, format));
         }
         Ok(cached.result())
@@ -255,6 +336,10 @@ impl AnnotationCache {
                     reads.push((member, entry));
                 }
             }
+            if reads.is_empty() {
+                continue;
+            }
+            let _permit = acquire()?;
             // Overlapping pages must acquire locks in the same order, once per entry.
             reads.sort_unstable_by_key(|(_, entry)| Arc::as_ptr(entry));
             reads.dedup_by_key(|(_, entry)| Arc::as_ptr(entry));
@@ -269,7 +354,6 @@ impl AnnotationCache {
             if members.is_empty() {
                 continue;
             }
-            let _permit = acquire()?;
             let extraction =
                 crate::book_archive::visit_preview_members(&path, file, &members, |i, reader| {
                     let (format, slot) = &mut slots[i];
@@ -301,6 +385,53 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn cover_probe_stops_early_and_replays_ambiguous_or_compressed_books() -> Result<()> {
+        use std::io::Seek;
+        let dir = tempfile::tempdir()?;
+        let cache = AnnotationCache::default();
+        let check = |name: &str, data: &[u8], need_book: bool| -> Result<()> {
+            let path = dir.path().join(name);
+            fs::write(&path, data)?;
+            let file = fs::File::open(&path)?;
+            let mut cursor = file.try_clone()?;
+            let input = Input {
+                file,
+                path,
+                member: None,
+            };
+            let mut output = Vec::new();
+            assert_eq!(
+                cache.extract_for_cover(input, &mut output, data.len() as u64)?,
+                need_book
+            );
+            if need_book {
+                assert_eq!(output, data);
+            } else {
+                assert!(output.is_empty());
+                assert!(cursor.stream_position()? < data.len() as u64);
+            }
+            Ok(())
+        };
+        let body = "x".repeat(512 * 1024);
+        let plain = format!(
+            "<FictionBook><description><title-info><annotation>Text</annotation></title-info></description><body>{body}</body></FictionBook>"
+        );
+        check("absent.fb2", plain.as_bytes(), false)?;
+        check(
+            "broken.fb2",
+            b"<FictionBook><description><title-info>",
+            true,
+        )?;
+        let xml = format!(
+            r##"<FictionBook><description><title-info><!-- </description> {body} --><coverpage><image href="#cover"/></coverpage></title-info></description><body/></FictionBook>"##
+        );
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(xml.as_bytes())?;
+        check("embedded.fb2", &gz.finish()?, true)?;
+        Ok(())
+    }
 
     #[test]
     fn retries_expire_and_do_not_hide_transient_failures() {

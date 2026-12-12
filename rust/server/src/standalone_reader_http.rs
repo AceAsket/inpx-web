@@ -55,7 +55,7 @@ pub(super) async fn serve(
                 Err(error) => return Err(book_info_failure(error.as_ref())),
             }
         }
-        let Some(permit) = state.download_slots.try_take() else {
+        let Some(permit) = state.download_slots.take_interactive() else {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server_busy"));
         };
         let loaded = state.downloads.book_info(

@@ -4,8 +4,16 @@ const compoundScripts = {
     Hanb:['Han','Bopomofo'], Hrkt:['Hiragana','Katakana'],
 };
 
+function languageCodes(codes) {
+    return [...new Set(codes.filter(code => typeof code === 'string').map(code => code.trim().toLowerCase()).filter(Boolean))];
+}
+
+function normalizeLanguageFilter(value) {
+    return typeof value === 'string' ? languageCodes(value.split(',')).join(',') : '';
+}
+
 function languageOptions(codes, includeAll = false) {
-    const options = [...new Set(codes)].map(value => ({value, label:value.toUpperCase()}));
+    const options = languageCodes(codes).map(value => ({value, label:value.toUpperCase()}));
     if (includeAll) options.push({value:'', label:'Все языки'});
     const rank = code => {
         const index = preferred.indexOf(code.toLowerCase());
@@ -43,4 +51,4 @@ function sortIndexRows(rows, field, prefix, language) {
     }).sort((a,b) => a.rank - b.rank || collator.compare(a.suffix,b.suffix)).map(entry => entry.row);
 }
 
-module.exports = {languageOptions, sortIndexRows};
+module.exports = {normalizeLanguageFilter, languageOptions, sortIndexRows};

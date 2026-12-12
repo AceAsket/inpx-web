@@ -144,7 +144,12 @@ async function assertPersonalization(browser, base) {
         await panel.getByRole('button', {name: 'Тёмная', exact: true}).click();
         await follow.click();
         await page.getByRole('link', {name: 'Каталог', exact: true}).click();
-        await page.locator('.library-result-card').getByRole('button', {name: 'Читать', exact: true}).first().click();
+        const book = page.locator('.library-result-card').filter({has: page.getByRole('button', {name: /^Читать: /})}).first();
+        await book.getByRole('button', {name: 'Информация о книге', exact: true}).click();
+        const info = page.locator('[data-dialog-kind="book-info"]');
+        await info.waitFor();
+        await info.getByRole('button', {name: 'Закрыть окно'}).click();
+        await book.locator('.library-result-card__title').click();
         await page.waitForURL(/#\/reader\?bookUid=/);
         await page.locator('.reader-theme-eink').waitFor();
         await page.locator('button').filter({has: page.locator('.la-sliders-h')}).click();

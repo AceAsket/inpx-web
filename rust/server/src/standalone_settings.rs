@@ -703,12 +703,27 @@ impl Settings {
                 if let Some(speech) = speech {
                     state.speech.configure(speech);
                 }
+                if resource_policy.is_some() || fields.contains_key("lowMemoryMode") {
+                    let profile = resource_policy
+                        .as_ref()
+                        .map_or_else(|| state.resources.policy().selected.id, |p| p.selected.id);
+                    super::resources::configure_memory_pages(low_memory(&current, profile));
+                }
                 if let Some(policy) = resource_policy {
                     let limits = policy.selected.limits;
+                    state
+                        .access
+                        .login_slots
+                        .resize(policy.login_limit(&current));
                     state.resources.configure(policy);
                     state.downloads.set_resource_limits(limits);
                     state.socket.previews.resize(limits.reviews);
                     state.download_slots.resize(limits.total.max(4));
+                } else if fields.contains_key("lowMemoryMode") {
+                    state
+                        .access
+                        .login_slots
+                        .resize(state.resources.policy().login_limit(&current));
                 }
                 if let Some(opds) = opds {
                     state.access.set_opds(opds);

@@ -273,6 +273,10 @@ function openCard(book) {
     }
     openActions(book);
 }
+function cardLabel(book) {
+    const opensReader = settings.value.bookClickAction === 'reader' && readable(book, config.value);
+    return (opensReader ? 'Читать: ' : 'Открыть карточку: ') + (book.title || 'Без названия');
+}
 function detailsVisibilityChanged(visible) {
     detailsVisible.value = visible;
     if (!visible && returnToActions.value) {
@@ -344,7 +348,7 @@ async function login() {
     try {await root.api.showProfileLoginDialog('', {required: false}); await root.api.updateConfig();}
     catch (error) {root.stdDialog.alert(error.message, 'Вход в профиль');}
 }
-provide(libraryContextKey, {state, repository, config, settings, genreMap, ensureGenres, api: root.api, openBook, openDetails, openActions, openCard, login,
+provide(libraryContextKey, {state, repository, config, settings, genreMap, ensureGenres, api: root.api, openBook, openDetails, openActions, openCard, cardLabel, login,
     favoriteCount, setFavoriteCount, refreshFavoriteCount,
     openSettings: () => {settingsVisible.value = true;},
     openProfiles: () => {profilesVisible.value = true;},

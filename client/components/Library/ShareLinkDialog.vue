@@ -3,7 +3,7 @@
         <template #header>
             <span>{{ kind === 'shelf' ? 'Поделиться полкой' : 'Поделиться книгой' }}</span>
         </template>
-        <div class="share-dialog">
+        <div ref="dialogContent" class="share-dialog">
             <p class="share-dialog__caption">
                 {{ title || (kind === 'shelf' ? 'Выбранная полка' : 'Выбранная книга') }}
             </p>
@@ -72,6 +72,7 @@
 
             <div v-else class="share-dialog__result">
                 <q-input
+                    ref="linkInput"
                     :model-value="fullUrl"
                     readonly
                     outlined
@@ -83,7 +84,7 @@
                     {{ summaryText }}
                 </p>
                 <div class="share-dialog__actions">
-                    <q-btn color="primary" unelevated no-caps icon="la la-copy" label="Копировать" @click="copyUrl" />
+                    <q-btn color="primary" unelevated no-caps icon="la la-copy" label="Копировать" @click="copyUrl()" />
                     <q-btn outline no-caps icon="la la-external-link-alt" label="Открыть" :href="fullUrl" target="_blank" rel="noopener noreferrer" />
                     <q-btn flat no-caps label="Новая ссылка" @click="reset" />
                 </div>
@@ -95,6 +96,7 @@
 <script setup>
 import {ref, computed, watch, getCurrentInstance} from 'vue';
 import DialogSurface from '../share/DialogSurface.vue';
+import {copyTextToClipboard} from '../../share/utils';
 
 const props = defineProps({
     modelValue: Boolean,
@@ -105,6 +107,8 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'created']);
 
 const root = getCurrentInstance().proxy.$root;
+const dialogContent = ref(null);
+const linkInput = ref(null);
 const open = ref(props.modelValue);
 const ttlHours = ref(72);
 const maxDownloads = ref(0);
@@ -195,11 +199,11 @@ async function createLink() {
 
 async function copyUrl(silentError = false) {
     if (!fullUrl.value) return;
-    try {
-        await navigator.clipboard.writeText(fullUrl.value);
+    if (await copyTextToClipboard(fullUrl.value, dialogContent.value)) {
         root.notify.success('Ссылка скопирована в буфер обмена');
-    } catch {
-        if (!silentError) root.notify.info('Выделите и скопируйте ссылку вручную');
+    } else if (!silentError) {
+        linkInput.value?.select();
+        root.notify.info('Скопируйте выделенную ссылку вручную');
     }
 }
 </script>

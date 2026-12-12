@@ -4,8 +4,9 @@ use std::io::Write;
 use std::path::Path;
 
 use inpx_catalog::Result;
-use inpx_catalog::book_delivery::Book;
+use inpx_catalog::book_delivery::{Book, LocalBooks, cache_directory};
 use inpx_catalog::book_preview::AnnotationCache;
+use inpx_catalog::legacy_library_files::Covers;
 use inpx_catalog::library_sources::Source;
 use serde_json::json;
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -141,5 +142,94 @@ fn corrupt_directory_backs_off_until_the_archive_is_replaced() -> Result<()> {
         let result = cache.read_page(batch, &sources, || Ok(()))?;
         assert_eq!(result["a"].annotation, "Restored");
     }
+    Ok(())
+}
+
+#[test]
+fn missing_fb2_cover_and_empty_preview_share_one_read_in_either_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = cache_directory(dir.path())?;
+    let covers = Covers::new(dir.path(), &json!({}), 1, std::time::Duration::from_secs(5));
+    let sources = [Source {
+        kind: None,
+        id: "local".into(),
+        name: "Library".into(),
+        inpx: Default::default(),
+        inpx_file: Default::default(),
+        lib_dir: dir.path().to_owned(),
+        remote: false,
+        enabled: true,
+    }];
+    let books: Vec<Book> = ["823809", "second", "third"]
+        .iter()
+        .map(|name| {
+            serde_json::from_value(
+                json!({"_uid":name, "folder":"books.zip", "file":name,"ext":"fb2"}),
+            )
+        })
+        .collect::<serde_json::Result<_>>()?;
+    let path = dir.path().join("books.zip");
+    let mut zip = ZipWriter::new(File::create(&path)?);
+    for book in &books {
+        zip.start_file(format!("{}.fb2", book.file), SimpleFileOptions::default())?;
+        write!(
+            zip,
+            "<FictionBook><description><title-info><keywords>test</keywords></title-info></description><body><section><p>{}</p></section></body></FictionBook>",
+            "x".repeat(262144)
+        )?;
+    }
+    zip.finish()?;
+    let local = LocalBooks::default();
+    let preview = &local.previews;
+    for (index, book) in books.iter().enumerate() {
+        let rows = std::slice::from_ref(book);
+        let web = || preview.read_web(&book.uid, Some(book), &sources);
+        if index == 0 {
+            assert!(preview.read_page(rows, &sources, || Ok(()))?.is_empty());
+        } else if index == 1 {
+            assert_eq!(web()["bookPreview"]["annotationStatus"], "empty");
+        }
+        assert!(
+            local
+                .prepare_for_cover(&cache, book, &sources[0], &covers)?
+                .is_none()
+        );
+        assert!(
+            preview
+                .read_page::<()>(rows, &sources, || panic!("duplicate extraction"))?
+                .is_empty()
+        );
+        let data = web();
+        assert_eq!(data["bookPreview"]["annotationStatus"], "empty");
+        assert_eq!(data["bookPreview"]["keywords"], "test");
+        assert_eq!(data["bookPreview"]["bookUid"], book.uid);
+    }
+    assert!(std::fs::read_dir(&cache)?.next().is_none());
+    // Missing covers must never suppress a download or a replacement archive.
+    let book = &books[0];
+    assert!(
+        local
+            .prepare(&cache, book, &sources[0], &covers, None)?
+            .size()
+            > 262144
+    );
+    let mut zip = ZipWriter::new(File::create(&path)?);
+    zip.start_file("823809.fb2", SimpleFileOptions::default())?;
+    let xml = format!(
+        r##"<FictionBook><description><title-info><coverpage><image l:href="#c"/></coverpage></title-info><publish-info><year>1998</year></publish-info></description><body><section><p>{}</p></section></body><binary id="c" content-type="image/png">iVBORw0KGgo=</binary></FictionBook>"##,
+        "y".repeat(65536)
+    );
+    zip.write_all(xml.as_bytes())?;
+    zip.finish()?;
+    let restored = local
+        .prepare_for_cover(&cache, book, &sources[0], &covers)?
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(restored.reader_file(&cache, "fb2")?)?,
+        xml
+    );
+    let web = preview.read_web("alias", Some(book), &sources);
+    assert_eq!(web["bookPreview"]["bookUid"], "alias");
+    assert_eq!(web["bookPreview"]["publishedYear"], "1998");
     Ok(())
 }

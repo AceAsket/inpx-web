@@ -153,27 +153,51 @@ pub(crate) fn extract_input(
     output: &mut impl Write,
     limit: u64,
 ) -> Extraction<()> {
-    let copy = |declared: u64, reader: &mut dyn Read, output: &mut dyn Write| {
+    extract_if(input, output, limit, |_| true).map(|_| ())
+}
+
+// Inspect the beginning of a member without reopening a solid block if the
+// caller then needs the full book. Only bytes consumed by inspect are replayed.
+pub(crate) fn extract_if(
+    input: crate::book_source::Input,
+    output: &mut impl Write,
+    limit: u64,
+    mut inspect: impl FnMut(&mut dyn Read) -> bool,
+) -> Extraction<bool> {
+    struct Prefix<'a> {
+        reader: &'a mut dyn Read,
+        bytes: Vec<u8>,
+    }
+    impl Read for Prefix<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.reader.read(buf)?;
+            self.bytes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+    let mut copy = |declared: u64, reader: &mut dyn Read| {
         if declared > limit {
             return Err(Failure::Limit);
         }
-        if io::copy(&mut reader.take(declared.saturating_add(1)), output)? != declared {
+        let mut prefix = Prefix {
+            reader,
+            bytes: Vec::new(),
+        };
+        if !inspect(&mut prefix) {
+            return Ok(false);
+        }
+        let full = prefix.bytes.as_slice().chain(prefix.reader);
+        if io::copy(&mut full.take(declared.saturating_add(1)), output)? != declared {
             return Err(io::Error::other("Размер файла книги изменился при извлечении").into());
         }
-        Ok(())
+        Ok(true)
     };
     let crate::book_source::Input { file, path, member } = input;
     if let Some(member) = member {
-        read_member(&path, file, &member, |size, reader| {
-            copy(size, reader, output)
-        })
+        read_member(&path, file, &member, copy)
     } else {
         let declared = file.metadata()?.len();
-        copy(
-            declared,
-            &mut BufReader::with_capacity(READER_BYTES, file),
-            output,
-        )
+        copy(declared, &mut BufReader::with_capacity(READER_BYTES, file))
     }
 }
 

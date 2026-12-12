@@ -3,7 +3,7 @@
         <template #header>
             <span>Общие ссылки</span>
         </template>
-        <div class="share-manager">
+        <div ref="dialogContent" class="share-manager">
             <div class="share-manager__toolbar">
                 <q-checkbox
                     v-if="isAdmin"
@@ -55,12 +55,14 @@
 import {ref, computed, watch, getCurrentInstance} from 'vue';
 import {useStore} from 'vuex';
 import DialogSurface from '../share/DialogSurface.vue';
+import {copyTextToClipboard} from '../../share/utils';
 
 const props = defineProps({modelValue: Boolean});
 const emit = defineEmits(['update:modelValue']);
 
 const store = useStore();
 const root = getCurrentInstance().proxy.$root;
+const dialogContent = ref(null);
 const open = ref(props.modelValue);
 const loading = ref(false);
 const error = ref('');
@@ -111,11 +113,11 @@ async function load() {
 }
 
 async function copyLink(item) {
-    try {
-        await navigator.clipboard.writeText(absoluteUrl(item.url));
+    const url = absoluteUrl(item.url);
+    if (await copyTextToClipboard(url, dialogContent.value)) {
         root.notify.success('Ссылка скопирована');
-    } catch {
-        root.notify.info(absoluteUrl(item.url));
+    } else {
+        root.notify.info(url);
     }
 }
 

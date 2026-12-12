@@ -72,6 +72,64 @@ async function checkMobileCatalogFilters(browser, base) {
     }
 }
 
+async function checkCatalogLanguagePersistence(browser, base) {
+    const context = await browser.newContext();
+    const catalog = base + '/#/books';
+    let page = await context.newPage();
+    const filters = () => page.locator('.catalog-filters-dialog');
+    const check = code => page.getByRole('checkbox', {name: code, exact: true});
+    async function openLanguages(expected) {
+        await page.getByRole('button', {name: /^Фильтры/}).click();
+        await filters().getByLabel('Языки', {exact: true}).click();
+        for (const code of ['RU', 'EN', 'EL']) {
+            await check(code).waitFor();
+            assert.equal(await check(code).isChecked(), expected.includes(code), code + ' at ' + page.url());
+        }
+    }
+    async function finish(button) {
+        await page.getByRole('button', {name: 'OK', exact: true}).click();
+        await filters().getByRole('button', {name: button, exact: true}).click();
+        await filters().waitFor({state: 'hidden'});
+    }
+    try {
+        await page.goto(catalog);
+        await openLanguages([]);
+        await check('RU').click();
+        await finish('Применить');
+        await page.locator('.catalog-search-panel__chips').getByText('Язык: ru', {exact: true}).waitFor();
+        await page.reload();
+        await openLanguages(['RU']);
+        await check('EN').click();
+        await finish('Отмена');
+
+        await page.close();
+        page = await context.newPage();
+        await page.goto(catalog);
+        await openLanguages(['RU']);
+        await check('EN').click();
+        await finish('Применить');
+
+        // Opening someone else's link and applying another filter is a temporary language override.
+        await page.goto(catalog + '?lang=el');
+        await openLanguages(['EL']);
+        await page.getByRole('button', {name: 'OK', exact: true}).click();
+        await filters().getByRole('checkbox', {name: 'Скрывать повторные издания'}).click();
+        await filters().getByRole('button', {name: 'Применить', exact: true}).click();
+        await page.waitForURL(url => new URLSearchParams(url.hash.split('?')[1]).has('hideCopies'));
+        await page.goto(catalog + '?lang=');
+        await openLanguages([]);
+        await finish('Отмена');
+        await page.goto(catalog);
+        await openLanguages(['RU', 'EN']);
+        await finish('Отмена');
+        await page.getByRole('button', {name: 'Сбросить фильтры', exact: true}).click();
+        await page.close();
+        page = await context.newPage();
+        await page.goto(catalog);
+        await openLanguages([]);
+    } finally {await context.close();}
+}
+
 async function fixture(directory) {
     await fs.ensureDir(directory);
     const entries = [
@@ -122,6 +180,7 @@ async function fixture(directory) {
         assert(!await fs.pathExists(path.join(dataDir, 'db/catalog_lookup')), 'Startup must not build an unused suggestions index');
         browser = await chromium.launch({headless: true, executablePath: process.env.INPX_CHROMIUM_PATH || undefined});
         await checkMobileCatalogFilters(browser, base);
+        await checkCatalogLanguagePersistence(browser, base);
         const page = await browser.newPage({viewport: {width: 1440, height: 1000}}), errors = [];
         page.setDefaultTimeout(15000); page.setDefaultNavigationTimeout(15000);
         let externalFixture = false;
@@ -444,11 +503,12 @@ async function fixture(directory) {
         assert.equal(await page.locator('.catalog-book-grid .book-tile').count(), 2);
         await page.getByRole('link', {name:'Авторы', exact:true}).click();
         assert.equal(new URLSearchParams(page.url().split('?')[1]).get('lang'), 'ru', 'Alphabet navigation retains the scope');
-        await page.goto(base + '/#/authors?lang=ru');
+        await page.goto(base + '/#/authors?lang=RU');
         const language = page.locator('.catalog-index-filters .q-select').first();
         await language.click();
         const languageMenu = page.getByRole('listbox');
         await languageMenu.getByRole('option',{name:'EL',exact:true}).waitFor();
+        assert.equal(await languageMenu.getByRole('option', {name:'RU', exact:true}).getAttribute('aria-selected'), 'true');
         assert.deepEqual((await languageMenu.getByRole('option').allTextContents()).map(label=>label.trim()), ['RU','EN','Все языки','EL']);
         await page.keyboard.press('Escape');
         const letters = page.locator('.catalog-page[aria-busy="false"] .catalog-alphabet strong');

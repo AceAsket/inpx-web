@@ -110,7 +110,6 @@ struct State {
     assets: Assets,
     legacy: legacy_http::Routes,
     opds_slots: Arc<Semaphore>,
-    opds_annotations: inpx_catalog::book_preview::AnnotationCache,
     access: Access,
     socket: socket::Socket,
     events: events::Events,
@@ -327,6 +326,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         kosync_enabled,
         settings.build_opds(&config, &conversion_formats)?,
         request_access.clone(),
+        policy.login_limit(&config),
         Some(on_lease_lost.clone()),
     )?;
     if fresh || needs_save {
@@ -348,6 +348,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
 
     let sources = settings.sources(&config)?;
     let index_files = settings.index_files(&config, policy.selected.id);
+    resources::configure_memory_pages(index_files.low_memory);
     let read_cache = index::read_cache_bytes(&config, index_files.low_memory, memory);
     let index = index::Index::new(
         index_files,
@@ -436,7 +437,6 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         assets,
         legacy: legacy_http::Routes::new(prefix),
         opds_slots: Arc::new(Semaphore::new(8)),
-        opds_annotations: Default::default(),
         access,
         socket,
         events: events::Events::new(),
@@ -522,6 +522,10 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
                 let state = state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     state.downloads.expire_covers();
+                    if state.index.release_if_idle() {
+                        state.downloads.local_books.release_idle();
+                        state.downloads.clear_cover_lookup();
+                    }
                     state.batch.cleanup()
                 })
                 .await;
@@ -679,10 +683,11 @@ fn install_bundle(
     application: &str,
     bundle: &Path,
 ) -> Result<()> {
-    let bundle: Value = serde_json::from_reader(File::open(bundle)?)?;
-    let bundle = bundle["data"]
-        .as_str()
-        .ok_or("Invalid packaged web app bundle")?;
+    #[derive(serde::Deserialize)]
+    struct WebBundle {
+        data: String,
+    }
+    let bundle: WebBundle = serde_json::from_reader(std::io::BufReader::new(File::open(bundle)?))?;
     let temp_dir = match text(&config["tempDir"]) {
         Some(concat!("$", "{OS}")) => std::env::temp_dir().join(NAME),
         Some(path) => PathBuf::from(path),
@@ -694,7 +699,7 @@ fn install_bundle(
         version: VERSION.into(),
         prefix: prefix.into(),
         app_directory: application.into(),
-        bundle: bundle.into(),
+        bundle: bundle.data,
     })
 }
 
@@ -1125,13 +1130,17 @@ impl State {
                             .into_iter()
                             .filter_map(|row| serde_json::from_value(row).ok())
                             .collect();
-                        state.opds_annotations.read_page(&books, &sources, || {
-                            let slot = tokio::runtime::Handle::current()
-                                .block_on(state.socket.previews.take())
-                                .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
-                            let permit = state.resources.acquire(resources::Kind::Archives)?;
-                            Ok((slot, permit))
-                        })
+                        state
+                            .downloads
+                            .local_books
+                            .previews
+                            .read_page(&books, &sources, || {
+                                let slot = tokio::runtime::Handle::current()
+                                    .block_on(state.socket.previews.take())
+                                    .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+                                let permit = state.resources.acquire(resources::Kind::Archives)?;
+                                Ok((slot, permit))
+                            })
                     },
                 ) {
                     Ok(response) => response,

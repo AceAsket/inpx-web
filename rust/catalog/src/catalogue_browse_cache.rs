@@ -14,7 +14,7 @@ use crate::lookup_discovery::SelectedBooks;
 use crate::standalone_catalogue::Catalogue;
 
 // The version covers ranking, physical copy selection and the directory responses.
-const FILE: &str = "browser-catalogue-v1.cache";
+pub(crate) const FILE: &str = "browser-catalogue-v1.cache";
 
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct ActiveOrders {
@@ -180,13 +180,18 @@ impl PreparedBrowse {
         .then_some(saved))
     }
 
-    pub(crate) fn build(catalogue: &Catalogue) -> Result<Self> {
-        let orders = catalogue
-            .store
-            .active_browser_orders(&catalogue.generation)?;
-        let (facet_order, keywords, isbn_inputs) = catalogue
-            .store
-            .active_facet_order(&catalogue.generation, orders.all.ids("").len())?;
+    pub(crate) fn build(catalogue: &Catalogue, low_memory: bool) -> Result<Self> {
+        let (orders, facet_order, keywords, isbn_inputs) = if low_memory {
+            catalogue.store.compact_browse(&catalogue.generation)?
+        } else {
+            let orders = catalogue
+                .store
+                .active_browser_orders(&catalogue.generation)?;
+            let (facet_order, keywords, isbn_inputs) = catalogue
+                .store
+                .active_facet_order(&catalogue.generation, orders.all.ids("").len())?;
+            (orders, facet_order, keywords, isbn_inputs)
+        };
         Ok(Self {
             generation: catalogue.generation.clone(),
             active: orders.all,

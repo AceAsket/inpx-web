@@ -4,14 +4,12 @@ use std::sync::Mutex;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use once_cell::sync::OnceCell;
-use redb::{
-    Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
-};
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::book_maps::BookIds;
-use crate::index::{check_generation, publish_with_cache};
+use crate::index::{ReadDatabase, check_generation, publish_with_cache};
 use crate::jemba_identity::BookRows;
 use crate::lookup_discovery::{BrowseFilter, BrowseResult, BrowseResults, SelectedBooks};
 use crate::lookup_order::{
@@ -153,24 +151,50 @@ pub fn build_lookup_with_cache(
                 format!("incomplete lookup: expected {expected} rows, read {count}").into(),
             );
         }
-        let mut orders = transaction.open_table(LABEL_ORDER)?;
-        let ordered = expected == 0 || labels.iter().any(|labels| !labels.is_empty());
-        for (table, labels) in labels.into_iter().enumerate() {
-            if ordered {
-                let data = serde_json::to_vec(&LabelOrder::sorted(labels)?)?;
-                orders.insert(table as u8, data.as_slice())?;
-            }
-        }
         if let Some(maps) = maps {
-            for (map, name) in maps
-                .iter()
-                .zip(["author_id.map", "series_id.map", "title_id.map"])
+            for (map, name) in
+                maps.into_iter()
+                    .zip(["author_id.map", "series_id.map", "title_id.map"])
             {
                 map.save(&path.with_file_name(name))?;
             }
         }
+        let mut orders = transaction.open_table(LABEL_ORDER)?;
+        let ordered = expected == 0 || labels.iter().any(|labels| !labels.is_empty());
+        for (table, labels) in labels.into_iter().enumerate() {
+            if ordered {
+                let order = LabelOrder::sorted(labels)?;
+                if low_memory {
+                    // Measure first, then encode straight into the redb value.
+                    // A second full buffer of titles can cost tens of MiB.
+                    let mut size = ByteCount(0);
+                    serde_json::to_writer(&mut size, &order)?;
+                    let mut slot = orders.insert_reserve(table as u8, size.0)?;
+                    serde_json::to_writer(slot.as_mut(), &order)?;
+                } else {
+                    let data = serde_json::to_vec(&order)?;
+                    orders.insert(table as u8, data.as_slice())?;
+                }
+            }
+        }
         Ok(count)
     })
+}
+
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(data.len())
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 struct Entry<'a> {
@@ -369,13 +393,21 @@ enum NameScan<'a> {
 }
 
 pub struct LookupIndex {
-    db: ReadOnlyDatabase,
+    db: ReadDatabase,
     directory: PathBuf,
     old_counts: Mutex<HashMap<Table, HashMap<u32, u32>>>,
     orders: [OnceCell<Option<LabelOrder>>; Table::ALL.len()],
 }
 
 impl LookupIndex {
+    pub(crate) fn release_idle_views(&mut self, close: bool) {
+        self.orders = Default::default();
+        self.old_counts = Mutex::default();
+        if close {
+            self.db.release();
+        }
+    }
+
     pub(crate) fn browser_label(
         &self,
         generation: &str,
@@ -395,14 +427,12 @@ impl LookupIndex {
     }
 
     pub(crate) fn read_cache_bytes(&self) -> usize {
-        self.db.cache_stats().used_bytes()
+        self.db.cache_bytes()
     }
 
     pub(crate) fn open_with_cache(path: &Path, cache_bytes: usize) -> Result<Self> {
         Ok(Self {
-            db: Database::builder()
-                .set_cache_size(cache_bytes)
-                .open_read_only(path)?,
+            db: ReadDatabase::open(path, cache_bytes)?,
             directory: path.parent().unwrap_or_else(|| Path::new(".")).into(),
             old_counts: Mutex::default(),
             orders: Default::default(),

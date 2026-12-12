@@ -152,7 +152,6 @@ struct OldBook {
     id: u32,
     uid: Rc<str>,
     identity: Rc<str>,
-    legacy_uid: Option<String>,
     hash: Option<[u8; 32]>,
     retained: bool,
     changed: bool,
@@ -169,6 +168,7 @@ enum ByIdentity {
 
 struct Previous {
     books: Vec<OldBook>,
+    legacy_uids: Vec<Option<Box<str>>>,
     by_uid: HashMap<Rc<str>, usize>,
     physical: HashMap<Rc<str>, ByIdentity>,
     fallback_libid: HashMap<[u8; 16], Option<usize>>,
@@ -195,11 +195,12 @@ fn record_incoming_fallback(
     seen_map: &mut HashMap<[u8; 16], String>,
     key: Option<[u8; 16]>,
     marker: &str,
+    deferred: bool,
 ) {
     let Some(key) = key else {
         return;
     };
-    if previous_map.get(&key).copied().flatten().is_none() {
+    if !deferred && previous_map.get(&key).copied().flatten().is_none() {
         return;
     }
     match seen_map.get(&key) {
@@ -217,8 +218,9 @@ impl Previous {
     fn new(count: usize) -> Self {
         Self {
             books: Vec::with_capacity(count),
+            legacy_uids: Vec::new(),
             by_uid: HashMap::with_capacity(count),
-            physical: HashMap::with_capacity(count),
+            physical: HashMap::new(),
             fallback_libid: HashMap::new(),
             fallback_file: HashMap::new(),
             fallback_folder: HashMap::new(),
@@ -227,7 +229,7 @@ impl Previous {
         }
     }
 
-    fn add(&mut self, id: u32, row: &Identity) -> Result<()> {
+    fn add(&mut self, id: u32, row: &Identity, deferred_store: Option<&BookStore>) -> Result<()> {
         let previous = self;
         if id != row.id || row.uid.is_empty() || row.uid.encode_utf16().count() > 100 {
             return Err("unsupported book ID or UID in previous catalog".into());
@@ -246,13 +248,19 @@ impl Previous {
             .legacy_uid
             .as_ref()
             .and_then(serde_json::Value::as_str)
-            .filter(|uid| !uid.is_empty())
-            .map(str::to_owned);
-        if previous.by_uid.insert(uid.clone(), index).is_some() {
-            return Err("duplicate book UID in previous catalog".into());
-        }
+            .filter(|uid| !uid.is_empty());
+        // Native UIDs normally equal the physical key. Index these only once,
+        // promoting the first row if a second copy later makes it ambiguous.
         if !identity.is_empty() {
             use std::collections::hash_map::Entry;
+            if let Some(&first) = previous.by_uid.get(&identity)
+                && previous.books[first].identity == identity
+            {
+                previous
+                    .physical
+                    .entry(identity.clone())
+                    .or_insert(ByIdentity::Unique(first));
+            }
             let remember = |map: &mut HashMap<String, Option<usize>>, uid: Option<&str>, index| {
                 if let Some(uid) = uid {
                     map.entry(uid.into())
@@ -262,27 +270,47 @@ impl Previous {
             };
             match previous.physical.entry(identity.clone()) {
                 Entry::Vacant(entry) => {
-                    entry.insert(ByIdentity::Unique(index));
+                    if uid != identity {
+                        entry.insert(ByIdentity::Unique(index));
+                    }
                 }
                 Entry::Occupied(mut entry) => match entry.get_mut() {
                     ByIdentity::Unique(owner) => {
                         let mut map = HashMap::new();
-                        remember(
-                            &mut map,
-                            previous.books[*owner].legacy_uid.as_deref(),
-                            *owner,
-                        );
-                        remember(&mut map, legacy_uid.as_deref(), index);
+                        if let Some(store) = deferred_store {
+                            // Only a collision needs the first row's legacy UID.
+                            // Read that row from the same immutable snapshot.
+                            let first = previous.books[*owner].id;
+                            store.visit_rows(None, Some(&[first]), |_, raw| {
+                                let old: Identity = serde_json::from_slice(raw)?;
+                                let legacy = old
+                                    .legacy_uid
+                                    .as_ref()
+                                    .and_then(serde_json::Value::as_str)
+                                    .filter(|uid| !uid.is_empty());
+                                remember(&mut map, legacy, *owner);
+                                Ok(())
+                            })?;
+                        } else {
+                            remember(&mut map, previous.legacy_uids[*owner].as_deref(), *owner);
+                        }
+                        remember(&mut map, legacy_uid, index);
                         entry.insert(ByIdentity::Ambiguous(Box::new(map)));
                     }
-                    ByIdentity::Ambiguous(map) => remember(map, legacy_uid.as_deref(), index),
+                    ByIdentity::Ambiguous(map) => remember(map, legacy_uid, index),
                 },
             }
         }
-        let fallbacks = row.fallback_keys();
-        insert_unique_fallback(&mut previous.fallback_libid, fallbacks.libid, index);
-        insert_unique_fallback(&mut previous.fallback_file, fallbacks.file_size, index);
-        insert_unique_fallback(&mut previous.fallback_folder, fallbacks.folder_rel, index);
+        if previous.by_uid.insert(uid.clone(), index).is_some() {
+            return Err("duplicate book UID in previous catalog".into());
+        }
+        if deferred_store.is_none() {
+            previous.legacy_uids.push(legacy_uid.map(Into::into));
+            let fallbacks = row.fallback_keys();
+            insert_unique_fallback(&mut previous.fallback_libid, fallbacks.libid, index);
+            insert_unique_fallback(&mut previous.fallback_file, fallbacks.file_size, index);
+            insert_unique_fallback(&mut previous.fallback_folder, fallbacks.folder_rel, index);
+        }
         let hash = row
             .hash
             .as_ref()
@@ -293,7 +321,6 @@ impl Previous {
             id,
             uid,
             identity,
-            legacy_uid,
             hash,
             retained: false,
             changed: false,
@@ -311,7 +338,11 @@ impl Previous {
             match self.physical.get(identity) {
                 Some(ByIdentity::Unique(index)) => Some(*index),
                 Some(ByIdentity::Ambiguous(map)) => map.get(parsed).copied().flatten(),
-                None => None,
+                None => self
+                    .by_uid
+                    .get(identity)
+                    .copied()
+                    .filter(|&i| self.books[i].identity.as_ref() == identity),
             }
         };
         (by_uid, uid_matches, prior)
@@ -321,18 +352,18 @@ impl Previous {
         &mut self,
         request: &UpdateRequest,
         folders: &[Option<PreparedFolder>],
+        deferred_store: Option<&BookStore>,
     ) -> Result<()> {
         if self.books.is_empty() {
             return Ok(());
         }
         // All ambiguities have been resolved into the physical identity map.
-        for book in &mut self.books {
-            book.legacy_uid = None;
-        }
+        self.legacy_uids = Vec::new();
         self.reserved_exact = vec![false; self.books.len()];
         let mut seen_libid = HashMap::new();
         let mut seen_file = HashMap::new();
         let mut seen_folder = HashMap::new();
+        let deferred = deferred_store.is_some();
         let mut inspect_row = |mut row: Record, source: &Source, is_folder: bool| -> Result<()> {
             let parsed = field(&row, "_uid").to_owned();
             if parsed.is_empty() {
@@ -382,12 +413,14 @@ impl Previous {
                     &mut seen_folder,
                     fallbacks.folder_rel,
                     marker,
+                    deferred,
                 );
                 record_incoming_fallback(
                     &mut self.fallback_file,
                     &mut seen_file,
                     fallbacks.file_size,
                     marker,
+                    deferred,
                 );
             } else {
                 record_incoming_fallback(
@@ -395,12 +428,14 @@ impl Previous {
                     &mut seen_libid,
                     fallbacks.libid,
                     marker,
+                    deferred,
                 );
                 record_incoming_fallback(
                     &mut self.fallback_file,
                     &mut seen_file,
                     fallbacks.file_size,
                     marker,
+                    deferred,
                 );
             }
             Ok(())
@@ -426,6 +461,32 @@ impl Previous {
                     .map_err(|error| error.to_string())?;
             }
         }
+        // An unchanged native library needs no fallback tables at all. For a
+        // repack, check only the unmatched keys against *all* old rows so that
+        // an already reserved copy still makes a fallback ambiguous.
+        if let Some(store) = deferred_store
+            && !(seen_libid.is_empty() && seen_file.is_empty() && seen_folder.is_empty())
+        {
+            let mut index = 0;
+            store.visit(|id, raw| {
+                if self.books.get(index).is_none_or(|old| old.id != id) {
+                    return Err("previous catalogue order changed".into());
+                }
+                let keys = serde_json::from_slice::<Identity>(raw)?.fallback_keys();
+                for (key, seen, map) in [
+                    (keys.libid, &seen_libid, &mut self.fallback_libid),
+                    (keys.file_size, &seen_file, &mut self.fallback_file),
+                    (keys.folder_rel, &seen_folder, &mut self.fallback_folder),
+                ] {
+                    insert_unique_fallback(map, key.filter(|k| seen.contains_key(k)), index);
+                }
+                index += 1;
+                Ok(())
+            })?;
+            if index != self.books.len() {
+                return Err("previous catalogue count changed".into());
+            }
+        }
         for map in [
             &mut self.fallback_libid,
             &mut self.fallback_file,
@@ -445,10 +506,11 @@ impl Previous {
         &self,
         map: &HashMap<[u8; 16], Option<usize>>,
         key: Option<[u8; 16]>,
-        seen: &HashSet<String>,
+        seen: &HashSet<Box<str>>,
     ) -> Option<usize> {
         let index = key.and_then(|key| map.get(&key).copied().flatten())?;
         if self.reserved_exact.get(index).copied().unwrap_or(false)
+            || self.books[index].retained
             || seen.contains(self.books[index].uid.as_ref())
         {
             return None;
@@ -462,10 +524,11 @@ impl Previous {
         identity: &str,
         fallbacks: &FallbackKeys,
         is_folder: bool,
-        seen: &HashSet<String>,
+        seen: &HashSet<Box<str>>,
     ) -> (String, Option<usize>) {
         let (by_uid, uid_matches, prior) = self.match_exact(parsed, identity);
         if let Some(index) = prior
+            && !self.books[index].retained
             && !seen.contains(self.books[index].uid.as_ref())
         {
             return (self.books[index].uid.to_string(), Some(index));
@@ -545,7 +608,7 @@ struct Import<'a> {
     previous: Previous,
     new_count: usize,
     changed_ids: Vec<u32>,
-    seen: HashSet<String>,
+    seen: HashSet<Box<str>>,
     changes: HashMap<u32, ChangedBook>,
     postings: Postings,
 }
@@ -620,20 +683,27 @@ impl Import<'_> {
         if !row_passes_filters(self.request, &row)? {
             return Ok(());
         }
-        if !self.seen.insert(uid.clone()) {
-            return Ok(());
-        }
-
+        // The retained flag already tracks previously known UIDs. Keep only
+        // newly assigned UIDs in the set during an incremental rebuild.
         let id = match prior {
             Some(index) => {
                 let old = &mut self.previous.books[index];
-                if old.retained {
-                    return Err("more than one record resolves to a previous book ID".into());
+                if old.retained || self.seen.contains(uid.as_str()) {
+                    return Ok(());
                 }
                 old.retained = true;
                 old.id
             }
             None => {
+                if self
+                    .previous
+                    .by_uid
+                    .get(uid.as_str())
+                    .is_some_and(|&i| self.previous.books[i].retained)
+                    || !self.seen.insert(Box::from(uid.as_str()))
+                {
+                    return Ok(());
+                }
                 let id = self
                     .previous
                     .max_id
@@ -931,16 +1001,18 @@ pub(crate) fn prepare_update_reporting<'a>(
                 &opened
             }
         };
-        store.visit(|id, raw| previous.add(id, &serde_json::from_slice(raw)?))?;
+        let deferred_store = request.low_memory.then_some(store);
+        store.visit(|id, raw| previous.add(id, &serde_json::from_slice(raw)?, deferred_store))?;
         if previous.books.len() != order.len() {
             return Err("previous catalogue order count differs".into());
         }
+        previous.reserve_incoming(request, &folders, deferred_store)?;
         Some(order)
     } else {
         if let Some(rows) = &rows {
             let mut loaded = 0;
             rows.visit(|id, row: &Identity| {
-                previous.add(id, row)?;
+                previous.add(id, row, None)?;
                 loaded += 1;
                 if loaded % 16384 == 0 || loaded == rows.count {
                     output(json!({"recsLoaded":loaded,"totalRecords":rows.count,
@@ -949,17 +1021,17 @@ pub(crate) fn prepare_update_reporting<'a>(
                 Ok(())
             })?;
         }
+        previous.reserve_incoming(request, &folders, None)?;
         None
     };
     let previous_count = previous.books.len();
-    previous.reserve_incoming(request, &folders)?;
     let mut caches = CacheStaging::new(directory);
     let mut import = Import {
         request,
         previous,
         new_count: 0,
         changed_ids: Vec::new(),
-        seen: HashSet::with_capacity(previous_count),
+        seen: HashSet::new(),
         changes: HashMap::new(),
         postings: Postings::new(directory, request.low_memory, request.native_catalogue)?,
     };
@@ -1127,6 +1199,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_physical_uid_promotes_to_legacy_lookup_in_either_order() {
+        let key = physical_identity("main", "same.zip", "1", "fb2", 0, "", "").unwrap();
+        for uids in [[key.as_str(), "other"], ["other", key.as_str()]] {
+            let mut previous = Previous::new(2);
+            for (i, uid) in uids.into_iter().enumerate() {
+                let row = identity_row(json!({
+                    "id":i+1, "_uid":uid, "_legacyUid":format!("old-{i}"), "sourceId":"main",
+                    "folder":"same.zip", "file":"1", "ext":"fb2", "insno":0, "size":500
+                }));
+                previous.add(i as u32 + 1, &row, None).unwrap();
+                if i == 0 {
+                    assert_eq!(previous.match_exact("unrelated", &key).2, Some(0));
+                    assert_eq!(previous.physical.is_empty(), uid == key);
+                }
+            }
+            assert_eq!(previous.match_exact("unrelated", &key).2, None);
+            assert_eq!(previous.match_exact("old-0", &key).2, Some(0));
+            assert_eq!(previous.match_exact("old-1", &key).2, Some(1));
+        }
+    }
+
+    #[test]
     fn fallback_preserves_uid_on_repack_and_prevents_duplicate_theft() {
         let mut previous = Previous::new(4);
         previous
@@ -1137,6 +1231,7 @@ mod tests {
                     "folder": "d.fb2-001.zip", "file": "101", "ext": "fb2",
                     "insno": 0, "size": 5000, "libid": "L101", "sourcelib": "flibusta"
                 })),
+                None,
             )
             .unwrap();
         previous
@@ -1147,6 +1242,7 @@ mod tests {
                     "folder": "d.fb2-002.zip", "file": "202", "ext": "fb2",
                     "insno": 0, "size": 7777, "libid": "", "sourcelib": ""
                 })),
+                None,
             )
             .unwrap();
         previous
@@ -1157,6 +1253,7 @@ mod tests {
                     "folder": "keep.zip", "file": "303", "ext": "fb2",
                     "insno": 0, "size": 9999, "libid": "L303", "sourcelib": "flibusta"
                 })),
+                None,
             )
             .unwrap();
         previous
@@ -1167,6 +1264,7 @@ mod tests {
                     "folder": "sci-fi", "file": "dune", "ext": "epub",
                     "insno": 0, "size": 12345, "libid": "", "sourcelib": ""
                 })),
+                None,
             )
             .unwrap();
         // Mark book 3 as reserved because its exact physical archive still exists.
@@ -1231,8 +1329,20 @@ mod tests {
 
         // 5. Two different incoming copies with the same fallback key invalidate 1:1 matching.
         let mut seen_in = std::collections::HashMap::new();
-        record_incoming_fallback(&mut previous.fallback_libid, &mut seen_in, fb1.libid, "a");
-        record_incoming_fallback(&mut previous.fallback_libid, &mut seen_in, fb1.libid, "b");
+        record_incoming_fallback(
+            &mut previous.fallback_libid,
+            &mut seen_in,
+            fb1.libid,
+            "a",
+            false,
+        );
+        record_incoming_fallback(
+            &mut previous.fallback_libid,
+            &mut seen_in,
+            fb1.libid,
+            "b",
+            false,
+        );
         assert_eq!(
             previous.fallback_libid.get(&fb1.libid.unwrap()),
             Some(&None)

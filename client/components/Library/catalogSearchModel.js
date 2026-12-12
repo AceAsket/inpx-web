@@ -1,3 +1,4 @@
+const {normalizeLanguageFilter} = require('./catalogLanguages');
 const textFields = ['title', 'author', 'series'];
 const textFieldLabels = {title:'Название книги', author:'Автор', series:'Серия'};
 function primaryTextField(section) {
@@ -61,7 +62,10 @@ function activeFilters(query = {}, genreMap = new Map(), sources = []) {
 
 // Preserve the common scope without reusing another entity's name or page.
 function catalogScope(query = {}) {
-    return Object.fromEntries(['lang', 'ext', 'genre', 'sourceId'].map(field => [field, String(query[field] || '').trim()]).filter(([, value]) => value));
+    const scope = Object.fromEntries(['ext', 'genre', 'sourceId'].map(field => [field, String(query[field] || '').trim()]).filter(([, value]) => value));
+    const lang = normalizeLanguageFilter(query.lang);
+    if (lang) scope.lang = lang;
+    return scope;
 }
 
 function catalogTarget(path, parameters = {}, scope = {}) {

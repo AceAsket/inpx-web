@@ -1,5 +1,5 @@
 <template>
-    <Dialog ref="dialog" v-model="dialogVisible">
+    <Dialog v-model="dialogVisible">
         <template #header>
             <div class="row items-center">
                 <div style="font-size: 110%">
@@ -8,16 +8,9 @@
             </div>
         </template>
 
-        <div ref="box" class="column q-mt-xs overflow-auto no-wrap" style="width: 370px; padding: 0px 10px 10px 10px;">
-            <div v-show="langList.length" class="checkbox-tick-all">
-                <div class="row items-center">
-                    <q-checkbox v-model="tickAll" label="Выбрать/снять все" toggle-order="ft" @update:model-value="makeTickAll" />
-                    <div class="col" />
-                    <div v-show="lang != langDefault" class="clickable" @click="setAsDefaults">
-                        Установить по умолчанию
-                    </div>
-                </div>
-
+        <div class="column q-mt-xs overflow-auto no-wrap" style="width: 370px; max-width: 100%; padding: 0px 10px 10px 10px;">
+            <div v-show="options.length" class="checkbox-tick-all">
+                <q-checkbox :model-value="allSelected" label="Выбрать/снять все" toggle-order="ft" @update:model-value="selectAll" />
             </div>
 
             <q-option-group
@@ -35,122 +28,33 @@
         </div>
 
         <template #footer>
-            <q-btn class="q-px-md q-ml-sm" color="primary" dense no-caps @click="okClick">
+            <q-btn class="q-px-md q-ml-sm" color="primary" dense no-caps @click="dialogVisible = false">
                 OK
             </q-btn>
         </template>
     </Dialog>
 </template>
 
-<script>
-//-----------------------------------------------------------------------------
-import vueComponent from '../../vueComponent.js';
-
+<script setup>
+import {computed} from 'vue';
 import Dialog from '../../share/Dialog.vue';
 import {languageOptions} from '../../Library/catalogLanguages';
 
-const componentOptions = {
-    components: {
-        Dialog
-    },
-    watch: {
-        modelValue(newValue) {
-            this.dialogVisible = newValue;
-            if (newValue)
-                this.init();//no await
-        },
-        dialogVisible(newValue) {
-            this.$emit('update:modelValue', newValue);
-        },
-        lang() {
-            this.updateTicked();
-        },
-        ticked() {
-            this.checkAllTicked();
-            this.updateLang();
-        },
-    }
-};
-class SelectLangDialog {
-    _options = componentOptions;
-    _props = {
-        modelValue: Boolean,
-        lang: {type: String, value: ''},
-        langDefault: {type: String, value: ''},
-        langList: Array,
-    };
-
-    dialogVisible = false;
-
-    ticked = [];
-    tickAll = false;
-
-    created() {
-        this.commit = this.$store.commit;
-    }
-
-    mounted() {
-        this.updateTicked();
-    }
-
-    async init() {
-        //await this.$refs.dialog.waitShown();
-    }
-
-    get options() {
-        return languageOptions(this.langList || []);
-    }
-
-    makeTickAll() {
-        if (this.tickAll) {
-            const newTicked = [];
-            for (const lang of this.langList) {
-                newTicked.push(lang);
-            }
-            this.ticked = newTicked;
-        } else {
-            this.ticked = [];
-            this.tickAll = false;
-        }
-    }
-
-    checkAllTicked() {
-        const ticked = new Set(this.ticked);
-
-        let newTickAll = !!(this.langList.length);
-        for (const lang of this.langList) {
-            if (!ticked.has(lang)) {
-                newTickAll = false;
-                break;
-            }
-        }
-
-        if (this.ticked.length && !newTickAll) {
-            this.tickAll = undefined;
-        } else {
-            this.tickAll = newTickAll;
-        }
-    }
-
-    updateTicked() {
-        this.ticked = this.lang.split(',').filter(s => s);
-    }
-
-    updateLang() {
-        this.$emit('update:lang', this.ticked.join(','));
-    }
-
-    setAsDefaults() {
-        this.commit('setSettings', {langDefault: this.lang});
-    }
-
-    okClick() {
-        this.dialogVisible = false;
-    }
+const props = defineProps({langList: {type: Array, default: () => []}});
+const dialogVisible = defineModel({type: Boolean});
+const lang = defineModel('lang', {type: String, default: ''});
+const options = computed(() => languageOptions(props.langList));
+const ticked = computed({
+    get: () => lang.value ? lang.value.split(',') : [],
+    set: codes => {lang.value = codes.join(',');},
+});
+const allSelected = computed(() => {
+    if (!ticked.value.length || !options.value.length) return false;
+    return options.value.every(option => ticked.value.includes(option.value)) ? true : null;
+});
+function selectAll(checked) {
+    ticked.value = checked ? options.value.map(option => option.value) : [];
 }
-
-export default vueComponent(SelectLangDialog);
-//-----------------------------------------------------------------------------
 </script>
 
 <style scoped>
@@ -160,8 +64,4 @@ export default vueComponent(SelectLangDialog);
     padding: 5px 5px 2px 0px;
 }
 
-.clickable {
-    color: blue;
-    cursor: pointer;
-}
 </style>

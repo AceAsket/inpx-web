@@ -82,6 +82,43 @@ pub(crate) struct Budget {
 
 pub(crate) struct Permit<'a>(&'a Budget, Kind);
 
+/// On small Linux systems a few live objects can keep entire transparent
+/// huge pages resident after dropping the catalogue. Change only this process,
+/// and only undo a restriction we applied ourselves.
+pub(crate) fn configure_memory_pages(low_memory: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        static DISABLED_HERE: Mutex<bool> = Mutex::new(false);
+        let mut disabled = DISABLED_HERE.lock().unwrap_or_else(|e| e.into_inner());
+        if *disabled == low_memory
+            || std::env::var_os("MIMALLOC_ALLOW_THP").is_some()
+            || std::env::var_os("mimalloc_allow_thp").is_some()
+        {
+            return;
+        }
+        // SAFETY: both prctl operations take only integer arguments. Preserve
+        // inherited restrictions and skip unsupported kernels or seccomp filters.
+        unsafe {
+            let zero: libc::c_ulong = 0;
+            if low_memory && libc::prctl(libc::PR_GET_THP_DISABLE, zero, zero, zero, zero) != 0 {
+                return;
+            }
+            if libc::prctl(
+                libc::PR_SET_THP_DISABLE,
+                libc::c_ulong::from(low_memory),
+                zero,
+                zero,
+                zero,
+            ) == 0
+            {
+                *disabled = low_memory;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = low_memory;
+}
+
 fn number(name: &str, min: usize, max: usize) -> Result<Option<usize>> {
     let Some(value) = std::env::var(name).ok().filter(|value| !value.is_empty()) else {
         return Ok(None);
@@ -96,6 +133,17 @@ fn number(name: &str, min: usize, max: usize) -> Result<Option<usize>> {
 }
 
 impl Policy {
+    pub(crate) fn login_limit(&self, config: &Value) -> usize {
+        let profile = self.selected.id;
+        if super::settings::low_memory(config, profile) || profile == "economy" {
+            2
+        } else if profile == "balanced" {
+            4
+        } else {
+            8
+        }
+    }
+
     pub(crate) fn new(cpu: usize, memory: Option<u64>, config: &Value) -> Result<Self> {
         let mib = 1024 * 1024;
         let automatic = if cpu < 2 || memory.is_some_and(|size| size < 2048 * mib) {
@@ -310,77 +358,126 @@ const ADMISSION_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Request admission is independent from the shared processing budget. Keep
 /// counting existing requests when an administrator changes its capacity.
 pub(crate) struct AdmissionSlots {
-    state: Mutex<(usize, usize, usize)>,
-    notify: tokio::sync::Notify,
+    state: Mutex<SlotState>,
+}
+
+#[derive(Default)]
+struct SlotState {
+    active: usize,
+    limit: usize,
+    interactive: VecDeque<Arc<tokio::sync::Notify>>,
+    ordinary: VecDeque<Arc<tokio::sync::Notify>>,
+}
+
+impl SlotState {
+    fn next(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        self.interactive.front().or_else(|| self.ordinary.front())
+    }
+
+    fn wake_next(&self) {
+        if self.active < self.limit
+            && let Some(next) = self.next()
+        {
+            next.notify_one();
+        }
+    }
 }
 
 pub(crate) struct AdmissionPermit(Arc<AdmissionSlots>);
 
-struct WaiterGuard<'a>(&'a AdmissionSlots);
+// Cancellation and timeout must also hand the vacant slot to the next waiter.
+struct Waiter<'a> {
+    slots: &'a AdmissionSlots,
+    notify: Arc<tokio::sync::Notify>,
+    interactive: bool,
+}
 
-impl Drop for WaiterGuard<'_> {
+impl Drop for Waiter<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.2 = state.2.saturating_sub(1);
+        let mut state = self.slots.state.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = if self.interactive {
+            &mut state.interactive
+        } else {
+            &mut state.ordinary
+        };
+        queue.retain(|entry| !Arc::ptr_eq(entry, &self.notify));
+        state.wake_next();
     }
 }
 
 impl AdmissionSlots {
     pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new((0, limit, 0)),
-            notify: tokio::sync::Notify::new(),
+            state: Mutex::new(SlotState {
+                limit,
+                ..SlotState::default()
+            }),
         })
     }
 
     pub(crate) fn resize(&self, limit: usize) {
-        let increased = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = state.1;
-            state.1 = limit;
-            limit > prev
-        };
-        if increased {
-            self.notify.notify_waiters();
-        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.limit = limit;
+        state.wake_next();
     }
 
     pub(crate) fn try_take(self: &Arc<Self>) -> Option<AdmissionPermit> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 < state.1 {
-            state.0 += 1;
-            Some(AdmissionPermit(self.clone()))
-        } else {
-            None
+        if state.active >= state.limit || state.next().is_some() {
+            return None;
         }
+        state.active += 1;
+        Some(AdmissionPermit(self.clone()))
     }
 
     pub(crate) async fn take(self: &Arc<Self>) -> Option<AdmissionPermit> {
-        if let Some(permit) = self.try_take() {
-            return Some(permit);
-        }
-        {
+        self.wait(false).await
+    }
+
+    // Only called inside spawn_blocking, before taking catalogue or profile locks.
+    pub(crate) fn take_interactive(self: &Arc<Self>) -> Option<AdmissionPermit> {
+        self.try_take().or_else(|| {
+            tokio::runtime::Handle::try_current()
+                .ok()?
+                .block_on(self.wait(true))
+        })
+    }
+
+    async fn wait(self: &Arc<Self>, interactive: bool) -> Option<AdmissionPermit> {
+        let waiter = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.0 < state.1 {
-                state.0 += 1;
+            if state.active < state.limit && state.next().is_none() {
+                state.active += 1;
                 return Some(AdmissionPermit(self.clone()));
             }
-            if state.2 >= MAX_ADMISSION_WAITERS {
+            if state.ordinary.len() + state.interactive.len() >= MAX_ADMISSION_WAITERS {
                 return None;
             }
-            state.2 += 1;
-        }
-        let _guard = WaiterGuard(self);
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let queue = if interactive {
+                &mut state.interactive
+            } else {
+                &mut state.ordinary
+            };
+            queue.push_back(notify.clone());
+            state.wake_next();
+            Waiter {
+                slots: self,
+                notify,
+                interactive,
+            }
+        };
         let deadline = tokio::time::Instant::now() + ADMISSION_WAIT_TIMEOUT;
         loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(permit) = self.try_take() {
-                return Some(permit);
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return None;
+            tokio::time::timeout_at(deadline, waiter.notify.notified())
+                .await
+                .ok()?;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active < state.limit
+                && state.next().is_some_and(|n| Arc::ptr_eq(n, &waiter.notify))
+            {
+                state.active += 1;
+                return Some(AdmissionPermit(self.clone()));
             }
         }
     }
@@ -389,15 +486,80 @@ impl AdmissionSlots {
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 = state.0.saturating_sub(1);
-        drop(state);
-        self.0.notify.notify_one();
+        state.active -= 1;
+        state.wake_next();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interactive_requests_go_first_and_cancelled_waiters_release_the_queue() {
+        let slots = AdmissionSlots::new(1);
+        let held = slots.try_take().unwrap();
+        let mut cover = Box::pin(slots.take());
+        let mut cancelled = Box::pin(slots.wait(true));
+        let mut reader = Box::pin(slots.wait(true));
+        tokio::select! {
+            biased;
+            _ = &mut cover => panic!("a slot is still held"),
+            _ = tokio::task::yield_now() => {}
+        }
+        for request in [&mut cancelled, &mut reader] {
+            tokio::select! {
+                biased;
+                _ = request => panic!("a slot is still held"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        drop(held);
+        drop(cancelled);
+        assert!(slots.try_take().is_none());
+        let permit = reader.await.unwrap();
+        assert!(slots.try_take().is_none());
+        drop(permit);
+        assert!(cover.await.is_some());
+        assert!(slots.try_take().is_some());
+    }
+
+    #[tokio::test]
+    async fn admission_limits_pending_requests_and_recovers_after_cancellation() {
+        let slots = AdmissionSlots::new(1);
+        let held = slots.try_take().unwrap();
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_ADMISSION_WAITERS {
+            let mut request = Box::pin(slots.take());
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("a slot is still held"),
+                _ = tokio::task::yield_now() => {}
+            }
+            waiting.push(request);
+        }
+        assert!(slots.wait(true).await.is_none());
+        drop(waiting);
+        drop(held);
+        assert!(slots.try_take().is_some());
+    }
+
+    #[tokio::test]
+    async fn resizing_does_not_forget_active_logins() {
+        let slots = AdmissionSlots::new(2);
+        let first = slots.try_take().unwrap();
+        let second = slots.try_take().unwrap();
+        slots.resize(1);
+        drop(first);
+        assert!(slots.try_take().is_none());
+        drop(second);
+        let held = slots.try_take().unwrap();
+        let queue = slots.clone();
+        let pending = tokio::task::spawn_blocking(move || queue.take_interactive());
+        slots.resize(2);
+        assert!(pending.await.unwrap().is_some());
+        drop(held);
+    }
 
     #[test]
     fn background_and_foreground_share_the_total_and_release_timed_out_waiters() {

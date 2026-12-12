@@ -56,6 +56,52 @@ async function checkImageViewer(page, modal, trigger, label, {keyboard = false, 
     }
 }
 
+async function checkShareClipboard(browser, base) {
+    const page = await browser.newPage({serviceWorkers: 'block'});
+    try {
+        await page.addInitScript(() => {
+            Object.defineProperty(navigator, 'clipboard', {value: undefined, configurable: true});
+            document.addEventListener('copy', () => {
+                const field = document.activeElement;
+                if (field instanceof HTMLTextAreaElement && field.closest('[role="dialog"]'))
+                    window.lastCopiedLink = field.value.slice(field.selectionStart, field.selectionEnd);
+            });
+        });
+        await page.goto(base + '/#/profile');
+        await page.getByRole('region', {name:'Текущий профиль'}).getByRole('button', {name:'Войти', exact:true}).click();
+        const login = page.getByRole('dialog');
+        await login.getByRole('textbox', {name:'Логин', exact:true}).fill('admin');
+        const password = login.getByRole('textbox', {name:'Пароль', exact:true});
+        await password.fill('book-preview-local-fixture');
+        await password.press('Enter');
+        await login.waitFor({state:'hidden'});
+
+        await page.goto(base + '/#/books?title=*Книга&lang=ru&sourceId=main');
+        await page.getByRole('button', {name:'Открыть карточку: Книга превью', exact:true}).click();
+        await page.getByRole('button', {name:'Поделиться книгой', exact:true}).click();
+        await page.getByRole('menuitem', {name:'Публичная ссылка…'}).click();
+        await page.getByRole('button', {name:'Создать ссылку', exact:true}).click();
+        const url = await page.getByLabel('Публичная ссылка', {exact:true}).inputValue();
+        assert(url.startsWith(base + '/s/'));
+        const checkCopy = async button => {
+            await page.evaluate(() => { window.lastCopiedLink = ''; });
+            await button.click();
+            await page.waitForFunction(expected => window.lastCopiedLink === expected, url);
+        };
+        const copy = page.getByRole('button', {name:'Копировать', exact:true});
+        await checkCopy(copy);
+        await page.evaluate(() => { document.execCommand = () => false; });
+        await copy.click();
+        await page.getByText('Скопируйте выделенную ссылку вручную', {exact:true}).waitFor();
+        assert(await page.getByLabel('Публичная ссылка', {exact:true}).evaluate(field =>
+            field.selectionStart === 0 && field.selectionEnd === field.value.length));
+        await page.evaluate(() => { delete document.execCommand; });
+        await page.goto(base + '/#/profile');
+        await page.getByRole('button', {name:/Общие ссылки/}).click();
+        await checkCopy(page.getByRole('button', {name:'Копировать ссылку', exact:true}));
+    } finally {await page.close();}
+}
+
 async function checkMobileActions(modal, formatSeparate = false) {
     const layout = await modal.evaluate(card => {
         const wrap = card.querySelector('.library-book-actions');
@@ -299,6 +345,7 @@ async function checkMobileActions(modal, formatSeparate = false) {
             await close();
         }
         assert(!actions.some(action=>/send.*(telegram|email)/i.test(action)),'Testing delivery menus never sends a book');
+        await checkShareClipboard(browser, base);
         assert.deepEqual(errors,[]);
         await fs.writeJson(path.join(directory,'result.json'),{realFb2Annotation:true,realEpubAnnotation:true,empty:true,authorKeyboardNavigation:true,seriesScope:true,
             delayedAnnotationKeepsReadAvailable:true,lateReplyIgnored:true,plaintextEscapesMarkup:true,retry:true,unsupported:true,limited:true,geometry,

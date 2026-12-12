@@ -345,7 +345,7 @@ impl Catalogue {
                     return Ok(Some(Vec::new()));
                 }
                 let keywords = (field == "keywords")
-                    .then(|| self.prepared_browse.as_ref()?.keywords.as_ref())
+                    .then(|| self.prepared_browse()?.keywords.as_ref())
                     .flatten();
                 if keywords.is_none() && name_table(field).is_err() {
                     continue;
@@ -449,7 +449,7 @@ impl Catalogue {
         {
             return None;
         }
-        let prepared = self.prepared_browse.as_ref()?;
+        let prepared = self.prepared_browse()?;
         let [(field, query)] = search.comparisons.as_slice() else {
             return search
                 .comparisons
@@ -497,8 +497,7 @@ impl Catalogue {
                 && !check_record
                 && plan.source_exact
                 && let Some(order) = self
-                    .prepared_browse
-                    .as_ref()
+                    .prepared_browse()
                     .and_then(|browse| browse.facet_order.as_ref())
             {
                 return Ok(Arc::new(
@@ -518,10 +517,7 @@ impl Catalogue {
             if let Some(ids) = &candidates
                 && ids.len() >= PREPARED_ORDER_MIN
                 && plan.proven_by_postings()
-                && let Some(order) = self
-                    .prepared_browse
-                    .as_ref()
-                    .and_then(|b| b.facet_order.as_ref())
+                && let Some(order) = self.prepared_browse().and_then(|b| b.facet_order.as_ref())
             {
                 let selected = SelectedBooks::from_postings(vec![ids], None);
                 // A query without del=0 may include deleted records. The prepared
@@ -724,7 +720,7 @@ impl Catalogue {
                 // Source IDs are case-sensitive. Older catalogues can share a
                 // lowercased facet label or the empty label across sources.
                 plan.source_exact = source != "?"
-                    && self.prepared_browse.as_ref().is_some_and(|browse| {
+                    && self.prepared_browse().is_some_and(|browse| {
                         browse
                             .active
                             .by_source
@@ -802,7 +798,7 @@ impl Catalogue {
         let selected = self.browse_selection(&options["filters"], restriction)?;
         if prefix.is_empty()
             && selected.is_none()
-            && let Some(prepared) = &self.prepared_browse
+            && let Some(prepared) = self.prepared_browse()
         {
             return Ok(if table == Table::Author {
                 &prepared.authors
@@ -1444,7 +1440,7 @@ impl Catalogue {
 
     pub fn browser_facets(&self) -> Result<(Vec<String>, Vec<String>)> {
         self.check_lease()?;
-        if let Some(prepared) = &self.prepared_browse {
+        if let Some(prepared) = self.prepared_browse() {
             return Ok(prepared.facets.clone());
         }
         Ok((

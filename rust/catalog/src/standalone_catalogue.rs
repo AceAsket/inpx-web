@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -69,10 +70,14 @@ pub struct Catalogue {
     pub(crate) overview_cache: crate::catalog_overview::ShelfCache,
     pub(crate) search_orders: Mutex<crate::browser_catalogue::SearchOrders>,
     pub(crate) opds_order: Mutex<Option<crate::opds_catalogue::CachedEntity>>,
-    pub(crate) prepared_browse: Option<PreparedBrowse>,
+    prepared_browse: OnceLock<Option<PreparedBrowse>>,
+    browse_directory: Option<PathBuf>,
+    accessed: AtomicBool,
+    quiet_minutes: u8,
     pub(crate) recommendation_cache: Mutex<crate::catalog_personal_overview::RecommendationCache>,
     pub(crate) rating_filter: Mutex<Option<Arc<crate::library_media::RatingIndex>>>,
     pub(crate) isbn_index: Option<Arc<crate::isbn_store::IsbnIndex>>,
+    pub(crate) isbn_inputs: Option<IsbnInputs>,
     pub(crate) isbn_revision: Mutex<Option<String>>,
     pub(crate) isbn_revision_check: Mutex<()>,
     lease: CatalogueLease,
@@ -155,6 +160,7 @@ impl CatalogueFiles {
             return Catalogue::open_with_on_lost(
                 &directory,
                 cache_bytes,
+                self.low_memory,
                 true,
                 on_lost,
                 &mut report,
@@ -196,6 +202,7 @@ impl CatalogueFiles {
         let catalogue = Catalogue::open_with_on_lost(
             &directory,
             cache_bytes,
+            self.low_memory,
             resuming_publication,
             on_lost,
             &mut report,
@@ -364,6 +371,7 @@ impl CatalogueFiles {
                 match Catalogue::open_with_on_lost(
                     &directory,
                     cache_bytes,
+                    self.low_memory,
                     false,
                     on_lost,
                     &mut |_| Ok(()),
@@ -399,7 +407,14 @@ impl CatalogueFiles {
             moved = true;
             atomic_file::sync_parent(directory)?;
             synced = true;
-            Catalogue::open_with_on_lost(directory, cache_bytes, created, on_lost, report)
+            Catalogue::open_with_on_lost(
+                directory,
+                cache_bytes,
+                self.low_memory,
+                created,
+                on_lost,
+                report,
+            )
         })();
         let catalogue = match install {
             Ok(catalogue) => catalogue,
@@ -455,15 +470,20 @@ impl CatalogueFiles {
 impl PreparedCatalogue {
     fn validate(
         &mut self,
-        _low_memory: bool,
+        low_memory: bool,
         cache_bytes: usize,
         report: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
         let validation_cache = cache_bytes.min(crate::index::REDUCED_CACHE_BYTES);
-        let catalogue = Catalogue::open(self.0.path(), validation_cache, false, report)?;
-        self.1 = catalogue
-            .prepared_browse
-            .and_then(|browse| browse.isbn_inputs);
+        let catalogue = Catalogue::open_with_on_lost(
+            self.0.path(),
+            validation_cache,
+            low_memory,
+            false,
+            None,
+            report,
+        )?;
+        self.1 = catalogue.isbn_inputs;
         Ok(())
     }
 
@@ -485,21 +505,77 @@ impl Catalogue {
     }
 
     pub fn check_lease(&self) -> Result<()> {
+        self.accessed.store(true, Ordering::Relaxed);
+        self.check_maintenance_lease()
+    }
+
+    /// Scheduled source checks do not count as a reader opening the catalogue.
+    pub fn check_maintenance_lease(&self) -> Result<()> {
         self.lease.check()
     }
 
-    fn open(
-        directory: &Path,
-        cache_bytes: usize,
-        created: bool,
-        report: &mut impl FnMut(Value) -> Result<()>,
-    ) -> Result<Self> {
-        Self::open_with_on_lost(directory, cache_bytes, created, None, report)
+    pub(crate) fn prepared_browse(&self) -> Option<&PreparedBrowse> {
+        self.accessed.store(true, Ordering::Relaxed);
+        self.prepared_browse
+            .get_or_init(|| {
+                let directory = self.browse_directory.as_deref()?;
+                let mut browse =
+                    PreparedBrowse::load(directory, &self.generation).unwrap_or_else(|error| {
+                        log::warn!("Cannot reload browser catalogue: {error}");
+                        None
+                    })?;
+                browse.isbn_inputs = None;
+                Some(browse)
+            })
+            .as_ref()
+    }
+
+    /// Called once per minute under the catalogue write lock in low memory mode.
+    /// Drop derived views after one quiet interval. After five, also close
+    /// read handles. The catalogue lease stays live throughout both stages.
+    pub fn release_if_idle(&mut self) -> bool {
+        if self.accessed.swap(false, Ordering::Relaxed) {
+            self.quiet_minutes = 0;
+            return false;
+        }
+        const CLOSE_AFTER: u8 = 5;
+        if self.quiet_minutes >= CLOSE_AFTER {
+            return false;
+        }
+        let next = self.quiet_minutes + 1;
+        if next != 1 && next != CLOSE_AFTER {
+            self.quiet_minutes = next;
+            return false;
+        }
+        // A rebuild can still own the previous snapshot outside the read lock.
+        // Retry on a subsequent tick rather than closing its files underneath it.
+        let Some(store) = Arc::get_mut(&mut self.store) else {
+            return false;
+        };
+        let close = next == CLOSE_AFTER;
+        self.quiet_minutes = next;
+        if let Some(directory) = &self.browse_directory {
+            self.prepared_browse.take();
+            if close {
+                crate::index::release_cached_pages(
+                    &directory.join(crate::catalogue_browse_cache::FILE),
+                );
+            }
+        }
+        self.overview_cache = crate::catalog_overview::ShelfCache::new(true);
+        self.recommendation_cache = Mutex::default();
+        self.search_orders = Mutex::default();
+        self.opds_order = Mutex::default();
+        self.rating_filter = Mutex::default();
+        store.release_idle_views(&mut self.lookup, close);
+        collect_unused_memory();
+        true
     }
 
     fn open_with_on_lost(
         directory: &Path,
         cache_bytes: usize,
+        low_memory: bool,
         created: bool,
         on_lost: Option<OnLost>,
         report: &mut impl FnMut(Value) -> Result<()>,
@@ -516,37 +592,49 @@ impl Catalogue {
             inpx_hash: header.inpx_hash,
             index_update: header.index_update,
             created,
-            overview_cache: Default::default(),
+            overview_cache: crate::catalog_overview::ShelfCache::new(low_memory),
             recommendation_cache: Mutex::default(),
             search_orders: Mutex::default(),
             opds_order: Mutex::default(),
-            prepared_browse: None,
+            prepared_browse: OnceLock::new(),
+            browse_directory: None,
+            accessed: AtomicBool::new(true),
+            quiet_minutes: 0,
             rating_filter: Mutex::default(),
             isbn_index: None,
+            isbn_inputs: None,
             isbn_revision: Mutex::default(),
             isbn_revision_check: Mutex::default(),
             lease,
         };
-        catalogue.prepared_browse = PreparedBrowse::load(directory, &catalogue.generation)
-            .unwrap_or_else(|error| {
+        let mut browse =
+            PreparedBrowse::load(directory, &catalogue.generation).unwrap_or_else(|error| {
                 eprintln!("Cannot read prepared browser catalogue: {error}");
                 None
             });
-        if catalogue.prepared_browse.is_none() {
+        if browse.is_some() {
+            catalogue.browse_directory = Some(directory.to_owned());
+        } else {
             report(startup_step(
                 "browser views",
                 "Подготовка страниц и справочников каталога",
             ))?;
-            match PreparedBrowse::build(&catalogue) {
+            match PreparedBrowse::build(&catalogue, low_memory) {
                 Ok(prepared) => {
                     if let Err(error) = prepared.save(directory) {
                         eprintln!("Cannot persist prepared browser catalogue: {error}");
+                    } else {
+                        catalogue.browse_directory = Some(directory.to_owned());
                     }
-                    catalogue.prepared_browse = Some(prepared);
+                    browse = Some(prepared);
                 }
                 Err(error) => eprintln!("Cannot prepare browser catalogue: {error}"),
             }
         }
+        // Keep only the source signature inputs for scheduled ISBN checks.
+        // They must not reload the whole browse cache while readers are idle.
+        catalogue.isbn_inputs = browse.as_mut().and_then(|v| v.isbn_inputs.take());
+        catalogue.prepared_browse = OnceLock::from(browse);
         Ok(catalogue)
     }
 
@@ -704,11 +792,20 @@ impl CatalogueFiles {
         }
         atomic_file::sync_directory(stage.path())?;
         // Return the indexer's temporary pages before this worker goes idle.
-        #[cfg(all(target_os = "linux", target_env = "musl"))]
-        unsafe {
-            libmimalloc_sys::mi_collect(true);
-        }
+        collect_unused_memory();
         Ok(PreparedCatalogue(stage, None))
+    }
+}
+
+fn collect_unused_memory() {
+    // Both calls act on unused allocator pages only and require no input pointers.
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

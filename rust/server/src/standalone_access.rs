@@ -49,6 +49,7 @@ pub(crate) struct Access {
     profile_security: Mutex<ProfileSecurity>,
     kosync: Mutex<KoSync>,
     attempts: Mutex<LoginRate>,
+    pub(crate) login_slots: Arc<crate::standalone::resources::AdmissionSlots>,
     opds_auth_cache: Mutex<OpdsAuthCache>,
     totp: Mutex<TotpAttempts>,
     pub(crate) sessions: Sessions,
@@ -350,6 +351,7 @@ impl Access {
         kosync_enabled: bool,
         opds: LiveOpds,
         request_access: Arc<Live>,
+        login_limit: usize,
         on_lease_lost: Option<inpx_catalog::catalogue_lock::OnLost>,
     ) -> inpx_catalog::Result<Self> {
         let minutes = &config["accessTimeout"];
@@ -397,6 +399,7 @@ impl Access {
             profile_security: Mutex::new(ProfileSecurity::default()),
             kosync: Mutex::new(KoSync::new(data, kosync_enabled)),
             attempts: Mutex::new(LoginRate::default()),
+            login_slots: crate::standalone::resources::AdmissionSlots::new(login_limit),
             opds_auth_cache: Mutex::new(OpdsAuthCache::default()),
             totp: Mutex::new(TotpAttempts::default()),
             sessions: Sessions::new(config["server"]["root"].as_str().unwrap_or_default())?,
@@ -941,6 +944,10 @@ impl Access {
         user: &str,
         key: &str,
     ) -> Result<Session, Rejection> {
+        let _permit = self
+            .login_slots
+            .take_interactive()
+            .ok_or(Rejection::Unavailable)?;
         let client = peer.to_string();
         let rate = self.login_rate_policy();
         let retry = self
@@ -1216,6 +1223,11 @@ impl Access {
         otp: String,
         trust: Option<(&str, bool)>,
     ) -> BrowserLogin {
+        // Each scrypt verification needs 16 MiB. Queue before reserving a
+        // rate-limit attempt and before locking the profile store.
+        let Some(_permit) = self.login_slots.take_interactive() else {
+            return BrowserLogin::Unavailable;
+        };
         let client = admission.client.to_string();
         let rate = self.login_rate_policy();
         let request = profile_login::Request::browser(
@@ -1528,6 +1540,12 @@ impl Access {
                     return Ok(grant);
                 }
             }
+            // A cached OPDS grant needs no password work. For misses, share
+            // the same scrypt capacity with logins from the web and reader.
+            let _permit = self
+                .login_slots
+                .take_interactive()
+                .ok_or(Rejection::Unavailable)?;
             let retry = self
                 .attempts
                 .lock()

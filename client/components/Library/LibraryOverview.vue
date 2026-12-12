@@ -53,7 +53,7 @@
                                     <button type="button" :aria-label="`Действия с книгой: ${books.current.title}`" @click="library.openActions(books.current)"><q-icon name="la la-ellipsis-v" size="23px" /></button>
                                 </div>
                                 <div class="current-book__body">
-                                    <button type="button" class="current-book__cover" :aria-label="`Открыть карточку: ${books.current.title}`" @click="library.openCard(books.current)"><BookCover :book="books.current" /></button>
+                                    <button type="button" class="current-book__cover" :aria-label="library.cardLabel(books.current)" @click="library.openCard(books.current)"><BookCover :book="books.current" /></button>
                                     <div class="current-book__info">
                                         <button type="button" class="current-book__title" @click="library.openCard(books.current)">{{ books.current.title }}</button>
                                         <div class="current-book__author">{{ books.current.author || 'Автор не указан' }}</div>

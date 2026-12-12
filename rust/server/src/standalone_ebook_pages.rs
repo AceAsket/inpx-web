@@ -425,8 +425,11 @@ impl Page<'_> {
         if annotation {
             let record: Book = serde_json::from_value(book.clone())
                 .map_err(|error| Failure::from(Box::new(error) as Box<dyn std::error::Error>))?;
-            let preview =
-                inpx_catalog::book_preview::read(uid, Some(&record), &self.state.index.sources());
+            let preview = self.state.downloads.local_books.previews.read_web(
+                uid,
+                Some(&record),
+                &self.state.index.sources(),
+            );
             let preview = &preview["bookPreview"];
             let value = text(preview, "annotation");
             content.push_str("<h2>Аннотация</h2>");

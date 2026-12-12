@@ -208,9 +208,19 @@ struct LocalEntry {
 #[derive(Default)]
 pub struct LocalBooks {
     shards: [Mutex<VecDeque<LocalEntry>>; 32],
+    pub previews: crate::book_preview::AnnotationCache,
 }
 
 impl LocalBooks {
+    pub fn release_idle(&self) {
+        self.previews.release_idle();
+        for shard in &self.shards {
+            if let Ok(mut entries) = shard.try_lock() {
+                *entries = VecDeque::new();
+            }
+        }
+    }
+
     pub fn prepare(
         &self,
         directory: &Path,
@@ -219,6 +229,29 @@ impl LocalBooks {
         decoder: &crate::legacy_library_files::Covers,
         limit: Option<u64>,
     ) -> Result<Cached> {
+        self.prepare_inner(directory, book, source, decoder, limit, false)?
+            .ok_or_else(|| Failure::Missing.into())
+    }
+
+    pub fn prepare_for_cover(
+        &self,
+        directory: &Path,
+        book: &Book,
+        source: &Source,
+        decoder: &crate::legacy_library_files::Covers,
+    ) -> Result<Option<Cached>> {
+        self.prepare_inner(directory, book, source, decoder, None, true)
+    }
+
+    fn prepare_inner(
+        &self,
+        directory: &Path,
+        book: &Book,
+        source: &Source,
+        decoder: &crate::legacy_library_files::Covers,
+        limit: Option<u64>,
+        cover_only: bool,
+    ) -> Result<Option<Cached>> {
         const MAX_BOOK: u64 = 2 * 1024 * 1024 * 1024;
         let extension = book.extension().ok_or(Failure::InvalidType)?;
         let fb2 = extension.eq_ignore_ascii_case("fb2");
@@ -257,14 +290,20 @@ impl LocalBooks {
             }
             let entry = entries.remove(i).expect("existing cached book");
             entries.push_front(entry);
-            return Ok(hit);
+            return Ok(Some(hit));
         }
         let temp = tempfile::Builder::new()
             .prefix(".extract-")
             .tempdir_in(directory)?;
         let raw = temp.path().join("book");
         let mut output = BufWriter::new(File::create_new(&raw)?);
-        extract_input(input, &mut output, cap)?;
+        if cover_only && fb2 {
+            if !self.previews.extract_for_cover(input, &mut output, cap)? {
+                return Ok(None);
+            }
+        } else {
+            extract_input(input, &mut output, cap)?;
+        }
         output.flush()?;
         let extracted_size = output.get_ref().metadata()?.len();
         drop(output);
@@ -283,7 +322,7 @@ impl LocalBooks {
             extracted_size,
         });
         entries.truncate(16);
-        Ok(result)
+        Ok(Some(result))
     }
 }
 

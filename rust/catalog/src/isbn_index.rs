@@ -560,11 +560,7 @@ impl Catalogue {
             .isbn_revision_check
             .lock()
             .expect("ISBN revision check");
-        if let Some(inputs) = self
-            .prepared_browse
-            .as_ref()
-            .and_then(|browse| browse.isbn_inputs.as_ref())
-        {
+        if let Some(inputs) = self.isbn_inputs.as_ref() {
             let signature = inputs.signature(sources);
             *self.isbn_revision.lock().expect("ISBN revision") = Some(signature.clone());
             return Ok(signature);
@@ -589,6 +585,7 @@ impl Catalogue {
     }
 
     pub fn source_book_batch(&self, after: Option<u32>) -> Result<(Vec<Value>, Option<u32>)> {
+        self.check_lease()?;
         let crate::StoreResponse::Page { rows, after } =
             self.store.query(serde_json::from_value(json!({
                 "op":"scan","generation":self.generation,"after":after,"limit":250,

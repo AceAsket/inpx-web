@@ -23,6 +23,7 @@ const WINDOWS: [i64; 5] = [7, 30, 90, 180, 365];
 const TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_VARIANTS: usize = 16;
 const MAX_VARIANT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_POOL_BYTES: usize = 16 * 1024 * 1024;
 type ShelfKey = (usize, usize, Date, String);
 
 struct Variant {
@@ -31,14 +32,34 @@ struct Variant {
     json: Arc<[u8]>,
 }
 
-#[derive(Default)]
 pub(crate) struct ShelfCache {
     // Serialize cold builds, but let warm requests use a different lock.
     pool: Mutex<Option<Pool>>,
     variants: Mutex<VecDeque<Variant>>,
+    max_variants: usize,
+    max_variant_bytes: usize,
+    max_pool_bytes: usize,
 }
 
 impl ShelfCache {
+    pub(crate) fn new(low_memory: bool) -> Self {
+        Self {
+            pool: Mutex::default(),
+            variants: Mutex::default(),
+            max_variants: if low_memory { 4 } else { MAX_VARIANTS },
+            max_variant_bytes: if low_memory {
+                512 * 1024
+            } else {
+                MAX_VARIANT_BYTES
+            },
+            max_pool_bytes: if low_memory {
+                8 * 1024 * 1024
+            } else {
+                MAX_POOL_BYTES
+            },
+        }
+    }
+
     fn get(&self, key: &ShelfKey) -> Result<Option<Arc<[u8]>>> {
         let mut variants = self.variants.lock().map_err(|_| "Кэш Обзора недоступен")?;
         let Some(index) = variants.iter().position(|v| &v.key == key) else {
@@ -56,13 +77,13 @@ impl ShelfCache {
     fn insert(&self, key: ShelfKey, result: &Value) -> Result<()> {
         // Store compact bytes so that large cards cannot multiply the memory budget.
         let json = serde_json::to_vec(result)?;
-        if json.len() > MAX_VARIANT_BYTES {
+        if json.len() > self.max_variant_bytes {
             return Ok(());
         }
         let mut variants = self.variants.lock().map_err(|_| "Кэш Обзора недоступен")?;
         variants.retain(|v| v.key.2 == key.2 && v.key != key && v.created.elapsed() < TTL);
         let mut bytes = variants.iter().map(|v| v.json.len()).sum::<usize>() + json.len();
-        while variants.len() >= MAX_VARIANTS || bytes > MAX_VARIANT_BYTES {
+        while variants.len() >= self.max_variants || bytes > self.max_variant_bytes {
             bytes -= variants.pop_back().unwrap().json.len();
         }
         variants.push_front(Variant {
@@ -83,8 +104,57 @@ mod tests {
     }
 
     #[test]
+    fn copy_keys_preserve_source_and_exact_text() -> Result<()> {
+        let mut keys = CopyKeys::default();
+        let mut key = |source: &str, libid: &str, file: &str| {
+            keys.key(&Candidate {
+                source_id: source.into(),
+                libid: libid.into(),
+                file: file.into(),
+                ..Candidate::default()
+            })
+        };
+        let numeric = key("one", "42", "a")?;
+        assert_eq!(numeric, key("one", "42", "b")?);
+        assert_ne!(numeric, key("two", "42", "a")?);
+        for id in ["042", "+42", "Л42", "4294967296", "0"] {
+            let other = key("one", id, "a")?;
+            assert_ne!(numeric, other);
+            assert_eq!(other, key("one", id, "b")?);
+            assert_ne!(other, key("two", id, "a")?);
+        }
+        assert_ne!(key("one", "", "a")?, key("one", "", "b")?);
+        assert_eq!(key("one", "", "a")?, key("one", "", "a")?);
+        Ok(())
+    }
+
+    #[test]
+    fn low_memory_limits_retained_ranks_and_widths() -> Result<()> {
+        let cache = ShelfCache::new(true);
+        let regular = ShelfCache::new(false);
+        let pool = Pool {
+            day: Date::MIN,
+            restriction: String::new(),
+            activity: HashMap::new(),
+            dates: IndexSet::new(),
+            group_ends: Vec::with_capacity(1),
+            rows: Vec::with_capacity(cache.max_pool_bytes / size_of::<Rank>()),
+        };
+        assert!(!pool.fits(cache.max_pool_bytes));
+        assert!(pool.fits(regular.max_pool_bytes));
+        for width in 1..=5 {
+            cache.insert(key(width), &json!(width))?;
+        }
+        assert!(cache.get(&key(1))?.is_none());
+        assert!(cache.get(&key(2))?.is_some());
+        cache.insert(key(6), &Value::String("x".repeat(512 * 1024)))?;
+        assert!(cache.get(&key(6))?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn retains_recent_widths_and_separates_profiles_and_dates() -> Result<()> {
-        let cache = ShelfCache::default();
+        let cache = ShelfCache::new(false);
         for limit in 1..=MAX_VARIANTS {
             cache.insert(key(limit), &json!({"width":limit}))?;
         }
@@ -109,7 +179,7 @@ mod tests {
 
     #[test]
     fn payload_budget_evicts_only_as_much_as_needed() -> Result<()> {
-        let cache = ShelfCache::default();
+        let cache = ShelfCache::new(false);
         let half = Value::String("x".repeat(MAX_VARIANT_BYTES / 2));
         cache.insert(key(1), &half)?;
         cache.insert(key(2), &json!("small"))?;
@@ -149,10 +219,48 @@ struct Candidate<'a> {
 
 struct Rank {
     id: u32,
-    group: u32,
     date: u32,
     rating: i64,
-    quality: i64,
+}
+
+// Most INPX libraries use decimal IDs. Intern the source once and store the
+// number directly. Namespace zero is reserved for exact non-numeric/file keys.
+#[derive(Default)]
+struct CopyKeys {
+    sources: IndexSet<Box<str>>,
+    other: IndexSet<Box<str>>,
+    scratch: String,
+}
+
+impl CopyKeys {
+    fn key(&mut self, book: &Candidate<'_>) -> Result<(u32, u32)> {
+        let libid = book.libid.as_ref();
+        if !libid.starts_with(['+', '0'])
+            && let Ok(id) = libid.parse::<u32>()
+        {
+            let source = self
+                .sources
+                .get_index_of(book.source_id.as_ref())
+                .unwrap_or_else(|| self.sources.insert_full(book.source_id.as_ref().into()).0);
+            return Ok(((source + 1).try_into()?, id));
+        }
+        let key = &mut self.scratch;
+        key.clear();
+        if libid.is_empty() {
+            write!(
+                key,
+                "file:{}|{}|{}|{}|{}",
+                book.source_id, book.folder, book.file, book.ext, book.insno
+            )?;
+        } else {
+            write!(key, "libid:{}:{}", book.source_id, libid)?;
+        }
+        let id = self
+            .other
+            .get_index_of(key.as_str())
+            .unwrap_or_else(|| self.other.insert_full(key.as_str().into()).0);
+        Ok((0, id.try_into()?))
+    }
 }
 
 struct Pool {
@@ -160,7 +268,7 @@ struct Pool {
     restriction: String,
     activity: HashMap<u32, u64>,
     dates: IndexSet<Box<str>>,
-    groups: usize,
+    group_ends: Vec<u32>,
     rows: Vec<Rank>,
 }
 
@@ -186,23 +294,20 @@ impl Pool {
         let active = catalogue
             .store
             .apply_genre_restriction(catalogue.store.opds_books(&[])?, restriction)?;
-        let mut ids = Vec::new();
-        catalogue
-            .store
-            .select_facet(
-                Facet::Date,
-                Some(&active),
-                |label| matches!(label, Label::Text(date) if date >= &last && date <= &latest),
-            )?
-            .extend_ids(&mut ids);
-        catalogue
-            .store
-            .select_facet(
-                Facet::Librate,
-                Some(&active),
-                |label| matches!(label, Label::Number(rating) if *rating > 0),
-            )?
-            .extend_ids(&mut ids);
+        let recent = catalogue.store.select_facet(
+            Facet::Date,
+            Some(&active),
+            |label| matches!(label, Label::Text(date) if date >= &last && date <= &latest),
+        )?;
+        let rated = catalogue.store.select_facet(
+            Facet::Librate,
+            Some(&active),
+            |label| matches!(label, Label::Number(rating) if *rating > 0),
+        )?;
+        let mut ids = Vec::with_capacity(recent.len() + rated.len() + scores.len());
+        recent.extend_ids(&mut ids);
+        rated.extend_ids(&mut ids);
+        drop((recent, rated));
         let scored: Vec<_> = scores.keys().map(String::as_str).collect();
         for batch in scored.chunks(1000) {
             ids.extend(
@@ -217,10 +322,9 @@ impl Pool {
         ids.dedup();
 
         let mut rows = Vec::with_capacity(ids.len());
-        let mut groups = HashMap::<Box<str>, u32>::new();
+        let mut keys = CopyKeys::default();
         let mut dates = IndexSet::<Box<str>>::new();
         let mut activity = HashMap::new();
-        let mut key = String::new();
         catalogue
             .store
             .visit_search_rows(&catalogue.generation, Some(&ids), |id, bytes| {
@@ -231,24 +335,7 @@ impl Pool {
                 if let Some(&score) = scores.get(book.uid.as_ref()) {
                     activity.insert(id, score);
                 }
-                key.clear();
-                if book.libid.is_empty() {
-                    write!(
-                        key,
-                        "file:{}|{}|{}|{}|{}",
-                        book.source_id, book.folder, book.file, book.ext, book.insno
-                    )?;
-                } else {
-                    write!(key, "libid:{}:{}", book.source_id, book.libid)?;
-                }
-                let group = match groups.get(key.as_str()) {
-                    Some(&group) => group,
-                    None => {
-                        let group = u32::try_from(groups.len())?;
-                        groups.insert(key.as_str().into(), group);
-                        group
-                    }
-                };
+                let group = keys.key(&book)?;
                 let date = dates
                     .get_index_of(book.date.as_ref())
                     .unwrap_or_else(|| dates.insert_full(book.date.as_ref().into()).0);
@@ -259,19 +346,36 @@ impl Pool {
                     "pdf" => 50,
                     _ => 0,
                 };
-                rows.push(Rank {
-                    id,
+                let quality = (format + book.librate * 10) * 1_000_000 + book.size.min(50_000_000);
+                rows.push((
                     group,
-                    date: date.try_into()?,
-                    rating: book.librate,
-                    quality: (format + book.librate * 10) * 1_000_000 + book.size.min(50_000_000),
-                });
+                    Reverse(quality),
+                    Rank {
+                        id,
+                        date: date.try_into()?,
+                        rating: book.librate,
+                    },
+                ));
                 Ok(())
             })?;
+        drop((keys, ids));
+        // Put copies next to each other in preference order. Only the group
+        // boundaries and compact ranks are needed for subsequent shelf widths.
+        rows.sort_unstable_by_key(|(key, quality, rank)| (*key, *quality, rank.id));
+        let mut group_ends = Vec::with_capacity(rows.len());
+        let mut end = 0usize;
+        for copies in rows.chunk_by(|a, b| a.0 == b.0) {
+            end += copies.len();
+            group_ends.push(end.try_into()?);
+        }
+        let mut rows: Vec<_> = rows.into_iter().map(|(_, _, rank)| rank).collect();
+        // The in-place collect can retain the larger allocation for sort keys.
+        rows.shrink_to_fit();
+        group_ends.shrink_to_fit();
         Ok(Self {
             day: today,
             restriction: restriction.cache_key(),
-            groups: groups.len(),
+            group_ends,
             dates,
             activity,
             rows,
@@ -289,16 +393,24 @@ impl Pool {
     // Filter before choosing a copy. A previous shelf can exclude the best
     // edition without excluding other editions with the same library ID.
     fn winners(&self, include: impl Fn(&Rank) -> bool) -> Vec<&Rank> {
-        let mut groups: Vec<Option<&Rank>> = vec![None; self.groups];
-        for row in self.rows.iter().filter(|row| include(row)) {
-            let current = &mut groups[row.group as usize];
-            if current
-                .is_none_or(|old| (row.quality, Reverse(row.id)) > (old.quality, Reverse(old.id)))
-            {
-                *current = Some(row);
+        let mut winners = Vec::new();
+        let mut start = 0;
+        for &end in &self.group_ends {
+            let copies = &self.rows[start..end as usize];
+            if let Some(row) = copies.iter().find(|row| include(row)) {
+                winners.push(row);
             }
+            start = end as usize;
         }
-        groups.into_iter().flatten().collect()
+        winners
+    }
+
+    fn fits(&self, budget: usize) -> bool {
+        let ranks = self.rows.capacity() * size_of::<Rank>()
+            + self.group_ends.capacity() * size_of::<u32>();
+        ranks <= budget
+            && self.dates.len() <= 65536
+            && self.dates.iter().map(|d| d.len()).sum::<usize>() <= 1024 * 1024
     }
 }
 
@@ -351,11 +463,7 @@ impl Catalogue {
         } else {
             *saved_pool = None;
             fresh = Pool::build(self, today, scores, restriction)?;
-            if scores.is_empty()
-                && fresh.rows.capacity() * size_of::<Rank>() <= 16 * 1024 * 1024
-                && fresh.dates.len() <= 65536
-                && fresh.dates.iter().map(|d| d.len()).sum::<usize>() <= 1024 * 1024
-            {
+            if scores.is_empty() && fresh.fits(cache.max_pool_bytes) {
                 saved_pool.insert(fresh)
             } else {
                 &fresh

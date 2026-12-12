@@ -131,7 +131,7 @@ impl Catalogue {
 
     pub fn opds_genres_restricted(&self, restriction: &GenreFilter) -> Result<Vec<String>> {
         self.check_lease()?;
-        let mut genres = if let Some(prepared) = &self.prepared_browse {
+        let mut genres = if let Some(prepared) = self.prepared_browse() {
             prepared.genres.clone()
         } else {
             self.store.opds_genres()?

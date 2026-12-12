@@ -34,7 +34,6 @@ use crate::standalone_access::{
     profile_scope,
 };
 use crate::standalone_library::Admission as LibraryAdmission;
-use inpx_catalog::book_preview;
 use inpx_catalog::genre_filter::{GenreFilter, GenreFilterMode, RESTRICTED_BOOK_ERROR};
 use inpx_catalog::reader_state::shared_discovery;
 use inpx_catalog::reader_state::{apply_metadata_override, apply_search_metadata};
@@ -1012,7 +1011,11 @@ impl Socket {
                         candidates
                             .into_iter()
                             .map(|(uid, book)| {
-                                let preview = book_preview::read(&uid, Some(&book), &sources);
+                                let preview = state.downloads.local_books.previews.read_web(
+                                    &uid,
+                                    Some(&book),
+                                    &sources,
+                                );
                                 let year = preview["bookPreview"]["publishedYear"].clone();
                                 (uid, year)
                             })
@@ -1078,7 +1081,7 @@ impl Socket {
                 if uid.is_empty() || uid.encode_utf16().count() > 1024 {
                     return fault("Invalid book UID");
                 }
-                let Some(_permit) = self.previews.try_take() else {
+                let Some(_permit) = self.previews.take_interactive() else {
                     return json!({"error":"Preview queue is full","errorCode":"INPX_RESOURCE_IO_QUEUE_FULL"});
                 };
                 let _resource = match state.resources.acquire(super::resources::Kind::Archives) {
@@ -1089,7 +1092,11 @@ impl Socket {
                     Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
                         fault(RESTRICTED_BOOK_ERROR)
                     }
-                    Ok(book) => book_preview::read(uid, book.as_ref(), &state.index.sources()),
+                    Ok(book) => state.downloads.local_books.previews.read_web(
+                        uid,
+                        book.as_ref(),
+                        &state.index.sources(),
+                    ),
                     Err(failure) => fault(&failure.to_string()),
                 }
             }
@@ -1113,7 +1120,7 @@ impl Socket {
                         Err(failure) => return fault(&failure.to_string()),
                     }
                 }
-                let Some(_permit) = state.download_slots.try_take() else {
+                let Some(_permit) = state.download_slots.take_interactive() else {
                     return fault("server_busy");
                 };
                 let result = match action.as_str() {

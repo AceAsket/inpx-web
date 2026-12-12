@@ -152,6 +152,7 @@ import ReadingListsDialog from './ReadingListsDialog/ReadingListsDialog.vue';
 import authorBooksStorage from './authorBooksStorage';
 import Dialog from '../share/Dialog.vue';
 import CatalogSearchPanel from '../Library/CatalogSearchPanel.vue';
+import {normalizeLanguageFilter} from '../Library/catalogLanguages';
 
 import cloneDeep from 'lodash/cloneDeep';
 import isEqual from 'lodash/isEqual';
@@ -240,8 +241,9 @@ const componentOptions = {
             this.updateSearchFromRouteQuery(to);
             this.makeTitle();
         },
-        langDefault() {
-            this.updateSearchFromRouteQuery(this.$route);
+        langDefault(value, previous) {
+            if (this.ready && this.isSearchRoute(this.$route) && this.$route.query.lang === undefined && this.search.lang === previous)
+                this.search.lang = value;
         },
         showJson(newValue) {
             this.setSetting('showJson', newValue);
@@ -407,13 +409,6 @@ class Search {
             //для срабатывания watch.config
             await this.api.updateConfig();
 
-            //устанавливаем uiDefaults от сервера, если это необходимо
-            if (!this.settings.defaultsSet) {
-                const uiDefaults = _.cloneDeep(this.config.uiDefaults);
-                uiDefaults.defaultsSet = true;
-                this.commit('setSettings', uiDefaults);
-            }
-
             this.generateDefaults(this.extSearch, this.recStruct.map(f => f.field));
             this.extSearch.setDefaults(this.extSearch);
             this.search.lang = this.langDefault;
@@ -469,7 +464,7 @@ class Search {
         this.expandedAuthor = _.cloneDeep(settings.expandedAuthor);
         this.expandedSeries = _.cloneDeep(settings.expandedSeries);
         this.abCacheEnabled = settings.abCacheEnabled;
-        this.langDefault = settings.langDefault;
+        this.langDefault = normalizeLanguageFilter(settings.langDefault);
         this.showJson = settings.showJson;
         this.showDiscoveryNewest = (settings.showDiscoveryNewest !== false);
         this.showDiscoveryPopular = (settings.showDiscoveryPopular !== false);
@@ -527,6 +522,8 @@ class Search {
     }
 
     applyCatalogSearch(patch) {
+        if (typeof patch.lang === 'string' && patch.lang !== this.search.lang)
+            this.setSetting('langDefault', patch.lang);
         Object.assign(this.search, patch, {page: 1});
     }
 
@@ -1420,7 +1417,7 @@ class Search {
             title: query.title,
             keywords: query.keywords,
             genre: query.genre,
-            lang: (typeof(query.lang) == 'string' ? query.lang : this.langDefault),
+            lang: typeof query.lang === 'string' ? normalizeLanguageFilter(query.lang) : this.langDefault,
             date: query.date,
             librate: query.librate,
             ratingCount: query.ratingCount,
@@ -1464,11 +1461,9 @@ class Search {
 
         query = _.pickBy(cloned);
 
-        if (this.search.lang == this.langDefault) {
-            delete query.lang;
-        } else {
-            query.lang = this.search.lang;
-        }
+        // Keep shared links explicit, including a request for all languages.
+        if (!this.search.lang && (this.langDefault || typeof oldQuery.lang === 'string'))
+            query.lang = '';
 
         if (this.search.hideCopies)
             query.hideCopies = '1';

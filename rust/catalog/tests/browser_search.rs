@@ -70,7 +70,15 @@ fn indexed_counts_pages_and_title_books_match_record_checks() -> Result<()> {
             "Лена:|sf:|Мир и время|Том|4|6|600|16|0|fb2|2024-01-06|ru|5|\n",
         )?,
     ];
-    let catalogue = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
+    let mut catalogue = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
+    let before = catalogue.browser_facets()?;
+    assert!(!catalogue.release_if_idle());
+    assert_eq!(catalogue.browser_facets()?, before);
+    assert!(!catalogue.release_if_idle());
+    assert!(catalogue.release_if_idle());
+    assert!(!catalogue.release_if_idle());
+    assert_eq!(catalogue.browser_facets()?, before);
+    assert!(!catalogue.release_if_idle());
     let profiles = [
         GenreFilter::none(),
         GenreFilter::from_input(&json!({"mode":"allow","genres":["sf"]}), false)?,
@@ -125,6 +133,129 @@ fn indexed_counts_pages_and_title_books_match_record_checks() -> Result<()> {
         let page = catalogue.browser_books(q.as_object().unwrap())?;
         assert_eq!(page["totalFound"], 4);
     }
+    Ok(())
+}
+
+#[test]
+fn quiet_catalogue_closes_files_without_releasing_lease_and_wakes_concurrently() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sources = [source(
+        root.path(),
+        "books",
+        "Автор:|sf:|Сон|Цикл|1|10|200|101|0|fb2|2024-01-01|ru|2|лес\n",
+    )?];
+    let files = files(root.path());
+    let mut catalogue = files.open_or_create(&sources, |_| Ok(()))?;
+    let query = json!({"title":"=Сон","del":0});
+    let expected = catalogue.browser_books(query.as_object().unwrap())?;
+    assert_eq!(expected["totalFound"], 1);
+    let signature = catalogue.refresh_isbn_signature(&sources)?;
+    assert!(!catalogue.release_if_idle());
+    assert!(catalogue.release_if_idle());
+    for _ in 2..5 {
+        catalogue.check_maintenance_lease()?;
+        assert_eq!(catalogue.refresh_isbn_signature(&sources)?, signature);
+        assert!(!catalogue.release_if_idle());
+    }
+    assert!(catalogue.store.read_cache_bytes() > 0);
+    let rebuilding = catalogue.store.clone();
+    assert!(!catalogue.release_if_idle());
+    drop(rebuilding);
+    assert!(catalogue.release_if_idle());
+    assert_eq!(catalogue.store.read_cache_bytes(), 0);
+    assert!(!catalogue.release_if_idle());
+    assert!(files.open_or_create(&sources, |_| Ok(())).is_err());
+    assert_eq!(catalogue.store.read_cache_bytes(), 0);
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                barrier.wait();
+                assert_eq!(
+                    catalogue.browser_books(query.as_object().unwrap()).unwrap(),
+                    expected
+                );
+            });
+        }
+    });
+    assert!(catalogue.store.read_cache_bytes() > 0);
+    assert!(!catalogue.release_if_idle());
+    Ok(())
+}
+
+#[test]
+fn low_memory_repack_preserves_uid_and_matches_standard_orders() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let original = concat!(
+        "Автор:|sf:|Переезд|Цикл|1|10|200|101|0|fb2|2024-01-01|ru|2|лес\n",
+        "Автор:|sf:|Копия|Цикл|2|11|300|102|0|fb2|2024-01-02|ru-RU|3|\n",
+        "Автор:|sf:|Копия|Цикл|2|12|300|103|0|fb2|2024-01-03|en|4|\n",
+        "Автор:|sf:|Копия|Цикл|2|13|300|104|1|fb2|2024-01-04|ru|5|\n",
+    );
+    let mut runs = Vec::new();
+    for low_memory in [false, true] {
+        let mut files = files(root.path());
+        files.low_memory = low_memory;
+        files.data = root
+            .path()
+            .join(if low_memory { "low" } else { "standard" });
+        let mut sources = [
+            source(root.path(), "one", original)?,
+            source(
+                root.path(),
+                "two",
+                "Автор:|sf:|Копия|Цикл|2|14|500|105|0|fb2|2024-01-05|ru|4|\n",
+            )?,
+        ];
+        let previous = files.open_or_create(&sources, |_| Ok(()))?;
+        let moved = json!({"title":"=Переезд","del":0});
+        let before = previous.browser_books(moved.as_object().unwrap())?;
+        assert_eq!(before["totalFound"], 1);
+        sources[0] = source(
+            root.path(),
+            "one",
+            &original.replace("|10|200|", "|20|200|"),
+        )?;
+        let stage = files.prepare(&sources, &previous.generation, &previous.store, |_| Ok(()))?;
+        let mut active = Some(previous);
+        files.publish(stage, &mut active)?;
+        let mut catalogue = active.unwrap();
+        let after = catalogue.browser_books(moved.as_object().unwrap())?;
+        assert_eq!(after["found"][0]["_uid"], before["found"][0]["_uid"]);
+        assert_eq!(after["found"][0]["file"], "20");
+        let mut results = Vec::new();
+        for query in [
+            json!({"del":0}),
+            json!({"del":0,"lang":"ru"}),
+            json!({"del":0,"lang":"=ru"}),
+            json!({"del":0,"lang":"ru","sourceId":"one"}),
+            json!({"del":0,"sourceId":"two"}),
+            json!({"del":0,"hideCopies":true}),
+            json!({"del":0,"keywords":"лес"}),
+        ] {
+            let page = catalogue.browser_books(query.as_object().unwrap())?;
+            if low_memory {
+                assert!(!catalogue.release_if_idle());
+                assert!(catalogue.release_if_idle());
+                for _ in 2..5 {
+                    assert!(!catalogue.release_if_idle());
+                }
+                assert!(catalogue.release_if_idle());
+                assert_eq!(catalogue.store.read_cache_bytes(), 0);
+                assert_eq!(catalogue.browser_books(query.as_object().unwrap())?, page);
+            }
+            results.push(
+                page["found"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| b["_uid"].clone())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        runs.push(results);
+    }
+    assert_eq!(runs[0], runs[1]);
     Ok(())
 }
 
@@ -323,6 +454,10 @@ fn overview_keeps_ties_copy_priority_diversity_and_profile_boundaries() -> Resul
             .collect::<Vec<_>>()
     };
     let first = catalogue.local_overview(4, 4, &scores)?;
+    assert!(
+        catalogue.store.read_cache_bytes() > 0,
+        "redb cache metrics must be enabled"
+    );
     assert_eq!(
         titles(&first["shelves"][0]),
         ["Книга 000", "Книга 001", "Книга 162", "Книга 163"]

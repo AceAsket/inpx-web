@@ -1,7 +1,7 @@
 <template>
     <article class="library-result-card" :class="{'library-result-card--compact': compact}">
         <div class="library-result-card__cover">
-            <button type="button" :aria-label="`Открыть карточку: ${book.title}`" @click="library.openCard(book)"><BookCover :book="book" :show-rating="showRates" /></button>
+            <button type="button" :aria-label="library.cardLabel(book)" @click="library.openCard(book)"><BookCover :book="book" :show-rating="showRates" /></button>
             <q-checkbox v-if="selectable" :model-value="selected" dense class="library-result-card__select" :aria-label="`Выбрать: ${book.title}`" @update:model-value="$emit('selection', $event)" />
         </div>
         <div class="library-result-card__body">
@@ -15,7 +15,7 @@
             <div class="library-result-card__actions">
                 <q-btn v-if="canRead" unelevated no-caps color="primary" label="Читать" @click="$emit('action', 'readBook')" />
                 <a v-if="!book.discoveryMissingLocal && !book.unavailable" :href="downloadHref" :aria-label="`Скачать: ${book.title}`"><q-icon name="la la-download" size="18px" /> Скачать</a>
-                <button v-if="showInfo" type="button" aria-label="Информация о книге" @click="library.openCard(book)"><q-icon name="la la-info-circle" size="20px" /></button>
+                <button v-if="showInfo" type="button" aria-label="Информация о книге" @click="library.openDetails(book)"><q-icon name="la la-info-circle" size="20px" /></button>
                 <button v-if="authorized && !book.discoveryMissingLocal" type="button" aria-label="Добавить книгу на полку" @click="$emit('action', 'readingList')"><q-icon name="la la-bookmark" size="20px" /></button>
                 <button v-if="restore" type="button" @click="$emit('restore')"><q-icon name="la la-undo" /> Вернуть</button>
             </div>

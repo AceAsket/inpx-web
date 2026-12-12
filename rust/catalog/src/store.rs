@@ -1,3 +1,5 @@
+mod compact_browse;
+
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -20,6 +22,7 @@ use crate::catalog_entity::{
 use crate::catalog_files::{FileCounter, FileTotals};
 use crate::catalog_query::{Copies, Filter, merged_key, title_copy_key};
 use crate::facets::{Facet, Label, Postings};
+use crate::index::ReadDatabase;
 use crate::isbn_revision::{IsbnInputBuilder, IsbnInputs};
 use crate::lookup::{LookupIndex, Table as LookupTable};
 use crate::lookup_discovery::{BrowseFilter, SelectedBooks};
@@ -362,7 +365,7 @@ pub(crate) fn write_store<T>(
     }
     let mut builder = Database::builder();
     if low_memory {
-        builder.set_cache_size(REDUCED_CACHE_BYTES);
+        builder.set_cache_size(crate::index::LOW_MEMORY_WRITE_CACHE_BYTES);
     }
     let db = builder.open(path)?;
     let previous_read = db.begin_read()?;
@@ -434,8 +437,8 @@ impl ReadBudget {
 }
 
 pub struct BookStore {
-    base: ReadOnlyDatabase,
-    patch: Option<ReadOnlyDatabase>,
+    base: ReadDatabase,
+    patch: Option<ReadDatabase>,
     directory: PathBuf,
     facets: [OnceCell<Postings>; Facet::Source as usize + 1],
     active_books: OnceCell<SelectedBooks>,
@@ -445,16 +448,39 @@ pub struct BookStore {
 }
 
 impl BookStore {
+    pub(crate) fn release_idle_views(&mut self, lookup: &mut Arc<LookupIndex>, close: bool) {
+        if close {
+            self.base.release();
+            if let Some(patch) = &mut self.patch {
+                patch.release();
+            }
+        }
+        for facet in &mut self.facets {
+            facet.take();
+        }
+        self.active_books.take();
+        self.wide_order = Mutex::default();
+        // The catalogue and store share one lookup. Do not disturb any other readers.
+        if self
+            .lookup
+            .get()
+            .is_some_and(|index| Arc::ptr_eq(index, lookup))
+        {
+            self.lookup.take();
+            if let Some(index) = Arc::get_mut(lookup) {
+                index.release_idle_views(close);
+            }
+            self.lookup = OnceCell::with_value(lookup.clone());
+        }
+    }
+
     pub fn read_cache_bytes(&self) -> usize {
-        self.base.cache_stats().used_bytes()
+        self.base.cache_bytes()
             + self
                 .lookup
                 .get()
                 .map_or(0, |index| index.read_cache_bytes())
-            + self
-                .patch
-                .as_ref()
-                .map_or(0, |db| db.cache_stats().used_bytes())
+            + self.patch.as_ref().map_or(0, ReadDatabase::cache_bytes)
     }
 }
 
@@ -840,9 +866,9 @@ impl BookStore {
         let patch = directory.join(PATCH_FILE);
         let budget = ReadBudget::new(cache_bytes, patch.try_exists()?);
         Ok(Self {
-            base: open_read(&directory.join(BASE_FILE), budget.base)?,
+            base: ReadDatabase::open(&directory.join(BASE_FILE), budget.base)?,
             patch: if budget.patch > 0 {
-                Some(open_read(&patch, budget.patch)?)
+                Some(ReadDatabase::open(&patch, budget.patch)?)
             } else {
                 None
             },
@@ -868,7 +894,7 @@ impl BookStore {
         self.visit_rows(Some(generation), candidates, visitor)
     }
 
-    fn visit_rows(
+    pub(crate) fn visit_rows(
         &self,
         generation: Option<&str>,
         candidates: Option<&[u32]>,
@@ -889,7 +915,7 @@ impl BookStore {
         let patch = self
             .patch
             .as_ref()
-            .map(ReadableDatabase::begin_read)
+            .map(ReadDatabase::begin_read)
             .transpose()?;
         if let Some(generation) = generation {
             check_snapshot(&base, patch.as_ref(), generation)?;
@@ -1333,7 +1359,7 @@ impl BookStore {
         let patch = self
             .patch
             .as_ref()
-            .map(ReadableDatabase::begin_read)
+            .map(ReadDatabase::begin_read)
             .transpose()?;
         check_snapshot(&base, patch.as_ref(), &request.generation)?;
         let records = base.open_table(RECORDS)?;

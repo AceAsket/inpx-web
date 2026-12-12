@@ -31,7 +31,7 @@ pub(crate) struct Downloads {
     cover_root: String,
     pub(super) covers: Covers,
     recent_covers: Mutex<CoverCache>,
-    local_books: book_delivery::LocalBooks,
+    pub(super) local_books: book_delivery::LocalBooks,
     media: RwLock<Media>,
     remote: Option<Arc<Remote>>,
 }
@@ -504,7 +504,7 @@ impl Downloads {
                 "libraryRating":null,"reviewsDeferred":card,
             }})));
         }
-        let Some((document, cached)) = self.document(&book, sources)? else {
+        let Some((document, cached)) = self.document(&book, sources, false)? else {
             return Ok(None);
         };
         let mut cover = String::new();
@@ -585,11 +585,22 @@ impl Downloads {
         &self,
         book: &Book,
         sources: &[Source],
+        cover_only: bool,
     ) -> CatalogueResult<Option<(Document, book_delivery::Cached)>> {
         let Some(source) = book.source(sources) else {
             return Ok(None);
         };
-        let cached = self.cache_book(book, source)?;
+        let cached = if cover_only && !source.remote {
+            let Some(cached) =
+                self.local_books
+                    .prepare_for_cover(&self.cache, book, source, &self.covers)?
+            else {
+                return Ok(None);
+            };
+            cached
+        } else {
+            self.cache_book(book, source)?
+        };
         let path = cached.reader_file(&self.cache, &book.ext)?;
         Ok(Some((Document::read(&path)?, cached)))
     }
@@ -646,7 +657,7 @@ impl Downloads {
         let _permit = self.resources.acquire(Kind::Images)?;
         self.source_cover(book, sources, || {
             if reader_format(&book.ext)
-                && let Some((document, _)) = self.document(book, sources)?
+                && let Some((document, _)) = self.document(book, sources, true)?
             {
                 return self.covers.embedded(&document, &self.cache);
             }

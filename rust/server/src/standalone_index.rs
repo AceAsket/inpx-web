@@ -78,6 +78,19 @@ impl Index {
         self.cache_bytes.store(cache_bytes, Ordering::Release);
     }
 
+    pub(super) fn release_if_idle(&self) -> bool {
+        if self.job.load(Ordering::Acquire) == IDLE
+            && self.files().low_memory
+            && let Ok(mut guard) = self.catalogue.try_write()
+            && let Some(catalogue) = guard.as_mut()
+            && catalogue.release_if_idle()
+        {
+            log::debug!(target:"inpx::index", "Released idle catalogue caches");
+            return true;
+        }
+        false
+    }
+
     fn cache_bytes(&self) -> usize {
         self.cache_bytes.load(Ordering::Acquire)
     }
@@ -315,7 +328,7 @@ impl Index {
             let current = current
                 .as_ref()
                 .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-            current.check_lease()?;
+            current.check_maintenance_lease()?;
             (
                 current.generation.clone(),
                 current.inpx_hash.clone(),
@@ -326,7 +339,7 @@ impl Index {
             if self.isbn.has_saved() {
                 let active = self.catalogue.read().expect("open catalogue");
                 if let Some(catalogue) = active.as_ref() {
-                    catalogue.check_lease()?;
+                    catalogue.check_maintenance_lease()?;
                     catalogue.refresh_isbn_signature(&sources)?;
                 }
             }
