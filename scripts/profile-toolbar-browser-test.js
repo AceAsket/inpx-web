@@ -275,8 +275,12 @@ function observeProfileSession(page) {
         await page.keyboard.press('Enter');
         await page.getByRole('button', {name: 'Закрыть избранное', exact: true}).click();
         await openSettings();
-        await page.locator('summary').filter({hasText:'Каталог и карточки'}).click();
-        await page.getByRole('checkbox', {name: 'Ночная тема', exact: true}).click();
+        const settingsBody = page.locator('.settings-dialog-body');
+        await settingsBody.locator('summary').filter({hasText: 'Оформление и интерфейс'}).click();
+        const darkMode = settingsBody.getByRole('button', {name: 'Тёмная', exact: true});
+        await darkMode.click();
+        await page.locator('body.body--dark').waitFor();
+        assert.equal(await darkMode.getAttribute('aria-pressed'), 'true');
         await page.getByRole('button', {name: /Администрирование/}).click();
         const activity = page.getByRole('region', {name: 'Активность пользователей', exact: true});
         await activity.getByText('С последнего запуска сервера', {exact: true}).waitFor();
