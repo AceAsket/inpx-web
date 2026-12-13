@@ -694,36 +694,32 @@ impl Settings {
                 if let Some((fb2, conversion)) = media {
                     state.downloads.configure_media(fb2, conversion);
                 }
-                if fields
-                    .keys()
-                    .any(|key| super::runtime::COVER_KEYS.contains(&key.as_str()))
+                let memory_changed =
+                    resource_policy.is_some() || fields.contains_key("lowMemoryMode");
+                if memory_changed
+                    || fields
+                        .keys()
+                        .any(|key| super::runtime::COVER_KEYS.contains(&key.as_str()))
                 {
-                    state.downloads.configure_names_and_covers(&current);
+                    let policy = resource_policy
+                        .clone()
+                        .unwrap_or_else(|| state.resources.policy());
+                    let compact = low_memory(&current, policy.selected.id);
+                    state
+                        .downloads
+                        .configure_names_and_covers(&current, compact);
+                    if memory_changed {
+                        super::resources::configure_memory_pages(compact);
+                        state.configure_admission(&current, &policy);
+                    }
                 }
                 if let Some(speech) = speech {
                     state.speech.configure(speech);
                 }
-                if resource_policy.is_some() || fields.contains_key("lowMemoryMode") {
-                    let profile = resource_policy
-                        .as_ref()
-                        .map_or_else(|| state.resources.policy().selected.id, |p| p.selected.id);
-                    super::resources::configure_memory_pages(low_memory(&current, profile));
-                }
                 if let Some(policy) = resource_policy {
                     let limits = policy.selected.limits;
-                    state
-                        .access
-                        .login_slots
-                        .resize(policy.login_limit(&current));
                     state.resources.configure(policy);
                     state.downloads.set_resource_limits(limits);
-                    state.socket.previews.resize(limits.reviews);
-                    state.download_slots.resize(limits.total.max(4));
-                } else if fields.contains_key("lowMemoryMode") {
-                    state
-                        .access
-                        .login_slots
-                        .resize(state.resources.policy().login_limit(&current));
                 }
                 if let Some(opds) = opds {
                     state.access.set_opds(opds);

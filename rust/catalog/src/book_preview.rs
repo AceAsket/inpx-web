@@ -7,7 +7,7 @@ use quick_xml::{Reader, escape, events::Event};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::book_archive::{Failure, read_member};
+use crate::book_archive::{Failure, PreviewMember, preview_epub, read_member};
 use crate::book_delivery::Book;
 use crate::book_metadata::{self, FB2_PREFIX, trim_incomplete_utf8};
 use crate::library_sources::Source;
@@ -16,7 +16,7 @@ use crate::{book_source, fb2_prepare};
 mod cache;
 pub use cache::{AnnotationCache, OpdsPreview};
 
-const EPUB_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const EPUB_BYTES: u64 = 32 * 1024 * 1024;
 const ANNOTATION_CHARS: usize = 6000;
 
 struct Preview {
@@ -73,8 +73,12 @@ fn open(book: &Book, sources: &[Source]) -> Result<book_source::Input, Failure> 
 
 fn preview(input: book_source::Input, ext: &str) -> Result<Preview, Failure> {
     if let Some(member) = input.member {
-        return read_member(&input.path, input.file, &member, |size, reader| {
-            member_preview(ext, size, reader)
+        if ext == "epub" {
+            let file = preview_epub(&input.path, input.file, &member)?;
+            return member_preview(ext, PreviewMember::Epub(file));
+        }
+        return read_member(&input.path, input.file, &member, |_, reader| {
+            fb2(BufReader::new(reader))
         });
     }
     if ext == "fb2" {
@@ -89,15 +93,16 @@ fn preview(input: book_source::Input, ext: &str) -> Result<Preview, Failure> {
     )?))
 }
 
-fn member_preview(ext: &str, size: u64, reader: &mut dyn Read) -> Result<Preview, Failure> {
-    if ext == "fb2" {
-        return fb2(BufReader::new(reader));
-    }
-    let bytes = book_metadata::bounded(size, EPUB_BYTES, reader)?;
-    Ok(epub_preview(book_metadata::read_epub(
-        std::io::Cursor::new(bytes),
-        false,
-    )?))
+fn member_preview(ext: &str, member: PreviewMember<'_>) -> Result<Preview, Failure> {
+    let data = match member {
+        PreviewMember::Epub(file) => book_metadata::read_epub(BufReader::new(file), false)?,
+        PreviewMember::Stream(_, reader) if ext == "fb2" => return fb2(BufReader::new(reader)),
+        PreviewMember::Stream(size, reader) => {
+            let bytes = book_metadata::bounded(size, EPUB_BYTES, reader)?;
+            book_metadata::read_epub(std::io::Cursor::new(bytes), false)?
+        }
+    };
+    Ok(epub_preview(data))
 }
 
 fn epub_preview(data: Value) -> Preview {

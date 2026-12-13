@@ -202,7 +202,7 @@ impl AnnotationCache {
         limit: u64,
     ) -> Result<bool> {
         let entry = self.input_entry(&input, "fb2");
-        let mut cached = entry.lock().expect("cached annotation");
+        let cached = entry.lock().expect("cached annotation");
         if let Cached::Ready(value) = &*cached {
             if value.no_cover {
                 return Ok(false);
@@ -211,11 +211,17 @@ impl AnnotationCache {
             crate::book_archive::extract_input(input, output, limit)?;
             return Ok(true);
         }
+        let mut guard = Some(cached);
         Ok(crate::book_archive::extract_if(
             input,
             output,
             limit,
             |reader| {
+                // Release the annotation as soon as the prefix is inspected,
+                // before extract_if copies the rest of the book to disk.
+                let Some(mut cached) = guard.take() else {
+                    return true;
+                };
                 let Ok(value) = super::fb2(BufReader::new(reader.take(super::FB2_PREFIX))) else {
                     return true;
                 };
@@ -348,7 +354,7 @@ impl AnnotationCache {
                 .filter_map(|(member, entry)| {
                     let slot = entry.lock().expect("cached annotation");
                     slot.needs_read()
-                        .then_some((member.name.as_str(), (member.format, slot)))
+                        .then_some(((member.name.as_str(), member.format), slot))
                 })
                 .unzip();
             if members.is_empty() {
@@ -356,17 +362,16 @@ impl AnnotationCache {
             }
             let extraction =
                 crate::book_archive::visit_preview_members(&path, file, &members, |i, reader| {
-                    let (format, slot) = &mut slots[i];
-                    **slot = match reader {
-                        Ok((size, reader)) => {
-                            Cached::from_read(super::member_preview(format, size, reader))
+                    *slots[i] = match reader {
+                        Ok(member) => {
+                            Cached::from_read(super::member_preview(members[i].1, member))
                         }
                         Err(error) => Cached::failed(error),
                     }
                 });
             if let Err(error) = extraction {
                 // The archive directory itself could not be opened.
-                for (_, mut slot) in slots {
+                for mut slot in slots {
                     *slot = Cached::failed(&error);
                 }
             }
@@ -385,6 +390,36 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn cover_copy_releases_preview_lock_before_writing() -> Result<()> {
+        struct Sink(Entry);
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let slot = self.0.try_lock().expect("preview locked while copying FB2");
+                assert!(matches!(*slot, Cached::Ready(_)));
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.fb2");
+        fs::write(
+            &path,
+            r##"<FictionBook><description><title-info><coverpage><image href="#cover"/></coverpage></title-info></description><body/></FictionBook>"##,
+        )?;
+        let input = Input {
+            file: fs::File::open(&path)?,
+            path,
+            member: None,
+        };
+        let cache = AnnotationCache::default();
+        let mut output = Sink(cache.input_entry(&input, "fb2"));
+        assert!(cache.extract_for_cover(input, &mut output, 65536)?);
+        Ok(())
+    }
 
     #[test]
     fn cover_probe_stops_early_and_replays_ambiguous_or_compressed_books() -> Result<()> {

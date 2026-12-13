@@ -23,6 +23,13 @@ use crate::standalone::remote::{Remote, Unavailable};
 use crate::standalone::resources::{Budget, Kind};
 use crate::standalone_access::Access;
 
+pub(crate) fn cover_memory_mb(config: &Value, low_memory: bool) -> u64 {
+    config["coverMemoryMb"]
+        .as_u64()
+        .unwrap_or(if low_memory { 8 } else { 64 })
+        .min(1024)
+}
+
 pub(crate) struct Downloads {
     root: String,
     cache: PathBuf,
@@ -124,7 +131,7 @@ impl Downloads {
         media.conversion = conversion.map(Arc::new);
     }
 
-    pub(super) fn configure_names_and_covers(&self, config: &Value) {
+    pub(super) fn configure_names_and_covers(&self, config: &Value, low_memory: bool) {
         *self.template.write().expect("filename template") =
             std::env::var("INPX_BOOK_FILENAME_TEMPLATE").unwrap_or_else(|_| {
                 config["bookFilenameTemplate"]
@@ -135,7 +142,7 @@ impl Downloads {
         let decoder = std::env::var("INPX_JXL_DECODER")
             .unwrap_or_else(|_| config["jxlDecoder"].as_str().unwrap_or_default().into());
         self.covers.set_jxl_mode(&decoder);
-        let mib = config["coverMemoryMb"].as_u64().unwrap_or(64).min(1024);
+        let mib = cover_memory_mb(config, low_memory);
         self.recent_covers
             .lock()
             .expect("cover cache")

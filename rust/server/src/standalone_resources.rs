@@ -353,6 +353,7 @@ impl Drop for Permit<'_> {
 }
 
 const MAX_ADMISSION_WAITERS: usize = 256;
+const LOW_MEMORY_WAITERS: usize = 32;
 const ADMISSION_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Request admission is independent from the shared processing budget. Keep
@@ -365,6 +366,7 @@ pub(crate) struct AdmissionSlots {
 struct SlotState {
     active: usize,
     limit: usize,
+    max_waiters: usize,
     interactive: VecDeque<Arc<tokio::sync::Notify>>,
     ordinary: VecDeque<Arc<tokio::sync::Notify>>,
 }
@@ -410,14 +412,20 @@ impl AdmissionSlots {
         Arc::new(Self {
             state: Mutex::new(SlotState {
                 limit,
+                max_waiters: MAX_ADMISSION_WAITERS,
                 ..SlotState::default()
             }),
         })
     }
 
-    pub(crate) fn resize(&self, limit: usize) {
+    pub(crate) fn resize(&self, limit: usize, low_memory: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.limit = limit;
+        state.max_waiters = if low_memory {
+            LOW_MEMORY_WAITERS
+        } else {
+            MAX_ADMISSION_WAITERS
+        };
         state.wake_next();
     }
 
@@ -434,12 +442,36 @@ impl AdmissionSlots {
         self.wait(false).await
     }
 
+    pub(crate) async fn wait_interactive(self: &Arc<Self>) -> Option<AdmissionPermit> {
+        self.wait(true).await
+    }
+
     // Only called inside spawn_blocking, before taking catalogue or profile locks.
     pub(crate) fn take_interactive(self: &Arc<Self>) -> Option<AdmissionPermit> {
         self.try_take().or_else(|| {
             tokio::runtime::Handle::try_current()
                 .ok()?
-                .block_on(self.wait(true))
+                .block_on(self.wait_interactive())
+        })
+    }
+
+    // The WebSocket dispatch has already checked access in spawn_blocking.
+    // A disconnected client must not keep a waiting worker or take a slot.
+    pub(crate) fn take_for_socket<T>(
+        self: &Arc<Self>,
+        replies: &tokio::sync::mpsc::Sender<T>,
+    ) -> Option<AdmissionPermit> {
+        if replies.is_closed() {
+            return None;
+        }
+        self.try_take().or_else(|| {
+            tokio::runtime::Handle::try_current().ok()?.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = replies.closed() => None,
+                    permit = self.wait_interactive() => permit,
+                }
+            })
         })
     }
 
@@ -450,7 +482,7 @@ impl AdmissionSlots {
                 state.active += 1;
                 return Some(AdmissionPermit(self.clone()));
             }
-            if state.ordinary.len() + state.interactive.len() >= MAX_ADMISSION_WAITERS {
+            if state.ordinary.len() + state.interactive.len() >= state.max_waiters {
                 return None;
             }
             let notify = Arc::new(tokio::sync::Notify::new());
@@ -525,6 +557,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_socket_removes_waiter_while_slot_is_busy() {
+        let slots = AdmissionSlots::new(1);
+        let held = slots.try_take().unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel::<()>(1);
+        let queue = slots.clone();
+        let task = tokio::task::spawn_blocking(move || queue.take_for_socket(&sender));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slots.state.lock().unwrap().interactive.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(receiver);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(slots.state.lock().unwrap().interactive.is_empty());
+        drop(held);
+        assert!(slots.try_take().is_some());
+    }
+
+    #[tokio::test]
+    async fn compact_admission_limits_waiters_and_keeps_existing_requests_on_resize() {
+        let slots = AdmissionSlots::new(1);
+        slots.resize(1, true);
+        let held = slots.try_take().unwrap();
+        let mut waiting = Vec::new();
+        for _ in 0..LOW_MEMORY_WAITERS {
+            let mut request = Box::pin(slots.wait_interactive());
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("a slot is still held"),
+                _ = tokio::task::yield_now() => {}
+            }
+            waiting.push(request);
+        }
+        assert!(slots.take().await.is_none());
+        slots.resize(1, false);
+        let mut next = Box::pin(slots.take());
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("normal mode should admit more waiters"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(waiting);
+        drop(held);
+        assert!(next.await.is_some());
+    }
+
+    #[tokio::test]
     async fn admission_limits_pending_requests_and_recovers_after_cancellation() {
         let slots = AdmissionSlots::new(1);
         let held = slots.try_take().unwrap();
@@ -549,14 +636,14 @@ mod tests {
         let slots = AdmissionSlots::new(2);
         let first = slots.try_take().unwrap();
         let second = slots.try_take().unwrap();
-        slots.resize(1);
+        slots.resize(1, true);
         drop(first);
         assert!(slots.try_take().is_none());
         drop(second);
         let held = slots.try_take().unwrap();
         let queue = slots.clone();
         let pending = tokio::task::spawn_blocking(move || queue.take_interactive());
-        slots.resize(2);
+        slots.resize(2, false);
         assert!(pending.await.unwrap().is_some());
         drop(held);
     }

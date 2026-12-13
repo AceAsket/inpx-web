@@ -93,6 +93,8 @@ impl<'de> Deserialize<'de> for Labels {
                 while let Some(Label(id, label)) = seq.next_element()? {
                     labels.push(id, &label).map_err(serde::de::Error::custom)?;
                 }
+                labels.text.shrink_to_fit();
+                labels.entries.shrink_to_fit();
                 Ok(labels)
             }
         }

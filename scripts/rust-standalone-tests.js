@@ -2724,12 +2724,17 @@ async function verifyRuntimeSettings(binary, root) {
             assert((await search()).totalFound > 0);
             const invalid = await admin.send('update-admin-runtime', {...identity, settings:{jxlDecoder:'djxl'}});
             assert.match(invalid.error, /INPX_JXL_DECODER/);
+            const save = settings => admin.send('update-admin-runtime', {...identity, settings});
+            assert.equal((await save({lowMemoryMode:true})).runtime.settings.coverMemoryMb, 8);
+            assert.equal((await save({lowMemoryMode:false})).runtime.settings.coverMemoryMb, 64);
+            assert.equal((await save({lowMemoryMode:null})).runtime.settings.coverMemoryMb, 64);
             const changed = await admin.send('update-admin-runtime', {...identity, settings:{
                 inpxCheckInterval:0, isbnMaxBookBytes:4194304, coverMemoryMb:0, conversionEnabled:false,
                 resourceImages:2, ttsModel:'fixture-model', ttsApiKey:'fixture-speech-key',
             }});
             assert.equal(changed.error, undefined);
             assert.equal(changed.runtime.limits.images, 2);
+            assert.equal(changed.runtime.settings.coverMemoryMb, 0);
             assert.equal(changed.runtime.settings.ttsApiKey, '__KEEP__');
             assert.deepEqual((await guest.send('get-config')).conversionFormats, []);
             const disk = await readJson(join(data, 'config.json'));
@@ -2737,7 +2742,6 @@ async function verifyRuntimeSettings(binary, root) {
             assert.equal(disk.ttsModel, 'fixture-model');
             assert.notEqual(disk.ttsApiKey, 'fixture-speech-key');
 
-            const save = settings => admin.send('update-admin-runtime', {...identity, settings});
             const opds = settings => admin.send('update-admin-opds', {...identity, opds:settings});
             assert((await opds({feedsFile:'missing.json'})).error);
             await fs.writeFile(join(data, 'collections.json'), JSON.stringify({version:1, shelves:[]}));
@@ -2833,7 +2837,7 @@ async function verifyRuntimeSettings(binary, root) {
             assert.deepEqual(await memory(), {active:false,byProfile:true,selected:null,next:true,locked:false});
             await save({lowMemoryMode:false});
             assert.equal((await memory()).next,false);
-            await save({lowMemoryMode:null});
+            assert.equal((await save({lowMemoryMode:null})).runtime.settings.coverMemoryMb, 0);
             assert.equal((await memory()).next,true);
             assert((await admin.send('set-admin-resource-profile',{...identity,profile:'balanced'})).success);
             assert.equal((await memory()).next,false);

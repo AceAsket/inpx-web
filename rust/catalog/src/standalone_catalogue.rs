@@ -519,13 +519,10 @@ impl Catalogue {
         self.prepared_browse
             .get_or_init(|| {
                 let directory = self.browse_directory.as_deref()?;
-                let mut browse =
-                    PreparedBrowse::load(directory, &self.generation).unwrap_or_else(|error| {
-                        log::warn!("Cannot reload browser catalogue: {error}");
-                        None
-                    })?;
-                browse.isbn_inputs = None;
-                Some(browse)
+                PreparedBrowse::reload(directory, &self.generation).unwrap_or_else(|error| {
+                    log::warn!("Cannot reload browser catalogue: {error}");
+                    None
+                })
             })
             .as_ref()
     }
@@ -568,7 +565,6 @@ impl Catalogue {
         self.opds_order = Mutex::default();
         self.rating_filter = Mutex::default();
         store.release_idle_views(&mut self.lookup, close);
-        collect_unused_memory();
         true
     }
 
@@ -607,8 +603,8 @@ impl Catalogue {
             isbn_revision_check: Mutex::default(),
             lease,
         };
-        let mut browse =
-            PreparedBrowse::load(directory, &catalogue.generation).unwrap_or_else(|error| {
+        let mut browse = PreparedBrowse::load(directory, &catalogue.generation, low_memory)
+            .unwrap_or_else(|error| {
                 eprintln!("Cannot read prepared browser catalogue: {error}");
                 None
             });
@@ -797,7 +793,8 @@ impl CatalogueFiles {
     }
 }
 
-fn collect_unused_memory() {
+/// Run after all idle caches have been cleared and their locks released.
+pub fn collect_unused_memory() {
     // Both calls act on unused allocator pages only and require no input pointers.
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     unsafe {

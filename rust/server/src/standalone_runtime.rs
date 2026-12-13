@@ -345,7 +345,7 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
         "conversionEnabled":true, "conversionFormats":FORMATS, "mobiEnabled":true,
         "conversionQueueLimit":16, "conversionQueueTimeoutMs":120_000, "conversionTimeoutMs":120_000,
         "bookTitleTemplate":"", "bookFilenameTemplate":"", "onlineReaderEnabled":true,
-        "inpxCheckInterval":60, "jxlDecoder":"native", "coverMemoryMb":64,
+        "inpxCheckInterval":60, "jxlDecoder":"native",
         "resourceTaskTimeoutMs":120_000, "resourceBenchEnabled":true, "resourceBenchTimeoutMs":60_000,
         "ttsEnabled":false, "ttsProvider":"silero", "ttsUrl":"", "ttsModel":"v5_6_ru", "ttsApiKey":"", "ttsVoices":"",
         "fb2cngArgs":[], "fb2cngConfigPath":"", "kosyncEnabled":true,
@@ -400,6 +400,8 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
     settings["backupUploadLimitMb"] = ((limits.backup_upload as u64) / MIB).into();
     settings["backupExpandedLimitMb"] = ((limits.backup_expanded as u64) / MIB).into();
     settings["lowMemoryMode"] = next_index.low_memory.into();
+    settings["coverMemoryMb"] =
+        crate::standalone_download::cover_memory_mb(config, next_index.low_memory).into();
     settings["inpxFilterFile"] = settings["inpxFilterFile"]
         .as_str()
         .unwrap_or_default()

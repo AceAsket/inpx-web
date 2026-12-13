@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -23,7 +23,7 @@ const RUN: usize = 2;
 struct Runs<'a, K> {
     dir: &'a Path,
     buffer: Vec<(K, u32)>,
-    files: Vec<tempfile::TempPath>,
+    files: Vec<File>,
 }
 
 impl<'a, K: Ord + Serialize + DeserializeOwned> Runs<'a, K> {
@@ -45,16 +45,18 @@ impl<'a, K: Ord + Serialize + DeserializeOwned> Runs<'a, K> {
 
     fn flush(&mut self) -> Result<()> {
         self.buffer.sort_unstable();
-        let mut file = tempfile::NamedTempFile::new_in(self.dir)?;
+        // Anonymous runs do not leave a named sort directory after a crash.
+        let mut file = tempfile::tempfile_in(self.dir)?;
         {
-            let mut out = BufWriter::with_capacity(65536, file.as_file_mut());
+            let mut out = BufWriter::with_capacity(65536, &mut file);
             for row in self.buffer.drain(..) {
                 serde_json::to_writer(&mut out, &row)?;
                 out.write_all(b"\n")?;
             }
             out.flush()?;
         }
-        self.files.push(file.into_temp_path());
+        file.rewind()?;
+        self.files.push(file);
         Ok(())
     }
 
@@ -85,8 +87,8 @@ impl<'a, K: Ord + Serialize + DeserializeOwned> Runs<'a, K> {
                 }
                 Ok(())
             };
-        for file in &self.files {
-            let mut input = BufReader::with_capacity(65536, File::open(file)?);
+        for file in self.files {
+            let mut input = BufReader::with_capacity(65536, file);
             advance(&mut input, inputs.len(), &mut heap)?;
             inputs.push(input);
         }
@@ -205,10 +207,9 @@ impl BookStore {
         &self,
         generation: &str,
     ) -> Result<(ActiveBrowseOrders, FacetOrder, KeywordPostings, IsbnInputs)> {
-        let temp = tempfile::tempdir_in(&self.directory)?;
-        let mut physical = Runs::new(temp.path());
-        let mut merged = Runs::new(temp.path());
-        let mut fields = Runs::new(temp.path());
+        let mut physical = Runs::new(&self.directory);
+        let mut merged = Runs::new(&self.directory);
+        let mut fields = Runs::new(&self.directory);
         let mut rows = Vec::new();
         let mut languages = HashMap::<String, Sources>::new();
         let mut keywords = KeywordPostings::default();
@@ -294,6 +295,8 @@ mod tests {
         for (i, key) in ["б", "а", "б", "в", "а"].into_iter().enumerate() {
             runs.push(key.to_owned(), i as u32)?;
         }
+        #[cfg(unix)]
+        assert_eq!(temp.path().read_dir()?.count(), 0);
         let mut groups = Vec::new();
         runs.groups(|group| groups.push(group.to_vec()))?;
         assert_eq!(groups, [vec![1, 4], vec![0, 2], vec![3]]);

@@ -730,7 +730,7 @@ pub fn commit_uploaded_book(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
 
     use tempfile::tempdir;
     use zip::write::SimpleFileOptions;
@@ -772,12 +772,29 @@ mod tests {
         {
             let mut writer = zip::ZipWriter::new(&mut zip_file);
             writer
+                .start_file("é.txt", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"sidecar").unwrap();
+            writer
                 .start_file("nested.fb2", SimpleFileOptions::default())
                 .unwrap();
             writer.write_all(fb2).unwrap();
             writer.finish().unwrap();
         }
-        zip_file.seek(SeekFrom::Start(0)).unwrap();
+        // A legacy sidecar with an incorrect UTF-8 flag must not hide the book.
+        zip_file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        zip_file.read_to_end(&mut bytes).unwrap();
+        let mut changed = 0;
+        for (i, name) in bytes.windows(6).enumerate() {
+            if name == "é.txt".as_bytes() {
+                zip_file.seek(SeekFrom::Start(i as u64)).unwrap();
+                zip_file.write_all(&[0xff, 0xfe]).unwrap();
+                changed += 1;
+            }
+        }
+        assert_eq!(changed, 2);
+        zip_file.rewind().unwrap();
         let from_zip =
             commit_uploaded_book(dir.path(), "own", "", "Archive.fb2.zip", zip_file).unwrap();
         assert_eq!(from_zip.relative_path, "Archive.fb2");

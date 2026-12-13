@@ -104,6 +104,68 @@ mod tests {
     }
 
     #[test]
+    fn pruning_preserves_diversity_with_intersecting_author_and_series_caps() {
+        let rank = Rank {
+            id: 0,
+            date: 0,
+            rating: 1,
+        };
+        let mut rows = Vec::new();
+        for id in 0..4000u32 {
+            let author = if id < 1500 {
+                "A".to_owned()
+            } else {
+                format!("a{}", id % 37)
+            };
+            let series = if id % 7 == 0 {
+                String::new()
+            } else {
+                format!("s{}", id % 73)
+            };
+            rows.push((
+                &rank,
+                Card {
+                    id,
+                    author,
+                    series,
+                    ..Card::default()
+                },
+            ));
+        }
+        let pick = |items: &[(&Rank, Card)]| {
+            let mut authors = HashMap::new();
+            let mut series = HashMap::new();
+            items
+                .iter()
+                .filter_map(|(_, card)| {
+                    let a = authors.entry(&card.author).or_insert(0);
+                    let s = series.entry(&card.series).or_insert(0);
+                    if *a == 2 || (!card.series.is_empty() && *s == 2) {
+                        return None;
+                    }
+                    *a += 1;
+                    *s += 1;
+                    Some(card.id)
+                })
+                .take(24)
+                .collect::<Vec<_>>()
+        };
+        let expected = pick(&rows);
+        assert_eq!(expected.len(), 24);
+        let mut leaders = Vec::new();
+        for row in rows.into_iter().rev() {
+            leaders.push(row);
+            if leaders.len() == 2 * 624 {
+                leaders.sort_unstable_by_key(|(_, card)| card.id);
+                prune_leaders(&mut leaders, 24);
+                leaders.truncate(624);
+            }
+        }
+        leaders.sort_unstable_by_key(|(_, card)| card.id);
+        assert_eq!(pick(&leaders), expected);
+    }
+
+    #[test]
     fn copy_keys_preserve_source_and_exact_text() -> Result<()> {
         let mut keys = CopyKeys::default();
         let mut key = |source: &str, libid: &str, file: &str| {
@@ -282,6 +344,43 @@ struct Card {
     date: String,
 }
 
+// Keep alternatives when an author's leading books all belong to an already
+// full series (and vice versa). Once each pair is capped at two, a full series
+// can disqualify at most two alternatives per author, at a cost of two picks.
+// Thus more than limit + 1 earlier alternatives cannot all be blocked while
+// the shelf and the corresponding author's quota still have space.
+fn prune_leaders(leaders: &mut Vec<(&Rank, Card)>, limit: usize) {
+    let mut pairs = HashMap::new();
+    let mut counts = [HashMap::new(), HashMap::new()];
+    leaders.retain(|(_, card)| {
+        let keys = [
+            card.author.trim().to_lowercase(),
+            card.series.trim().to_lowercase(),
+        ];
+        if keys.iter().all(String::is_empty) {
+            return true;
+        }
+        if keys
+            .iter()
+            .zip(&counts)
+            .any(|(key, group)| !key.is_empty() && group.get(key).is_some_and(|&n| n > limit))
+        {
+            return false;
+        }
+        let pair = pairs.entry(keys.clone()).or_insert(0);
+        if *pair >= 2 {
+            return false;
+        }
+        *pair += 1;
+        for (key, group) in keys.into_iter().zip(&mut counts) {
+            if !key.is_empty() {
+                *group.entry(key).or_insert(0usize) += 1;
+            }
+        }
+        true
+    });
+}
+
 impl Pool {
     fn build(
         catalogue: &Catalogue,
@@ -432,6 +531,9 @@ impl Catalogue {
         restriction: &GenreFilter,
     ) -> Result<Value> {
         self.check_lease()?;
+        if newest_limit == 0 && popular_limit == 0 {
+            return Ok(json!({"shelves":[]}));
+        }
         let updated = crate::access_runtime::now_ms();
         let today = OffsetDateTime::from_unix_timestamp(updated / 1000)?.date();
         let key = (newest_limit, popular_limit, today, restriction.cache_key());
@@ -499,7 +601,7 @@ impl Catalogue {
                 "source":"local","sourceName":"Локальная библиотека","updatedAt":updated,"items":items,
             }));
         }
-        if shelves.is_empty() {
+        if newest_limit != 0 && shelves.is_empty() {
             shelves.push(json!({
                 "id":"newest-0d","title":"Новинки не найдены","mode":"newest","source":"local",
                 "subtitle":"В индексе нет книг с датой поступления за последний год",
@@ -568,9 +670,16 @@ impl Catalogue {
         russian: &icu_collator::CollatorBorrowed<'_>,
         compare: impl Fn(&Rank, &Rank) -> Ordering,
     ) -> Result<Vec<Card>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         // Load strings only for the leading ranks, including the entire tie
         // at the boundary. Keep a bounded top set even for identical dates.
         let batch = 64.max(limit.saturating_mul(8));
+        // After pruning, each saturated author or series can exclude at
+        // most limit + 1 cards. Fewer than limit picks can saturate fewer
+        // than limit groups. This prefix therefore suffices in one scan.
+        let keep = batch.max(limit.saturating_mul(limit.saturating_add(2)));
         let mut selected = Vec::new();
         let mut authors = HashMap::<String, usize>::new();
         let mut series = HashMap::<String, usize>::new();
@@ -599,16 +708,12 @@ impl Catalogue {
             rows[start..end].sort_unstable_by_key(|row| row.id);
             let ids: Vec<_> = rows[start..end].iter().map(|row| row.id).collect();
             let mut candidates = rows[start..end].iter();
-            let mut eligible = 0;
             self.store
                 .visit_search_rows(&self.generation, Some(&ids), |id, bytes| {
                     let row = *candidates
                         .next()
                         .filter(|row| row.id == id)
                         .ok_or("missing overview candidate")?;
-                    if selected.iter().any(|card: &Card| card.id == id) {
-                        return Ok(());
-                    }
                     let mut card: Card = serde_json::from_slice(bytes)?;
                     if !authors.is_empty()
                         && authors.get(&card.author.trim().to_lowercase()) == Some(&2)
@@ -618,16 +723,16 @@ impl Catalogue {
                         return Ok(());
                     }
                     card.id = id;
-                    eligible += 1;
                     leaders.push((row, card));
-                    if leaders.len() >= batch.saturating_mul(2) {
-                        leaders.select_nth_unstable_by(batch, order);
-                        leaders.truncate(batch);
+                    if leaders.len() >= keep.saturating_mul(2) {
+                        leaders.sort_unstable_by(order);
+                        prune_leaders(&mut leaders, limit);
+                        leaders.truncate(keep);
                     }
                     Ok(())
                 })?;
             leaders.sort_unstable_by(order);
-            for (_, row) in leaders.into_iter().take(batch) {
+            for (_, row) in leaders {
                 let author = row.author.trim().to_lowercase();
                 let collection = row.series.trim().to_lowercase();
                 if authors.get(&author) == Some(&2) || series.get(&collection) == Some(&2) {
@@ -644,10 +749,8 @@ impl Catalogue {
                     return Ok(selected);
                 }
             }
-            if eligible <= batch {
-                start = end;
-                span = span.saturating_mul(2);
-            }
+            start = end;
+            span = span.saturating_mul(2);
         }
         Ok(selected)
     }

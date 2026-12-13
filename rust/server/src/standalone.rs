@@ -348,7 +348,8 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
 
     let sources = settings.sources(&config)?;
     let index_files = settings.index_files(&config, policy.selected.id);
-    resources::configure_memory_pages(index_files.low_memory);
+    let compact = index_files.low_memory;
+    resources::configure_memory_pages(compact);
     let read_cache = index::read_cache_bytes(&config, index_files.low_memory, memory);
     let index = index::Index::new(
         index_files,
@@ -410,7 +411,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     let listener = TcpListener::bind((host, port)).await.map_err(|error| {
         format!("Не удалось открыть TCP-слушатель на {host} (порт {port}). {error}")
     })?;
-    downloads.configure_names_and_covers(&config);
+    downloads.configure_names_and_covers(&config, compact);
     let speech = speech::Speech::new(&data, prefix, &config)?;
     let batch = batch::Downloads::new(&data, downloads.root());
     let delivery = delivery::Delivery::new(&data, &config);
@@ -445,7 +446,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         batch,
         delivery,
         downloads,
-        download_slots: resources::AdmissionSlots::new(policy.selected.limits.total.max(4)),
+        download_slots: resources::AdmissionSlots::new(policy.selected.limits.total),
         resources,
         kosync: kosync::Routes::new(prefix),
         request_access,
@@ -460,6 +461,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         }),
         lease_lost: lease_lost_tx,
     });
+    state.configure_admission(&config, &policy);
     let connections = Arc::new(Semaphore::new(512));
     println!("{NAME} v{VERSION} listening on {}", listener.local_addr()?);
     if let Some(reason) = lease_lost_rx.borrow_and_update().clone() {
@@ -525,6 +527,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
                     if state.index.release_if_idle() {
                         state.downloads.local_books.release_idle();
                         state.downloads.clear_cover_lookup();
+                        inpx_catalog::standalone_catalogue::collect_unused_memory();
                     }
                     state.batch.cleanup()
                 })
@@ -744,6 +747,19 @@ fn fb2_download_enabled(config: &Value) -> bool {
 }
 
 impl State {
+    fn configure_admission(&self, config: &Value, policy: &resources::Policy) {
+        let limits = policy.selected.limits;
+        let compact = settings::low_memory(config, policy.selected.id);
+        self.access
+            .login_slots
+            .resize(policy.login_limit(config), compact);
+        self.socket.previews.resize(limits.reviews, compact);
+        // A reader retains its JSON body until the HTTP response is consumed.
+        // Keep space for a second request even if one client is slow.
+        let downloads = if compact { 2 } else { limits.total.max(4) };
+        self.download_slots.resize(downloads, compact);
+    }
+
     fn validate_metrics_path(&self, path: &str, opds_root: &str) -> Result<()> {
         let prefix = self.launch["prefix"]
             .as_str()

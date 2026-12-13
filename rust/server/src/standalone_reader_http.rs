@@ -34,8 +34,9 @@ pub(super) async fn serve(
         .unwrap_or_default();
     let gzip = crate::assets::accepts_gzip(request.headers());
     let headers = request.headers().clone();
-    let state = state.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
+    let check = state.clone();
+    let authorized = tokio::task::spawn_blocking(move || {
+        let state = check;
         let restriction = match state.access.authorize_http_reader(&headers, &admission) {
             Ok(restriction) => restriction,
             Err(auth_error) => return Err(auth_failure(auth_error)),
@@ -55,9 +56,25 @@ pub(super) async fn serve(
                 Err(error) => return Err(book_info_failure(error.as_ref())),
             }
         }
-        let Some(permit) = state.download_slots.take_interactive() else {
-            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server_busy"));
-        };
+        Ok(uid)
+    })
+    .await;
+    let uid = match authorized {
+        Ok(Ok(uid)) => uid,
+        Ok(Err((status, message))) => return json_error(status, &message),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Не удалось проверить доступ",
+            );
+        }
+    };
+    // Let cancellation remove a waiting reader without tying up a blocking worker.
+    let Some(permit) = state.download_slots.wait_interactive().await else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy");
+    };
+    let state = state.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
         let loaded = state.downloads.book_info(
             &uid,
             &state.index.catalogue,

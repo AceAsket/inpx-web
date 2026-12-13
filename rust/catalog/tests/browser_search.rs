@@ -453,6 +453,12 @@ fn overview_keeps_ties_copy_priority_diversity_and_profile_boundaries() -> Resul
             .map(|item| item["title"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
+    let empty = catalogue.local_overview(0, 0, &scores)?;
+    assert_eq!(empty["shelves"], json!([]));
+    let popular = catalogue.local_overview(0, 2, &scores)?;
+    assert_eq!(popular["shelves"].as_array().unwrap().len(), 1);
+    assert_eq!(popular["shelves"][0]["id"], "popular");
+    assert_eq!(titles(&popular["shelves"][0]).len(), 2);
     let first = catalogue.local_overview(4, 4, &scores)?;
     assert!(
         catalogue.store.read_cache_bytes() > 0,

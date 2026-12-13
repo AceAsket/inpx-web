@@ -123,6 +123,7 @@ impl CoverCache {
     }
     pub(super) fn clear(&mut self) {
         self.rows.clear();
+        self.rows.shrink_to_fit();
         self.epoch = self.epoch.wrapping_add(1);
     }
 }
@@ -173,6 +174,19 @@ mod tests {
         assert_eq!(cold.path, path);
         cache.rows[0].stored -= FOUND_TTL - MEMORY_TTL;
         assert!(cache.get(1, "book").is_none());
+    }
+
+    #[test]
+    fn cover_budget_respects_explicit_settings_in_both_modes() {
+        use crate::standalone_download::cover_memory_mb;
+        use serde_json::json;
+        assert_eq!(cover_memory_mb(&json!({}), true), 8);
+        assert_eq!(cover_memory_mb(&json!({}), false), 64);
+        for mb in [0_u64, 16, 64] {
+            for compact in [true, false] {
+                assert_eq!(cover_memory_mb(&json!({"coverMemoryMb": mb}), compact), mb);
+            }
+        }
     }
 
     #[test]

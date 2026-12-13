@@ -1081,7 +1081,7 @@ impl Socket {
                 if uid.is_empty() || uid.encode_utf16().count() > 1024 {
                     return fault("Invalid book UID");
                 }
-                let Some(_permit) = self.previews.take_interactive() else {
+                let Some(_permit) = self.previews.take_for_socket(context.replies) else {
                     return json!({"error":"Preview queue is full","errorCode":"INPX_RESOURCE_IO_QUEUE_FULL"});
                 };
                 let _resource = match state.resources.acquire(super::resources::Kind::Archives) {
@@ -1120,7 +1120,7 @@ impl Socket {
                         Err(failure) => return fault(&failure.to_string()),
                     }
                 }
-                let Some(_permit) = state.download_slots.take_interactive() else {
+                let Some(_permit) = state.download_slots.take_for_socket(context.replies) else {
                     return fault("server_busy");
                 };
                 let result = match action.as_str() {
@@ -1706,6 +1706,7 @@ impl Socket {
 }
 
 struct DispatchContext<'a> {
+    replies: &'a mpsc::Sender<(String, Change)>,
     connection: Option<u64>,
     events_connection: u64,
     batch_progress: &'a dyn Fn(usize, usize),
@@ -1997,7 +1998,7 @@ async fn run(
                             }
                         };
                         let response = state.socket.dispatch(&state, &browser, &connection_access,
-                            DispatchContext {connection, events_connection, batch_progress: &batch_progress, limits}, request, &mut change);
+                            DispatchContext {connection, events_connection, replies: &progress_replies, batch_progress: &batch_progress, limits}, request, &mut change);
                         let delay = response["error"] == "need_access_token";
                         (encode_reply(response, reply_id), delay, change)
                     }).await.unwrap_or_else(|_| (encode_reply(fault("server_busy"), id), false, Change::Unchanged));
