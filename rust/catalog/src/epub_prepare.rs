@@ -144,16 +144,18 @@ pub(crate) fn restore(
                     break;
                 }
                 let Some(stem) = input.member else { continue };
-                let names: Vec<_> = missing
-                    .iter()
-                    .map(|img| {
-                        if is_cover {
-                            stem.clone()
-                        } else {
-                            format!("{stem}/{}", img.num)
-                        }
-                    })
-                    .collect();
+                // FLibrary may store one picture for multiple EPUB paths.
+                // A solid archive visits each physical member only once.
+                let mut targets = indexmap::IndexMap::<String, Vec<&str>>::new();
+                for img in &missing {
+                    let member = if is_cover {
+                        stem.clone()
+                    } else {
+                        format!("{stem}/{}", img.num)
+                    };
+                    targets.entry(member).or_default().push(&img.name);
+                }
+                let names: Vec<_> = targets.keys().cloned().collect();
                 let mut found = HashSet::new();
                 book_archive::visit_images(
                     &input.path,
@@ -161,18 +163,20 @@ pub(crate) fn restore(
                     &names,
                     IMAGE_LIMIT,
                     |i, bytes| {
-                        let name = &missing[i].name;
+                        let paths = &targets[i];
                         let Some(image) =
-                            decoder.epub_image(bytes, name, cache, IMAGE_LIMIT as usize)?
+                            decoder.epub_image(bytes, paths[0], cache, IMAGE_LIMIT as usize)?
                         else {
                             return Ok(());
                         };
-                        remaining = remaining
-                            .checked_sub(image.bytes.len() as u64)
-                            .ok_or(OutputLimit)?;
-                        zip.start_file(name.as_str(), zip_options())?;
-                        zip.write_all(&image.bytes)?;
-                        found.insert(name.as_str());
+                        for &name in paths {
+                            remaining = remaining
+                                .checked_sub(image.bytes.len() as u64)
+                                .ok_or(OutputLimit)?;
+                            zip.start_file(name, zip_options())?;
+                            zip.write_all(&image.bytes)?;
+                            found.insert(name);
+                        }
                         Ok(())
                     },
                 )?;

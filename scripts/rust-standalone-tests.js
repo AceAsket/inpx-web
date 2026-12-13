@@ -497,7 +497,7 @@ async function verifyIllustratedBooks(binary, root, args, settings) {
             '<spine><itemref idref="c"/><itemref idref="lost"/></spine></package>'],
         ['1/ch.xhtml', '<html><body><h1><div>Heading</h1><p>Chapter text<img src="image.png"/></p></body></html>'],
         ['1/image.png', ''],
-        ['FLibraryImageIndex.json', JSON.stringify([{id:'cover.png',num:-1},{id:'1/image.png',num:0}])],
+        ['FLibraryImageIndex.json', JSON.stringify([{id:'cover.png',num:-1},{id:'1/image.png',num:0},{id:'copy.png',num:0}])],
     ];
     let inner = await zip(entries);
     const tool = require('../server/core/ExternalTools').sevenZipCommandCandidates()
@@ -518,7 +518,17 @@ async function verifyIllustratedBooks(binary, root, args, settings) {
     for (const kind of ['covers','images']) await fs.mkdir(join(root,kind));
     const jxl = require('../server/core/benchmarkFixture');
     const pictures = Array.from({length:9},(_,i)=>['2/'+i,jxl]);
-    await fs.writeFile(join(root,'images','epub.zip'),await zip([['1/0',picture],...pictures]));
+    const assets = [['1/0',picture],...pictures];
+    if (tool) {
+        const dir = join(root,'assets');
+        for (const [name,value] of assets) {
+            await fs.mkdir(dirname(join(dir,name)),{recursive:true});
+            await fs.writeFile(join(dir,name),value);
+        }
+        execFileSync(tool,['a','-t7z','-ms=on','-mmt=1',join(root,'images','epub.7z'),'1','2'],{cwd:dir,windowsHide:true,stdio:'ignore'});
+    } else {
+        await fs.writeFile(join(root,'images','epub.zip'),await zip(assets));
+    }
     const covers = join(root,'covers','epub.zip');
     await fs.writeFile(covers,await zip([['1',picture]]));
     await fs.writeFile(join(root,'config.json'),JSON.stringify(settings));
@@ -541,7 +551,7 @@ async function verifyIllustratedBooks(binary, root, args, settings) {
                 assert.equal(files.mimetype.offset,0);
                 assert.equal(files.mimetype.method,0);
                 assert(!files['FLibraryImageIndex.json']);
-                for (const name of ['image.png','cover.png']) {
+                for (const name of ['image.png','copy.png','cover.png']) {
                     assert.deepEqual(await reader.entryData(name),picture);
                 }
             } finally { await reader.close(); }
