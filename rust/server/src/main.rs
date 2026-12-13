@@ -113,7 +113,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(options) = standalone_args
         && standalone::startup_low_memory(options)
     {
-        builder.worker_threads(2).max_blocking_threads(8);
+        // Admission limits change live. Allow the queued cover requests to run
+        // when leaving economy mode, then retire idle blocking threads quickly.
+        builder
+            .worker_threads(2)
+            .max_blocking_threads(32)
+            .thread_keep_alive(Duration::from_secs(2));
     }
     let runtime = builder.build()?;
     runtime.block_on(async {
