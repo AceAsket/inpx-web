@@ -83,8 +83,7 @@ impl Config {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [flag, input, output, limit] = args.as_slice()
         && flag == inpx_catalog::legacy_library_files::NATIVE_JXL_WORKER
@@ -95,19 +94,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .parse()?;
         return native_jxl::worker(input.as_ref(), output.as_ref(), limit);
     }
-    if let [flag, options @ ..] = args.as_slice()
+    let standalone_args = if let [flag, options @ ..] = args.as_slice()
         && flag == "--standalone"
     {
-        return standalone::run(options).await;
-    }
-    if std::env::current_exe()?
+        Some(options)
+    } else if std::env::current_exe()?
         .file_stem()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("inpx-web"))
     {
-        return standalone::run(&args).await;
+        Some(args.as_slice())
+    } else {
+        None
+    };
+
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(options) = standalone_args
+        && standalone::startup_low_memory(options)
+    {
+        builder.worker_threads(2).max_blocking_threads(8);
     }
-    bridge().await
+    let runtime = builder.build()?;
+    runtime.block_on(async {
+        if let Some(options) = standalone_args {
+            standalone::run(options).await
+        } else {
+            bridge().await
+        }
+    })
 }
 
 async fn bridge() -> Result<(), Box<dyn std::error::Error>> {

@@ -490,6 +490,60 @@ impl Downloads {
         })))
     }
 
+    pub(crate) fn book_info_stream(
+        &self,
+        uid: &str,
+        catalogue: &RwLock<Option<Catalogue>>,
+        sources: &[Source],
+        card: bool,
+        reader_only: bool,
+    ) -> CatalogueResult<Option<inpx_catalog::reader_document::BookInfoResponse>> {
+        let _permit = self.resources.acquire(Kind::Archives)?;
+        let Some(row) = load_row(catalogue, uid)? else {
+            return Ok(None);
+        };
+        let book: Book = serde_json::from_value(row.clone())?;
+        if !book.ext.eq_ignore_ascii_case("fb2")
+            && !(reader_only && book.ext.eq_ignore_ascii_case("epub"))
+        {
+            return Ok(Some(
+                inpx_catalog::reader_document::BookInfoResponse::unsupported(row, card),
+            ));
+        }
+        let Some((document, cached)) = self.document(&book, sources, false)? else {
+            return Ok(None);
+        };
+        let mut cover = String::new();
+        if !card
+            && (document.cover().is_some()
+                || match self.source_cover(&book, sources, || {
+                    self.covers.embedded(&document, &self.cache)
+                }) {
+                    Ok(image) => image.is_some(),
+                    Err(error) if error.is::<MissingDecoder>() => false,
+                    Err(error) => return Err(error),
+                })
+        {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("uid", uid)
+                .finish();
+            cover = format!("{}?{query}", self.cover_root);
+        }
+        let version = if book.ext.eq_ignore_ascii_case("epub") {
+            "epub-reader-v2"
+        } else {
+            "fb2-images-v9"
+        };
+        let version = format!("{}:{version}", cached.hash);
+        Ok(Some(document.into_book_info(
+            row,
+            cached.size(),
+            version,
+            cover,
+            card,
+        )))
+    }
+
     pub(crate) fn book_info(
         &self,
         uid: &str,
@@ -588,12 +642,12 @@ impl Downloads {
         Ok((path, format!("{}:{format}", cached.hash)))
     }
 
-    fn document(
+    fn reader_path(
         &self,
         book: &Book,
         sources: &[Source],
         cover_only: bool,
-    ) -> CatalogueResult<Option<(Document, book_delivery::Cached)>> {
+    ) -> CatalogueResult<Option<(PathBuf, book_delivery::Cached)>> {
         let Some(source) = book.source(sources) else {
             return Ok(None);
         };
@@ -609,6 +663,18 @@ impl Downloads {
             self.cache_book(book, source)?
         };
         let path = cached.reader_file(&self.cache, &book.ext)?;
+        Ok(Some((path, cached)))
+    }
+
+    fn document(
+        &self,
+        book: &Book,
+        sources: &[Source],
+        cover_only: bool,
+    ) -> CatalogueResult<Option<(Document, book_delivery::Cached)>> {
+        let Some((path, cached)) = self.reader_path(book, sources, cover_only)? else {
+            return Ok(None);
+        };
         Ok(Some((Document::read(&path)?, cached)))
     }
 
@@ -664,9 +730,9 @@ impl Downloads {
         let _permit = self.resources.acquire(Kind::Images)?;
         self.source_cover(book, sources, || {
             if reader_format(&book.ext)
-                && let Some((document, _)) = self.document(book, sources, true)?
+                && let Some((path, _)) = self.reader_path(book, sources, true)?
             {
-                return self.covers.embedded(&document, &self.cache);
+                return self.covers.embedded_file(&path, &self.cache);
             }
             Ok(None)
         })

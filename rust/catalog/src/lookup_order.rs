@@ -1,18 +1,148 @@
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use indexmap::IndexSet;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeSeq};
 
 use crate::{Result, jemba_identity::snapshot};
+
+const BINARY_MAGIC: &[u8; 4] = b"LKO2";
+const FLAG_IDENTITY: u8 = 1 << 0;
+const FLAG_UTF16_SORTED: u8 = 1 << 1;
+
+/// Compare two UTF-8 strings in exact UTF-16 code unit order without encoding.
+///
+/// In valid UTF-8, byte order matches UTF-16 code unit order everywhere except
+/// that 3-byte scalars in `U+E000..=U+FFFF` (leading bytes `0xEE..=0xEF`) sort
+/// *after* 4-byte supplementary scalars `U+10000..=U+10FFFF` (leading bytes
+/// `0xF0..=0xF4`, UTF-16 lead surrogates `0xD800..=0xDBFF`).
+#[inline]
+pub(crate) fn cmp_utf16(a: &str, b: &str) -> Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut i = 0;
+    let len = ab.len().min(bb.len());
+    while i + 8 <= len && ab[i..i + 8] == bb[i..i + 8] {
+        i += 8;
+    }
+    while i < len && ab[i] == bb[i] {
+        i += 1;
+    }
+    if i == len {
+        return ab.len().cmp(&bb.len());
+    }
+    let (x, y) = (ab[i], bb[i]);
+    if (0xEE..=0xEF).contains(&x) && y >= 0xF0 {
+        Ordering::Greater
+    } else if x >= 0xF0 && (0xEE..=0xEF).contains(&y) {
+        Ordering::Less
+    } else {
+        x.cmp(&y)
+    }
+}
+
+#[derive(Clone)]
+enum Runs {
+    /// Native catalog order: single run `[0, 1, ..., len - 1]`.
+    Identity { len: u32, utf16_sorted: bool },
+    /// Legacy / custom permutation or multi-run ICU order.
+    Explicit(Vec<Vec<u32>>),
+}
+
+struct IdentityRun(u32);
+
+impl Serialize for IdentityRun {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0 as usize))?;
+        for i in 0..self.0 {
+            seq.serialize_element(&i)?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for Runs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Identity { len, .. } => {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&IdentityRun(*len))?;
+                seq.end()
+            }
+            Self::Explicit(runs) => runs.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Runs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Ok(Self::Explicit(Vec::<Vec<u32>>::deserialize(deserializer)?))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RunRef<'a> {
+    Identity(usize),
+    Explicit(&'a [u32]),
+}
+
+impl<'a> RunRef<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Identity(len) => len,
+            Self::Explicit(slice) => slice.len(),
+        }
+    }
+
+    fn get(self, index: usize) -> Option<u32> {
+        match self {
+            Self::Identity(len) => (index < len).then_some(index as u32),
+            Self::Explicit(slice) => slice.get(index).copied(),
+        }
+    }
+
+    fn slice(self, start: usize, end: usize) -> Option<RunSlice<'a>> {
+        if start > end || end > self.len() {
+            return None;
+        }
+        Some(match self {
+            Self::Identity(_) => RunSlice::Identity(start as u32..end as u32),
+            Self::Explicit(slice) => RunSlice::Explicit(slice[start..end].iter()),
+        })
+    }
+}
+
+enum RunSlice<'a> {
+    Identity(std::ops::Range<u32>),
+    Explicit(std::slice::Iter<'a, u32>),
+}
+
+impl RunSlice<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Identity(range) => range.is_empty(),
+            Self::Explicit(iter) => iter.as_slice().is_empty(),
+        }
+    }
+}
+
+impl Iterator for RunSlice<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Identity(range) => range.next(),
+            Self::Explicit(iter) => iter.next().copied(),
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct LabelOrder {
     // The label list retains insertion order for predicates that iterate the index.
     labels: Labels,
-    runs: Vec<Vec<u32>>,
+    runs: Runs,
     #[serde(skip)]
     utf16_ordered: OnceLock<bool>,
     #[serde(skip)]
@@ -66,6 +196,19 @@ impl Labels {
             start = end as usize;
             (id, label)
         })
+    }
+
+    fn is_utf16_sorted(&self) -> bool {
+        let mut prev: Option<&str> = None;
+        for (_, label) in self.iter() {
+            if let Some(p) = prev
+                && cmp_utf16(p, label).is_gt()
+            {
+                return false;
+            }
+            prev = Some(label);
+        }
+        true
     }
 }
 
@@ -134,20 +277,182 @@ const NAME_PAGE: usize = 128;
 const ORDINARY_INITIALS: &str = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяabcdefghijklmnopqrstuvwxyz";
 
 impl LabelOrder {
+    pub(crate) fn into_labels(self) -> Labels {
+        self.labels
+    }
+
     pub(crate) fn sorted(labels: Labels) -> Result<Self> {
-        let indices = (0..u32::try_from(labels.entries.len())?).collect();
+        let len = u32::try_from(labels.entries.len())?;
+        let utf16_sorted = labels.is_utf16_sorted();
         Ok(Self {
             labels,
-            runs: vec![indices],
+            runs: Runs::Identity { len, utf16_sorted },
             utf16_ordered: OnceLock::new(),
             insertion_order: OnceLock::new(),
         })
     }
 
+    pub(crate) fn encode_binary_len(&self) -> Result<usize> {
+        let base = 4usize
+            .checked_add(1)
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(self.labels.text.len()))
+            .and_then(|v| v.checked_add(self.labels.entries.len().checked_mul(8)?))
+            .ok_or("label order binary size overflow")?;
+        match &self.runs {
+            Runs::Identity { .. } => Ok(base),
+            Runs::Explicit(runs) => {
+                let mut total = base.checked_add(4).ok_or("label order binary size overflow")?;
+                for run in runs {
+                    total = total
+                        .checked_add(4)
+                        .and_then(|v| v.checked_add(run.len().checked_mul(4)?))
+                        .ok_or("label order binary size overflow")?;
+                }
+                Ok(total)
+            }
+        }
+    }
+
+    pub(crate) fn encode_binary(&self, out: &mut impl Write) -> Result<()> {
+        let flags = match self.runs {
+            Runs::Identity { utf16_sorted, .. } => {
+                FLAG_IDENTITY | if utf16_sorted { FLAG_UTF16_SORTED } else { 0 }
+            }
+            Runs::Explicit(_) => 0,
+        };
+        out.write_all(BINARY_MAGIC)?;
+        out.write_all(&[flags])?;
+        out.write_all(&u32::try_from(self.labels.entries.len())?.to_le_bytes())?;
+        out.write_all(&u32::try_from(self.labels.text.len())?.to_le_bytes())?;
+        out.write_all(self.labels.text.as_bytes())?;
+        let mut chunk = [0u8; 8 * 2048];
+        for part in self.labels.entries.chunks(2048) {
+            let mut offset = 0;
+            for &(id, end) in part {
+                chunk[offset..offset + 4].copy_from_slice(&id.to_le_bytes());
+                chunk[offset + 4..offset + 8].copy_from_slice(&end.to_le_bytes());
+                offset += 8;
+            }
+            out.write_all(&chunk[..offset])?;
+        }
+        if let Runs::Explicit(runs) = &self.runs {
+            out.write_all(&u32::try_from(runs.len())?.to_le_bytes())?;
+            for run in runs {
+                out.write_all(&u32::try_from(run.len())?.to_le_bytes())?;
+                for part in run.chunks(4096) {
+                    let mut offset = 0;
+                    for &pos in part {
+                        chunk[offset..offset + 4].copy_from_slice(&pos.to_le_bytes());
+                        offset += 4;
+                    }
+                    out.write_all(&chunk[..offset])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_binary(bytes: &[u8]) -> Result<Self> {
+        let (header, tail) = bytes
+            .split_first_chunk::<13>()
+            .ok_or("truncated binary label order")?;
+        if &header[0..4] != BINARY_MAGIC {
+            return Err("invalid binary label order magic".into());
+        }
+        let flags = header[4];
+        let entry_count = u32::from_le_bytes(header[5..9].try_into()?) as usize;
+        let text_len = u32::from_le_bytes(header[9..13].try_into()?) as usize;
+        let (text_bytes, tail) = tail
+            .split_at_checked(text_len)
+            .ok_or("truncated binary label order text")?;
+        let text = std::str::from_utf8(text_bytes)?.to_owned();
+        let entry_bytes_len = entry_count
+            .checked_mul(8)
+            .ok_or("binary label order entry overflow")?;
+        let (entry_bytes, mut tail) = tail
+            .split_at_checked(entry_bytes_len)
+            .ok_or("truncated binary label order entries")?;
+        let mut entries = Vec::with_capacity(entry_count);
+        let mut prev_end = 0u32;
+        for pair in entry_bytes.as_chunks::<8>().0 {
+            let id = u32::from_le_bytes(pair[0..4].try_into()?);
+            let end = u32::from_le_bytes(pair[4..8].try_into()?);
+            if end < prev_end || (end as usize) > text_len || !text.is_char_boundary(end as usize) {
+                return Err("invalid binary label order entry offset".into());
+            }
+            prev_end = end;
+            entries.push((id, end));
+        }
+        let runs = if flags & FLAG_IDENTITY != 0 {
+            if !tail.is_empty() {
+                return Err("unexpected trailing bytes in binary label order".into());
+            }
+            Runs::Identity {
+                len: u32::try_from(entry_count)?,
+                utf16_sorted: flags & FLAG_UTF16_SORTED != 0,
+            }
+        } else {
+            let (rc, rest) = tail
+                .split_first_chunk::<4>()
+                .ok_or("missing binary label order run count")?;
+            tail = rest;
+            let run_count = u32::from_le_bytes(*rc) as usize;
+            let mut explicit = Vec::with_capacity(run_count);
+            for _ in 0..run_count {
+                let (rl, rest) = tail
+                    .split_first_chunk::<4>()
+                    .ok_or("missing binary label order run length")?;
+                let run_len = u32::from_le_bytes(*rl) as usize;
+                let byte_len = run_len
+                    .checked_mul(4)
+                    .ok_or("binary label order run overflow")?;
+                let (data, rest) = rest
+                    .split_at_checked(byte_len)
+                    .ok_or("truncated binary label order run")?;
+                tail = rest;
+                let mut run = Vec::with_capacity(run_len);
+                run.extend(
+                    data.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_le_bytes),
+                );
+                explicit.push(run);
+            }
+            if !tail.is_empty() {
+                return Err("unexpected trailing bytes in binary label order".into());
+            }
+            Runs::Explicit(explicit)
+        };
+        Ok(Self {
+            labels: Labels { text, entries },
+            runs,
+            utf16_ordered: OnceLock::new(),
+            insertion_order: OnceLock::new(),
+        })
+    }
+
+    fn run_count(&self) -> usize {
+        match &self.runs {
+            Runs::Identity { .. } => 1,
+            Runs::Explicit(runs) => runs.len(),
+        }
+    }
+
+    fn run_ref(&self, index: usize) -> Option<RunRef<'_>> {
+        match &self.runs {
+            Runs::Identity { len, .. } => (index == 0).then_some(RunRef::Identity(*len as usize)),
+            Runs::Explicit(runs) => runs.get(index).map(|r| RunRef::Explicit(r.as_slice())),
+        }
+    }
+
     pub(crate) fn directory(&self) -> Result<Vec<NameRunDirectory>> {
-        self.runs
-            .iter()
-            .map(|run| {
+        (0..self.run_count())
+            .map(|i| {
+                let run = self.run_ref(i).expect("valid run index");
                 let mut pivots = Vec::new();
                 let mut intervals = vec![(0, run.len())];
                 while let Some((left, right)) = intervals.pop() {
@@ -155,7 +460,8 @@ impl LabelOrder {
                         continue;
                     }
                     let middle = left + (right - left) / 2;
-                    pivots.push((middle, self.label(run[middle])?.1.to_owned()));
+                    let pos = run.get(middle).ok_or("invalid name index position")?;
+                    pivots.push((middle, self.label(pos)?.1.to_owned()));
                     intervals.push((middle + 1, right));
                     intervals.push((left, middle));
                 }
@@ -181,8 +487,14 @@ impl LabelOrder {
         // Legacy indexes may use a permutation even for a single sorted run.
         // Pagination of name lists follows insertion order, including ties.
         if let Some(prefix) = prefix
-            && *self.insertion_order.get_or_init(|| matches!(&self.runs[..], [run]
-                if run.len() == self.labels.entries.len() && run.iter().copied().eq(0..run.len() as u32)))
+            && *self.insertion_order.get_or_init(|| match &self.runs {
+                Runs::Identity { len, .. } => *len as usize == self.labels.entries.len(),
+                Runs::Explicit(runs) => matches!(
+                    runs.as_slice(),
+                    [run] if run.len() == self.labels.entries.len()
+                        && run.iter().copied().eq(0..run.len() as u32)
+                ),
+            })
         {
             return self.visit_prefix(prefix, visit);
         }
@@ -195,7 +507,7 @@ impl LabelOrder {
         mut visit: impl FnMut((u32, &str)) -> Result<()>,
     ) -> Result<()> {
         if let Some(run) = self.native_run() {
-            for &position in self.prefix_run(run, prefix)? {
+            for position in self.prefix_run(run, prefix)? {
                 let row = self.label(position)?;
                 if !row.1.starts_with(prefix) {
                     break;
@@ -211,36 +523,43 @@ impl LabelOrder {
             .try_for_each(visit)
     }
 
-    fn native_run(&self) -> Option<&[u32]> {
-        let [run] = self.runs.as_slice() else {
-            return None;
-        };
-        self.utf16_ordered
-            .get_or_init(|| {
-                run.is_sorted_by(|left, right| {
-                    self.label(*left)
-                        .ok()
-                        .zip(self.label(*right).ok())
-                        .is_some_and(|((_, left), (_, right))| {
-                            left.encode_utf16().cmp(right.encode_utf16()).is_le()
+    fn native_run(&self) -> Option<RunRef<'_>> {
+        match &self.runs {
+            Runs::Identity { len, utf16_sorted } => {
+                utf16_sorted.then_some(RunRef::Identity(*len as usize))
+            }
+            Runs::Explicit(runs) => {
+                let [run] = runs.as_slice() else {
+                    return None;
+                };
+                self.utf16_ordered
+                    .get_or_init(|| {
+                        run.is_sorted_by(|left, right| {
+                            self.label(*left)
+                                .ok()
+                                .zip(self.label(*right).ok())
+                                .is_some_and(|((_, left), (_, right))| cmp_utf16(left, right).is_le())
                         })
-                })
-            })
-            .then_some(run.as_slice())
+                    })
+                    .then_some(RunRef::Explicit(run.as_slice()))
+            }
+        }
     }
 
-    fn prefix_run<'a>(&self, run: &'a [u32], prefix: &str) -> Result<&'a [u32]> {
+    fn prefix_run<'a>(&self, run: RunRef<'a>, prefix: &str) -> Result<RunSlice<'a>> {
         let (mut start, mut end) = (0, run.len());
         while start < end {
             let middle = start + (end - start) / 2;
-            let (_, label) = self.label(run[middle])?;
-            if label.encode_utf16().cmp(prefix.encode_utf16()).is_lt() {
+            let pos = run.get(middle).ok_or("invalid name index position")?;
+            let (_, label) = self.label(pos)?;
+            if cmp_utf16(label, prefix).is_lt() {
                 start = middle + 1;
             } else {
                 end = middle;
             }
         }
-        Ok(&run[start..])
+        run.slice(start, run.len())
+            .ok_or_else(|| "invalid name range".into())
     }
 
     pub(crate) fn browser_samples(
@@ -254,7 +573,7 @@ impl LabelOrder {
         };
         let mut ids = IndexSet::new();
         for key in keys {
-            for &position in self.prefix_run(run, key)? {
+            for position in self.prefix_run(run, key)? {
                 let (id, label) = self.label(position)?;
                 if label != key {
                     break;
@@ -267,7 +586,7 @@ impl LabelOrder {
         }
         if prefix {
             for key in keys {
-                for &position in self.prefix_run(run, key)? {
+                for position in self.prefix_run(run, key)? {
                     let (id, label) = self.label(position)?;
                     if !label.starts_with(key) {
                         break;
@@ -290,16 +609,14 @@ impl LabelOrder {
             .into_iter()
             .map(|[run, start, end]| {
                 let labels = self
-                    .runs
-                    .get(run)
-                    .and_then(|row| row.get(start..end))
+                    .run_ref(run)
+                    .and_then(|row| row.slice(start, end))
                     .ok_or("invalid name label slice")?;
-                if labels.len() > NAME_PAGE {
+                if end - start > NAME_PAGE {
                     return Err("name label slice is too wide".into());
                 }
                 labels
-                    .iter()
-                    .map(|&position| Ok(self.label(position)?.1.to_owned()))
+                    .map(|position| Ok(self.label(position)?.1.to_owned()))
                     .collect()
             })
             .collect()
@@ -341,18 +658,19 @@ impl LabelOrder {
             NameSelection::Windows { ranges } => {
                 let mut seen = HashSet::new();
                 for range in ranges {
-                    if range.len() != self.runs.len() {
+                    if range.len() != self.run_count() {
                         return Err("name run count differs".into());
                     }
                     let mut groups: Vec<Vec<(u32, &str)>> = Vec::with_capacity(range.len());
                     let mut largest = 0;
-                    for (run, [start, end]) in self.runs.iter().zip(range) {
-                        if start > run.len() || end > run.len() {
-                            return Err("invalid name range".into());
-                        }
+                    for (run_idx, [start, end]) in range.into_iter().enumerate() {
+                        let run = self.run_ref(run_idx).expect("valid run index");
+                        let slice = run
+                            .slice(start, end.max(start))
+                            .ok_or("invalid name range")?;
                         let mut group = Vec::new();
                         let mut unique = HashSet::new();
-                        for &position in &run[start..end.max(start)] {
+                        for position in slice {
                             let row = self.label(position)?;
                             if unique.insert(row.0) {
                                 group.push(row);
@@ -386,9 +704,10 @@ impl LabelOrder {
         limit: usize,
     ) -> Result<Option<(Vec<u32>, bool)>> {
         // Multiple legacy runs need ICU comparisons to interleave equal-range labels.
-        let [run] = self.runs.as_slice() else {
+        if self.run_count() != 1 {
             return Ok(None);
-        };
+        }
+        let run = self.run_ref(0).expect("single run");
         let mut ids = IndexSet::new();
         let mut limited = false;
         for query in queries {
@@ -415,26 +734,27 @@ impl LabelOrder {
 
     fn suggestion_range(
         &self,
-        run: &[u32],
+        run: RunRef<'_>,
         windows: &[[usize; 2]],
         limit: usize,
     ) -> Result<(IndexSet<u32>, bool)> {
         let &[[start, end]] = windows else {
             return Err("name run count differs".into());
         };
-        let window = run.get(start..end.max(start)).ok_or("invalid name range")?;
+        let mut positions = run
+            .slice(start, end.max(start))
+            .ok_or("invalid name range")?;
         let mut ids = IndexSet::with_capacity(limit);
-        let mut positions = window.iter();
         for _ in 0..limit * 4 + 128 {
             if ids.len() == limit {
                 break;
             }
-            let Some(&position) = positions.next() else {
+            let Some(position) = positions.next() else {
                 break;
             };
             ids.insert(self.label(position)?.0);
         }
-        Ok((ids, !positions.as_slice().is_empty()))
+        Ok((ids, !positions.is_empty()))
     }
 }
 
@@ -520,8 +840,60 @@ pub(crate) fn load_order(table: &Path) -> Result<LabelOrder> {
     }
     Ok(LabelOrder {
         labels: Labels::pack(labels)?,
-        runs,
+        runs: Runs::Explicit(runs),
         utf16_ordered: OnceLock::new(),
         insertion_order: OnceLock::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmp_utf16;
+
+    #[test]
+    fn cmp_utf16_matches_encode_utf16_across_unicode_boundaries() {
+        let samples = [
+            "",
+            "\u{0000}",
+            "!",
+            "A",
+            "a",
+            "\u{007F}",
+            "\u{0080}",
+            "А",
+            "Я",
+            "а",
+            "ё",
+            "я",
+            "\u{07FF}",
+            "\u{0800}",
+            "\u{D7FF}",
+            "\u{E000}",
+            "\u{EFF0}",
+            "\u{FFFD}",
+            "\u{FFFF}",
+            "\u{10000}",
+            "\u{10001}",
+            "\u{103FF}",
+            "\u{10400}",
+            "🐈",
+            "🚀",
+            "\u{10FFFF}",
+            "имя\u{E000}",
+            "имя\u{10000}",
+            "имя 🚀 001",
+            "имя 🐈 001",
+            "имя\u{FFFF}a",
+            "имя\u{10000}a",
+        ];
+        for a in samples {
+            for b in samples {
+                assert_eq!(
+                    cmp_utf16(a, b),
+                    a.encode_utf16().cmp(b.encode_utf16()),
+                    "mismatch comparing {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
 }

@@ -3,10 +3,8 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
-
-use serde::{Serialize, de::DeserializeOwned};
 
 use super::{BookStore, SearchRank, SearchRow, decode, language_prefix};
 use crate::Result;
@@ -15,21 +13,90 @@ use crate::catalogue_browse_cache::{
 };
 use crate::isbn_revision::{IsbnInputBuilder, IsbnInputs};
 
-#[cfg(not(test))]
 const RUN: usize = 32768;
-#[cfg(test)]
-const RUN: usize = 2;
+
+fn write_str(out: &mut impl Write, s: &str) -> Result<()> {
+    out.write_all(&u32::try_from(s.len())?.to_le_bytes())?;
+    out.write_all(s.as_bytes())?;
+    Ok(())
+}
+
+fn read_str(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<String> {
+    let mut len = [0u8; 4];
+    input.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    scratch.resize(len, 0);
+    input.read_exact(scratch)?;
+    Ok(std::str::from_utf8(scratch)?.to_owned())
+}
+
+trait RunKey: Ord + Sized {
+    fn write_binary(&self, out: &mut impl Write) -> Result<()>;
+    fn read_binary(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<Self>;
+}
+
+impl RunKey for String {
+    fn write_binary(&self, out: &mut impl Write) -> Result<()> {
+        write_str(out, self)
+    }
+
+    fn read_binary(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<Self> {
+        read_str(input, scratch)
+    }
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct FieldKey {
+    author: String,
+    no_series: bool,
+    series: String,
+    serno: i64,
+    title: String,
+}
+
+impl RunKey for FieldKey {
+    fn write_binary(&self, out: &mut impl Write) -> Result<()> {
+        write_str(out, &self.author)?;
+        out.write_all(&[u8::from(self.no_series)])?;
+        write_str(out, &self.series)?;
+        out.write_all(&self.serno.to_le_bytes())?;
+        write_str(out, &self.title)
+    }
+
+    fn read_binary(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<Self> {
+        let author = read_str(input, scratch)?;
+        let mut flag = [0u8; 1];
+        input.read_exact(&mut flag)?;
+        let series = read_str(input, scratch)?;
+        let mut serno = [0u8; 8];
+        input.read_exact(&mut serno)?;
+        let title = read_str(input, scratch)?;
+        Ok(Self {
+            author,
+            no_series: flag[0] != 0,
+            series,
+            serno: i64::from_le_bytes(serno),
+            title,
+        })
+    }
+}
 
 struct Runs<'a, K> {
     dir: &'a Path,
+    limit: usize,
     buffer: Vec<(K, u32)>,
     files: Vec<File>,
 }
 
-impl<'a, K: Ord + Serialize + DeserializeOwned> Runs<'a, K> {
+impl<'a, K: RunKey> Runs<'a, K> {
     fn new(dir: &'a Path) -> Self {
+        Self::with_limit(dir, RUN)
+    }
+
+    fn with_limit(dir: &'a Path, limit: usize) -> Self {
         Self {
             dir,
+            limit,
             buffer: Vec::new(),
             files: Vec::new(),
         }
@@ -37,7 +104,7 @@ impl<'a, K: Ord + Serialize + DeserializeOwned> Runs<'a, K> {
 
     fn push(&mut self, key: K, position: u32) -> Result<()> {
         self.buffer.push((key, position));
-        if self.buffer.len() == RUN {
+        if self.buffer.len() == self.limit {
             self.flush()?;
         }
         Ok(())
@@ -49,9 +116,9 @@ impl<'a, K: Ord + Serialize + DeserializeOwned> Runs<'a, K> {
         let mut file = tempfile::tempfile_in(self.dir)?;
         {
             let mut out = BufWriter::with_capacity(65536, &mut file);
-            for row in self.buffer.drain(..) {
-                serde_json::to_writer(&mut out, &row)?;
-                out.write_all(b"\n")?;
+            for (key, pos) in self.buffer.drain(..) {
+                key.write_binary(&mut out)?;
+                out.write_all(&pos.to_le_bytes())?;
             }
             out.flush()?;
         }
@@ -77,13 +144,14 @@ impl<'a, K: Ord + Serialize + DeserializeOwned> Runs<'a, K> {
         drop(self.buffer);
         let mut inputs = Vec::new();
         let mut heap = BinaryHeap::new();
-        let mut line = Vec::new();
+        let mut scratch = Vec::new();
         let mut advance =
             |input: &mut BufReader<File>, part, heap: &mut BinaryHeap<_>| -> Result<()> {
-                line.clear();
-                if input.read_until(b'\n', &mut line)? != 0 {
-                    let (key, pos): (K, u32) = serde_json::from_slice(&line)?;
-                    heap.push(Reverse((key, pos, part)));
+                if !input.fill_buf()?.is_empty() {
+                    let key = K::read_binary(input, &mut scratch)?;
+                    let mut pos = [0u8; 4];
+                    input.read_exact(&mut pos)?;
+                    heap.push(Reverse((key, u32::from_le_bytes(pos), part)));
                 }
                 Ok(())
             };
@@ -105,13 +173,32 @@ impl<'a, K: Ord + Serialize + DeserializeOwned> Runs<'a, K> {
     }
 }
 
-type Sources = HashMap<String, Vec<u32>>;
+pub(super) type Sources = HashMap<String, Vec<u32>>;
 
-struct Row {
-    score: f64,
-    id: u32,
-    physical: u32,
-    rank: u32,
+pub(super) struct Row {
+    pub(super) score: f64,
+    pub(super) id: u32,
+    pub(super) physical: u32,
+    pub(super) rank: u32,
+}
+
+pub(super) fn push_language(
+    languages: &mut HashMap<String, Sources>,
+    lang: &str,
+    source: &str,
+    position: u32,
+) {
+    let lang = crate::catalog_text::lower(lang);
+    let sources = if let Some(sources) = languages.get_mut(lang.as_ref()) {
+        sources
+    } else {
+        languages.entry(lang.into_owned()).or_default()
+    };
+    if let Some(positions) = sources.get_mut(source) {
+        positions.push(position);
+    } else {
+        sources.insert(source.to_owned(), vec![position]);
+    }
 }
 
 // Group only after restricting the scope. A copy with another language or
@@ -149,7 +236,7 @@ fn scoped(sources: &Sources, rows: &[Row]) -> ActiveOrders {
     }
 }
 
-fn orders(languages: HashMap<String, Sources>, rows: &[Row]) -> ActiveBrowseOrders {
+pub(super) fn orders(languages: HashMap<String, Sources>, rows: &[Row]) -> ActiveBrowseOrders {
     let mut exact = HashMap::new();
     let mut variants = HashMap::<String, (usize, Sources)>::new();
     let mut all = Sources::new();
@@ -217,7 +304,16 @@ impl BookStore {
         self.visit_stored_rows(Some(generation), None, |id, bytes| {
             let (record, projection) = decode(bytes)?;
             let row: SearchRow = serde_json::from_slice(record)?;
-            isbn.add(id, row.del.unwrap_or_default() != 0, record)?;
+            isbn.add(
+                id,
+                row.del.unwrap_or_default() != 0,
+                &row.ext,
+                &row.folder,
+                &row.file,
+                &row.source,
+                &row.source_lib_dir,
+                row.isbn,
+            );
             if let Some(raw) = row
                 .keywords
                 .filter(|value| value.get().len() > 2 && value.get().starts_with('"'))
@@ -235,25 +331,24 @@ impl BookStore {
                 });
                 physical.push(rank.physical, position)?;
                 merged.push(row.merged_key(record)?, position)?;
-                let lang = crate::catalog_text::lower(row.lang.as_deref().unwrap_or_default());
-                languages
-                    .entry(lang.into_owned())
-                    .or_default()
-                    .entry(row.source)
-                    .or_default()
-                    .push(position);
+                push_language(
+                    &mut languages,
+                    row.lang.as_deref().unwrap_or_default(),
+                    &row.source,
+                    position,
+                );
                 // Same field order as Match::catalogue_fields_order, including
                 // f64::total_cmp's signed ordering of volume numbers.
                 let bits = row.serno.to_bits() as i64;
                 let serno = if bits < 0 { bits ^ i64::MAX } else { bits };
                 fields.push(
-                    (
-                        row.author,
-                        row.series.is_empty(),
-                        row.series,
+                    FieldKey {
+                        author: row.author,
+                        no_series: row.series.is_empty(),
+                        series: row.series,
                         serno,
-                        row.title,
-                    ),
+                        title: row.title,
+                    },
                     position,
                 )?;
             }
@@ -291,7 +386,7 @@ mod tests {
     #[test]
     fn equal_keys_across_runs_remain_in_storage_order() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let mut runs = Runs::new(temp.path());
+        let mut runs = Runs::with_limit(temp.path(), 2);
         for (i, key) in ["б", "а", "б", "в", "а"].into_iter().enumerate() {
             runs.push(key.to_owned(), i as u32)?;
         }

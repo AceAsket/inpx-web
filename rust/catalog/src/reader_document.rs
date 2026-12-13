@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -7,8 +7,8 @@ use quick_xml::{
     Reader,
     events::{BytesStart, Event},
 };
-use serde::{Serialize, Serializer};
-use serde_json::{Value, json};
+use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::book_archive::Failure;
@@ -149,15 +149,140 @@ pub struct Document {
     root: Element,
 }
 
+pub struct BookInfoResponse {
+    book: Value,
+    cover: String,
+    document: Option<Document>,
+    contents: Vec<Value>,
+    annotation_meta: Option<Value>,
+    content_version: Option<String>,
+    gallery_count: Option<usize>,
+    card: bool,
+}
+
+impl BookInfoResponse {
+    pub fn unsupported(book: Value, card: bool) -> Self {
+        Self {
+            book,
+            cover: String::new(),
+            document: None,
+            contents: Vec::new(),
+            annotation_meta: None,
+            content_version: None,
+            gallery_count: None,
+            card,
+        }
+    }
+
+    pub fn book_object_mut(&mut self) -> Option<&mut Map<String, Value>> {
+        self.book.as_object_mut()
+    }
+}
+
+struct BookInfoBody<'a>(&'a BookInfoResponse);
+
+impl Serialize for BookInfoBody<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let inner = self.0;
+        if let Some(document) = &inner.document {
+            let selected = inner.card.then(|| {
+                document
+                    .root
+                    .children
+                    .iter()
+                    .filter(|node| {
+                        !matches!(
+                            node,
+                            Node::Element(element)
+                                if matches!(element.name.as_str(), "body" | "binary")
+                        )
+                    })
+                    .collect()
+            });
+            let mut map = serializer.serialize_map(Some(10))?;
+            map.serialize_entry("annotationMeta", &inner.annotation_meta)?;
+            map.serialize_entry("book", &inner.book)?;
+            map.serialize_entry("contentVersion", &inner.content_version)?;
+            map.serialize_entry("contents", &inner.contents)?;
+            map.serialize_entry("cover", &inner.cover)?;
+            map.serialize_entry("fb2", &[document.root.wire(selected)])?;
+            map.serialize_entry("galleryCount", &inner.gallery_count)?;
+            map.serialize_entry("libraryRating", &Option::<()>::None)?;
+            map.serialize_entry("reviews", &[(); 0][..])?;
+            map.serialize_entry("reviewsDeferred", &inner.card)?;
+            map.end()
+        } else {
+            let mut map = serializer.serialize_map(Some(7))?;
+            map.serialize_entry("book", &inner.book)?;
+            map.serialize_entry("contents", &inner.contents)?;
+            map.serialize_entry("cover", &inner.cover)?;
+            map.serialize_entry("fb2", &false)?;
+            map.serialize_entry("libraryRating", &Option::<()>::None)?;
+            map.serialize_entry("reviews", &[(); 0][..])?;
+            map.serialize_entry("reviewsDeferred", &inner.card)?;
+            map.end()
+        }
+    }
+}
+
+impl Serialize for BookInfoResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut root = serializer.serialize_map(Some(1))?;
+        root.serialize_entry("bookInfo", &BookInfoBody(self))?;
+        root.end()
+    }
+}
+
 impl Document {
     pub fn read(path: &Path) -> Result<Self> {
         let file = book_cache::regular_file(path, true)?.ok_or(Failure::Missing)?;
-        let mut xml = String::new();
-        file.take(MAX_BYTES + 1).read_to_string(&mut xml)?;
-        if xml.len() as u64 > MAX_BYTES {
+        if file.metadata()?.len() > MAX_BYTES {
             return Err(Failure::Limit.into());
         }
-        parse(&xml)
+        parse_reader(BufReader::with_capacity(64 * 1024, file.take(MAX_BYTES + 1)))
+    }
+
+    /// Streams an FB2 XML file to extract only the cover `<binary>` payload
+    /// without building the full document DOM in memory.
+    pub fn read_cover_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+        let file = book_cache::regular_file(path, true)?.ok_or(Failure::Missing)?;
+        if file.metadata()?.len() > MAX_BYTES {
+            return Err(Failure::Limit.into());
+        }
+        match scan_cover_bytes(BufReader::with_capacity(
+            64 * 1024,
+            file.take(MAX_BYTES + 1),
+        ))? {
+            CoverScan::Found(bytes) => Ok(bytes),
+            CoverScan::Fallback => Ok(Self::read(path)?.cover_bytes()),
+        }
+    }
+
+    pub fn into_book_info(
+        self,
+        mut book: Value,
+        size: u64,
+        version: String,
+        cover: String,
+        card: bool,
+    ) -> BookInfoResponse {
+        if book["inpxSize"].is_null() && !book["size"].is_null() && book["size"] != size {
+            book["inpxSize"] = book["size"].clone();
+        }
+        book["size"] = size.into();
+        let contents = self.contents();
+        let annotation_meta = Some(self.annotation());
+        let gallery_count = Some(self.images().count().min(GALLERY_LIMIT));
+        BookInfoResponse {
+            book,
+            cover,
+            document: Some(self),
+            contents,
+            annotation_meta,
+            content_version: Some(version),
+            gallery_count,
+            card,
+        }
     }
 
     pub fn book_info(
@@ -413,9 +538,211 @@ fn decode_image(node: &Element) -> Option<Image> {
 }
 
 pub(crate) fn fb2_cover(bytes: &[u8]) -> Option<Vec<u8>> {
-    parse(&crate::fb2_prepare::decode(bytes)?)
-        .ok()?
-        .cover_bytes()
+    let xml = crate::fb2_prepare::decode(bytes)?;
+    match scan_cover_bytes(std::io::Cursor::new(xml.as_bytes())).ok()? {
+        CoverScan::Found(bytes) => bytes,
+        CoverScan::Fallback => parse(&xml).ok()?.cover_bytes(),
+    }
+}
+
+enum CoverScan {
+    Found(Option<Vec<u8>>),
+    Fallback,
+}
+
+fn push_base64_chunk(encoded: &mut String, text: &str, maximum: usize) {
+    if encoded.len() <= maximum {
+        encoded.extend(
+            text.chars()
+                .filter(|ch| !js_space(*ch))
+                .take(maximum + 1 - encoded.len()),
+        );
+    }
+}
+
+fn scan_cover_bytes(input: impl BufRead) -> Result<CoverScan> {
+    let mut reader = Reader::from_reader(input);
+    let mut buf = Vec::with_capacity(4096);
+    let mut depth = 0usize;
+    let mut root_seen = false;
+    let mut desc_state = 0u8;
+    let mut ti_state = 0u8;
+    let mut cp_state = 0u8;
+    let mut img_seen = false;
+    let mut cover_id: Option<String> = None;
+    let mut early_binary = false;
+    let mut capturing_binary = false;
+    let mut encoded = String::new();
+    let maximum = COVER_LIMIT.div_ceil(3) * 4;
+
+    loop {
+        buf.clear();
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(|_| Failure::Unsupported)?;
+        if reader.buffer_position() > MAX_BYTES {
+            return Err(Failure::Limit.into());
+        }
+        let (raw, empty) = match event {
+            Event::Start(raw) => (raw, false),
+            Event::Empty(raw) => (raw, true),
+            Event::End(_) => {
+                if depth == 0 {
+                    return Err(Failure::Unsupported.into());
+                }
+                if capturing_binary && depth == 2 {
+                    let decoded = if encoded.len() > maximum {
+                        None
+                    } else {
+                        STANDARD
+                            .decode(&encoded)
+                            .ok()
+                            .filter(|bytes| bytes.len() <= COVER_LIMIT)
+                    };
+                    return Ok(CoverScan::Found(decoded));
+                }
+                if cp_state == 1 && depth == 4 {
+                    cp_state = 2;
+                } else if ti_state == 1 && depth == 3 {
+                    ti_state = 2;
+                } else if desc_state == 1 && depth == 2 {
+                    desc_state = 2;
+                    if cover_id.is_none() {
+                        return Ok(CoverScan::Found(None));
+                    }
+                }
+                depth -= 1;
+                continue;
+            }
+            Event::Text(raw) if capturing_binary => {
+                push_base64_chunk(&mut encoded, raw.as_ref(), maximum);
+                continue;
+            }
+            Event::CData(raw) if capturing_binary => {
+                push_base64_chunk(&mut encoded, raw.as_ref(), maximum);
+                continue;
+            }
+            Event::GeneralRef(raw) if capturing_binary => {
+                push_base64_chunk(&mut encoded, "&", maximum);
+                push_base64_chunk(&mut encoded, raw.as_ref(), maximum);
+                push_base64_chunk(&mut encoded, ";", maximum);
+                continue;
+            }
+            Event::Eof => break,
+            _ => continue,
+        };
+        if !empty && depth >= 128 {
+            return Err(Failure::Limit.into());
+        }
+        match depth {
+            0 => {
+                if root_seen || !raw.name().as_ref().eq_ignore_ascii_case("fictionbook") {
+                    return Err(Failure::Unsupported.into());
+                }
+                root_seen = true;
+                if empty {
+                    return Ok(CoverScan::Found(None));
+                }
+                depth = 1;
+            }
+            1 => {
+                let name = raw.name();
+                let name = name.as_ref();
+                if desc_state == 0 && name.eq_ignore_ascii_case("description") {
+                    if empty {
+                        return Ok(CoverScan::Found(None));
+                    }
+                    desc_state = 1;
+                    depth = 2;
+                } else if name.eq_ignore_ascii_case("binary") {
+                    if desc_state < 2 {
+                        early_binary = true;
+                        if !empty {
+                            depth = 2;
+                        }
+                    } else if let Some(target) = cover_id.as_deref() {
+                        let elem = Element::from_start(&raw)?;
+                        if elem.attr("id") == target {
+                            if empty {
+                                return Ok(CoverScan::Found(Some(Vec::new())));
+                            }
+                            capturing_binary = true;
+                            depth = 2;
+                        } else if !empty {
+                            depth = 2;
+                        }
+                    } else if !empty {
+                        depth = 2;
+                    }
+                } else if !empty {
+                    depth = 2;
+                }
+            }
+            2 => {
+                if desc_state == 1
+                    && ti_state == 0
+                    && raw.name().as_ref().eq_ignore_ascii_case("title-info")
+                {
+                    if empty {
+                        ti_state = 2;
+                    } else {
+                        ti_state = 1;
+                        depth = 3;
+                    }
+                } else if !empty {
+                    depth = 3;
+                }
+            }
+            3 => {
+                if ti_state == 1
+                    && cp_state == 0
+                    && raw.name().as_ref().eq_ignore_ascii_case("coverpage")
+                {
+                    if empty {
+                        cp_state = 2;
+                    } else {
+                        cp_state = 1;
+                        depth = 4;
+                    }
+                } else if !empty {
+                    depth = 4;
+                }
+            }
+            4 => {
+                if cp_state == 1
+                    && !img_seen
+                    && raw.name().as_ref().eq_ignore_ascii_case("image")
+                {
+                    img_seen = true;
+                    let elem = Element::from_start(&raw)?;
+                    let href = elem
+                        .attributes
+                        .iter()
+                        .find(|(key, _)| key == "href" || key.ends_with(":href"))
+                        .map_or("", |(_, value)| value.strip_prefix('#').unwrap_or(value))
+                        .trim();
+                    if !href.is_empty() {
+                        cover_id = Some(href.to_owned());
+                    }
+                }
+                if !empty {
+                    depth = 5;
+                }
+            }
+            _ => {
+                if !empty {
+                    depth += 1;
+                }
+            }
+        }
+    }
+    if !root_seen || depth != 0 {
+        return Err(Failure::Unsupported.into());
+    }
+    if early_binary && cover_id.is_some() {
+        return Ok(CoverScan::Fallback);
+    }
+    Ok(CoverScan::Found(None))
 }
 
 fn image_bytes(node: &Element, limit: usize) -> Option<Vec<u8>> {
@@ -491,6 +818,78 @@ fn parse(xml: &str) -> Result<Document> {
     Ok(Document { root })
 }
 
+fn parse_reader(input: impl BufRead) -> Result<Document> {
+    let mut reader = Reader::from_reader(input);
+    let mut buf = Vec::with_capacity(4096);
+    let mut stack = Vec::<Element>::new();
+    let mut root = None;
+    let mut text_buf = String::new();
+    let mut has_text = false;
+    loop {
+        buf.clear();
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(|_| Failure::Unsupported)?;
+        if reader.buffer_position() > MAX_BYTES {
+            return Err(Failure::Limit.into());
+        }
+        match event {
+            Event::Text(raw) => {
+                text_buf.push_str(raw.as_ref());
+                has_text = true;
+                continue;
+            }
+            Event::GeneralRef(raw) => {
+                text_buf.push('&');
+                text_buf.push_str(raw.as_ref());
+                text_buf.push(';');
+                has_text = true;
+                continue;
+            }
+            other => {
+                if has_text {
+                    if let Some(element) = stack.last_mut()
+                        && !text_buf.trim_matches(js_space).is_empty()
+                    {
+                        element.children.push(Node::Text(2, text_buf.clone()));
+                    }
+                    text_buf.clear();
+                    has_text = false;
+                }
+                match other {
+                    Event::Start(raw) => {
+                        if stack.len() >= 128 {
+                            return Err(Failure::Limit.into());
+                        }
+                        stack.push(Element::from_start(&raw)?);
+                    }
+                    Event::Empty(raw) => attach(&mut root, &mut stack, Element::from_start(&raw)?)?,
+                    Event::End(_) => {
+                        let element = stack.pop().ok_or(Failure::Unsupported)?;
+                        attach(&mut root, &mut stack, element)?;
+                    }
+                    Event::CData(text) => {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.children.push(Node::Text(3, text.as_ref().into()));
+                        }
+                    }
+                    Event::Comment(text) => {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.children.push(Node::Text(4, text.as_ref().into()));
+                        }
+                    }
+                    Event::Eof => break,
+                    _ => (),
+                }
+            }
+        }
+    }
+    let root = root
+        .filter(|element| element.name == "fictionbook" && stack.is_empty())
+        .ok_or(Failure::Unsupported)?;
+    Ok(Document { root })
+}
+
 fn attach(root: &mut Option<Element>, stack: &mut [Element], element: Element) -> Result<()> {
     if let Some(parent) = stack.last_mut() {
         parent.children.push(Node::Element(element));
@@ -500,4 +899,95 @@ fn attach(root: &mut Option<Element>, stack: &mut [Element], element: Element) -
         *root = Some(element);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_parse_and_book_info_match_dom_value() -> Result<()> {
+        let xml = r##"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns:l="http://www.w3.org/1999/xlink">
+  <description>
+    <title-info>
+      <book-title>Книга &amp; Тест &#160; 1</book-title>
+      <coverpage><image l:href="#c.png"/></coverpage>
+    </title-info>
+  </description>
+  <body>
+    <section>
+      <title><p>Глава 1</p></title>
+      <p>Привет &lt;мир&gt;<!-- comment --><![CDATA[cdata]]></p>
+      <empty-line/>
+    </section>
+  </body>
+  <binary id="c.png" content-type="image/png">iVBORw0KGgo=</binary>
+</FictionBook>"##;
+        let from_str = parse(xml)?;
+        let from_reader = parse_reader(BufReader::new(xml.as_bytes()))?;
+        for card in [false, true] {
+            let book = json!({"_uid":"u1","size":10,"title":"T"});
+            let expected = from_str.book_info(book.clone(), 42, "v1", "/c", card)?;
+            let streamed = parse_reader(BufReader::new(xml.as_bytes()))?.into_book_info(
+                book,
+                42,
+                "v1".into(),
+                "/c".into(),
+                card,
+            );
+            let actual: Value = serde_json::from_slice(&serde_json::to_vec(&streamed)?)?;
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(
+            serde_json::to_value(&from_reader.root)?,
+            serde_json::to_value(&from_str.root)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_cover_matches_dom_cover_across_cases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cases = [
+            // Normal cover with leading whitespace, other binaries before and after.
+            r##"<FictionBook xmlns:l="http://www.w3.org/1999/xlink">
+              <description><title-info><coverpage><image l:href="#cover.png"/></coverpage></title-info></description>
+              <body><section><p>Large body text</p></section></body>
+              <binary id="other.png">AAAA</binary>
+              <binary id="cover.png" content-type="image/png">
+                iVBORw0K Ggo=
+              </binary>
+              <binary id="tail.png">BBBB</binary>
+            </FictionBook>"##,
+            // No coverpage at all — stops right after </description>.
+            r##"<FictionBook><description><title-info><book-title>No cover</book-title></title-info></description>
+              <body><p>Body</p></body><binary id="x">iVBORw0KGgo=</binary></FictionBook>"##,
+            // Non-empty <image></image> with duplicate href (last wins) and second description ignored.
+            r##"<FictionBook>
+              <description><title-info><coverpage><image href="#wrong" href="#right"></image></coverpage></title-info></description>
+              <description><title-info><coverpage><image href="#ignored"/></coverpage></title-info></description>
+              <binary id="right">iVBORw0KGgo=</binary>
+            </FictionBook>"##,
+            // Early <binary> before <description> triggers fallback and still matches DOM.
+            r##"<FictionBook>
+              <binary id="early.png">iVBORw0KGgo=</binary>
+              <description><title-info><coverpage><image href="#early.png"/></coverpage></title-info></description>
+            </FictionBook>"##,
+            // Missing target binary.
+            r##"<FictionBook>
+              <description><title-info><coverpage><image href="#missing.png"/></coverpage></title-info></description>
+              <binary id="other">iVBORw0KGgo=</binary>
+            </FictionBook>"##,
+        ];
+        for (i, xml) in cases.iter().enumerate() {
+            let path = dir.path().join(format!("case-{i}.fb2"));
+            std::fs::write(&path, xml)?;
+            let expected = Document::read(&path)?.cover_bytes();
+            let actual = Document::read_cover_bytes(&path)?;
+            assert_eq!(actual, expected, "case {i} mismatch");
+            assert_eq!(fb2_cover(xml.as_bytes()), expected, "fb2_cover case {i}");
+        }
+        Ok(())
+    }
 }

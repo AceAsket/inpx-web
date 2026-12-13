@@ -12,7 +12,8 @@ use inpx_catalog::book_conversion::Error as ConversionError;
 use inpx_catalog::book_delivery::{self, DownloadError};
 use inpx_catalog::genre_filter::RESTRICTED_BOOK_ERROR;
 use inpx_catalog::reader_state::apply_metadata_override;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::{State, remote::Unavailable, resources::AdmissionPermit};
@@ -75,7 +76,7 @@ pub(super) async fn serve(
     };
     let state = state.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        let loaded = state.downloads.book_info(
+        let loaded = state.downloads.book_info_stream(
             &uid,
             &state.index.catalogue,
             &state.index.sources(),
@@ -84,11 +85,7 @@ pub(super) async fn serve(
         );
         match loaded {
             Ok(Some(mut value)) => {
-                if let Some(book) = value
-                    .get_mut("bookInfo")
-                    .and_then(|info| info.get_mut("book"))
-                    .and_then(Value::as_object_mut)
-                {
+                if let Some(book) = value.book_object_mut() {
                     let overrides = state
                         .access
                         .metadata_overrides()
@@ -257,7 +254,11 @@ impl Write for ChannelWriter {
     }
 }
 
-fn stream_json(value: Value, gzip: bool, permit: AdmissionPermit) -> Body {
+fn stream_json<T: Serialize + Send + 'static>(
+    value: T,
+    gzip: bool,
+    permit: AdmissionPermit,
+) -> Body {
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
     let err_tx = tx.clone();
     tokio::task::spawn_blocking(move || {
@@ -273,9 +274,9 @@ fn stream_json(value: Value, gzip: bool, permit: AdmissionPermit) -> Body {
     ChannelBody { rx }.boxed_unsync()
 }
 
-fn write_json(
+fn write_json<T: Serialize>(
     tx: mpsc::Sender<Result<Frame<Bytes>, BodyError>>,
-    value: &Value,
+    value: &T,
     gzip: bool,
 ) -> io::Result<()> {
     let mut writer = ChannelWriter::new(tx);

@@ -175,7 +175,7 @@ async function testCatalogShelvesInvalidateOnDefinitionIndexAndDateChanges() {
 async function testCatalogShelfHttpAuthPaginationAndHotReload() {
     await fixture(async({worker, config}) => {
         const express = require('express'), Security = require('../server/core/Security'), ProfileAccess = require('../server/core/ProfileAccess');
-        Object.assign(config, {allowAnonymousAccess:false, opds:{enabled:true, user:'catalog', password:'catalog-fixture'}});
+        Object.assign(config, {allowAnonymousAccess:false, opds:{enabled:true, listAnnotations:false, user:'catalog', password:'catalog-fixture'}});
         worker.readingListStore = new (require('../server/core/ReadingListStore'))({...config, adminPassword:'fixture-admin'});
         const security = new Security(config); await security.init();
         const app = express(), page = makePage(worker);

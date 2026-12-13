@@ -130,6 +130,7 @@ pub(crate) struct Postings {
     ext: Table<Rc<str>>,
     source: Table<Rc<str>>,
     word_cache: [HashMap<String, Vec<usize>>; 2],
+    key: String,
     files: FileCounter,
     author_count: usize,
     book_count: usize,
@@ -224,24 +225,38 @@ impl Postings {
             partitions.add(id, deleted, author, series, title, projection)?;
         } else {
             if let Some(projection) = projection {
-                let mut key = String::new();
+                let mut key = std::mem::take(&mut self.key);
                 for root in projection.title_roots() {
                     key.clear();
                     key.push_str("title:");
                     key.push_str(root);
                     self.word.add_text(&key, id);
                 }
+                for root in projection.author_roots() {
+                    key.clear();
+                    key.push_str("author:");
+                    key.push_str(root);
+                    self.word.add_text(&key, id);
+                }
+                for root in projection.series_roots() {
+                    key.clear();
+                    key.push_str("series:");
+                    key.push_str(root);
+                    self.word.add_text(&key, id);
+                }
+                self.key = key;
             } else {
                 self.add_words("title", title, id, None);
+                self.add_words("author", author, id, Some(0));
+                self.add_words("series", series, id, Some(1));
             }
-            self.add_words("author", author, id, Some(0));
-            self.add_words("series", series, id, Some(1));
             let author = if author.is_empty() { EMPTY } else { author };
             for name in author.split(',') {
-                if !self.author.positions.contains_key(lower(name).as_ref()) {
+                let before = self.author.rows.len();
+                self.author.add_named(name, id, deleted, false);
+                if name.is_empty() || self.author.rows.len() > before {
                     self.author_count += 1;
                 }
-                self.author.add_named(name, id, deleted, false);
             }
             if author.contains(',') {
                 self.author.add_named(author, id, deleted, false);
@@ -266,6 +281,7 @@ impl Postings {
         directory: &Path,
         facets: &Path,
         packed_lookup: bool,
+        binary_labels: bool,
     ) -> Result<CountsSummary> {
         let mut author_count = self.author_count;
         let files = self.files.finish()?;
@@ -285,7 +301,7 @@ impl Postings {
             Ok(())
         }
         if let Some(partitions) = self.partitions {
-            (name_counts, author_count) = partitions.finish(directory)?;
+            (name_counts, author_count) = partitions.finish(directory, binary_labels)?;
         } else {
             for (name, table) in [
                 ("author", self.author),
@@ -297,6 +313,7 @@ impl Postings {
                     write_table(
                         directory,
                         name,
+                        binary_labels,
                         table.rows.iter().map(|row| {
                             let counts = row.counts.as_ref();
                             StagedPosting {
@@ -314,6 +331,55 @@ impl Postings {
                 }
             }
         }
+        trait FacetKey {
+            fn write_facet_key(&self, out: &mut impl Write) -> Result<()>;
+        }
+        impl FacetKey for Rc<str> {
+            fn write_facet_key(&self, out: &mut impl Write) -> Result<()> {
+                out.write_all(&[0u8])?;
+                out.write_all(&u32::try_from(self.len())?.to_le_bytes())?;
+                out.write_all(self.as_bytes())?;
+                Ok(())
+            }
+        }
+        impl FacetKey for i64 {
+            fn write_facet_key(&self, out: &mut impl Write) -> Result<()> {
+                out.write_all(&[1u8])?;
+                out.write_all(&self.to_le_bytes())?;
+                Ok(())
+            }
+        }
+        fn write_facet<K: Serialize + FacetKey>(
+            directory: &Path,
+            name: &str,
+            rows: &[Posting<K>],
+            binary: bool,
+        ) -> Result<()> {
+            let mut output =
+                BufWriter::with_capacity(128 * 1024, File::create_new(directory.join(name))?);
+            if binary {
+                output.write_all(crate::facets::FACET_MAGIC)?;
+                output.write_all(&u32::try_from(rows.len())?.to_le_bytes())?;
+                let mut chunk = [0u8; 4 * 4096];
+                for row in rows {
+                    output.write_all(&u32::try_from(row.id)?.to_le_bytes())?;
+                    row.value.write_facet_key(&mut output)?;
+                    output.write_all(&u32::try_from(row.book_ids.len())?.to_le_bytes())?;
+                    for part in row.book_ids.chunks(4096) {
+                        let mut offset = 0;
+                        for &id in part {
+                            chunk[offset..offset + 4].copy_from_slice(&id.to_le_bytes());
+                            offset += 4;
+                        }
+                        output.write_all(&chunk[..offset])?;
+                    }
+                }
+            } else {
+                serde_json::to_writer(&mut output, rows)?;
+            }
+            output.flush()?;
+            Ok(())
+        }
         for (name, table) in [
             ("genre", self.genre),
             ("lang", self.lang),
@@ -321,10 +387,10 @@ impl Postings {
             ("ext", self.ext),
             ("source", self.source),
         ] {
-            write(facets, name, &table.rows)?;
+            write_facet(facets, name, &table.rows, packed_lookup)?;
         }
-        write(facets, "del", &self.del.rows)?;
-        write(facets, "librate", &self.librate.rows)?;
+        write_facet(facets, "del", &self.del.rows, packed_lookup)?;
+        write_facet(facets, "librate", &self.librate.rows, packed_lookup)?;
         Ok(CountsSummary {
             files,
             author_count,
@@ -344,7 +410,11 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    fn snapshot(low_memory: bool, count: u32) -> (serde_json::Value, BTreeMap<String, Vec<u8>>) {
+    fn snapshot(
+        low_memory: bool,
+        binary_labels: bool,
+        count: u32,
+    ) -> (serde_json::Value, BTreeMap<String, Vec<u8>>) {
         let dir = tempfile::tempdir().unwrap();
         let mut postings = Postings::new(dir.path(), low_memory, true).unwrap();
         for i in 0..count {
@@ -363,7 +433,9 @@ mod tests {
             let projection = (i % 2 == 0).then(|| SearchProjection::from_book(&row));
             postings.add(&row, id, projection.as_ref()).unwrap();
         }
-        let counts = postings.save(dir.path(), dir.path(), true).unwrap();
+        let counts = postings
+            .save(dir.path(), dir.path(), true, binary_labels)
+            .unwrap();
         let files = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|file| {
@@ -379,17 +451,19 @@ mod tests {
 
     #[test]
     fn partitioned_and_memory_indexes_are_byte_identical() {
-        for count in [0, 1, 1000] {
-            let (expected, files) = snapshot(false, count);
-            let (actual, mut parts) = snapshot(true, count);
-            assert_eq!(actual, expected);
-            for (file, bytes) in files {
-                assert!(
-                    parts.remove(&file).unwrap() == bytes,
-                    "different index file {file}"
-                );
+        for binary_labels in [false, true] {
+            for count in [0, 1, 1000] {
+                let (expected, files) = snapshot(false, binary_labels, count);
+                let (actual, mut parts) = snapshot(true, binary_labels, count);
+                assert_eq!(actual, expected);
+                for (file, bytes) in files {
+                    assert!(
+                        parts.remove(&file).unwrap() == bytes,
+                        "different index file {file}"
+                    );
+                }
+                assert!(parts.is_empty());
             }
-            assert!(parts.is_empty());
         }
     }
 }

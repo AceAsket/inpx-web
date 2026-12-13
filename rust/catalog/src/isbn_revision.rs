@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -6,38 +5,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use crate::{Result, book_delivery::book_source, book_source::Folder, crypto_support::hex};
+use crate::{book_delivery::book_source, book_source::Folder, crypto_support::hex};
 use crate::{folder_inventory, isbn, library_sources::Source};
 
 type Location = (String, String, String);
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct IsbnInputs {
-    books: String,
-    locations: BTreeSet<Location>,
+    pub(crate) books: String,
+    pub(crate) locations: BTreeSet<Location>,
 }
 
 #[derive(Default)]
 pub(crate) struct IsbnInputBuilder {
     books: Sha256,
     locations: BTreeSet<Location>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct IsbnRow<'a> {
-    #[serde(default, borrow)]
-    ext: Cow<'a, str>,
-    #[serde(default, borrow)]
-    folder: Cow<'a, str>,
-    #[serde(default, borrow)]
-    file: Cow<'a, str>,
-    #[serde(default, borrow)]
-    source_id: Cow<'a, str>,
-    #[serde(default, borrow)]
-    source_lib_dir: Cow<'a, str>,
-    #[serde(default, borrow)]
-    isbn: Option<&'a RawValue>,
+    last_location: Option<Location>,
 }
 
 fn hash_bytes(hash: &mut Sha256, value: &[u8]) {
@@ -46,10 +29,20 @@ fn hash_bytes(hash: &mut Sha256, value: &[u8]) {
 }
 
 impl IsbnInputBuilder {
-    pub(crate) fn add(&mut self, id: u32, deleted: bool, record: &[u8]) -> Result<()> {
-        let row: IsbnRow = serde_json::from_slice(record)?;
-        let isbn = row
-            .isbn
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add(
+        &mut self,
+        id: u32,
+        deleted: bool,
+        ext: &str,
+        folder: &str,
+        file: &str,
+        source_id: &str,
+        source_lib_dir: &str,
+        isbn_raw: Option<&RawValue>,
+    ) {
+        let isbn = isbn_raw
+            .filter(|raw| raw.get().len() > 2 && raw.get().starts_with('"'))
             .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
         let numbers = isbn.as_deref().map(isbn::extract).unwrap_or_default();
         self.books.update(id.to_le_bytes());
@@ -60,25 +53,26 @@ impl IsbnInputBuilder {
         self.books.update([0xff]);
         if numbers.is_empty()
             && !deleted
-            && (row.ext.eq_ignore_ascii_case("fb2") || row.ext.eq_ignore_ascii_case("epub"))
+            && (ext.eq_ignore_ascii_case("fb2") || ext.eq_ignore_ascii_case("epub"))
         {
-            for value in [
-                &row.source_id,
-                &row.source_lib_dir,
-                &row.folder,
-                &row.file,
-                &row.ext,
-            ] {
+            for value in [source_id, source_lib_dir, folder, file, ext] {
                 hash_bytes(&mut self.books, value.as_bytes());
             }
-            self.locations.insert((
-                row.source_id.into_owned(),
-                row.source_lib_dir.into_owned(),
-                row.folder.into_owned(),
-            ));
+            let same_as_last = self
+                .last_location
+                .as_ref()
+                .is_some_and(|(s, d, f)| s == source_id && d == source_lib_dir && f == folder);
+            if !same_as_last {
+                let loc = (
+                    source_id.to_owned(),
+                    source_lib_dir.to_owned(),
+                    folder.to_owned(),
+                );
+                self.locations.insert(loc.clone());
+                self.last_location = Some(loc);
+            }
         }
         self.books.update([0xfe]);
-        Ok(())
     }
 
     pub(crate) fn finish(self) -> IsbnInputs {

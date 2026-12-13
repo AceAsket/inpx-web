@@ -206,10 +206,16 @@ async function testAlReaderXInlinePreview() {
         return {bookPreview:{annotation:'Описание <' + uid + '> & текст', publishedYear:uid === 'one' ? '2018' : ''}};
     };
     const req = value.request('series', {series:'=' + value.book.series, user:'reader'});
-    await page.body(req);
-    assert.strictEqual(calls.length, 0);
-    req.headers = {'user-agent':'AlReaderX'};
     req.opdsUser = {id:'reader'};
+    // Disabled globally: no client loads list annotations regardless of User-Agent.
+    page.config.opds = {...page.config.opds, listAnnotations:false};
+    const disabled = readXml(await page.body({...req, headers:{'user-agent':'AlReaderX'}}));
+    assert.strictEqual(calls.length, 0);
+    const disabledBook = disabled.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
+    assert.ok(!disabledBook.text('/dc:issued'), 'The INPX addition date is not the publication year');
+    assert.ok(!(disabledBook.text('/content') || '').includes('Описание'));
+    // Enabled globally: ordinary OPDS 1.2 clients (without AlReaderX User-Agent) get inline previews and 20-book pages.
+    page.config.opds = {...page.config.opds, listAnnotations:true};
     const first = readXml(await page.body(req));
     assert.strictEqual(calls.length, 20);
     const firstBook = first.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
@@ -225,13 +231,6 @@ async function testAlReaderXInlinePreview() {
     assert.strictEqual(calls.length, 21);
     assert.strictEqual(new Set(calls).size, 21);
     assert(second.$$array('feed/entry').some(entry => entry.text('/id') === 'book-21'));
-    page.config.opds = {...page.config.opds, listAnnotations:false};
-    const light = readXml(await page.body(req));
-    assert.equal(calls.length, 21);
-    const lightBook = light.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
-    assert.ok(!lightBook.text('/dc:issued'), 'The INPX addition date is not the publication year');
-    assert.equal(he.decode(lightBook.text('/content')), 'Серия: Мир & «Полдень» · Том 2');
-    assert.deepEqual(lightBook.$$array('/link').map(link => link.attrs()), links);
 }
 
 module.exports = [testAlReaderXInlinePreview, testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,

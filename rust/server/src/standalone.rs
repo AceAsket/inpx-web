@@ -5,6 +5,7 @@ use std::fs::File;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hyper::body::{Bytes, Incoming};
@@ -184,6 +185,43 @@ impl Args {
     }
 }
 
+/// Best-effort pre-runtime check of whether standalone startup will run in low-memory mode.
+/// Used only to size the Tokio thread pool before the runtime starts; normal mode keeps defaults.
+pub(crate) fn startup_low_memory(args: &[OsString]) -> bool {
+    if let Some(explicit) = env_bool("INPX_LOW_MEMORY_MODE") {
+        return explicit;
+    }
+    let Ok(parsed) = Args::parse(args) else {
+        return false;
+    };
+    if parsed.help || parsed.version {
+        return false;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(exec_dir) = executable.parent() else {
+        return false;
+    };
+    let default_data = parsed
+        .nonempty("--data-dir")
+        .or_else(|| parsed.nonempty("--app-dir"))
+        .map_or_else(|| exec_dir.join(".inpx-web"), PathBuf::from);
+    let file = parsed
+        .nonempty("--config")
+        .map_or_else(|| default_data.join("config.json"), PathBuf::from);
+    let config: Value = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    if let Some(explicit) = config["lowMemoryMode"].as_bool() {
+        return explicit;
+    }
+    let (cpu, memory) = diagnostics::hardware();
+    resources::Policy::new(cpu, memory, &config)
+        .is_ok_and(|policy| settings::low_memory(&config, policy.selected.id))
+}
+
 pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     let args = Args::parse(args)?;
     if args.version {
@@ -350,6 +388,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     let index_files = settings.index_files(&config, policy.selected.id);
     let compact = index_files.low_memory;
     resources::configure_memory_pages(compact);
+    inpx_catalog::book_archive::set_low_memory_temp_dir(compact.then(|| data.join("tmp")));
     let read_cache = index::read_cache_bytes(&config, index_files.low_memory, memory);
     let index = index::Index::new(
         index_files,
@@ -1098,6 +1137,14 @@ impl State {
             let Ok(permit) = self.opds_slots.clone().try_acquire_owned() else {
                 return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
             };
+            struct CancelOnDrop(Arc<AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(cancelled.clone());
             let state = self.clone();
             let response = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -1141,19 +1188,59 @@ impl State {
                     &grant,
                     reading.as_ref(),
                     &default_restriction,
-                    |rows| {
+                    |rows, is_list| {
+                        const OPDS_LIST_PREVIEW_BUDGET: Duration = Duration::from_secs(4);
+                        const OPDS_LIST_SOLID_SCAN_LOW: u64 = 32 * 1024 * 1024;
+                        const OPDS_LIST_SOLID_SCAN_NORMAL: u64 = 64 * 1024 * 1024;
                         let books: Vec<_> = rows
                             .into_iter()
                             .filter_map(|row| serde_json::from_value(row).ok())
                             .collect();
+                        let deadline = is_list.then(|| Instant::now() + OPDS_LIST_PREVIEW_BUDGET);
+                        let solid_scan_limit = is_list.then_some(
+                            if inpx_catalog::book_archive::is_low_memory_mode() {
+                                OPDS_LIST_SOLID_SCAN_LOW
+                            } else {
+                                OPDS_LIST_SOLID_SCAN_NORMAL
+                            },
+                        );
+                        let limits = inpx_catalog::book_preview::PagePreviewLimits {
+                            deadline,
+                            solid_scan_limit,
+                            cancelled: Some(cancelled.as_ref()),
+                            best_effort: is_list,
+                        };
                         state
                             .downloads
                             .local_books
                             .previews
-                            .read_page(&books, &sources, || {
-                                let slot = tokio::runtime::Handle::current()
-                                    .block_on(state.socket.previews.take())
-                                    .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+                            .read_page_limited(&books, &sources, &limits, || {
+                                if cancelled.load(Ordering::Relaxed) {
+                                    return Err(std::io::Error::from(
+                                        std::io::ErrorKind::TimedOut,
+                                    )
+                                    .into());
+                                }
+                                let handle = tokio::runtime::Handle::current();
+                                let slot = if let Some(until) = deadline {
+                                    let remaining = until.saturating_duration_since(Instant::now());
+                                    if remaining.is_zero() {
+                                        return Err(std::io::Error::from(
+                                            std::io::ErrorKind::TimedOut,
+                                        )
+                                        .into());
+                                    }
+                                    handle
+                                        .block_on(tokio::time::timeout(
+                                            remaining,
+                                            state.socket.previews.take(),
+                                        ))
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    handle.block_on(state.socket.previews.take())
+                                }
+                                .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
                                 let permit = state.resources.acquire(resources::Kind::Archives)?;
                                 Ok((slot, permit))
                             })

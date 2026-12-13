@@ -182,6 +182,13 @@ impl Covers {
         }
     }
 
+    pub fn embedded_file(&self, path: &Path, cache: &Path) -> Result<Option<Image>> {
+        match Document::read_cover_bytes(path)? {
+            Some(bytes) => self.browser_image(bytes, cache, COVER_LIMIT),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn browser_image(
         &self,
         bytes: Vec<u8>,

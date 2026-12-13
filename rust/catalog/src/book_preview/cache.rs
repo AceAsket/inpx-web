@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,22 @@ struct Key {
 pub struct OpdsPreview {
     pub annotation: String,
     pub published_year: Option<u16>,
+}
+
+#[derive(Default)]
+pub struct PagePreviewLimits<'a> {
+    pub deadline: Option<Instant>,
+    pub solid_scan_limit: Option<u64>,
+    pub cancelled: Option<&'a AtomicBool>,
+    pub best_effort: bool,
+}
+
+impl PagePreviewLimits<'_> {
+    fn stopped(&self) -> bool {
+        self.cancelled
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self.deadline.is_some_and(|until| Instant::now() >= until)
+    }
 }
 
 #[derive(Default)]
@@ -277,6 +294,16 @@ impl AnnotationCache {
         sources: &[Source],
         acquire: impl Fn() -> Result<P>,
     ) -> Result<HashMap<String, OpdsPreview>> {
+        self.read_page_limited(books, sources, &PagePreviewLimits::default(), acquire)
+    }
+
+    pub fn read_page_limited<P>(
+        &self,
+        books: &[Book],
+        sources: &[Source],
+        limits: &PagePreviewLimits<'_>,
+        acquire: impl Fn() -> Result<P>,
+    ) -> Result<HashMap<String, OpdsPreview>> {
         let mut result = HashMap::new();
         let mut folders = HashMap::new();
         for book in books {
@@ -297,6 +324,7 @@ impl AnnotationCache {
                 });
         }
         let mut archives = HashMap::new();
+        let mut loose_pending = Vec::new();
         for ((root, name), members) in folders {
             let Ok(folder) = Folder::resolve(root, name) else {
                 continue;
@@ -310,15 +338,46 @@ impl AnnotationCache {
                     .extend(members);
             } else {
                 for member in members {
-                    if let Ok(input) = folder.open(member.name)
-                        && let Some(data) = self.read_input(input, member.format, &acquire)?
-                    {
-                        result.insert(member.uid.to_owned(), data);
+                    let Ok(input) = folder.open(member.name) else {
+                        continue;
+                    };
+                    let entry = self.input_entry(&input, member.format);
+                    let cached_hit = {
+                        let cached = entry.lock().expect("cached annotation");
+                        (!cached.needs_read()).then(|| cached.result())
+                    };
+                    if let Some(hit) = cached_hit {
+                        if let Some(data) = hit {
+                            result.insert(member.uid.to_owned(), data);
+                        }
+                    } else {
+                        loose_pending.push((member.uid, input, member.format, entry));
                     }
                 }
             }
         }
+        for (uid, input, format, entry) in loose_pending {
+            if limits.stopped() {
+                break;
+            }
+            let _permit = match acquire() {
+                Ok(permit) => permit,
+                Err(_) if limits.best_effort => break,
+                Err(error) => return Err(error),
+            };
+            if limits.stopped() {
+                break;
+            }
+            let mut cached = entry.lock().expect("cached annotation");
+            if cached.needs_read() {
+                *cached = Cached::from_read(preview(input, format));
+            }
+            if let Some(data) = cached.result() {
+                result.insert(uid.to_owned(), data);
+            }
+        }
         let mut pending = Vec::new();
+        let mut archive_reads = Vec::new();
         for (path, (folder, books)) in archives {
             let Ok(file) = folder.open_archive() else {
                 continue;
@@ -342,10 +401,24 @@ impl AnnotationCache {
                     reads.push((member, entry));
                 }
             }
-            if reads.is_empty() {
-                continue;
+            if !reads.is_empty() {
+                archive_reads.push((path, file, reads));
             }
-            let _permit = acquire()?;
+        }
+        let scan_limit = limits.solid_scan_limit.unwrap_or(u64::MAX);
+        let stopped = || limits.stopped();
+        for (path, file, mut reads) in archive_reads {
+            if stopped() {
+                break;
+            }
+            let _permit = match acquire() {
+                Ok(permit) => permit,
+                Err(_) if limits.best_effort => break,
+                Err(error) => return Err(error),
+            };
+            if stopped() {
+                break;
+            }
             // Overlapping pages must acquire locks in the same order, once per entry.
             reads.sort_unstable_by_key(|(_, entry)| Arc::as_ptr(entry));
             reads.dedup_by_key(|(_, entry)| Arc::as_ptr(entry));
@@ -360,15 +433,21 @@ impl AnnotationCache {
             if members.is_empty() {
                 continue;
             }
-            let extraction =
-                crate::book_archive::visit_preview_members(&path, file, &members, |i, reader| {
+            let extraction = crate::book_archive::visit_preview_members_limited(
+                &path,
+                file,
+                &members,
+                scan_limit,
+                &stopped,
+                |i, reader| {
                     *slots[i] = match reader {
                         Ok(member) => {
                             Cached::from_read(super::member_preview(members[i].1, member))
                         }
                         Err(error) => Cached::failed(error),
                     }
-                });
+                },
+            );
             if let Err(error) = extraction {
                 // The archive directory itself could not be opened.
                 for mut slot in slots {
@@ -530,6 +609,76 @@ mod tests {
                 expected
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn read_page_limited_respects_deadline_and_cancel_while_preserving_cache_hits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sources = [Source {
+            kind: None,
+            id: "local".into(),
+            name: "Library".into(),
+            inpx: PathBuf::new(),
+            inpx_file: PathBuf::new(),
+            lib_dir: dir.path().into(),
+            remote: false,
+            enabled: true,
+        }];
+        let mut books = Vec::new();
+        for i in 1..=3 {
+            fs::write(
+                dir.path().join(format!("book{i}.fb2")),
+                format!(
+                    "<FictionBook><description><title-info><annotation><p>Text {i}</p></annotation></title-info></description></FictionBook>"
+                ),
+            )?;
+            books.push(serde_json::from_value::<Book>(json!({
+                "_uid": format!("u{i}"), "folder": "", "file": format!("book{i}"), "ext": "fb2"
+            }))?);
+        }
+        let cache = AnnotationCache::default();
+        // Warm only book 2 into the cache.
+        assert_eq!(
+            cache.read(&books[1], &sources, || Ok(()))?.unwrap().annotation,
+            "Text 2"
+        );
+        // Cancelled request still returns the warm cache hit and skips uncached reads.
+        let cancelled = AtomicBool::new(true);
+        let hits = cache.read_page_limited::<()>(
+            &books,
+            &sources,
+            &PagePreviewLimits {
+                deadline: None,
+                solid_scan_limit: None,
+                cancelled: Some(&cancelled),
+                best_effort: true,
+            },
+            || panic!("cancelled read_page must not acquire archive permits"),
+        )?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits["u2"].annotation, "Text 2");
+
+        // Expired deadline + best_effort also returns cache hit and leaves unread books Pending.
+        let expired = cache.read_page_limited::<()>(
+            &books,
+            &sources,
+            &PagePreviewLimits {
+                deadline: Some(Instant::now() - Duration::from_secs(1)),
+                solid_scan_limit: None,
+                cancelled: None,
+                best_effort: true,
+            },
+            || panic!("expired deadline must not acquire archive permits"),
+        )?;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired["u2"].annotation, "Text 2");
+
+        // Subsequent normal read still reads the previously skipped books cleanly.
+        let full = cache.read_page(&books, &sources, || Ok(()))?;
+        assert_eq!(full.len(), 3);
+        assert_eq!(full["u1"].annotation, "Text 1");
+        assert_eq!(full["u3"].annotation, "Text 3");
         Ok(())
     }
 }

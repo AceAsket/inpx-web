@@ -168,11 +168,12 @@ class BasePage {
     }
 
     pageSize(req, fallback) {
-        return inlinePreviews.enabled(req, this.config?.opdsVersion) ? inlinePreviews.pageSize : fallback;
+        return inlinePreviews.enabled(this.config, this.config?.opdsVersion) ? inlinePreviews.pageSize : fallback;
     }
 
     makeBody(content, req) {
-        if (inlinePreviews.enabled(req, this.config?.opdsVersion) && this.id !== 'book'
+        if (inlinePreviews.enabled(this.config, this.config?.opdsVersion) && this.id !== 'book'
+            && typeof this.webWorker?.getGenreTree === 'function'
             && content.entry?.some(entry => entry[require('./JsonFeed').bookRecord])) {
             return inlinePreviews.prepare(content, req, this).then(prepared => this.renderBody(prepared, req));
         }

@@ -142,11 +142,22 @@ mod tests {
 }
 
 pub(crate) fn normalize_key(value: &str) -> String {
-    lower(value.trim_matches(js_whitespace))
-        .split(js_whitespace)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(value.len());
+    append_normalized_key(&mut out, value);
+    out
+}
+
+fn append_normalized_key(out: &mut String, value: &str) {
+    let trimmed = value.trim_matches(js_whitespace);
+    let lowered = lower(trimmed);
+    let mut first = true;
+    for part in lowered.split(js_whitespace).filter(|part| !part.is_empty()) {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(part);
+    }
 }
 
 #[derive(Serialize)]
@@ -176,9 +187,20 @@ impl SearchProjection {
         let physical = if !libid.is_empty() && folder.is_empty() && file.is_empty() {
             format!("libid:{source}:{}:{libid}:{ext}", field(row, "sourcelib"))
         } else {
-            let parts =
-                [source, folder, file, ext, &number(row, "insno").to_string()].map(normalize_key);
-            format!("file:{}", parts.join("|"))
+            use std::fmt::Write as _;
+            let mut out =
+                String::with_capacity(16 + source.len() + folder.len() + file.len() + ext.len());
+            out.push_str("file:");
+            append_normalized_key(&mut out, source);
+            out.push('|');
+            append_normalized_key(&mut out, folder);
+            out.push('|');
+            append_normalized_key(&mut out, file);
+            out.push('|');
+            append_normalized_key(&mut out, ext);
+            out.push('|');
+            let _ = write!(&mut out, "{}", number(row, "insno"));
+            out
         };
         let score = if number(row, "del") == 0 { 1000.0 } else { 0.0 }
             + number(row, "librate") as f64 * 100.0
@@ -189,6 +211,22 @@ impl SearchProjection {
             physical,
             score,
         }
+    }
+
+    pub(crate) fn author_roots(&self) -> impl Iterator<Item = &str> {
+        self.words[0]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| pair[1].as_str())
+    }
+
+    pub(crate) fn series_roots(&self) -> impl Iterator<Item = &str> {
+        self.words[1]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| pair[1].as_str())
     }
 
     pub(crate) fn title_roots(&self) -> impl Iterator<Item = &str> {

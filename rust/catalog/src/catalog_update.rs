@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -46,6 +47,8 @@ pub struct UpdateRequest {
     exclude_authors: HashSet<String>,
     #[serde(skip)]
     record_filter: Option<Filter>,
+    #[serde(skip)]
+    binary_labels: bool,
 }
 
 impl UpdateRequest {
@@ -69,6 +72,7 @@ impl UpdateRequest {
             include_authors,
             exclude_authors,
             record_filter,
+            binary_labels: true,
         }
     }
 
@@ -506,18 +510,21 @@ impl Previous {
         &self,
         map: &HashMap<[u8; 16], Option<usize>>,
         key: Option<[u8; 16]>,
-        seen: &HashSet<Box<str>>,
-    ) -> Option<usize> {
-        let index = key.and_then(|key| map.get(&key).copied().flatten())?;
+        has_seen: &impl Fn(&str) -> Result<bool>,
+    ) -> Result<Option<usize>> {
+        let Some(index) = key.and_then(|key| map.get(&key).copied().flatten()) else {
+            return Ok(None);
+        };
         if self.reserved_exact.get(index).copied().unwrap_or(false)
             || self.books[index].retained
-            || seen.contains(self.books[index].uid.as_ref())
+            || has_seen(self.books[index].uid.as_ref())?
         {
-            return None;
+            return Ok(None);
         }
-        Some(index)
+        Ok(Some(index))
     }
 
+    #[cfg(test)]
     fn identify(
         &self,
         parsed: &str,
@@ -526,35 +533,58 @@ impl Previous {
         is_folder: bool,
         seen: &HashSet<Box<str>>,
     ) -> (String, Option<usize>) {
+        self.identify_with(parsed, identity, fallbacks, is_folder, |uid| {
+            Ok(seen.contains(uid))
+        })
+        .expect("in-memory seen lookup")
+    }
+
+    fn identify_with(
+        &self,
+        parsed: &str,
+        identity: &str,
+        fallbacks: &FallbackKeys,
+        is_folder: bool,
+        has_seen: impl Fn(&str) -> Result<bool>,
+    ) -> Result<(String, Option<usize>)> {
         let (by_uid, uid_matches, prior) = self.match_exact(parsed, identity);
         if let Some(index) = prior
             && !self.books[index].retained
-            && !seen.contains(self.books[index].uid.as_ref())
+            && !has_seen(self.books[index].uid.as_ref())?
         {
-            return (self.books[index].uid.to_string(), Some(index));
+            return Ok((self.books[index].uid.to_string(), Some(index)));
         }
         if prior.is_none() {
             let fallback = if is_folder {
-                self.resolve_fallback(&self.fallback_folder, fallbacks.folder_rel, seen)
-                    .or_else(|| {
-                        self.resolve_fallback(&self.fallback_file, fallbacks.file_size, seen)
-                    })
+                match self.resolve_fallback(&self.fallback_folder, fallbacks.folder_rel, &has_seen)?
+                {
+                    Some(index) => Some(index),
+                    None => self.resolve_fallback(
+                        &self.fallback_file,
+                        fallbacks.file_size,
+                        &has_seen,
+                    )?,
+                }
             } else {
-                self.resolve_fallback(&self.fallback_libid, fallbacks.libid, seen)
-                    .or_else(|| {
-                        self.resolve_fallback(&self.fallback_file, fallbacks.file_size, seen)
-                    })
+                match self.resolve_fallback(&self.fallback_libid, fallbacks.libid, &has_seen)? {
+                    Some(index) => Some(index),
+                    None => self.resolve_fallback(
+                        &self.fallback_file,
+                        fallbacks.file_size,
+                        &has_seen,
+                    )?,
+                }
             };
             if let Some(index) = fallback {
-                return (self.books[index].uid.to_string(), Some(index));
+                return Ok((self.books[index].uid.to_string(), Some(index)));
             }
         }
         if !identity.is_empty() {
             if !self.physical.contains_key(identity)
-                && !seen.contains(identity)
+                && !has_seen(identity)?
                 && !self.by_uid.contains_key(identity)
             {
-                return (identity.into(), None);
+                return Ok((identity.into(), None));
             }
             if by_uid.is_some() && !uid_matches {
                 let mut hash = Sha256::new();
@@ -568,10 +598,10 @@ impl Previous {
                     .get(variant.as_str())
                     .copied()
                     .filter(|&i| self.books[i].identity.as_ref() == identity);
-                return (variant, prior);
+                return Ok((variant, prior));
             }
         }
-        (parsed.into(), None)
+        Ok((parsed.into(), None))
     }
 }
 
@@ -598,6 +628,41 @@ fn row_passes_filters(request: &UpdateRequest, row: &Record) -> Result<bool> {
     Ok(true)
 }
 
+enum SeenUids {
+    // On a fresh base store every accepted UID is written into `store.uids` right away.
+    // Checking a 64-bit hash first avoids heap-allocating every UID string, and any hit
+    // verifies exact membership in `store.uids`.
+    Hashed {
+        state: RandomState,
+        hashes: HashSet<u64>,
+    },
+    Exact(HashSet<Box<str>>),
+}
+
+impl SeenUids {
+    fn contains(&self, uid: &str, store: &BookStoreWriter<'_>) -> Result<bool> {
+        match self {
+            Self::Hashed { state, hashes } => {
+                Ok(hashes.contains(&state.hash_one(uid)) && store.has_uid(uid)?)
+            }
+            Self::Exact(set) => Ok(set.contains(uid)),
+        }
+    }
+
+    fn insert(&mut self, uid: &str, store: &BookStoreWriter<'_>) -> Result<bool> {
+        match self {
+            Self::Hashed { state, hashes } => {
+                if hashes.insert(state.hash_one(uid)) {
+                    Ok(true)
+                } else {
+                    Ok(!store.has_uid(uid)?)
+                }
+            }
+            Self::Exact(set) => Ok(set.insert(Box::from(uid))),
+        }
+    }
+}
+
 struct ChangedBook {
     uid: String,
     raw: Box<RawValue>,
@@ -608,9 +673,10 @@ struct Import<'a> {
     previous: Previous,
     new_count: usize,
     changed_ids: Vec<u32>,
-    seen: HashSet<Box<str>>,
+    seen: SeenUids,
     changes: HashMap<u32, ChangedBook>,
     postings: Postings,
+    serialized: Vec<u8>,
 }
 
 impl Import<'_> {
@@ -674,9 +740,11 @@ impl Import<'_> {
         if !identity.is_empty() {
             row.insert("_legacyUid".into(), parsed.as_str().into());
         }
-        let (uid, prior) = self
-            .previous
-            .identify(&parsed, &identity, &fallbacks, folder, &self.seen);
+        let (uid, prior) =
+            self.previous
+                .identify_with(&parsed, &identity, &fallbacks, folder, |uid| {
+                    self.seen.contains(uid, store)
+                })?;
         if uid != parsed {
             row.insert("_uid".into(), uid.as_str().into());
         }
@@ -688,7 +756,7 @@ impl Import<'_> {
         let id = match prior {
             Some(index) => {
                 let old = &mut self.previous.books[index];
-                if old.retained || self.seen.contains(uid.as_str()) {
+                if old.retained || self.seen.contains(uid.as_str(), store)? {
                     return Ok(());
                 }
                 old.retained = true;
@@ -700,7 +768,7 @@ impl Import<'_> {
                     .by_uid
                     .get(uid.as_str())
                     .is_some_and(|&i| self.previous.books[i].retained)
-                    || !self.seen.insert(Box::from(uid.as_str()))
+                    || !self.seen.insert(uid.as_str(), store)?
                 {
                     return Ok(());
                 }
@@ -714,12 +782,13 @@ impl Import<'_> {
                 id
             }
         };
-        let mut serialized = if folder {
-            serde_json::to_string(&FolderRow(&row))?
+        self.serialized.clear();
+        if folder {
+            serde_json::to_writer(&mut self.serialized, &FolderRow(&row))?;
         } else {
-            serde_json::to_string(&row)?
-        };
-        let hash: [u8; 32] = Sha256::digest(serialized.as_bytes()).into();
+            serde_json::to_writer(&mut self.serialized, &row)?;
+        }
+        let hash: [u8; 32] = Sha256::digest(&self.serialized).into();
         let changed = prior.is_none_or(|i| self.previous.books[i].hash != Some(hash));
         if changed {
             if let Some(position) = prior {
@@ -730,11 +799,11 @@ impl Import<'_> {
         let projection = (changed || !store.is_patch())
             .then(|| projection.unwrap_or_else(|| SearchProjection::from_book(&row)));
         if let Some(projection) = &projection {
-            serialized.pop();
-            write_json_suffix(&mut serialized, &hex(&hash), id)?;
-            store.add(id, &uid, &serialized, projection)?;
+            self.serialized.pop();
+            write_json_suffix(&mut self.serialized, &hex(&hash), id)?;
+            store.add_bytes(id, &uid, &self.serialized, projection)?;
             if changed && !self.request.native_catalogue {
-                let raw = RawValue::from_string(serialized)?;
+                let raw = RawValue::from_string(String::from_utf8(self.serialized.clone())?)?;
                 self.changes.insert(id, ChangedBook { uid, raw });
             }
         }
@@ -778,8 +847,7 @@ impl Serialize for FolderRow<'_> {
     }
 }
 
-fn write_json_suffix(row: &mut String, hash: &str, id: u32) -> Result<()> {
-    use std::fmt::Write;
+fn write_json_suffix(row: &mut Vec<u8>, hash: &str, id: u32) -> Result<()> {
     write!(row, ",\"_recordHash\":\"{hash}\",\"id\":{id}}}")?;
     Ok(())
 }
@@ -797,6 +865,7 @@ fn report_source(
 }
 
 const ARCHIVE_BATCH_SIZE: usize = 512;
+const LOW_MEMORY_BATCH_SIZE: usize = 128;
 
 enum ArchiveBatch {
     File(String),
@@ -807,8 +876,9 @@ fn read_archive_batches(
     mut archive: Archive<BufReader<File>>,
     sender: SyncSender<ArchiveBatch>,
     projection_source: Option<&str>,
+    batch_size: usize,
 ) -> std::result::Result<Info, String> {
-    let mut batch = Vec::with_capacity(ARCHIVE_BATCH_SIZE);
+    let mut batch = Vec::with_capacity(batch_size);
     let send = |event| {
         sender
             .send(event)
@@ -818,7 +888,7 @@ fn read_archive_batches(
         if !rows.is_empty() {
             send(ArchiveBatch::Records(std::mem::replace(
                 rows,
-                Vec::with_capacity(ARCHIVE_BATCH_SIZE),
+                Vec::with_capacity(batch_size),
             )))?;
         }
         Ok(())
@@ -834,7 +904,7 @@ fn read_archive_batches(
                     let projection =
                         projection_source.map(|source| SearchProjection::for_source(&row, source));
                     batch.push((row, projection));
-                    if batch.len() == ARCHIVE_BATCH_SIZE {
+                    if batch.len() == batch_size {
                         flush(&mut batch)?;
                     }
                 }
@@ -870,15 +940,22 @@ fn scan_archive(
     let mut last = Instant::now();
     let mut file_name = String::new();
     std::thread::scope(|scope| {
-        let (sender, receiver) = sync_channel(4);
-        // With a filter, build the search fields only for books that survive it.
         let request = import.request;
+        let (batch_size, depth) = if request.low_memory {
+            (LOW_MEMORY_BATCH_SIZE, 2)
+        } else {
+            (ARCHIVE_BATCH_SIZE, 4)
+        };
+        let (sender, receiver) = sync_channel(depth);
+        // With a filter, build the search fields only for books that survive it.
         let projection_source = (!store.is_patch()
             && request.record_filter.is_none()
             && request.include_authors.is_none()
             && request.exclude_authors.is_empty())
         .then_some(source.id.as_str());
-        let reading = scope.spawn(move || read_archive_batches(archive, sender, projection_source));
+        let reading = scope.spawn(move || {
+            read_archive_batches(archive, sender, projection_source, batch_size)
+        });
         let imported = (|| -> Result<()> {
             for batch in &receiver {
                 match batch {
@@ -1025,15 +1102,24 @@ pub(crate) fn prepare_update_reporting<'a>(
         None
     };
     let previous_count = previous.books.len();
+    let seen = if previous_count == 0 && request.previous_generation.is_none() {
+        SeenUids::Hashed {
+            state: RandomState::new(),
+            hashes: HashSet::new(),
+        }
+    } else {
+        SeenUids::Exact(HashSet::new())
+    };
     let mut caches = CacheStaging::new(directory);
     let mut import = Import {
         request,
         previous,
         new_count: 0,
         changed_ids: Vec::new(),
-        seen: HashSet::new(),
+        seen,
         changes: HashMap::new(),
         postings: Postings::new(directory, request.low_memory, request.native_catalogue)?,
+        serialized: Vec::with_capacity(1024),
     };
     let (parser_infos, recs_loaded, records_removed) = write_store(
         directory,
@@ -1117,11 +1203,25 @@ pub(crate) fn prepare_update_reporting<'a>(
         let unchanged = |row: &&OldBook| row.retained && !row.changed;
         let mut kept: Vec<u32> = match native_order {
             Some(order) => {
-                let existing: HashSet<_> =
-                    books.iter().filter(unchanged).map(|row| row.id).collect();
+                let max_id = books
+                    .iter()
+                    .filter(unchanged)
+                    .map(|row| row.id as usize)
+                    .max()
+                    .unwrap_or(0);
+                let mut existing = vec![0u64; (max_id + 1).div_ceil(64)];
+                for row in books.iter().filter(unchanged) {
+                    let id = row.id as usize;
+                    existing[id >> 6] |= 1u64 << (id & 63);
+                }
                 order
                     .into_iter()
-                    .filter(|id| existing.contains(id))
+                    .filter(|&id| {
+                        let idx = id as usize;
+                        existing
+                            .get(idx >> 6)
+                            .is_some_and(|word| word & (1u64 << (idx & 63)) != 0)
+                    })
                     .collect()
             }
             None => books.iter().filter(unchanged).map(|row| row.id).collect(),
@@ -1173,7 +1273,12 @@ pub(crate) fn prepare_update_reporting<'a>(
     } else {
         posting_path.clone()
     };
-    let counts = postings.save(&posting_path, &facet_path, request.native_catalogue)?;
+    let counts = postings.save(
+        &posting_path,
+        &facet_path,
+        request.native_catalogue,
+        request.binary_labels,
+    )?;
     caches.finish()?;
     Ok(UpdateSummary {
         parser_infos,

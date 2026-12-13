@@ -4,9 +4,10 @@ const {bookRecord} = require('./JsonFeed');
 const {year} = require('../../../shared/BookPreview');
 
 const pageSize = 20;
+const listPreviewBudgetMs = 4000;
 
-function enabled(req, version) {
-    return version !== 2 && /^AlReaderX(?:[ /]|$)/i.test(req?.headers?.['user-agent'] || '');
+function enabled(config, version) {
+    return Boolean(config) && version !== 2 && config.opds?.listAnnotations !== false;
 }
 
 async function prepare(content, req, page) {
@@ -29,6 +30,7 @@ async function prepare(content, req, page) {
 
     const restriction = await page.getRestriction(req);
     const {genreMap} = await page.getGenres(restriction);
+    const deadline = Date.now() + listPreviewBudgetMs;
     const result = [];
     for (const entry of entries) {
         const book = entry[bookRecord];
@@ -39,7 +41,9 @@ async function prepare(content, req, page) {
         if (!profileGenres.allowsBook(restriction, book)) continue;
         let annotation = '';
         let issued = year(book.publishedYear) || year(book.year);
-        if (page.config.opds?.listAnnotations !== false && !page.webWorker.remoteLib && /^(fb2|epub)$/i.test(book.ext)) {
+        if (page.config?.opds?.listAnnotations !== false && !page.webWorker.remoteLib
+            && typeof page.webWorker.getBookPreview === 'function'
+            && /^(fb2|epub)$/i.test(book.ext) && !req?.destroyed && Date.now() < deadline) {
             try {
                 const {bookPreview} = await page.webWorker.getBookPreview(entry.id, restriction);
                 annotation = bookPreview.annotation;

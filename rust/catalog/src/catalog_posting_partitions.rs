@@ -10,9 +10,7 @@ use std::rc::Rc;
 
 use tempfile::TempDir;
 
-use super::{
-    Counts, EMPTY, Result, SearchProjection, SmallVec, StagedPosting, Table, lower, words,
-};
+use super::{EMPTY, Result, SearchProjection, StagedPosting, Table, lower, words};
 use crate::lookup_staging::write_stream;
 
 const N: usize = 32;
@@ -29,6 +27,7 @@ pub(super) struct Partitions {
     writers: Vec<Option<BufWriter<File>>>,
     ordinal: u64,
     key: String,
+    empty_series: Option<(u64, u32, u32)>,
 }
 
 impl Partitions {
@@ -41,6 +40,7 @@ impl Partitions {
             writers: (0..N).map(|_| None).collect(),
             ordinal: 0,
             key: String::new(),
+            empty_series: None,
         })
     }
 
@@ -78,27 +78,47 @@ impl Partitions {
         if author_name.contains(',') {
             self.record(AUTHOR, author_name, id, deleted)?;
         }
-        self.record(SERIES, series, id, deleted)?;
+        if series.is_empty() || series == EMPTY {
+            let entry = self.empty_series.get_or_insert((self.ordinal, 0, 0));
+            if deleted {
+                entry.2 += 1;
+            } else {
+                entry.1 += 1;
+            }
+            self.ordinal += 1;
+        } else {
+            self.record(SERIES, series, id, deleted)?;
+        }
         self.record(TITLE, title, id, deleted)?;
         let mut key = std::mem::take(&mut self.key);
-        for (prefix, value) in [("title:", title), ("author:", author), ("series:", series)] {
-            let mut add = |root: &str| {
+        if let Some(projection) = projection {
+            for root in projection.title_roots() {
                 key.clear();
-                key.push_str(prefix);
+                key.push_str("title:");
                 key.push_str(root);
-                self.record(WORD, &key, id, false)
-            };
-            if prefix == "title:"
-                && let Some(projection) = projection
-            {
-                for root in projection.title_roots() {
-                    add(root)?;
-                }
-            } else {
+                self.record(WORD, &key, id, false)?;
+            }
+            for root in projection.author_roots() {
+                key.clear();
+                key.push_str("author:");
+                key.push_str(root);
+                self.record(WORD, &key, id, false)?;
+            }
+            for root in projection.series_roots() {
+                key.clear();
+                key.push_str("series:");
+                key.push_str(root);
+                self.record(WORD, &key, id, false)?;
+            }
+        } else {
+            for (prefix, value) in [("title:", title), ("author:", author), ("series:", series)] {
                 let mut result = Ok(());
                 words(value, |_, root| {
                     if result.is_ok() {
-                        result = add(root);
+                        key.clear();
+                        key.push_str(prefix);
+                        key.push_str(root);
+                        result = self.record(WORD, &key, id, false);
                     }
                 });
                 result?;
@@ -108,7 +128,11 @@ impl Partitions {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, output: &Path) -> Result<([usize; 4], usize)> {
+    pub(super) fn finish(
+        mut self,
+        output: &Path,
+        binary_labels: bool,
+    ) -> Result<([usize; 4], usize)> {
         let mut parts = Vec::new();
         for (part, slot) in self.writers.iter_mut().enumerate() {
             if let Some(mut writer) = slot.take() {
@@ -124,8 +148,12 @@ impl Partitions {
             authors += aggregate(&path, dir, part, &mut sizes)?;
             fs::remove_file(path)?;
         }
-        for (table, size) in TABLES.into_iter().zip(sizes) {
-            merge(dir, &parts, output, table, size)?;
+        if self.empty_series.is_some() {
+            sizes[SERIES] += 1;
+        }
+        for (i, (table, size)) in TABLES.into_iter().zip(sizes).enumerate() {
+            let extra = (i == SERIES).then_some(self.empty_series).flatten();
+            merge(dir, &parts, output, table, size, binary_labels, extra)?;
         }
         Ok((sizes, authors))
     }
@@ -172,9 +200,21 @@ fn aggregate(path: &Path, dir: &Path, part: usize, sizes: &mut [usize; 4]) -> Re
             File::create_new(dir.join(format!("{}-{part}", TABLES[i])))?,
         );
         for (ordinal, row) in ordinals.into_iter().zip(table.rows) {
+            let (name, active, deleted) = match row.counts.as_ref() {
+                Some(counts) => (counts.name.as_str(), counts.book_count, counts.book_del_count),
+                None => ("", 0, 0),
+            };
             run.write_all(&ordinal.to_le_bytes())?;
-            serde_json::to_writer(&mut run, &(row.value, row.counts, row.book_ids))?;
-            run.write_all(b"\n")?;
+            run.write_all(&u32::try_from(row.value.len())?.to_le_bytes())?;
+            run.write_all(&u32::try_from(name.len())?.to_le_bytes())?;
+            run.write_all(&active.to_le_bytes())?;
+            run.write_all(&deleted.to_le_bytes())?;
+            run.write_all(&u32::try_from(row.book_ids.len())?.to_le_bytes())?;
+            run.write_all(row.value.as_bytes())?;
+            run.write_all(name.as_bytes())?;
+            for book in &row.book_ids {
+                run.write_all(&book.to_le_bytes())?;
+            }
         }
         run.flush()?;
     }
@@ -183,7 +223,15 @@ fn aggregate(path: &Path, dir: &Path, part: usize, sizes: &mut [usize; 4]) -> Re
 
 // Each run is ordered by first occurrence. Merge by that ordinal, not the
 // random partition number, so label IDs and tie breaking match the RAM path.
-fn merge(dir: &Path, parts: &[usize], output: &Path, table: &str, count: usize) -> Result<()> {
+fn merge(
+    dir: &Path,
+    parts: &[usize],
+    output: &Path,
+    table: &str,
+    count: usize,
+    binary_labels: bool,
+    empty_series: Option<(u64, u32, u32)>,
+) -> Result<()> {
     let mut inputs = Vec::new();
     let mut pending = BinaryHeap::new();
     let advance = |input: &mut BufReader<File>, part, heap: &mut BinaryHeap<_>| -> Result<()> {
@@ -200,21 +248,59 @@ fn merge(dir: &Path, parts: &[usize], output: &Path, table: &str, count: usize) 
         advance(&mut input, inputs.len(), &mut pending)?;
         inputs.push(input);
     }
-    write_stream(output, table, count, |emit| {
-        let mut line = Vec::new();
+    let extra_slot = inputs.len();
+    if let Some((ordinal, _, _)) = empty_series {
+        pending.push(Reverse((ordinal, extra_slot)));
+    }
+    write_stream(output, table, count, binary_labels, |emit| {
+        let mut label_buf = Vec::new();
+        let mut name_buf = Vec::new();
+        let mut books_raw = Vec::new();
+        let mut books = Vec::new();
         let mut id = 0;
         while let Some(Reverse((_, part))) = pending.pop() {
+            if part == extra_slot {
+                let (_, active, deleted) = empty_series.expect("empty series summary");
+                emit(StagedPosting {
+                    id,
+                    label: EMPTY,
+                    name: EMPTY,
+                    active,
+                    deleted,
+                    books: &[],
+                })?;
+                id += 1;
+                continue;
+            }
             let input = &mut inputs[part];
-            line.clear();
-            input.read_until(b'\n', &mut line)?;
-            let (label, counts, books): (String, Option<Counts>, SmallVec<[u32; 1]>) =
-                serde_json::from_slice(&line)?;
+            let mut header = [0u8; 20];
+            input.read_exact(&mut header)?;
+            let label_len = u32::from_le_bytes(header[0..4].try_into()?) as usize;
+            let name_len = u32::from_le_bytes(header[4..8].try_into()?) as usize;
+            let active = u32::from_le_bytes(header[8..12].try_into()?);
+            let deleted = u32::from_le_bytes(header[12..16].try_into()?);
+            let book_count = u32::from_le_bytes(header[16..20].try_into()?) as usize;
+            label_buf.resize(label_len, 0);
+            input.read_exact(&mut label_buf)?;
+            name_buf.resize(name_len, 0);
+            input.read_exact(&mut name_buf)?;
+            books_raw.resize(book_count * 4, 0);
+            input.read_exact(&mut books_raw)?;
+            books.clear();
+            books.extend(
+                books_raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes),
+            );
             emit(StagedPosting {
                 id,
-                label: &label,
-                name: counts.as_ref().map_or("", |row| row.name.as_str()),
-                active: counts.as_ref().map_or(0, |row| row.book_count),
-                deleted: counts.as_ref().map_or(0, |row| row.book_del_count),
+                label: std::str::from_utf8(&label_buf)?,
+                name: std::str::from_utf8(&name_buf)?,
+                active,
+                deleted,
                 books: &books,
             })?;
             id += 1;

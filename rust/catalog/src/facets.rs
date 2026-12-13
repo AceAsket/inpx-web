@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::jemba_identity::{BookRows, snapshot};
+
+pub(crate) const FACET_MAGIC: &[u8; 4] = b"FCT1";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -60,12 +62,78 @@ pub(crate) struct Postings {
     runs: Vec<Vec<(u32, Label)>>,
 }
 
+fn read_binary_facets(mut reader: impl Read) -> Result<Vec<Row>> {
+    let mut header = [0u8; 8];
+    reader.read_exact(&mut header)?;
+    if &header[0..4] != FACET_MAGIC {
+        return Err("invalid binary facet header".into());
+    }
+    let count = u32::from_le_bytes(header[4..8].try_into()?) as usize;
+    let mut rows = Vec::with_capacity(count);
+    let mut text_buf = Vec::new();
+    let mut chunk = [0u8; 4 * 4096];
+    for _ in 0..count {
+        let mut prefix = [0u8; 5];
+        reader.read_exact(&mut prefix)?;
+        let id = u32::from_le_bytes(prefix[0..4].try_into()?);
+        let value = match prefix[4] {
+            0 => {
+                let mut len = [0u8; 4];
+                reader.read_exact(&mut len)?;
+                let len = u32::from_le_bytes(len) as usize;
+                text_buf.resize(len, 0);
+                reader.read_exact(&mut text_buf)?;
+                Label::Text(std::str::from_utf8(&text_buf)?.to_owned())
+            }
+            1 => {
+                let mut num = [0u8; 8];
+                reader.read_exact(&mut num)?;
+                Label::Number(i64::from_le_bytes(num))
+            }
+            _ => return Err("invalid binary facet label tag".into()),
+        };
+        let mut books_len = [0u8; 4];
+        reader.read_exact(&mut books_len)?;
+        let books_len = u32::from_le_bytes(books_len) as usize;
+        let mut book_ids = Vec::with_capacity(books_len);
+        let mut left = books_len;
+        while left > 0 {
+            let take = left.min(4096);
+            let slice = &mut chunk[..take * 4];
+            reader.read_exact(slice)?;
+            book_ids.extend(
+                slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes),
+            );
+            left -= take;
+        }
+        rows.push(Row {
+            id,
+            value,
+            book_ids,
+        });
+    }
+    Ok(rows)
+}
+
 impl Postings {
     pub fn open(directory: &Path, facet: Facet) -> Result<Self> {
         match File::open(directory.join("facets").join(facet.table())) {
             Ok(file) => {
-                let rows: Vec<Row> =
-                    serde_json::from_reader(BufReader::with_capacity(128 * 1024, file))?;
+                let mut reader = BufReader::with_capacity(128 * 1024, file);
+                let rows: Vec<Row> = if reader.fill_buf()?.starts_with(FACET_MAGIC) {
+                    read_binary_facets(&mut reader)?
+                } else {
+                    let mut rows: Vec<Row> = serde_json::from_reader(reader)?;
+                    for row in &mut rows {
+                        row.book_ids.shrink_to_fit();
+                    }
+                    rows
+                };
                 let labels = rows.iter().map(|row| (row.id, row.value.clone())).collect();
                 return Ok(Self {
                     rows: rows.into_iter().map(|row| (row.id, row)).collect(),

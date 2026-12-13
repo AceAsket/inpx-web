@@ -18,6 +18,7 @@ use crate::lookup_order::{
 
 const POSTINGS: TableDefinition<(u8, u32), &[u8]> = TableDefinition::new("lookup_v1");
 const LABEL_ORDER: TableDefinition<u8, &[u8]> = TableDefinition::new("lookup_label_order_v1");
+const LABEL_ORDER_BIN: TableDefinition<u8, &[u8]> = TableDefinition::new("lookup_label_order_v2");
 const LABEL_DELETIONS: TableDefinition<(u8, u32), u32> =
     TableDefinition::new("lookup_deleted_count_v1");
 
@@ -59,11 +60,12 @@ pub fn seal_lookup(path: &Path, generation: &str) -> Result<usize> {
     let tx = database.begin_write()?;
     let mut count = 0;
     {
-        let mut orders = tx.open_table(LABEL_ORDER)?;
+        let mut orders = tx.open_table(LABEL_ORDER_BIN)?;
         for table in Table::ALL {
             if let Ok(order) = load_order(&parent.join(table.name())) {
-                let data = serde_json::to_vec(&order)?;
-                orders.insert(table.key(0).0, data.as_slice())?;
+                let len = order.encode_binary_len()?;
+                let mut slot = orders.insert_reserve(table.key(0).0, len)?;
+                order.encode_binary(&mut slot.as_mut())?;
                 count += 1;
             }
         }
@@ -99,6 +101,18 @@ pub fn build_lookup(
     build_lookup_with_cache(path, generation, expected, book_maps, false, rows)
 }
 
+fn write_label_order(
+    orders: &mut redb::Table<'_, u8, &'static [u8]>,
+    table: u8,
+    labels: Labels,
+) -> Result<()> {
+    let order = LabelOrder::sorted(labels)?;
+    let len = order.encode_binary_len()?;
+    let mut slot = orders.insert_reserve(table, len)?;
+    order.encode_binary(&mut slot.as_mut())?;
+    Ok(())
+}
+
 pub fn build_lookup_with_cache(
     path: &Path,
     generation: &str,
@@ -110,8 +124,12 @@ pub fn build_lookup_with_cache(
     publish_with_cache(path, generation, low_memory, |transaction| {
         let mut data = transaction.open_table(POSTINGS)?;
         let mut deletions = transaction.open_table(LABEL_DELETIONS)?;
+        let mut orders = transaction.open_table(LABEL_ORDER_BIN)?;
         let mut maps: Option<[BookIds; 3]> = book_maps.then(Default::default);
         let mut labels: [Labels; 4] = Default::default();
+        let mut flushed = [false; 4];
+        let mut active_table: Option<u8> = None;
+        let mut had_labels = false;
         let mut count = 0;
         let mut bytes = Vec::new();
         for row in rows {
@@ -120,15 +138,34 @@ pub fn build_lookup_with_cache(
             if row.value.is_some() && row.omit_from_book_map {
                 continue;
             }
+            let key = row.table.key(row.id);
+            if let Some(prev) = active_table
+                && prev != key.0
+                && !flushed[prev as usize]
+                && !labels[prev as usize].is_empty()
+            {
+                let finished = std::mem::take(&mut labels[prev as usize]);
+                write_label_order(&mut orders, prev, finished)?;
+                flushed[prev as usize] = true;
+            }
+            active_table = Some(key.0);
             bytes.clear();
             bytes.extend_from_slice(&row.count.to_le_bytes());
             bytes.extend_from_slice(&u32::try_from(row.name.len())?.to_le_bytes());
             bytes.extend_from_slice(row.name.as_bytes());
-            let key = row.table.key(row.id);
             if let Some(value) = row.value
                 && !row.omit_from_book_map
             {
+                if flushed[key.0 as usize] {
+                    // Interleaved input from an external caller: reload into memory.
+                    if let Some(existing) = orders.get(key.0)? {
+                        let order = LabelOrder::decode_binary(existing.value())?;
+                        labels[key.0 as usize] = order.into_labels();
+                    }
+                    flushed[key.0 as usize] = false;
+                }
                 labels[key.0 as usize].push(row.id, &value)?;
+                had_labels = true;
             }
             if let Some(deleted) = row.deleted {
                 deletions.insert(key, deleted)?;
@@ -159,42 +196,14 @@ pub fn build_lookup_with_cache(
                 map.save(&path.with_file_name(name))?;
             }
         }
-        let mut orders = transaction.open_table(LABEL_ORDER)?;
-        let ordered = expected == 0 || labels.iter().any(|labels| !labels.is_empty());
-        for (table, labels) in labels.into_iter().enumerate() {
-            if ordered {
-                let order = LabelOrder::sorted(labels)?;
-                if low_memory {
-                    // Measure first, then encode straight into the redb value.
-                    // A second full buffer of titles can cost tens of MiB.
-                    let mut size = ByteCount(0);
-                    serde_json::to_writer(&mut size, &order)?;
-                    let mut slot = orders.insert_reserve(table as u8, size.0)?;
-                    serde_json::to_writer(slot.as_mut(), &order)?;
-                } else {
-                    let data = serde_json::to_vec(&order)?;
-                    orders.insert(table as u8, data.as_slice())?;
-                }
+        let ordered = expected == 0 || had_labels;
+        for (table, table_labels) in labels.into_iter().enumerate() {
+            if ordered && !flushed[table] {
+                write_label_order(&mut orders, table as u8, table_labels)?;
             }
         }
         Ok(count)
     })
-}
-
-struct ByteCount(usize);
-
-impl std::io::Write for ByteCount {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(data.len())
-            .ok_or(std::io::ErrorKind::InvalidData)?;
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 struct Entry<'a> {
@@ -447,13 +456,24 @@ impl LookupIndex {
     ) -> Result<T> {
         let key = table.key(0).0;
         let order = self.orders[key as usize].get_or_try_init(|| -> Result<_> {
-            let persisted = match transaction.open_table(LABEL_ORDER) {
+            let persisted = match transaction.open_table(LABEL_ORDER_BIN) {
                 Ok(data) => data
                     .get(key)?
-                    .map(|row| serde_json::from_slice(row.value()))
+                    .map(|row| LabelOrder::decode_binary(row.value()))
                     .transpose()?,
                 Err(redb::TableError::TableDoesNotExist(_)) => None,
                 Err(error) => return Err(error.into()),
+            };
+            let persisted = match persisted {
+                Some(order) => Some(order),
+                None => match transaction.open_table(LABEL_ORDER) {
+                    Ok(data) => data
+                        .get(key)?
+                        .map(|row| serde_json::from_slice(row.value()))
+                        .transpose()?,
+                    Err(redb::TableError::TableDoesNotExist(_)) => None,
+                    Err(error) => return Err(error.into()),
+                },
             };
             Ok(persisted.or_else(|| load_order(&self.directory.join(table.name())).ok()))
         })?;

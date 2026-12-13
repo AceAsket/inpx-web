@@ -710,6 +710,9 @@ impl Settings {
                         .configure_names_and_covers(&current, compact);
                     if memory_changed {
                         super::resources::configure_memory_pages(compact);
+                        inpx_catalog::book_archive::set_low_memory_temp_dir(
+                            compact.then(|| self.data.join("tmp")),
+                        );
                         state.configure_admission(&current, &policy);
                     }
                 }

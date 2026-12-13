@@ -8,7 +8,6 @@ use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::library_sources::{Kind, Source};
 use inpx_catalog::opds_catalogue::{EntityRequest, Field};
 use inpx_catalog::standalone_catalogue::{Catalogue, CatalogueFiles};
-use redb::ReadableTable;
 use serde_json::{Value, json};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -398,13 +397,15 @@ fn legacy_permutation_does_not_change_prefix_page_order() -> Result<()> {
         let db = redb::Database::builder().open(files.data.join("db/lookup.redb"))?;
         let tx = db.begin_write()?;
         {
-            let mut table = tx.open_table(redb::TableDefinition::<u8, &[u8]>::new(
+            let mut bin_table = tx.open_table(redb::TableDefinition::<u8, &[u8]>::new(
+                "lookup_label_order_v2",
+            ))?;
+            bin_table.remove(0)?;
+            let mut legacy = tx.open_table(redb::TableDefinition::<u8, &[u8]>::new(
                 "lookup_label_order_v1",
             ))?;
-            let mut order: Value = serde_json::from_slice(table.get(0)?.unwrap().value())?;
-            order["labels"].as_array_mut().unwrap().reverse();
-            order["runs"] = json!([[1, 0]]);
-            table.insert(0, serde_json::to_vec(&order)?.as_slice())?;
+            let order = json!({"labels":[[2,"ася"],[1,"анна"]],"runs":[[1,0]]});
+            legacy.insert(0, serde_json::to_vec(&order)?.as_slice())?;
         }
         tx.commit()?;
     }

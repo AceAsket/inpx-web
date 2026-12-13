@@ -323,12 +323,14 @@ pub(crate) fn search(
             let (record, projection) = decode(value)?;
             let projection: Projection = serde_json::from_slice(projection)?;
             if use_terms {
-                let words: [Vec<String>; 3] =
+                #[derive(Deserialize)]
+                struct Borrowed<'a>(#[serde(borrow)] Cow<'a, str>);
+                let words: [Vec<Borrowed<'_>>; 3] =
                     serde_json::from_str(projection.words.ok_or("missing catalogue terms")?.get())?;
                 if !request.terms.iter().zip(&words).all(|(wanted, words)| {
                     wanted.iter().all(|term| {
                         words.as_chunks::<2>().0.iter().any(|word| {
-                            word[0].starts_with(&term[0]) || word[1].starts_with(&term[1])
+                            word[0].0.starts_with(&term[0]) || word[1].0.starts_with(&term[1])
                         })
                     })
                 }) {
@@ -361,29 +363,45 @@ pub(crate) fn search(
                 } else {
                     None
                 };
-            let (group, copy) = if request.copies == Copies::Merge {
-                (copy.expect("source-independent copy key"), None)
+            let (merge_key, candidate_copy) = if request.copies == Copies::Merge {
+                (Some(copy.expect("source-independent copy key")), None)
             } else {
-                (projection.physical.into_owned(), copy)
+                (None, copy)
             };
             let mut candidate = Candidate {
                 id,
                 key,
                 score: projection.score,
-                copy,
+                copy: candidate_copy,
             };
-            match found.entry(group) {
-                Entry::Vacant(entry) => {
-                    entry.insert(candidate);
+            let existing = if merge_key.is_some() {
+                None
+            } else {
+                found.get_mut(projection.physical.as_ref())
+            };
+            if let Some(stored) = existing {
+                let first = candidate.key.order.min(stored.key.order);
+                if candidate.preferred(stored) {
+                    candidate.key.order = first;
+                    *stored = candidate;
+                } else {
+                    stored.key.order = first;
                 }
-                Entry::Occupied(mut entry) => {
-                    let stored = entry.get_mut();
-                    let first = candidate.key.order.min(stored.key.order);
-                    if candidate.preferred(stored) {
-                        candidate.key.order = first;
-                        *stored = candidate;
-                    } else {
-                        stored.key.order = first;
+            } else {
+                let group = merge_key.unwrap_or_else(|| projection.physical.into_owned());
+                match found.entry(group) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(candidate);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let stored = entry.get_mut();
+                        let first = candidate.key.order.min(stored.key.order);
+                        if candidate.preferred(stored) {
+                            candidate.key.order = first;
+                            *stored = candidate;
+                        } else {
+                            stored.key.order = first;
+                        }
                     }
                 }
             }

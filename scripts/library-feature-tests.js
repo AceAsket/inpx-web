@@ -131,7 +131,7 @@ async function testOpdsShelfPagesPreserveGroupsProfilesAndEveryBook() {
     const page = Object.create(Page.prototype);
     const books = Array.from({length:123}, (_, i) => ({_uid:String(i),title:`Книга ${i}`,author:'Автор & Один,Автор Два',series:'Цикл',ext:'fb2'}));
     const list = {name:'Большая полка',opds:{grouping:'authors'}};
-    Object.assign(page,{config:{},opdsRoot:'/opds',id:'shelf',title:'Полка',rootTag:'feed',webWorker:{getReadingList:async() => ({list,books})}});
+    Object.assign(page,{config:{opds:{listAnnotations:false}},opdsRoot:'/opds',id:'shelf',title:'Полка',rootTag:'feed',webWorker:{getReadingList:async() => ({list,books})}});
     const request = query => ({query:{id:'shelf',user:'reader',...query},originalUrl:'/opds/reading-lists/list?id=shelf&user=reader'});
     let result = xml(await page.body(request({})));
     const groups = result.$$array('feed/entry'); assert.strictEqual(groups.length,2);

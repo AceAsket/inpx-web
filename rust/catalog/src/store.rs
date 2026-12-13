@@ -192,6 +192,10 @@ impl<'a> BookStoreWriter<'a> {
         self.original.is_some()
     }
 
+    pub fn has_uid(&self, uid: &str) -> Result<bool> {
+        Ok(self.uids.get(uid)?.is_some())
+    }
+
     fn replace(&mut self, id: u32) -> Result<()> {
         if let Some(old) = self.books.get(id)?
             && !old.value().is_empty()
@@ -217,6 +221,16 @@ impl<'a> BookStoreWriter<'a> {
         record: &str,
         projection: &impl Serialize,
     ) -> Result<()> {
+        self.add_bytes(id, uid, record.as_bytes(), projection)
+    }
+
+    pub fn add_bytes(
+        &mut self,
+        id: u32,
+        uid: &str,
+        data: &[u8],
+        projection: &impl Serialize,
+    ) -> Result<()> {
         if uid.is_empty() || uid.encode_utf16().count() > 100 {
             return Err("invalid book UID length".into());
         }
@@ -225,7 +239,6 @@ impl<'a> BookStoreWriter<'a> {
             self.replace(id)?;
         }
         self.row.clear();
-        let data = record.as_bytes();
         self.row
             .extend_from_slice(&u32::try_from(data.len())?.to_le_bytes());
         self.row.extend_from_slice(data);
@@ -668,12 +681,22 @@ struct SearchRow<'a> {
     title: String,
     serno: f64,
     del: Option<i64>,
-    #[serde(default, rename = "sourceId")]
-    source: String,
+    #[serde(default, rename = "sourceId", borrow)]
+    source: Cow<'a, str>,
+    #[serde(default, rename = "sourceLibDir", borrow)]
+    source_lib_dir: Cow<'a, str>,
+    #[serde(default, borrow)]
+    ext: Cow<'a, str>,
+    #[serde(default, borrow)]
+    folder: Cow<'a, str>,
+    #[serde(default, borrow)]
+    file: Cow<'a, str>,
     #[serde(default, borrow)]
     lang: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     keywords: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    isbn: Option<&'a RawValue>,
 }
 
 impl SearchRow<'_> {
@@ -742,24 +765,24 @@ impl CopyGroups {
             })
             .collect()
     }
-}
-
-type SourceMatches = HashMap<String, HashMap<String, Match>>;
-
-fn merge_source_matches(destination: &mut SourceMatches, sources: SourceMatches) {
-    use std::collections::hash_map::Entry;
-
-    for (source, books) in sources {
-        match destination.entry(source) {
-            Entry::Vacant(entry) => {
-                entry.insert(books);
-            }
-            Entry::Occupied(mut entry) => {
-                for (key, book) in books {
-                    book.retain_best(key, entry.get_mut());
+    fn ranked_with_groups(self, books: &[Match], rows: &mut [compact_browse::Row]) -> Vec<Vec<u32>> {
+        drop(self.first);
+        self.repeats
+            .into_values()
+            .map(|mut group| {
+                let first = group[0] as u32;
+                for &index in &group {
+                    rows[index].physical = first;
                 }
-            }
-        }
+                group.sort_unstable_by(|&a, &b| {
+                    books[b]
+                        .score
+                        .total_cmp(&books[a].score)
+                        .then_with(|| books[a].id.cmp(&books[b].id))
+                });
+                group.into_iter().map(|index| books[index].id).collect()
+            })
+            .collect()
     }
 }
 
@@ -767,40 +790,6 @@ fn language_prefix(language: &str) -> Option<&str> {
     language
         .get(..2)
         .filter(|prefix| prefix.bytes().all(|byte| byte.is_ascii_lowercase()))
-}
-
-fn scoped_active_orders(sources: &SourceMatches) -> crate::catalogue_browse_cache::ActiveOrders {
-    let mut orders = crate::catalogue_browse_cache::ActiveOrders::default();
-    let multiple = sources.len() > 1;
-    let mut combined = HashMap::<&str, (&Match, usize)>::new();
-    for (source, books) in sources {
-        let mut ranked: Vec<_> = books.values().collect();
-        ranked.sort_unstable_by(|a, b| a.catalogue_order(b));
-        orders.by_source.insert(
-            source.clone(),
-            ranked.into_iter().map(|book| book.id).collect(),
-        );
-        if multiple {
-            for (key, book) in books {
-                combined
-                    .entry(key)
-                    .and_modify(|(best, first)| {
-                        *first = (*first).min(book.order);
-                        if book.preferred_over(best) {
-                            *best = book;
-                        }
-                    })
-                    .or_insert((book, book.order));
-            }
-        }
-    }
-    let mut ranked: Vec<_> = combined.into_values().collect();
-    ranked.sort_unstable_by(|(left, left_order), (right, right_order)| {
-        left.catalogue_fields_order(right)
-            .then_with(|| left_order.cmp(right_order))
-    });
-    orders.combined = ranked.into_iter().map(|(book, _)| book.id).collect();
-    orders
 }
 
 fn project(record: &[u8], fields: Option<&[String]>) -> Result<Box<RawValue>> {
@@ -1108,72 +1097,35 @@ impl BookStore {
         Ok(sorted_ids(ranked))
     }
 
-    pub(crate) fn active_browser_orders(
+    pub(crate) fn active_browse_and_facet(
         &self,
         generation: &str,
-    ) -> Result<crate::catalogue_browse_cache::ActiveBrowseOrders> {
-        let mut by_language = HashMap::<String, SourceMatches>::new();
-        self.visit_browser_matches(
-            generation,
-            None,
-            None,
-            |_, del, _| Ok(del == Some(0)),
-            false,
-            |source, lang, key, book| {
-                let sources = by_language
-                    .entry(crate::catalog_text::lower(lang).into_owned())
-                    .or_default();
-                book.retain_best(key, sources.entry(source).or_default());
-            },
-        )?;
-        let mut prefix_counts = HashMap::<String, usize>::new();
-        for lang in by_language.keys().filter_map(|lang| language_prefix(lang)) {
-            *prefix_counts.entry(lang.to_owned()).or_default() += 1;
-        }
-        let mut all_sources = SourceMatches::new();
-        let mut exact = HashMap::with_capacity(by_language.len());
-        let mut variants = HashMap::<String, SourceMatches>::new();
-        for (lang, sources) in by_language {
-            let orders = scoped_active_orders(&sources);
-            // Filter by language before choosing the best physical copy. The same
-            // file can have catalogue rows with different language metadata.
-            if let Some(prefix) = language_prefix(&lang).filter(|prefix| prefix_counts[*prefix] > 1)
-            {
-                merge_source_matches(variants.entry(prefix.to_owned()).or_default(), sources);
-            } else {
-                merge_source_matches(&mut all_sources, sources);
-            }
-            exact.insert(lang, orders);
-        }
-        let mut prefixes = HashMap::with_capacity(variants.len());
-        for (prefix, sources) in variants {
-            prefixes.insert(prefix, scoped_active_orders(&sources));
-            merge_source_matches(&mut all_sources, sources);
-        }
-        Ok(crate::catalogue_browse_cache::ActiveBrowseOrders {
-            all: scoped_active_orders(&all_sources),
-            languages: crate::catalogue_browse_cache::LanguageOrders { exact, prefixes },
-        })
-    }
-
-    pub(crate) fn active_facet_order(
-        &self,
-        generation: &str,
-        active_lower_bound: usize,
     ) -> Result<(
+        crate::catalogue_browse_cache::ActiveBrowseOrders,
         crate::catalogue_browse_cache::FacetOrder,
         crate::catalogue_browse_cache::KeywordPostings,
         IsbnInputs,
     )> {
         use crate::catalogue_browse_cache::{FacetOrder, KeywordPostings};
-        let mut books = Vec::<Match>::with_capacity(active_lower_bound);
+        let mut books = Vec::<Match>::new();
+        let mut rows = Vec::<compact_browse::Row>::new();
+        let mut languages = HashMap::<String, compact_browse::Sources>::new();
         let mut physical = CopyGroups::default();
         let mut keywords = KeywordPostings::default();
         let mut isbn = IsbnInputBuilder::default();
         self.visit_stored_rows(Some(generation), None, |id, bytes| {
             let (record, projection) = decode(bytes)?;
             let row: SearchRow = serde_json::from_slice(record)?;
-            isbn.add(id, row.del.unwrap_or_default() != 0, record)?;
+            isbn.add(
+                id,
+                row.del.unwrap_or_default() != 0,
+                &row.ext,
+                &row.folder,
+                &row.file,
+                &row.source,
+                &row.source_lib_dir,
+                row.isbn,
+            );
             if let Some(raw) = row
                 .keywords
                 .filter(|value| value.get().len() > 2 && value.get().starts_with('"'))
@@ -1183,7 +1135,20 @@ impl BookStore {
             if row.del == Some(0) {
                 let rank: SearchRank = serde_json::from_slice(projection)?;
                 let position = books.len();
+                let pos_u32 = u32::try_from(position)?;
+                rows.push(compact_browse::Row {
+                    score: rank.score,
+                    id,
+                    physical: pos_u32,
+                    rank: 0,
+                });
                 physical.add(rank.physical.into_boxed_str(), position);
+                compact_browse::push_language(
+                    &mut languages,
+                    row.lang.as_deref().unwrap_or_default(),
+                    &row.source,
+                    pos_u32,
+                );
                 let key = row.merged_key(record)?.into_boxed_str();
                 let mut book = row.rank(id, position, rank.score);
                 book.copy = Some(key);
@@ -1191,9 +1156,7 @@ impl BookStore {
             }
             Ok(())
         })?;
-        let physical_copies = physical.ranked(&books);
-        // The second grouping needs the same input order, but not the physical
-        // key table. Move edition keys out of the rank rows after it is freed.
+        let physical_copies = physical.ranked_with_groups(&books, &mut rows);
         let mut merged = CopyGroups::default();
         for (position, book) in books.iter_mut().enumerate() {
             merged.add(book.copy.take().expect("prepared edition key"), position);
@@ -1201,17 +1164,25 @@ impl BookStore {
         let merged_copies = Some(merged.ranked(&books));
         books.sort_unstable_by(Match::catalogue_order);
         let mut ties = Vec::new();
+        let mut ids = Vec::with_capacity(books.len());
         let mut start = 0;
         for group in books.chunk_by(|a, b| a.catalogue_fields_order(b).is_eq()) {
             let end = start + group.len();
+            for book in group {
+                rows[book.order].rank = start as u32;
+                ids.push(book.id);
+            }
             if group.len() > 1 {
                 ties.push([start, end]);
             }
             start = end;
         }
+        drop(books);
+        let orders = compact_browse::orders(languages, &rows);
         Ok((
+            orders,
             FacetOrder {
-                rows: books.into_iter().map(|book| book.id).collect(),
+                rows: ids,
                 physical_copies,
                 ties,
                 merged_copies,
@@ -1228,7 +1199,7 @@ impl BookStore {
         selection: Option<&SelectedBooks>,
         matches: impl Fn(&[u8], Option<i64>, &str) -> Result<bool>,
         merge: bool,
-        mut visit: impl FnMut(String, &str, String, Match),
+        mut visit: impl FnMut(&str, &str, String, Match),
     ) -> Result<()> {
         let mut order = 0;
         self.visit_stored_rows(Some(generation), candidates, |id, bytes| {
@@ -1246,9 +1217,11 @@ impl BookStore {
             } else {
                 rank.physical
             };
+            let source = std::mem::take(&mut row.source);
+            let lang = row.lang.take();
             visit(
-                std::mem::take(&mut row.source),
-                row.lang.take().as_deref().unwrap_or_default(),
+                source.as_ref(),
+                lang.as_deref().unwrap_or_default(),
                 key,
                 row.rank(id, order, rank.score),
             );

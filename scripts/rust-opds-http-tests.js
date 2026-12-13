@@ -208,12 +208,12 @@ async function checkStandaloneBookCards(port, listAnnotations) {
         assert.equal(search.status, 200);
         const reader = await rawRequest(port, '/opds/search?' + new URLSearchParams({type:'title',term:title}), {'user-agent':'AlReaderX'});
         assert.equal(reader.status, 200);
-        assert.match(reader.headers.vary, /User-Agent/i);
+        assert.equal(search.body.toString(), reader.body.toString());
         const preview = new XmlParser();
-        preview.fromString(reader.body.toString());
+        preview.fromString(search.body.toString());
         assert.equal(preview.text('feed/entry/dc:issued') || '', listAnnotations && book.year || '');
-        assert.equal(he.decode(preview.text('feed/entry/content') || ''), listAnnotations ? expected : seriesLine || '');
-        assert(validateXml(reader.body.toString()).some(node => node.attributes.rel === 'http://opds-spec.org/acquisition'));
+        assert.equal(he.decode(preview.text('feed/entry/content') || ''), listAnnotations ? expected : '');
+        assert(validateXml(search.body.toString()).some(node => node.attributes.rel === 'http://opds-spec.org/acquisition'));
         const alternates = validateXml(search.body.toString()).filter(node => node.attributes.rel === 'alternate');
         assert.equal(alternates.length, 1);
         const [alternate] = alternates;
@@ -235,46 +235,67 @@ async function checkStandaloneBookCards(port, listAnnotations) {
         }
     }
     assert.equal((await rawRequest(port, '/opds/book/entry?uid=missing')).status, 404);
-    const fetchListing = async path => {
-        const result = await rawRequest(port, path, {'user-agent':'AlReaderX/1.33'});
+    const fetchListing = async (path, headers) => {
+        const result = await rawRequest(port, path, headers);
         assert.equal(result.status, 200);
         const xml = new XmlParser();
         xml.fromString(result.body.toString());
         return xml;
     };
-    const first = await fetchListing('/opds/search?type=title&term=Sample');
-    const next = first.$$array('feed/link').map(link => link.attrs()).find(link => link.rel === 'next');
-    assert(next);
-    const second = await fetchListing(he.decode(next.href));
     const bookIds = xml => xml.$$array('feed/entry').filter(entry => entry.$$array('/link')
         .some(link => link.attrs().rel === 'http://opds-spec.org/acquisition')).map(entry => entry.text('/id'));
-    assert.equal(bookIds(first).length, 20);
-    assert.equal(bookIds(second).length, 5);
-    assert.equal(new Set([...bookIds(first), ...bookIds(second)]).size, 25);
-
-    // The series is stored backwards, with a deleted volume before the first page.
     const seriesPath = '/opds/series?' + new URLSearchParams({series:'=Тома'});
-    const pages = await Promise.all([1, 2, 3].map(page => fetchListing(seriesPath + '&page=' + page)));
-    assert.deepEqual(pages.map(xml => bookIds(xml).length), [20, 20, 1]);
-    assert.equal(new Set(pages.flatMap(bookIds)).size, 41);
-    for (const [i, xml] of pages.entries()) {
-        const links = xml.$$array('feed/link').map(link => link.attrs());
-        assert.equal(links.some(link => link.rel === 'previous'), i > 0);
-        assert.equal(links.some(link => link.rel === 'next'), i < 2);
+    if (listAnnotations) {
+        // Inline previews paginate at 20 for all OPDS 1.2 clients, not only AlReaderX.
+        const first = await fetchListing('/opds/search?type=title&term=Sample');
+        const next = first.$$array('feed/link').map(link => link.attrs()).find(link => link.rel === 'next');
+        assert(next);
+        const second = await fetchListing(he.decode(next.href));
+        assert.equal(bookIds(first).length, 20);
+        assert.equal(bookIds(second).length, 5);
+        assert.equal(new Set([...bookIds(first), ...bookIds(second)]).size, 25);
+
+        // The series is stored backwards, with a deleted volume before the first page.
+        const pages = await Promise.all([1, 2, 3].map(page => fetchListing(seriesPath + '&page=' + page)));
+        assert.deepEqual(pages.map(xml => bookIds(xml).length), [20, 20, 1]);
+        assert.equal(new Set(pages.flatMap(bookIds)).size, 41);
+        for (const [i, xml] of pages.entries()) {
+            const links = xml.$$array('feed/link').map(link => link.attrs());
+            assert.equal(links.some(link => link.rel === 'previous'), i > 0);
+            assert.equal(links.some(link => link.rel === 'next'), i < 2);
+        }
+        const volumes = pages.flatMap(xml => xml.$$array('feed/entry')
+            .map(entry => entry.text('/title')?.match(/Volume (\d+)/)?.[1]).filter(Boolean).map(Number));
+        assert.deepEqual(volumes, Array.from({length:41}, (_, i) => i + 1));
+    } else {
+        const allSample = await fetchListing('/opds/search?type=title&term=Sample', {'user-agent':'AlReaderX/1.33'});
+        assert.equal(bookIds(allSample).length, 25);
+        assert(!allSample.$$array('feed/link').some(link => link.attrs().rel === 'next'));
+        const ordinary = await fetchListing(seriesPath);
+        assert.equal(ordinary.$$array('feed/entry').length, 41);
     }
-    const volumes = pages.flatMap(xml => xml.$$array('feed/entry')
-        .map(entry => entry.text('/title')?.match(/Volume (\d+)/)?.[1]).filter(Boolean).map(Number));
-    assert.deepEqual(volumes, Array.from({length:41}, (_, i) => i + 1));
-    const unpaged = await rawRequest(port, seriesPath);
-    const ordinary = new XmlParser();
-    ordinary.fromString(unpaged.body.toString());
-    assert.equal(ordinary.$$array('feed/entry').length, 41);
 }
 
 async function checkConcurrentAnnotations(port, books, listAnnotations) {
+    if (!listAnnotations) {
+        const response = await rawRequest(port, '/opds/search?type=title&term=Parallel&page=1');
+        assert.equal(response.status, 200);
+        const xml = new XmlParser();
+        xml.fromString(response.body.toString());
+        assert(!xml.$$array('feed/link').some(link => link.attrs().rel === 'next'));
+        const titles = [];
+        for (const entry of xml.$$array('feed/entry')) {
+            const title = entry.text('/title')?.match(/Parallel Preview \d+/)?.[0];
+            if (!title) continue;
+            assert.equal(entry.text('/content') || '', '');
+            titles.push(title);
+        }
+        assert.deepEqual(new Set(titles), new Set(books));
+        return;
+    }
     const readPage = async page => {
         const path = '/opds/search?type=title&term=Parallel&page=' + page;
-        const response = await rawRequest(port, path, {'user-agent':'AlReaderX'});
+        const response = await rawRequest(port, path);
         assert.equal(response.status, 200);
         const xml = new XmlParser();
         xml.fromString(response.body.toString());
@@ -283,7 +304,7 @@ async function checkConcurrentAnnotations(port, books, listAnnotations) {
         for (const entry of xml.$$array('feed/entry')) {
             const title = entry.text('/title')?.match(/Parallel Preview \d+/)?.[0];
             if (!title) continue;
-            assert.equal(entry.text('/content') || '', listAnnotations ? 'Annotation for ' + title : '');
+            assert.equal(entry.text('/content') || '', 'Annotation for ' + title);
             titles.push(title);
         }
         assert.equal(titles.length, 20);

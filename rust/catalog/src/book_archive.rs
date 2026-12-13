@@ -22,10 +22,14 @@ use crate::framed_protocol::{Frames, complete, header};
 
 const READER_BYTES: usize = 128 * 1024;
 const SEVEN_ZIP_MEMORY_KIB: usize = 128 * 1024;
+// In low-memory mode serialize any 7z decoder above 16 MiB through LARGE_DECODER
+// so concurrent archive/cover reads never stack multiple large decoders in RAM.
+const LOW_MEMORY_SEVEN_ZIP_KIB: usize = 16 * 1024;
 // Flibusta uses PPMd with a 256 MiB model. Only one high-memory decoder
 // may run at once, while ordinary archive reads remain independent.
 const LARGE_DECODER_KIB: usize = 256 * 1024;
 static LARGE_DECODER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LOW_MEMORY_MODE: AtomicBool = AtomicBool::new(false);
 // Exercise the real fallback with the tiny PPMd fixture, without changing
 // other tests' thresholds or allocating hundreds of MiB in CI.
 #[cfg(test)]
@@ -219,32 +223,93 @@ pub(crate) fn read_member<T>(
         .read(member, legacy.as_deref(), process)
 }
 
-pub(crate) enum PreviewMember<'a> {
-    Stream(u64, &'a mut dyn Read),
-    Epub(tempfile::SpooledTempFile),
+static LOW_MEMORY_TEMP_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// In low-memory mode, spill staged 7z EPUB previews to a disk-backed directory
+/// (such as `<data-dir>/tmp`) instead of the system `TMPDIR`, which is often `tmpfs`.
+pub fn set_low_memory_temp_dir(directory: Option<PathBuf>) {
+    LOW_MEMORY_MODE.store(directory.is_some(), Ordering::Relaxed);
+    *LOW_MEMORY_TEMP_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = directory;
 }
 
-fn stage_epub(
-    size: u64,
-    reader: &mut dyn Read,
-    memory: usize,
-) -> Extraction<tempfile::SpooledTempFile> {
+pub fn is_low_memory_mode() -> bool {
+    LOW_MEMORY_MODE.load(Ordering::Relaxed)
+}
+
+fn initial_seven_zip_memory_kib() -> usize {
+    #[cfg(test)]
+    {
+        let limit = BLOCK_LIMIT_KIB.get();
+        if limit != SEVEN_ZIP_MEMORY_KIB {
+            return limit;
+        }
+    }
+    if LOW_MEMORY_MODE.load(Ordering::Relaxed) {
+        LOW_MEMORY_SEVEN_ZIP_KIB
+    } else {
+        SEVEN_ZIP_MEMORY_KIB
+    }
+}
+
+pub(crate) enum StagedEpub {
+    Spooled(tempfile::SpooledTempFile),
+    Disk(File),
+}
+
+impl Read for StagedEpub {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Spooled(file) => file.read(buf),
+            Self::Disk(file) => file.read(buf),
+        }
+    }
+}
+
+impl Seek for StagedEpub {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Spooled(file) => file.seek(pos),
+            Self::Disk(file) => file.seek(pos),
+        }
+    }
+}
+
+pub(crate) enum PreviewMember<'a> {
+    Stream(u64, &'a mut dyn Read),
+    Epub(StagedEpub),
+}
+
+fn stage_epub(size: u64, reader: &mut dyn Read, memory: usize) -> Extraction<StagedEpub> {
     if size > crate::book_preview::EPUB_BYTES {
         return Err(Failure::Limit);
+    }
+    if size > memory as u64 {
+        let temp_dir = LOW_MEMORY_TEMP_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(dir) = temp_dir
+            && std::fs::create_dir_all(&dir).is_ok()
+            && let Ok(mut file) = tempfile::tempfile_in(&dir)
+        {
+            if io::copy(&mut reader.take(size + 1), &mut file)? != size {
+                return Err(io::Error::other("Неверный размер EPUB").into());
+            }
+            file.rewind()?;
+            return Ok(StagedEpub::Disk(file));
+        }
     }
     let mut file = tempfile::spooled_tempfile(memory);
     if io::copy(&mut reader.take(size + 1), &mut file)? != size {
         return Err(io::Error::other("Неверный размер EPUB").into());
     }
     file.rewind()?;
-    Ok(file)
+    Ok(StagedEpub::Spooled(file))
 }
 
-pub(crate) fn preview_epub(
-    path: &Path,
-    file: File,
-    name: &str,
-) -> Extraction<tempfile::SpooledTempFile> {
+pub(crate) fn preview_epub(path: &Path, file: File, name: &str) -> Extraction<StagedEpub> {
     let mut directory = input_directory(path, file)?;
     let memory = match directory {
         Directory::SevenZip(..) => 1024 * 1024,
@@ -257,15 +322,33 @@ pub(crate) fn preview_epub(
 
 // Keep the decoder permit and walk each requested solid block once, even
 // when the page is in a different order or mixes FB2 and EPUB files.
+#[allow(dead_code)]
 pub(crate) fn visit_preview_members(
     path: &Path,
     file: File,
     members: &[(&str, &str)],
+    visit: impl FnMut(usize, std::result::Result<PreviewMember<'_>, &Failure>),
+) -> Extraction<()> {
+    visit_preview_members_limited(path, file, members, MAX_SOLID_SCAN, &|| false, visit)
+}
+
+pub(crate) fn visit_preview_members_limited(
+    path: &Path,
+    file: File,
+    members: &[(&str, &str)],
+    solid_scan_limit: u64,
+    should_stop: &dyn Fn() -> bool,
     mut visit: impl FnMut(usize, std::result::Result<PreviewMember<'_>, &Failure>),
 ) -> Extraction<()> {
+    if should_stop() {
+        return Ok(());
+    }
     let mut directory = input_directory(path, file)?;
     let Directory::SevenZip(source, seven) = &mut directory else {
         for (i, &(name, _)) in members.iter().enumerate() {
+            if should_stop() {
+                break;
+            }
             let legacy = legacy_zip_name(name);
             if let Err(error) = directory.read(name, legacy.as_deref(), |size, reader| {
                 visit(i, Ok(PreviewMember::Stream(size, reader)));
@@ -292,12 +375,19 @@ pub(crate) fn visit_preview_members(
             visit(i, Err(&Failure::InvalidType));
         }
     }
+    let scan_limit = solid_scan_limit.min(MAX_SOLID_SCAN);
     for (block, mut targets) in blocks {
+        if should_stop() {
+            break;
+        }
         let memory = if targets.len() == 1 { 1024 * 1024 } else { 0 };
         let mut epubs = Vec::new();
         let mut scanned = 0u64;
         // A corrupt block should not hide annotations in independent blocks.
         let result = seven.visit_block(source, block, |index, entry, reader, _| {
+            if should_stop() {
+                return Ok(false);
+            }
             if let Some(i) = targets.remove(&index) {
                 if members[i].1 == "epub" {
                     // The EPUB container may require the same decoder permit.
@@ -308,7 +398,7 @@ pub(crate) fn visit_preview_members(
                 }
             }
             scanned = scanned.saturating_add(entry.size);
-            Ok(!targets.is_empty() && scanned <= MAX_SOLID_SCAN)
+            Ok(!targets.is_empty() && scanned <= scan_limit && !should_stop())
         });
         for (i, epub) in epubs {
             match epub {
@@ -1087,12 +1177,18 @@ impl SevenZip {
 
     fn open(reader: &mut (impl Read + Seek)) -> Extraction<Self> {
         let password = Password::empty();
-        let archive = match Archive::read_with_memory_limit(reader, &password, SEVEN_ZIP_MEMORY_KIB)
-        {
+        let limit = initial_seven_zip_memory_kib();
+        let archive = match Archive::read_with_memory_limit(reader, &password, limit) {
             Err(sevenz_rust2::Error::MaxMemLimited { .. }) => {
-                let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
-                reader.rewind()?;
-                Archive::read_with_memory_limit(reader, &password, LARGE_DECODER_KIB)?
+                let archive = {
+                    let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
+                    reader.rewind()?;
+                    Archive::read_with_memory_limit(reader, &password, LARGE_DECODER_KIB)?
+                };
+                if LOW_MEMORY_MODE.load(Ordering::Relaxed) {
+                    crate::standalone_catalogue::collect_unused_memory();
+                }
+                archive
             }
             result => result?,
         };
@@ -1175,16 +1271,20 @@ impl SevenZip {
                 visit(index, entry, reader, limit == LARGE_DECODER_KIB)
             })
         };
-        #[cfg(test)]
-        let limit = BLOCK_LIMIT_KIB.get();
-        #[cfg(not(test))]
-        let limit = SEVEN_ZIP_MEMORY_KIB;
+        let limit = initial_seven_zip_memory_kib();
         match decode(limit) {
             Err(sevenz_rust2::Error::MaxMemLimited { .. }) => {
-                let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
-                decode(LARGE_DECODER_KIB)?
+                {
+                    let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
+                    decode(LARGE_DECODER_KIB)?;
+                }
+                if LOW_MEMORY_MODE.load(Ordering::Relaxed) {
+                    crate::standalone_catalogue::collect_unused_memory();
+                }
             }
-            other => other?,
+            other => {
+                other?;
+            }
         };
         Ok(())
     }

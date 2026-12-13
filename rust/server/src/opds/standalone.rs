@@ -213,7 +213,7 @@ impl Opds {
         grant: &Grant,
         reading: Option<&PublishedReading>,
         default_restriction: &GenreFilter,
-        previews: impl Fn(Vec<Value>) -> Result<HashMap<String, OpdsPreview>>,
+        previews: impl Fn(Vec<Value>, bool) -> Result<HashMap<String, OpdsPreview>>,
     ) -> Result<Response<Body>> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
@@ -240,17 +240,7 @@ impl Opds {
             uri,
             query,
             json,
-            inline_previews: !json
-                && request
-                    .headers()
-                    .get(header::USER_AGENT)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|agent| {
-                        agent
-                            .split(['/', ' '])
-                            .next()
-                            .is_some_and(|name| name.eq_ignore_ascii_case("AlReaderX"))
-                    }),
+            inline_previews: !json && self.list_annotations,
             profile: grant.scope.as_ref(),
             restriction,
         };
@@ -317,7 +307,7 @@ impl Opds {
         guard: RwLockReadGuard<'_, Option<Catalogue>>,
         page: &Page<'_>,
         reading: Option<&PublishedReading>,
-        previews: impl Fn(Vec<Value>) -> Result<HashMap<String, OpdsPreview>>,
+        previews: impl Fn(Vec<Value>, bool) -> Result<HashMap<String, OpdsPreview>>,
     ) -> Result<Option<(Vec<u8>, &'static str)>> {
         let catalogue = guard.as_ref().ok_or(shelves::Unavailable)?;
         if page.route == "/opensearch" && !page.json {
@@ -392,9 +382,10 @@ impl Opds {
                 .collect();
             page.pages(&mut feed, "page", current, more);
         }
+        let is_list = detail.is_none();
         let books = if let Some(book) = detail {
             vec![book]
-        } else if self.list_annotations && page.inline_previews && !feed.entries.is_empty() {
+        } else if page.inline_previews && !feed.entries.is_empty() {
             let ids = feed
                 .entries
                 .iter()
@@ -415,7 +406,7 @@ impl Opds {
                 .into_iter()
                 .filter(|row| page.restriction.allows_book_value(row))
                 .collect();
-            let previews = previews(rows)?;
+            let previews = previews(rows, is_list)?;
             for item in &mut feed.entries {
                 let Some(preview) = previews.get(&item.uid) else {
                     continue;
@@ -1036,9 +1027,6 @@ fn finish_document(
         parts
             .headers
             .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-        parts
-            .headers
-            .append(header::VARY, HeaderValue::from_static("User-Agent"));
     }
     let (payload, gzipped) =
         if !json && data.len() > GZIP_MIN_BYTES && crate::assets::accepts_gzip(request_headers) {
