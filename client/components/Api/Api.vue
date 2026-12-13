@@ -88,6 +88,7 @@ class Api {
     currentUserId = '';
     profileAccessToken = '';
     profileSigningOut = false;
+    readerThemeSync = null;
     readerBookRequests = new Set();
     profileLoginPromise = null;
     _configFetchPromise = null;
@@ -234,8 +235,11 @@ class Api {
         };
         try {
             this.loadSettings();
+            const sync = this.readerThemeSync;
+            const stamp = sync?.snapshot();
+            const owner = this.settings.currentUserId;
             let config = await this.getConfig();
-            if (this.profileSigningOut) return;
+            if (this.profileSigningOut || this.settings.currentUserId !== owner || sync !== this.readerThemeSync) return;
             const selectedUserId = String(this.settings.currentUserId || this.currentUserId || '').trim();
             if (!selectedUserId && !config.profileAuthorized && !config.profileLoginRequired && Array.isArray(config.userProfiles)) {
                 const preferredProfile = config.userProfiles.find(profile => profile && !profile.anonymousProfile && !profile.isAdmin)
@@ -243,6 +247,13 @@ class Api {
                 if (preferredProfile && preferredProfile.id !== config.currentUserId) {
                     config = await this.getConfig(preferredProfile.id);
                     if (this.profileSigningOut || this.settings.currentUserId || this.currentUserId) return;
+                }
+            }
+            const profile = config.currentUserProfile;
+            if (sync && config.profileAuthorized && profile?.id === sync.userId && !profile.anonymousProfile) {
+                if (!sync.accept(stamp, profile.readerPreferences?.followAppTheme === true)) {
+                    profile.readerPreferences ||= {};
+                    profile.readerPreferences.followAppTheme = sync.value;
                 }
             }
             config.webAppVersion = webAppVersion;
@@ -967,7 +978,12 @@ class Api {
     }
 
     async getReaderState(bookUid, options = {}) {
-        return await this.request({action: 'get-reader-state', bookUid}, 120, options);
+        const sync = this.readerThemeSync;
+        const stamp = sync?.snapshot();
+        const result = await this.request({action: 'get-reader-state', bookUid}, 120, options);
+        if (sync && sync === this.readerThemeSync && (!options.userId || options.userId === sync.userId))
+            sync.accept(stamp, result?.preferences?.followAppTheme);
+        return result;
     }
 
     async getUserReadingLibrary(options = {}, requestOptions = {}) {
@@ -1028,10 +1044,10 @@ class Api {
 
     async updateReaderPreferences(preferences = {}, options = {}) {
         const userId = options.userId ?? (this.settings.currentUserId || this.currentUserId);
-        const result = await this.request({action: 'update-reader-preferences', preferences}, 120, {...options, userId});
-        if (typeof result?.preferences?.followAppTheme === 'boolean')
-            this.commit('setProfileFollowAppTheme', {userId, value: result.preferences.followAppTheme});
-        return result;
+        const sync = this.readerThemeSync;
+        if (!sync || sync.userId !== userId) return;
+        return sync.save(preferences, signal => this.request({action: 'update-reader-preferences', preferences},
+            120, {...options, userId, signal}));
     }
 
     async addReaderBookmark(bookUid, bookmark = {}) {
@@ -1278,8 +1294,8 @@ class Api {
         return await this.request({action: 'get-reader-audio-status', jobId}, 30);
     }
 
-    async getConfig(userId) {
-        return await this.request({action: 'get-config'}, 10, {userId});
+    async getConfig(userId, options = {}) {
+        return await this.request({action: 'get-config'}, 10, {...options, userId});
     }
 
     async logout() {

@@ -99,7 +99,6 @@
         <q-toggle
             class="theme-panel__toggle"
             :model-value="followAppTheme"
-            :disable="savingFollow"
             color="primary"
             dense
             label="Тема читалки следует за приложением"
@@ -109,7 +108,7 @@
 </template>
 
 <script setup>
-import {computed, getCurrentInstance, ref} from 'vue';
+import {computed, getCurrentInstance} from 'vue';
 import {useStore} from 'vuex';
 import {useQuasar} from 'quasar';
 import uiThemes from '../../../shared/UiThemes';
@@ -130,8 +129,7 @@ const profile = computed(() => {
     return config.profileAuthorized && !config.currentUserProfile?.anonymousProfile ? config.currentUserProfile : null;
 });
 const followAppTheme = computed(() => profile.value
-    ? !!profile.value.readerPreferences?.followAppTheme : !!settings.value.readerFollowAppTheme);
-const savingFollow = ref(false);
+    ? profile.value.readerPreferences?.followAppTheme === true : !!settings.value.readerFollowAppTheme);
 const isDark = computed(() => $q.dark.isActive);
 const currentMode = computed(() => uiThemes.effectiveThemeMode(settings.value.themeMode, settings.value.darkTheme));
 const currentTheme = computed(() => uiThemes.normalizeUiTheme(settings.value.uiTheme));
@@ -210,14 +208,12 @@ async function setFollowAppTheme(value) {
         store.commit('setSettings', {readerFollowAppTheme: value});
         return;
     }
-    if (savingFollow.value) return;
-    savingFollow.value = true;
+    const sync = root.api.readerThemeSync;
     try {
         await root.api.updateReaderPreferences({followAppTheme: value}, {userId: profile.value.id, suppressProfileLogin: true});
     } catch (error) {
-        root.stdDialog.alert(error.message, 'Не удалось сохранить тему читалки');
-    } finally {
-        savingFollow.value = false;
+        if (sync === root.api.readerThemeSync)
+            root.stdDialog.alert(error.message, 'Не удалось сохранить тему читалки');
     }
 }
 </script>

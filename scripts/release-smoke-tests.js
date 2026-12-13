@@ -650,7 +650,7 @@ async function testReaderDefersViewportRefreshAcrossScreenUnlock() {
     assert.match(readerSource, /document\.visibilityState === 'visible'[\s\S]{0,140}this\.resumeViewportRefreshAfterVisibility\(\);/);
     assert.match(readerSource, /resumeViewportRefreshAfterVisibility\(\) \{[\s\S]{0,500}this\.viewportResumeGuardUntil = Date\.now\(\) \+ 520;/);
     assert.match(readerSource, /deferViewportRefreshForVisibility\(calibrate = true\)[\s\S]{0,700}Date\.now\(\) \+ 220/);
-    assert.match(readerSource, /^    scheduleViewportRefresh\([^\n]+\) \{[\s\S]{0,180}this\.deferViewportRefreshForVisibility\(calibrate\)/m);
+    assert.match(readerSource, /^ {4}scheduleViewportRefresh\([^\n]+\) \{[\s\S]{0,180}this\.deferViewportRefreshForVisibility\(calibrate\)/m);
     assert.match(readerSource, /await this\.waitForStablePagedStage\(\);\s*if \(this\.deferViewportRefreshForVisibility\(true\)\)/);
 }
 
@@ -683,8 +683,8 @@ async function testReaderImageDataUrlsAreValidated() {
     );
     assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'AQI'), 'data:image/png;base64,AQI');
     assert.strictEqual(readerContent.createReaderImageDataUrl('image/svg+xml', 'AAAA'), '');
-    assert.strictEqual(readerContent.createReaderImageDataUrl('image/png\" onerror=\"alert(1)', 'AAAA'), '');
-    assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'AAAA\" onerror=\"alert(1)'), '');
+    assert.strictEqual(readerContent.createReaderImageDataUrl('image/png" onerror="alert(1)', 'AAAA'), '');
+    assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'AAAA" onerror="alert(1)'), '');
     assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'A'), '');
     assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'AAAA==='), '');
 }
@@ -1939,6 +1939,7 @@ const tests = [
     ...require('./rc13-catalog-tests'),
     ...require('./rc13-io-tests'),
     ...require('./rc13-client-tests'),
+    ...require('./reader-theme-sync-tests'),
     ...Object.values(require('./catalog-discovery-tests')),
     require('./backup-vault-tests').testEncryptedBackupPreviewRestoreAndRotation,
     ...Object.values(require('./telegram-bot-tests')),

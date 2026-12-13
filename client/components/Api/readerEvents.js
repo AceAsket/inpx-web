@@ -18,7 +18,7 @@ function watchReaderEvents(connection, subscribe, refresh, expired) {
             if (connection.isOpen) {
                 socket = connection.ws;
                 delay = 250;
-                if (result.enabled) refresh();
+                if (result.enabled) refresh({kind:'reader', bookUid:'', subscribed:true});
             } else retry = true;
         } catch (error) {
             if (stop.signal.aborted) return;
@@ -44,7 +44,7 @@ function watchReaderEvents(connection, subscribe, refresh, expired) {
             schedule(delay);
         },
         event(message, source) {
-            if (source === socket && message.kind === 'reader') refresh();
+            if (source === socket && message.kind === 'reader') refresh(message);
         },
     });
     schedule(0);

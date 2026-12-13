@@ -1929,6 +1929,18 @@ const componentOptions = {
         ReaderFootnotePopup,
     },
     watch: {
+        readerSessionKey: {
+            flush: 'sync',
+            handler() {
+                this.savePreferencesDebounced?.cancel();
+                this.pendingThemeChoice = null;
+                this.profileReaderPreferencesApplied = false;
+                this.localReaderBackground = null;
+                this.preferences = _.cloneDeep(this.defaultReaderPreferences);
+                this.preferenceBaseline = this.preferences;
+                if (!this.currentProfileReaderPreferences) this.applyStoredReaderPreferences();
+            },
+        },
         readerSourceKey: {
             immediate: true,
             handler(key) {
@@ -1939,11 +1951,18 @@ const componentOptions = {
         currentProfileReaderPreferences: {
             immediate: true,
             handler(newValue) {
-                if (newValue) {
+                if (newValue && !this.profileReaderPreferencesApplied) {
                     this.profileReaderPreferencesApplied = true;
                     this.applyReaderPreferences(newValue, {persistLocal: true});
                 }
             },
+        },
+        profileFollowAppTheme(value) {
+            if (value === null || this.preferences.followAppTheme === value) return;
+            const previous = this.bookUid && this.layoutSignatureForPreferences(this.activePreferences);
+            this.preferences = {...this.preferences, followAppTheme: value};
+            if (previous && !this.loading && previous !== this.layoutSignatureForPreferences(this.activePreferences))
+                this.reflowReaderLayout();
         },
     },
 };
@@ -2152,6 +2171,8 @@ class Reader {
         },
     };
     defaultReaderPreferences = _.cloneDeep(this.preferences);
+    preferenceBaseline = _.cloneDeep(this.preferences);
+    pendingThemeChoice = null;
     progress = {
         percent: 0,
         sectionId: '',
@@ -2346,7 +2367,9 @@ class Reader {
         }, 800);
 
         this.savePreferencesDebounced = _.debounce(() => {
-            this.persistPreferences();// no await
+            this.persistPreferences().catch(error => {
+                this.$root.stdDialog.alert(error.message, 'Не удалось сохранить настройки читалки');
+            });
         }, 500);
     }
 
@@ -2539,8 +2562,17 @@ class Reader {
 
     get currentProfileReaderPreferences() {
         const current = this.config.currentUserProfile;
-        return this.config.profileAuthorized && current?.id === this.currentUserId
-            ? current.readerPreferences || null : null;
+        return this.config.profileAuthorized && current?.id === this.currentUserId && !current.anonymousProfile
+            ? current.readerPreferences || {} : null;
+    }
+
+    get readerSessionKey() {
+        return JSON.stringify([this.currentUserId, !!this.currentProfileReaderPreferences]);
+    }
+
+    get profileFollowAppTheme() {
+        const prefs = this.currentProfileReaderPreferences;
+        return prefs ? prefs.followAppTheme === true : null;
     }
 
     get readerProfileNeedsLogin() {
@@ -2615,7 +2647,7 @@ class Reader {
             return `standalone:${String(source.sourceKey || source.fileName || source.title || source.fb2 || '').slice(0, 256)}`;
         }
 
-        return this.bookUid ? `book:${this.bookUid}` : `reader-home:${this.currentUserId}:${this.config.profileAuthorized ? 'auth' : 'guest'}`;
+        return this.bookUid ? `book:${this.bookUid}:${this.readerSessionKey}` : `reader-home:${this.readerSessionKey}`;
     }
 
     get readerHeaderTitle() {
@@ -2682,7 +2714,7 @@ class Reader {
 
     get readerFollowAppTheme() {
         if (this.config.profileAuthorized && !this.readerAnonymousProfile)
-            return !!this.preferences.followAppTheme;
+            return this.preferences.followAppTheme === true;
         return !!this.settings.readerFollowAppTheme;
     }
 
@@ -4878,7 +4910,7 @@ class Reader {
             this.savePreferencesDebounced.cancel();
 
         this.preferences = _.cloneDeep(this.defaultReaderPreferences);
-        this.writeStoredReaderPreferences();
+        this.setThemeDraft({theme: this.preferences.theme, followAppTheme: false});
         this.requestReaderSettingsReflow();
         try {
             await this.persistPreferences();
@@ -10677,29 +10709,54 @@ class Reader {
         }
     }
 
+    readerPreferenceChanges() {
+        // RC14 merges at the top level only. Send the entire changed device
+        // or E-Ink profile, but never include unrelated top-level fields.
+        const patch = {...this.pendingThemeChoice};
+        for (const key of Object.keys(this.defaultReaderPreferences)) {
+            if (['theme', 'followAppTheme', 'readerPreferencesVersion'].includes(key)) continue;
+            if (!_.isEqual(this.preferenceBaseline[key], this.preferences[key]))
+                patch[key] = this.preferences[key];
+        }
+        return patch;
+    }
+
     async persistPreferences() {
         const userId = this.currentUserId;
-        const saveToProfile = this.config.profileAuthorized && !this.readerAnonymousProfile;
-        const submitted = _.cloneDeep(this.preferences);
-        await this.writeStoredReaderPreferences();
-
         const api = this.$root.api;
-        if (!api || !saveToProfile || userId !== this.currentUserId || !this.config.profileAuthorized)
-            return;
+        const sync = api?.readerThemeSync;
+        const submitted = _.cloneDeep(this.readerPreferenceChanges());
+        const previous = this.preferenceBaseline;
+        this.preferenceBaseline = this.preferences;
+        this.pendingThemeChoice = null;
+        const local = this.writeStoredReaderPreferences();
+        if (!api || !this.currentProfileReaderPreferences || userId !== this.currentUserId || !Object.keys(submitted).length)
+            return local;
 
         try {
-            const result = await api.updateReaderPreferences(submitted, {suppressProfileLogin: true, userId});
-            if (userId !== this.currentUserId || !result?.preferences) return;
+            const [result] = await Promise.all([
+                api.updateReaderPreferences(submitted, {suppressProfileLogin: true, userId}), local,
+            ]);
+            if (sync !== api.readerThemeSync || userId !== this.currentUserId || !result?.preferences) return;
             const canonical = result.preferences;
-            if (this.preferences.backgroundImage === submitted.backgroundImage) {
+            if ('backgroundImage' in submitted && this.preferences.backgroundImage === submitted.backgroundImage) {
                 if (String(submitted.backgroundImage || '').startsWith('data:image/') && canonical.backgroundImage) {
                     this.localReaderBackground = {source: canonical.backgroundImage, data: submitted.backgroundImage};
                 }
                 // A font/spacing edit made while saving must not be overwritten.
                 this.preferences = {...this.preferences, backgroundImage: canonical.backgroundImage || ''};
+                this.preferenceBaseline = {...this.preferenceBaseline, backgroundImage: this.preferences.backgroundImage};
                 await this.writeStoredReaderPreferences();
             }
         } catch (e) {
+            if (sync !== api.readerThemeSync || userId !== this.currentUserId) return;
+            // Keep unsaved non-theme edits available for the next save. A failed
+            // toggle rolls back in the shared session and can be clicked again.
+            const baseline = {...this.preferenceBaseline};
+            for (const key of Object.keys(submitted)) {
+                if (_.isEqual(baseline[key], submitted[key])) baseline[key] = previous[key];
+            }
+            this.preferenceBaseline = baseline;
             if ((e && e.message) !== 'need_profile_login')
                 throw e;
         }
@@ -10795,7 +10852,12 @@ class Reader {
     }
 
     applyReaderPreferences(preferences = {}, options = {}) {
-        const nextPreferences = this.mergeReaderPreferences(preferences);
+        const draft = this.readerPreferenceChanges();
+        const incoming = this.mergeReaderPreferences(preferences);
+        this.preferenceBaseline = incoming;
+        const nextPreferences = {...incoming, ...draft};
+        if (this.profileFollowAppTheme !== null)
+            nextPreferences.followAppTheme = this.profileFollowAppTheme;
         if (_.isEqual(nextPreferences, this.preferences)) {
             if (options.persistLocal)
                 this.writeStoredReaderPreferences();
@@ -11106,23 +11168,22 @@ class Reader {
         return this.applyThemeChoice({theme, followAppTheme: false});
     }
 
-    async applyThemeChoice(patch) {
-        const previousSignature = this.bookUid && this.layoutSignatureForPreferences(this.activePreferences);
-        if (this.bookUid) {
-            this.beginLayoutRefresh();
-            await this.afterLayoutRefreshPaint();
-        }
+    setThemeDraft(patch) {
         this.preferences = {...this.preferences, ...patch};
-        if (!this.config.profileAuthorized || this.readerAnonymousProfile)
-            this.$store.commit('setSettings', {readerFollowAppTheme: patch.followAppTheme});
-        this.savePreferencesDebounced();
-        if (!this.bookUid) return;
-        const nextSignature = this.layoutSignatureForPreferences(this.activePreferences);
-        if (previousSignature !== nextSignature) {
-            this.reflowReaderLayout();
+        if (this.currentProfileReaderPreferences) {
+            this.pendingThemeChoice = {...this.pendingThemeChoice, ...patch};
+            this.$root.api?.readerThemeSync?.stage(patch.followAppTheme);
         } else {
-            this.endLayoutRefresh(140);
+            this.$store.commit('setSettings', {readerFollowAppTheme: patch.followAppTheme});
         }
+    }
+
+    applyThemeChoice(patch) {
+        const previousSignature = this.bookUid && this.layoutSignatureForPreferences(this.activePreferences);
+        this.setThemeDraft(patch);
+        this.savePreferencesDebounced();
+        if (this.bookUid && previousSignature !== this.layoutSignatureForPreferences(this.activePreferences))
+            this.reflowReaderLayout();
     }
 
     openReaderBackgroundPicker() {

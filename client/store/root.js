@@ -71,7 +71,8 @@ const mutations = {
     },
     setProfileFollowAppTheme(state, {userId, value}) {
         const profile = state.config.currentUserProfile;
-        if (state.config.profileAuthorized && profile?.id === userId && !profile.anonymousProfile) {
+        if (typeof value === 'boolean' && state.config.profileAuthorized && profile?.id === userId
+            && (!state.settings.currentUserId || state.settings.currentUserId === userId) && !profile.anonymousProfile) {
             profile.readerPreferences ||= {};
             profile.readerPreferences.followAppTheme = value;
         }

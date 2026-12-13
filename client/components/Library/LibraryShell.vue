@@ -79,6 +79,7 @@ import {useQuasar} from 'quasar';
 import './librarySurfaces.css';
 import {libraryContextKey} from './libraryContext';
 import {LibraryRepository, emptyState} from './libraryRepository';
+import {createReaderThemeSync} from '../Api/readerThemeSync';
 import {catalogTarget} from './catalogSearchModel';
 import {bookUid, readable, progress, catalogRoutes, genreMapFromTree} from './libraryModel';
 import profileGenreFilter from '../../../shared/ProfileGenreFilter';
@@ -209,25 +210,53 @@ watch([showNews, () => state.revision], ([enabled], _, cleanup) => {
         document.removeEventListener('visibilitychange', refreshFavoriteCount);
     });
 }, {immediate:true});
-watch([() => props.enabled, () => config.value.profileAuthorized, () => config.value.clientApi?.features?.includes('readerEvents'),
-    () => config.value.currentUserId, () => settings.value.profileAccessToken, () => settings.value.accessToken,
-    () => config.value.profileBoundId], ([enabled, authorized, supported], _, cleanup) => {
-    if (!enabled || !authorized || !supported || !root.api?.watchReaderEvents) return;
+watch([() => config.value.profileAuthorized, () => config.value.clientApi?.features?.includes('readerEvents'),
+    () => config.value.currentUserProfile?.id, () => config.value.currentUserProfile?.anonymousProfile,
+    () => settings.value.currentUserId, () => settings.value.profileAccessToken, () => settings.value.accessToken,
+    () => config.value.profileBoundId, () => root.api?.profileSigningOut], ([authorized, supported, userId, anonymous, selected], _, cleanup) => {
+    const api = root.api;
+    if (!authorized || !api || api.profileSigningOut || (selected && selected !== userId)) return;
+    const sync = userId && !anonymous ? createReaderThemeSync(userId,
+        config.value.currentUserProfile.readerPreferences?.followAppTheme,
+        (id, signal) => api.getConfig(id, {signal, suppressProfileLogin:true, suppressAccessLogin:true}),
+        value => store.commit('setProfileFollowAppTheme', {userId, value})) : null;
+    api.readerThemeSync = sync;
+    const resume = () => {if (!document.hidden) sync?.refresh();};
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pageshow', resume);
+    window.addEventListener('online', resume);
     let timer;
-    const dispose = root.api.watchReaderEvents(() => {
-        if (timer) return;
+    const refreshLibrary = () => {
+        if (!props.enabled || timer) return;
         timer = setTimeout(() => {
             timer = null;
+            if (!props.enabled) return;
             repository.refreshReading();
             if (route.path === '/overview') repository.loadPinnedShelves(true);
         }, 100);
+    };
+    // Keep the same subscription in an open book. Refresh shelves on return,
+    // including progress this socket saved itself and won't get notified about.
+    const stopLayout = supported ? watch(() => props.enabled, refreshLibrary) : null;
+    const dispose = supported && api.watchReaderEvents ? api.watchReaderEvents(event => {
+        if (!event?.bookUid) sync?.refresh();
+        refreshLibrary();
     }, () => {
         clearTimeout(timer);
-        repository.requireLogin('reading');
-        root.api.updateConfig({skipProfileLogin:true});
+        if (props.enabled) repository.requireLogin('reading');
+        api.updateConfig({skipProfileLogin:true});
+    }) : null;
+    cleanup(() => {
+        clearTimeout(timer);
+        stopLayout?.();
+        dispose?.();
+        sync?.dispose();
+        api.readerThemeSync = null;
+        document.removeEventListener('visibilitychange', resume);
+        window.removeEventListener('pageshow', resume);
+        window.removeEventListener('online', resume);
     });
-    cleanup(() => {clearTimeout(timer); dispose();});
-}, {immediate:true});
+}, {immediate:true, flush:'sync'});
 watch(() => props.enabled, enabled => {
     if (!enabled) {settingsVisible.value = false; profilesVisible.value = false; detailsVisible.value = false; listsVisible.value = false; actionsVisible.value = false; commandPaletteVisible.value = false; randomBookVisible.value = false; returnToActions.value = false;}
 });

@@ -228,7 +228,11 @@ async function testInactiveReaderSkipsCardRoutesAndDiscardsLateDocuments() {
     assert.strictEqual(reader.readerSourceKey, '', 'A book-details UID must not activate the cached reader');
     await reader.loadReader(); // No API or layout dependencies may be touched.
     reader.$route.path = '/reader';
-    assert.strictEqual(reader.readerSourceKey, 'book:same-uid');
+    reader.readerSessionKey = 'alice';
+    const alice = reader.readerSourceKey;
+    assert.strictEqual(alice, 'book:same-uid:alice');
+    reader.readerSessionKey = 'bob';
+    assert.notEqual(reader.readerSourceKey, alice, 'The same book in another profile needs fresh state');
     reader.readerActive = false;
     assert.strictEqual(reader.readerSourceKey, '');
     reader.readerActive = true; reader.isStandaloneMode = true; reader.$route.path = '/reader-lab';
