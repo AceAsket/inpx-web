@@ -151,6 +151,7 @@ pub(crate) struct PreparedBrowse<T = IsbnInputs> {
     pub(crate) facet_order: Option<FacetOrder>,
     #[serde(default)]
     pub(crate) keywords: Option<KeywordPostings>,
+    #[serde(default = "Option::default")]
     pub(crate) isbn_inputs: Option<T>,
 }
 
@@ -282,17 +283,44 @@ impl PreparedBrowse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
-    #[test]
-    fn browse_cache_round_trip_and_wake_preserve_integrity() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut value = serde_json::json!({
+    fn browse_fixture() -> Value {
+        serde_json::json!({
             "generation":"current","active":{"combined":[1,2],"by_source":{}},
             "genres":[],"facets":[[],[]],"authors": ["Автор"],"series": [],
             "languages":{"exact":{},"prefixes":{}},
             "facet_order":{"rows":[1,2],"physical_copies":[],"ties":[],"merged_copies":[]},
             "keywords":{},"isbn_inputs":{"books":"test","locations":[["a","b","c"]]}
-        });
+        })
+    }
+
+    #[test]
+    fn cache_without_isbn_inputs_is_a_quiet_miss() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut value = browse_fixture();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("isbn_inputs")
+            .unwrap();
+        let json = serde_json::to_vec(&value)?;
+        let mut bytes = Sha256::digest(&json).to_vec();
+        bytes.extend_from_slice(&json);
+        std::fs::write(dir.path().join(FILE), bytes)?;
+        for low_memory in [false, true] {
+            assert!(
+                PreparedBrowse::<IsbnInputs>::load(dir.path(), "current", low_memory)?.is_none()
+            );
+        }
+        assert!(PreparedBrowse::reload(dir.path(), "current")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn browse_cache_round_trip_and_wake_preserve_integrity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut value = browse_fixture();
         value["series"] = serde_json::json!(["Я".repeat(80000)]);
         let cache: PreparedBrowse = serde_json::from_value(value.clone())?;
         cache.save(dir.path())?;
@@ -316,7 +344,6 @@ mod tests {
         assert!(PreparedBrowse::reload(dir.path(), "current").is_err());
         Ok(())
     }
-    use std::collections::HashSet;
 
     #[test]
     fn facet_order_uses_the_best_matching_copy_and_its_first_matching_id() {
