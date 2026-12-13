@@ -303,7 +303,9 @@ impl LabelOrder {
         match &self.runs {
             Runs::Identity { .. } => Ok(base),
             Runs::Explicit(runs) => {
-                let mut total = base.checked_add(4).ok_or("label order binary size overflow")?;
+                let mut total = base
+                    .checked_add(4)
+                    .ok_or("label order binary size overflow")?;
                 for run in runs {
                     total = total
                         .checked_add(4)
@@ -362,19 +364,23 @@ impl LabelOrder {
             return Err("invalid binary label order magic".into());
         }
         let flags = header[4];
+        if flags & !(FLAG_IDENTITY | FLAG_UTF16_SORTED) != 0 || flags == FLAG_UTF16_SORTED {
+            return Err("invalid binary label order flags".into());
+        }
         let entry_count = u32::from_le_bytes(header[5..9].try_into()?) as usize;
         let text_len = u32::from_le_bytes(header[9..13].try_into()?) as usize;
         let (text_bytes, tail) = tail
             .split_at_checked(text_len)
             .ok_or("truncated binary label order text")?;
-        let text = std::str::from_utf8(text_bytes)?.to_owned();
+        let text = std::str::from_utf8(text_bytes)?;
         let entry_bytes_len = entry_count
             .checked_mul(8)
             .ok_or("binary label order entry overflow")?;
         let (entry_bytes, mut tail) = tail
             .split_at_checked(entry_bytes_len)
             .ok_or("truncated binary label order entries")?;
-        let mut entries = Vec::with_capacity(entry_count);
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(entry_count)?;
         let mut prev_end = 0u32;
         for pair in entry_bytes.as_chunks::<8>().0 {
             let id = u32::from_le_bytes(pair[0..4].try_into()?);
@@ -384,6 +390,9 @@ impl LabelOrder {
             }
             prev_end = end;
             entries.push((id, end));
+        }
+        if prev_end as usize != text_len {
+            return Err("unreferenced binary label order text".into());
         }
         let runs = if flags & FLAG_IDENTITY != 0 {
             if !tail.is_empty() {
@@ -399,7 +408,11 @@ impl LabelOrder {
                 .ok_or("missing binary label order run count")?;
             tail = rest;
             let run_count = u32::from_le_bytes(*rc) as usize;
-            let mut explicit = Vec::with_capacity(run_count);
+            if run_count > tail.len() / 4 {
+                return Err("invalid binary label order run count".into());
+            }
+            let mut explicit = Vec::new();
+            explicit.try_reserve_exact(run_count)?;
             for _ in 0..run_count {
                 let (rl, rest) = tail
                     .split_first_chunk::<4>()
@@ -412,14 +425,15 @@ impl LabelOrder {
                     .split_at_checked(byte_len)
                     .ok_or("truncated binary label order run")?;
                 tail = rest;
-                let mut run = Vec::with_capacity(run_len);
-                run.extend(
-                    data.as_chunks::<4>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(u32::from_le_bytes),
-                );
+                let mut run = Vec::new();
+                run.try_reserve_exact(run_len)?;
+                for &word in data.as_chunks::<4>().0 {
+                    let position = u32::from_le_bytes(word);
+                    if position as usize >= entry_count {
+                        return Err("invalid binary label order position".into());
+                    }
+                    run.push(position);
+                }
                 explicit.push(run);
             }
             if !tail.is_empty() {
@@ -428,7 +442,10 @@ impl LabelOrder {
             Runs::Explicit(explicit)
         };
         Ok(Self {
-            labels: Labels { text, entries },
+            labels: Labels {
+                text: text.to_owned(),
+                entries,
+            },
             runs,
             utf16_ordered: OnceLock::new(),
             insertion_order: OnceLock::new(),
@@ -538,7 +555,9 @@ impl LabelOrder {
                             self.label(*left)
                                 .ok()
                                 .zip(self.label(*right).ok())
-                                .is_some_and(|((_, left), (_, right))| cmp_utf16(left, right).is_le())
+                                .is_some_and(|((_, left), (_, right))| {
+                                    cmp_utf16(left, right).is_le()
+                                })
                         })
                     })
                     .then_some(RunRef::Explicit(run.as_slice()))
@@ -848,7 +867,43 @@ pub(crate) fn load_order(table: &Path) -> Result<LabelOrder> {
 
 #[cfg(test)]
 mod tests {
-    use super::cmp_utf16;
+    use super::{LabelOrder, Labels, cmp_utf16};
+
+    #[test]
+    fn binary_orders_preserve_json_and_reject_corrupt_runs() -> crate::Result<()> {
+        let mut labels = Labels::default();
+        labels.push(7, "А")?;
+        labels.push(11, "Я")?;
+        let expected = serde_json::json!({"labels":[[7,"А"],[11,"Я"]],"runs":[[0,1]]});
+        for value in [
+            LabelOrder::sorted(labels)?,
+            serde_json::from_value(expected.clone())?,
+        ] {
+            let mut raw = Vec::new();
+            value.encode_binary(&mut raw)?;
+            assert_eq!(raw.len(), value.encode_binary_len()?);
+            assert_eq!(
+                serde_json::to_value(LabelOrder::decode_binary(&raw)?)?,
+                expected
+            );
+            for i in 0..raw.len() {
+                assert!(LabelOrder::decode_binary(&raw[..i]).is_err());
+            }
+            for (index, byte) in [(4, 128), (13, 255), (21, 1), (29, 2)] {
+                let mut invalid = raw.clone();
+                invalid[index] = byte;
+                assert!(LabelOrder::decode_binary(&invalid).is_err());
+            }
+            if raw[4] == 0 {
+                for pos in [33, 37, raw.len() - 4] {
+                    let mut bad = raw.clone();
+                    bad[pos..pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                    assert!(LabelOrder::decode_binary(&bad).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn cmp_utf16_matches_encode_utf16_across_unicode_boundaries() {

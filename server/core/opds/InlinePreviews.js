@@ -6,8 +6,25 @@ const {year} = require('../../../shared/BookPreview');
 const pageSize = 20;
 const listPreviewBudgetMs = 4000;
 
-function enabled(config, version) {
-    return Boolean(config) && version !== 2 && config.opds?.listAnnotations !== false;
+function isAtom(config) {
+    return Boolean(config) && config.opdsVersion !== 2;
+}
+
+// The underlying read can be shared with a book card or a second client.
+// Stop waiting for this page only, leaving the shared cache entry intact.
+async function previewUntil(read, socket, remaining) {
+    let timer, closed;
+    const stop = new Promise(resolve => {
+        closed = () => resolve(null);
+        timer = setTimeout(closed, remaining);
+        socket?.once('close', closed);
+    });
+    try {
+        return await Promise.race([read(), stop]);
+    } finally {
+        clearTimeout(timer);
+        socket?.off('close', closed);
+    }
 }
 
 async function prepare(content, req, page) {
@@ -30,7 +47,9 @@ async function prepare(content, req, page) {
 
     const restriction = await page.getRestriction(req);
     const {genreMap} = await page.getGenres(restriction);
-    const deadline = Date.now() + listPreviewBudgetMs;
+    const deadline = performance.now() + listPreviewBudgetMs;
+    let load = page.config?.opds?.listAnnotations !== false && !page.webWorker.remoteLib
+        && typeof page.webWorker.getBookPreview === 'function';
     const result = [];
     for (const entry of entries) {
         const book = entry[bookRecord];
@@ -41,15 +60,18 @@ async function prepare(content, req, page) {
         if (!profileGenres.allowsBook(restriction, book)) continue;
         let annotation = '';
         let issued = year(book.publishedYear) || year(book.year);
-        if (page.config?.opds?.listAnnotations !== false && !page.webWorker.remoteLib
-            && typeof page.webWorker.getBookPreview === 'function'
-            && /^(fb2|epub)$/i.test(book.ext) && !req?.destroyed && Date.now() < deadline) {
+        const remaining = deadline - performance.now();
+        if (load && /^(fb2|epub)$/i.test(book.ext) && !(req.socket?.destroyed ?? req.destroyed) && remaining > 0) {
             try {
-                const {bookPreview} = await page.webWorker.getBookPreview(entry.id, restriction);
-                annotation = bookPreview.annotation;
-                issued = year(bookPreview.publishedYear) || issued;
+                const response = await previewUntil(() => page.webWorker.getBookPreview(entry.id, restriction),
+                    req.socket, remaining);
+                if (response) {
+                    annotation = response.bookPreview.annotation;
+                    issued = year(response.bookPreview.publishedYear) || issued;
+                } else load = false;
             } catch (error) {
-                if (error.code !== 'INPX_RESOURCE_IO_QUEUE_FULL') throw error;
+                if (!['INPX_RESOURCE_IO_QUEUE_FULL', 'INPX_PREVIEW_TIMEOUT', 'ETIMEDOUT'].includes(error.code)) throw error;
+                load = false;
             }
         }
         const details = issued ? ['Год: ' + issued] : [annotation];
@@ -78,4 +100,4 @@ async function prepare(content, req, page) {
     return {...content, entry:result, link:links};
 }
 
-module.exports = {enabled, pageSize, prepare};
+module.exports = {isAtom, pageSize, prepare};

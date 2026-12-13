@@ -136,7 +136,7 @@ async function testOpdsShelfPagesPreserveGroupsProfilesAndEveryBook() {
     let result = xml(await page.body(request({})));
     const groups = result.$$array('feed/entry'); assert.strictEqual(groups.length,2);
     const group = 'Автор & Один', found = [];
-    for (let number = 1; number <= 3; number++) {
+    for (let number = 1; number <= Math.ceil(books.length / 20); number++) {
         result = xml(await page.body(request({group,page:number})));
         const entries = result.$$array('feed/entry');
         found.push(...entries.filter(entry => /^\d+$/.test(entry.text('/id'))).map(entry => entry.text('/id')));
@@ -149,7 +149,7 @@ async function testOpdsShelfPagesPreserveGroupsProfilesAndEveryBook() {
     }
     assert.strictEqual(found.length,123); assert.strictEqual(new Set(found).size,123);
     list.opds.grouping = 'books'; result = xml(await page.body(request({})));
-    assert.strictEqual(result.$$array('feed/entry').filter(entry => /^\d+$/.test(entry.text('/id'))).length,50);
+    assert.strictEqual(result.$$array('feed/entry').filter(entry => /^\d+$/.test(entry.text('/id'))).length,20);
 }
 
 async function testOpdsExtrasEscapeMetadataAndKeepPersonalFormatLinks() {

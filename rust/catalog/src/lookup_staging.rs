@@ -315,7 +315,7 @@ impl OrderedTable {
         input: &mut impl Read,
     ) -> Result<Self> {
         let length = count as usize;
-        let mut reader = BufReader::with_capacity(128 * 1024, File::open(path)?);
+        let mut reader = BufReader::with_capacity(128 * 1024, File::open(path)?).take(file_len);
         let mut file_header = [0u8; 8];
         reader.read_exact(&mut file_header)?;
         if &file_header[0..4] != MAGIC {
@@ -333,8 +333,8 @@ impl OrderedTable {
             rank_of[position as usize] = rank as u32;
         }
 
-        let num_buckets = ((file_len / BUCKET_THRESHOLD_BYTES.max(1)).clamp(4, 16) as usize)
-            .min(length);
+        let num_buckets =
+            ((file_len / BUCKET_THRESHOLD_BYTES.max(1)).clamp(4, 16) as usize).min(length);
         let span = length.div_ceil(num_buckets).max(1);
         let mut writers: Vec<BufWriter<File>> = (0..num_buckets)
             .map(|_| {
@@ -361,6 +361,10 @@ impl OrderedTable {
                 .checked_add(name_len)
                 .and_then(|v| v.checked_add(book_bytes))
                 .ok_or("staged lookup row is too large")?;
+            if payload_len as u64 > reader.limit() {
+                return Err("truncated staged lookup row".into());
+            }
+            payload.try_reserve(payload_len.saturating_sub(payload.len()))?;
             payload.resize(payload_len, 0);
             reader.read_exact(&mut payload)?;
 
@@ -563,15 +567,24 @@ impl FlatLabels {
             if count != expected {
                 return Err("staged lookup label count differs".into());
             }
-            let file_len = reader.get_ref().metadata()?.len() as usize;
-            let text_cap = file_len.saturating_sub(8 + count.saturating_mul(4));
-            let mut text = String::with_capacity(text_cap);
-            let mut ends = Vec::with_capacity(count);
+            let file_len = reader.get_ref().metadata()?.len();
+            let text_cap = file_len
+                .checked_sub(8 + 4 * count as u64)
+                .ok_or("truncated staged label lengths")?;
+            let text_cap = u32::try_from(text_cap)? as usize;
+            let mut text = String::new();
+            text.try_reserve_exact(text_cap)?;
+            let mut ends = Vec::new();
+            ends.try_reserve_exact(count)?;
             let mut buf = Vec::new();
             for _ in 0..count {
                 let mut len_bytes = [0u8; 4];
                 reader.read_exact(&mut len_bytes)?;
                 let len = u32::from_le_bytes(len_bytes) as usize;
+                if len > text_cap - text.len() {
+                    return Err("invalid staged label length".into());
+                }
+                buf.try_reserve(len.saturating_sub(buf.len()))?;
                 buf.resize(len, 0);
                 reader.read_exact(&mut buf)?;
                 text.push_str(std::str::from_utf8(&buf)?);
@@ -605,9 +618,7 @@ impl FlatLabels {
                         let mut ends = Vec::with_capacity(self.0);
                         while let Some(label) = seq.next_element::<std::borrow::Cow<'de, str>>()? {
                             text.push_str(&label);
-                            ends.push(
-                                u32::try_from(text.len()).map_err(serde::de::Error::custom)?,
-                            );
+                            ends.push(u32::try_from(text.len()).map_err(serde::de::Error::custom)?);
                         }
                         Ok(FlatLabels { text, ends })
                     }
@@ -650,7 +661,10 @@ pub(crate) fn publish_sorted(
             positions.sort_by(|&left, &right| cmp_utf16(labels.get(left), labels.get(right)));
         } else {
             positions.sort_by(|&left, &right| {
-                labels.get(left).as_bytes().cmp(labels.get(right).as_bytes())
+                labels
+                    .get(left)
+                    .as_bytes()
+                    .cmp(labels.get(right).as_bytes())
             });
         }
         let mut omitted = (table == Table::Series).then(|| vec![0u8; count.div_ceil(8)]);
@@ -675,6 +689,18 @@ pub(crate) fn publish_sorted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_binary_labels_are_rejected_before_allocation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("series.labels");
+        let mut bytes = LABELS_MAGIC.to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&path, bytes)?;
+        assert!(FlatLabels::read(&path, 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn duplicate_ordinals_leave_the_lookup_unpublished() -> Result<()> {
@@ -732,14 +758,17 @@ mod tests {
             &staging,
             "series",
             true,
-            items.iter().enumerate().map(|(id, (label, name, books))| StagedPosting {
-                id,
-                label,
-                name,
-                active: books.len() as u32,
-                deleted: (id % 3) as u32,
-                books,
-            }),
+            items
+                .iter()
+                .enumerate()
+                .map(|(id, (label, name, books))| StagedPosting {
+                    id,
+                    label,
+                    name,
+                    active: books.len() as u32,
+                    deleted: (id % 3) as u32,
+                    books,
+                }),
         )?;
         let mut order: Vec<u32> = (0..items.len() as u32).collect();
         order.sort_by(|&a, &b| cmp_utf16(&items[a as usize].0, &items[b as usize].0));

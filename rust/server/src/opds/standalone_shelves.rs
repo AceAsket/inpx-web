@@ -181,10 +181,8 @@ impl SharedShelves {
                 Some(item)
             };
             let (rows, more) = selection.page(catalogue, item, offset, size)?;
-            feed.entries.extend(
-                rows.iter()
-                    .map(|row| book_entry(row, None, page.inline_previews)),
-            );
+            feed.entries
+                .extend(rows.iter().map(|row| book_entry(row, None, !page.json)));
             more
         };
         finish_shelf(&mut feed, page, &shelf.id, group, number, more, "/root");
@@ -308,13 +306,12 @@ fn personal_shelf(page: &Page<'_>, id: &str, detail: &Value) -> Feed {
             .iter()
             .filter(|book| grouping == "books" || labels(book, grouping).contains(&group))
             .skip(offset);
-        feed.entries.extend(selected.by_ref().take(size).map(|row| {
-            book_entry(
-                row,
-                Some(row["_readingListRead"] == true),
-                page.inline_previews,
-            )
-        }));
+        feed.entries.extend(
+            selected
+                .by_ref()
+                .take(size)
+                .map(|row| book_entry(row, Some(row["_readingListRead"] == true), !page.json)),
+        );
         selected.next().is_some()
     };
     finish_shelf(&mut feed, page, id, group, number, more, LISTS);
@@ -380,15 +377,7 @@ fn finish_shelf(
             let href = page.href(page.route, &args);
             feed.links.push(Link::new(href.clone(), rel, super::NAV));
             if !page.json {
-                let mut link = Link::new(
-                    href,
-                    if page.inline_previews {
-                        "subsection"
-                    } else {
-                        rel
-                    },
-                    super::NAV,
-                );
+                let mut link = Link::new(href, "subsection", super::NAV);
                 link.title = Some(title.into());
                 feed.navigation.push(link);
             }

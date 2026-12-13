@@ -228,7 +228,14 @@ impl<R: Read> BinReader<R> {
             let take = left.min(4096);
             let slice = &mut chunk[..take * 4];
             self.inner.read_exact(slice)?;
-            out.extend(slice.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes));
+            out.extend(
+                slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes),
+            );
             left -= take;
         }
         Ok(out)
@@ -304,15 +311,22 @@ impl<R: Read> BinReader<R> {
         let rows = self.read_u32_vec()?;
         let physical_copies = self.read_copies()?;
         let ties_len = self.read_u32()? as usize;
+        if ties_len > rows.len() / 2 {
+            return Err("invalid catalogue tie count".into());
+        }
         self.consume((ties_len as u64).saturating_mul(8))?;
         let mut ties = Vec::with_capacity(ties_len);
         let mut buf = [0u8; 8];
+        let mut previous = 0;
         for _ in 0..ties_len {
             self.inner.read_exact(&mut buf)?;
-            ties.push([
-                u32::from_le_bytes(buf[0..4].try_into()?) as usize,
-                u32::from_le_bytes(buf[4..8].try_into()?) as usize,
-            ]);
+            let start = u32::from_le_bytes(buf[..4].try_into()?) as usize;
+            let end = u32::from_le_bytes(buf[4..].try_into()?) as usize;
+            if start < previous || end.saturating_sub(start) < 2 || end > rows.len() {
+                return Err("invalid catalogue tie range".into());
+            }
+            ties.push([start, end]);
+            previous = end;
         }
         let merged_copies = Some(self.read_copies()?);
         Ok(FacetOrder {
@@ -438,10 +452,7 @@ fn write_facet_order(out: &mut impl Write, order: &FacetOrder) -> Result<()> {
         write_u32(out, u32::try_from(start)?)?;
         write_u32(out, u32::try_from(end)?)?;
     }
-    write_copies(
-        out,
-        order.merged_copies.as_deref().unwrap_or_default(),
-    )?;
+    write_copies(out, order.merged_copies.as_deref().unwrap_or_default())?;
     Ok(())
 }
 
@@ -466,11 +477,7 @@ fn write_isbn_inputs(out: &mut impl Write, inputs: &IsbnInputs) -> Result<()> {
 }
 
 impl PreparedBrowse {
-    fn load_binary(
-        directory: &Path,
-        generation: &str,
-        include_isbn: bool,
-    ) -> Result<Option<Self>> {
+    fn load_binary(directory: &Path, generation: &str, include_isbn: bool) -> Result<Option<Self>> {
         let mut file = match File::open(directory.join(FILE)) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -496,10 +503,8 @@ impl PreparedBrowse {
 
         let mut main_hashed = Hashed((&mut file).take(main_len), Sha256::new());
         let saved_main = {
-            let mut reader = BinReader::new(
-                BufReader::with_capacity(65536, &mut main_hashed),
-                main_len,
-            );
+            let mut reader =
+                BinReader::new(BufReader::with_capacity(65536, &mut main_hashed), main_len);
             let saved_generation = reader.read_string()?;
             let active = reader.read_active_orders()?;
             let genres = reader.read_string_vec()?;
@@ -533,10 +538,8 @@ impl PreparedBrowse {
             }
             let mut isbn_hashed = Hashed((&mut file).take(isbn_len), Sha256::new());
             let parsed = {
-                let mut reader = BinReader::new(
-                    BufReader::with_capacity(65536, &mut isbn_hashed),
-                    isbn_len,
-                );
+                let mut reader =
+                    BinReader::new(BufReader::with_capacity(65536, &mut isbn_hashed), isbn_len);
                 let inputs = reader.read_isbn_inputs()?;
                 reader.finish_section()?;
                 inputs

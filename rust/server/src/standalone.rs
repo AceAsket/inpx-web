@@ -14,6 +14,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use inpx_catalog::book_preview::{OpdsPreview, PagePreviewLimits};
 use inpx_catalog::opds_access::Resource;
 use inpx_catalog::standalone_catalogue::CatalogueFiles;
 use inpx_catalog::{Result, profile_bootstrap, web_app};
@@ -617,6 +618,65 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     }
 }
 
+// A synchronous filesystem read or decompression cannot always be interrupted.
+// Only the bounded preview worker waits for it. Publish each hit independently.
+async fn list_previews(
+    budget: Duration,
+    cancelled: Arc<AtomicBool>,
+    read: impl FnOnce(&PagePreviewLimits<'_>, &mut dyn FnMut(&str, OpdsPreview)) + Send + 'static,
+) -> HashMap<String, OpdsPreview> {
+    let deadline = Instant::now() + budget;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = cancelled.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let scan_mib = if inpx_catalog::book_archive::is_low_memory_mode() {
+            32
+        } else {
+            64
+        };
+        let limits = PagePreviewLimits {
+            deadline: Some(deadline),
+            solid_scan_limit: Some(scan_mib * 1024 * 1024),
+            cancelled: Some(&stop),
+            best_effort: true,
+        };
+        read(&limits, &mut |uid, value| {
+            let _ = tx.send((uid.to_owned(), value));
+        });
+    });
+    if tokio::time::timeout_at(deadline.into(), &mut worker)
+        .await
+        .is_err()
+    {
+        cancelled.store(true, Ordering::Relaxed);
+        worker.abort();
+    }
+    rx.try_iter().collect()
+}
+
+#[tokio::test]
+async fn list_deadline_returns_partial_results_while_decoder_is_busy() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (release, wait) = std::sync::mpsc::channel();
+    let hit = OpdsPreview {
+        annotation: "ready".into(),
+        published_year: None,
+    };
+    let expected = hit.clone();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        list_previews(Duration::from_millis(100), stop.clone(), move |_, emit| {
+            emit("warm", hit.clone());
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            emit("late", hit);
+        }),
+    )
+    .await;
+    let _ = release.send(());
+    assert_eq!(result.unwrap(), HashMap::from([("warm".into(), expected)]));
+    assert!(stop.load(Ordering::Relaxed));
+}
+
 async fn handle_lease_loss(state: &Arc<State>, reason: &str) -> Box<dyn std::error::Error> {
     log::error!(
         target: "inpx::index",
@@ -1137,6 +1197,8 @@ impl State {
             let Ok(permit) = self.opds_slots.clone().try_acquire_owned() else {
                 return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
             };
+            use crate::opds::standalone::Reply;
+            use std::ops::ControlFlow::{Break, Continue};
             struct CancelOnDrop(Arc<AtomicBool>);
             impl Drop for CancelOnDrop {
                 fn drop(&mut self) {
@@ -1146,8 +1208,11 @@ impl State {
             let cancelled = Arc::new(AtomicBool::new(false));
             let _cancel_guard = CancelOnDrop(cancelled.clone());
             let state = self.clone();
-            let response = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+            let permit = Arc::new(permit);
+            let request_permit = permit.clone();
+            let detail_cancelled = cancelled.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                let _permit = request_permit;
                 let grant = match state.access.check_with_opds(
                     &request,
                     &admission,
@@ -1155,7 +1220,7 @@ impl State {
                     &opds_policy,
                 ) {
                     Ok(grant) => grant,
-                    Err(rejected) => return rejected.response(),
+                    Err(rejected) => return Break(rejected.response()),
                 };
                 if state.access.library.protected()
                     && !grant.authenticated
@@ -1163,13 +1228,13 @@ impl State {
                         .access
                         .http_library_allowed(request.headers(), admission.cookie_port)
                 {
-                    return Rejection::Unauthorized.response();
+                    return Break(Rejection::Unauthorized.response());
                 }
                 let opds = opds_policy.route.as_ref().expect("OPDS enabled");
                 let reading = if let Some(required) = opds.published_reading(request.uri().path()) {
                     match state.access.published_reading(&grant) {
                         Ok(reading) => Some(reading),
-                        Err(rejected) if required => return rejected.response(),
+                        Err(rejected) if required => return Break(rejected.response()),
                         Err(_) => None,
                     }
                 } else {
@@ -1188,74 +1253,81 @@ impl State {
                     &grant,
                     reading.as_ref(),
                     &default_restriction,
-                    |rows, is_list| {
-                        const OPDS_LIST_PREVIEW_BUDGET: Duration = Duration::from_secs(4);
-                        const OPDS_LIST_SOLID_SCAN_LOW: u64 = 32 * 1024 * 1024;
-                        const OPDS_LIST_SOLID_SCAN_NORMAL: u64 = 64 * 1024 * 1024;
+                    |rows| {
                         let books: Vec<_> = rows
                             .into_iter()
                             .filter_map(|row| serde_json::from_value(row).ok())
                             .collect();
-                        let deadline = is_list.then(|| Instant::now() + OPDS_LIST_PREVIEW_BUDGET);
-                        let solid_scan_limit = is_list.then_some(
-                            if inpx_catalog::book_archive::is_low_memory_mode() {
-                                OPDS_LIST_SOLID_SCAN_LOW
-                            } else {
-                                OPDS_LIST_SOLID_SCAN_NORMAL
-                            },
-                        );
-                        let limits = inpx_catalog::book_preview::PagePreviewLimits {
-                            deadline,
-                            solid_scan_limit,
-                            cancelled: Some(cancelled.as_ref()),
-                            best_effort: is_list,
+                        let limits = PagePreviewLimits {
+                            cancelled: Some(&detail_cancelled),
+                            ..Default::default()
                         };
-                        state
-                            .downloads
-                            .local_books
-                            .previews
-                            .read_page_limited(&books, &sources, &limits, || {
-                                if cancelled.load(Ordering::Relaxed) {
-                                    return Err(std::io::Error::from(
-                                        std::io::ErrorKind::TimedOut,
-                                    )
-                                    .into());
-                                }
-                                let handle = tokio::runtime::Handle::current();
-                                let slot = if let Some(until) = deadline {
-                                    let remaining = until.saturating_duration_since(Instant::now());
-                                    if remaining.is_zero() {
-                                        return Err(std::io::Error::from(
-                                            std::io::ErrorKind::TimedOut,
-                                        )
-                                        .into());
-                                    }
-                                    handle
-                                        .block_on(tokio::time::timeout(
-                                            remaining,
-                                            state.socket.previews.take(),
-                                        ))
-                                        .ok()
-                                        .flatten()
-                                } else {
-                                    handle.block_on(state.socket.previews.take())
-                                }
-                                .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+                        state.downloads.local_books.previews.read_page_limited(
+                            &books,
+                            &sources,
+                            &limits,
+                            || {
+                                let slot = tokio::runtime::Handle::current()
+                                    .block_on(state.socket.previews.take())
+                                    .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
                                 let permit = state.resources.acquire(resources::Kind::Archives)?;
                                 Ok((slot, permit))
-                            })
+                            },
+                        )
                     },
                 ) {
-                    Ok(response) => response,
+                    Ok(Reply::Ready(response)) => Break(response),
+                    Ok(Reply::List { rows, finish }) => Continue((rows, finish, sources)),
                     Err(_) => {
                         log::error!(target: "inpx::opds", "Не удалось сформировать выдачу OPDS");
-                        error(StatusCode::INTERNAL_SERVER_ERROR)
+                        Break(error(StatusCode::INTERNAL_SERVER_ERROR))
                     }
                 }
             })
-            .await
-            .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR));
-            return Ok(response);
+            .await;
+            let (rows, finish, sources) = match prepared {
+                Ok(Break(response)) => return Ok(response),
+                Ok(Continue(page)) => page,
+                Err(_) => return Ok(error(StatusCode::INTERNAL_SERVER_ERROR)),
+            };
+            let state = self.clone();
+            let previews = list_previews(Duration::from_secs(4), cancelled, move |limits, emit| {
+                // A slow read keeps its admission permit even after HTTP has returned.
+                let _permit = permit;
+                let books: Vec<_> = rows
+                    .into_iter()
+                    .filter_map(|row| serde_json::from_value(row).ok())
+                    .collect();
+                let _ = state.downloads.local_books.previews.visit_page_limited(
+                    &books,
+                    &sources,
+                    limits,
+                    || {
+                        let remaining = limits
+                            .deadline
+                            .unwrap()
+                            .saturating_duration_since(Instant::now());
+                        let slot = tokio::runtime::Handle::current()
+                            .block_on(tokio::time::timeout(
+                                remaining,
+                                state.socket.previews.take(),
+                            ))
+                            .ok()
+                            .flatten()
+                            .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+                        let archive = state
+                            .resources
+                            .try_archive()
+                            .ok_or(std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
+                        Ok((slot, archive))
+                    },
+                    emit,
+                );
+            })
+            .await;
+            return Ok(
+                finish(previews).unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR))
+            );
         }
         if self.kosync.matches(request.uri().path()) {
             return Ok(self.kosync.serve(self, request, admission.client).await);

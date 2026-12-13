@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use super::{BookStore, SearchRank, SearchRow, decode, language_prefix};
@@ -21,10 +21,16 @@ fn write_str(out: &mut impl Write, s: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_str(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<String> {
+type RunReader = std::io::Take<BufReader<File>>;
+
+fn read_str(input: &mut RunReader, scratch: &mut Vec<u8>) -> Result<String> {
     let mut len = [0u8; 4];
     input.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
+    if len as u64 > input.limit() {
+        return Err("invalid browse run key length".into());
+    }
+    scratch.try_reserve(len.saturating_sub(scratch.len()))?;
     scratch.resize(len, 0);
     input.read_exact(scratch)?;
     Ok(std::str::from_utf8(scratch)?.to_owned())
@@ -32,7 +38,7 @@ fn read_str(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<String> {
 
 trait RunKey: Ord + Sized {
     fn write_binary(&self, out: &mut impl Write) -> Result<()>;
-    fn read_binary(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<Self>;
+    fn read_binary(input: &mut RunReader, scratch: &mut Vec<u8>) -> Result<Self>;
 }
 
 impl RunKey for String {
@@ -40,7 +46,7 @@ impl RunKey for String {
         write_str(out, self)
     }
 
-    fn read_binary(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<Self> {
+    fn read_binary(input: &mut RunReader, scratch: &mut Vec<u8>) -> Result<Self> {
         read_str(input, scratch)
     }
 }
@@ -63,7 +69,7 @@ impl RunKey for FieldKey {
         write_str(out, &self.title)
     }
 
-    fn read_binary(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<Self> {
+    fn read_binary(input: &mut RunReader, scratch: &mut Vec<u8>) -> Result<Self> {
         let author = read_str(input, scratch)?;
         let mut flag = [0u8; 1];
         input.read_exact(&mut flag)?;
@@ -145,18 +151,18 @@ impl<'a, K: RunKey> Runs<'a, K> {
         let mut inputs = Vec::new();
         let mut heap = BinaryHeap::new();
         let mut scratch = Vec::new();
-        let mut advance =
-            |input: &mut BufReader<File>, part, heap: &mut BinaryHeap<_>| -> Result<()> {
-                if !input.fill_buf()?.is_empty() {
-                    let key = K::read_binary(input, &mut scratch)?;
-                    let mut pos = [0u8; 4];
-                    input.read_exact(&mut pos)?;
-                    heap.push(Reverse((key, u32::from_le_bytes(pos), part)));
-                }
-                Ok(())
-            };
+        let mut advance = |input: &mut RunReader, part, heap: &mut BinaryHeap<_>| -> Result<()> {
+            if input.limit() > 0 {
+                let key = K::read_binary(input, &mut scratch)?;
+                let mut pos = [0u8; 4];
+                input.read_exact(&mut pos)?;
+                heap.push(Reverse((key, u32::from_le_bytes(pos), part)));
+            }
+            Ok(())
+        };
         for file in self.files {
-            let mut input = BufReader::with_capacity(65536, file);
+            let size = file.metadata()?.len();
+            let mut input = BufReader::with_capacity(65536, file).take(size);
             advance(&mut input, inputs.len(), &mut heap)?;
             inputs.push(input);
         }

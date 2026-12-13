@@ -765,7 +765,11 @@ impl CopyGroups {
             })
             .collect()
     }
-    fn ranked_with_groups(self, books: &[Match], rows: &mut [compact_browse::Row]) -> Vec<Vec<u32>> {
+    fn ranked_with_groups(
+        self,
+        books: &[Match],
+        rows: &mut [compact_browse::Row],
+    ) -> Vec<Vec<u32>> {
         drop(self.first);
         self.repeats
             .into_values()

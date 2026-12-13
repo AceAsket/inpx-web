@@ -20,9 +20,34 @@ const readJson = async file=>JSON.parse(await fs.readFile(file,'utf8'));
 const bytes = async response=>Buffer.from(await response.arrayBuffer());
 
 function checkedBrowseCache(content) {
-    const payload = content.subarray(32);
-    assert.deepEqual(content.subarray(0,32),createHash('sha256').update(payload).digest());
-    return JSON.parse(payload.toString('utf8'));
+    assert.equal(content.toString('ascii', 0, 4), 'BCV2');
+    const isbnOffset = Number(content.readBigUInt64LE(68));
+    assert(isbnOffset > 76 && isbnOffset < content.length);
+    const sha = bytes => createHash('sha256').update(bytes).digest();
+    assert.deepEqual(content.subarray(4,36), sha(content.subarray(76,isbnOffset)));
+    assert.deepEqual(content.subarray(36,68), sha(content.subarray(isbnOffset)));
+
+    let pos = 76;
+    const u32 = () => { const value = content.readUInt32LE(pos); pos += 4; return value; };
+    const text = () => {
+        const length = u32();
+        const value = content.toString('utf8',pos,pos+length);
+        pos += length;
+        return value;
+    };
+    const list = read => Array.from({length:u32()},read);
+    const map = read => Object.fromEntries(list(() => [text(),read()]));
+    const ids = () => list(u32);
+    const orders = () => ({combined:ids(),by_source:map(ids)});
+    const generation = text(), active = orders(), genres = list(text), facets = [list(text),list(text)];
+    const authors = JSON.parse(text()), series = JSON.parse(text());
+    const languages = {exact:map(orders),prefixes:map(orders)};
+    const facet_order = {rows:ids(),physical_copies:list(ids),ties:list(() => [u32(),u32()]),merged_copies:list(ids)};
+    const keywords = map(ids);
+    assert.equal(pos,isbnOffset);
+    const isbn_inputs = {books:text(),locations:list(() => [text(),text(),text()])};
+    assert.equal(pos,content.length);
+    return {generation,active,genres,facets,authors,series,languages,facet_order,keywords,isbn_inputs};
 }
 
 async function zip(entries) {
@@ -603,7 +628,7 @@ async function assertCatalogue(url, root) {
     assert.equal(posted.status,200);
     assert.equal(await posted.text(),normal);
     const atomBooks = parseXml(normal);
-    assert.equal(atomBooks.filter(tag=>tag.name==='entry').length,100);
+    assert.equal(atomBooks.filter(tag=>tag.name==='entry').length,21); // 20 books and a next-page link
     assert(atomBooks.some(tag=>tag.name==='link'&&tag.attributes.rel==='http://opds-spec.org/acquisition'));
     assert(atomBooks.some(tag=>tag.name==='link'&&tag.attributes.rel===undefined),'Tolino navigation link');
     assert.equal((await fetch(url+jsonRoot,{method:'POST'})).status,405);
@@ -834,7 +859,7 @@ async function verifySharedOpdsShelves(binary, args, data, root) {
         assert.equal(new Set([plain,page2,page3].flatMap(feed=>feed.publications.map(book=>book.metadata.identifier))).size,105);
         const atom = await (await fetch(server.url+root+'/catalog-shelves?id=routes')).text();
         assert.match(atom,/rel="next"/);
-        assert.equal((atom.match(/<entry>/g) || []).length,51);
+        assert.equal((atom.match(/<entry>/g) || []).length,21);
         assert.equal((await fetch(server.url+jsonRoot+'/catalog-shelves?id=disabled')).status,404);
 
         const groups = await get(jsonRoot+'/catalog-shelves?id=grouped');
@@ -917,7 +942,7 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
     const feed = jsonRoot+'?user='+scoped.login;
     const otpFeed = jsonRoot+'?user='+otp.login;
     const byUid = '/reader/book/by-uid?'+new URLSearchParams({uid:new URL(detail,'http://example.invalid').searchParams.get('uid'),format:'raw'});
-    const check = async (server, path, status, options={})=>{
+    const check = async(server, path, status, options={})=>{
         const response = await fetch(server.url+path,options);
         assert.equal(response.status,status,path);
         if (status===401) {
@@ -926,7 +951,7 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         }
         return response;
     };
-    const privateFeed = async (server, path, id, headers)=>{
+    const privateFeed = async(server, path, id, headers)=>{
         const response = await check(server,path,200,{headers});
         assert.equal(response.headers.get('cache-control'),'private, no-store');
         assert.match(response.headers.get('vary'),/Authorization.*Cookie/i);
@@ -1298,7 +1323,7 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
     const uid = new URL(detail,'http://example.invalid').searchParams.get('uid');
     const env = {INPX_AUTH_MODE:'proxy',INPX_REQUIRE_AUTH:'true',INPX_TRUST_PROXY:'true',
         INPX_PROXY_AUTH_HEADER:'X-Verified-User',INPX_TRUSTED_PROXY_CIDRS:'127.0.0.1/32'};
-    const check = async (server,path,status,options={})=>{
+    const check = async(server,path,status,options={})=>{
         const response = await fetch(server.url+path,options);
         assert.equal(response.status,status,path);
         return response;
@@ -1582,7 +1607,7 @@ async function verifyServiceRoutes(binary, root) {
     const env = {INPX_ABS_ENABLED:'true',INPX_ABS_TOKEN:absToken,INPX_ABS_MAX_RESULTS:'5',
         INPX_ABS_PUBLIC_URL:'https://catalogue.example.invalid/reader/'};
     const args = ['--standalone','--data-dir='+data,'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
-    const check = async (server,path,status,options={})=>{
+    const check = async(server,path,status,options={})=>{
         const response = await fetch(server.url+path,options);
         assert.equal(response.status,status,path);
         return response;
@@ -1700,7 +1725,7 @@ async function verifyIndexRefresh(binary, root) {
     const archive = join(library,'smoke.inpx');
     const filter = join(root,'filter.json');
     const metadata = ()=>readJson(join(data,'db','catalogue.json'));
-    const cache = join(data,'db','browser-catalogue-v1.cache');
+    const cache = join(data,'db','browser-catalogue-v2.bin');
     async function prepared() {
         const content = await fs.readFile(cache);
         const snapshot = checkedBrowseCache(content);
@@ -1943,13 +1968,15 @@ async function verifyTwoLibraries(binary, root) {
     await bundle(web);
     const args = ['--standalone', '--host=127.0.0.1', '--data-dir=' + join(root, 'data'),
         '--config=' + join(root, 'config.json'), '--web-bundle=' + web, '--admin-password=' + libraries.password];
-    const cache = join(root, 'data', 'db', 'browser-catalogue-v1.cache');
+    const cache = join(root, 'data', 'db', 'browser-catalogue-v2.bin');
+    const legacyCache = join(root, 'data', 'db', 'browser-catalogue-v1.cache');
     for (const phase of ['index', 'restart', 'upgrade', 'repair']) {
         if (phase === 'upgrade') {
-            const saved = JSON.parse((await fs.readFile(cache)).subarray(32).toString('utf8'));
+            const saved = checkedBrowseCache(await fs.readFile(cache));
             delete saved.languages;
             const legacy = Buffer.from(JSON.stringify(saved));
-            await fs.writeFile(cache, Buffer.concat([createHash('sha256').update(legacy).digest(),legacy]));
+            await fs.writeFile(legacyCache, Buffer.concat([createHash('sha256').update(legacy).digest(),legacy]));
+            await fs.unlink(cache);
         }
         if (phase === 'repair') await fs.writeFile(cache, 'partial cache');
         const prior = phase === 'restart' ? await fs.stat(cache) : null;
@@ -1957,7 +1984,8 @@ async function verifyTwoLibraries(binary, root) {
         try {
             const saved = await fs.stat(cache);
             assert(saved.size > 32, 'Default pages and directories are ready before the first request');
-            const prepared = JSON.parse((await fs.readFile(cache)).subarray(32).toString('utf8'));
+            const prepared = checkedBrowseCache(await fs.readFile(cache));
+            if (phase === 'upgrade') await assert.rejects(fs.stat(legacyCache), {code:'ENOENT'});
             assert(prepared.languages.exact.en, 'A legacy cache is refreshed with language orders');
             if (prior) assert.equal(saved.mtimeMs, prior.mtimeMs, 'Restart reuses the prepared catalogue');
             await libraries.verify(server.url, state, phase === 'index');
@@ -1969,7 +1997,7 @@ async function verifyTwoLibraries(binary, root) {
 
 async function verifyLanguageCatalogue(binary, root) {
     const library = join(root,'library'), config = join(root,'config.json'), web = join(root,'web.json');
-    const data = join(root,'data'), cache = join(data,'db','browser-catalogue-v1.cache');
+    const data = join(root,'data'), cache = join(data,'db','browser-catalogue-v2.bin');
     await createFixture(library);
     await bundle(web);
     const archive = join(library,'smoke.inpx');
@@ -2035,14 +2063,16 @@ async function verifyLanguageCatalogue(binary, root) {
         } finally {client.close();}
     } finally {await server.stop();}
 
-    const serializedCache = snapshot=>{
-        const payload = Buffer.from(JSON.stringify(snapshot));
-        return Buffer.concat([createHash('sha256').update(payload).digest(),payload]);
+    const valid = await fs.readFile(cache);
+    const modified = offset => {
+        const copy = Buffer.from(valid);
+        copy[offset] ^= 1;
+        return copy;
     };
-    for (const replacement of [null,Buffer.from('truncated cache'),
-        serializedCache({...prepared,generation:'obsolete-generation'}),
-        serializedCache({...prepared,facet_order:undefined}),
-    ]) {
+    // A valid checksum with a different generation must also trigger a rebuild.
+    const stale = modified(80);
+    createHash('sha256').update(stale.subarray(76, Number(stale.readBigUInt64LE(68)))).digest().copy(stale, 4);
+    for (const replacement of [null, Buffer.from('truncated cache'), stale, modified(4), modified(36)]) {
         if (replacement === null) await fs.unlink(cache);
         else await fs.writeFile(cache,replacement);
         const restarted = await start(binary,args);
@@ -2625,7 +2655,7 @@ async function verifyTelegramApi(binary, root) {
     await bundle(web);
 
     const calls = [];
-    const relay = createServer(async (req,res) => {
+    const relay = createServer(async(req,res) => {
         let length = 0;
         for await (const chunk of req) length += chunk.length;
         calls.push({url:req.url,type:req.headers['content-type'],length});
@@ -2763,7 +2793,7 @@ async function verifyRuntimeSettings(binary, root) {
             assert.equal(services.runtime.settings.metricsToken, '__KEEP__');
             assert.equal(services.runtime.settings.absToken, '__KEEP__');
             assert.match((await opds({root:'/observe'})).error, /маршрутом метрик/);
-            const status = async (route, token) => {
+            const status = async(route, token) => {
                 const response = await fetch(server.url+route, {headers:{Authorization:'Bearer '+token}});
                 await response.body.cancel();
                 return response.status;
@@ -2792,7 +2822,11 @@ async function verifyRuntimeSettings(binary, root) {
                 const deadline = Date.now() + timeoutMs;
                 let content = '';
                 while (Date.now() < deadline) {
-                    try { content = await fs.readFile(logFile, 'utf8'); } catch {}
+                    try {
+                        content = await fs.readFile(logFile, 'utf8');
+                    } catch (error) {
+                        if (error.code !== 'ENOENT') throw error;
+                    }
                     if (pattern.test(content)) return content;
                     await new Promise(r => setTimeout(r, 50));
                 }
@@ -2921,7 +2955,7 @@ async function verifyResourceProfiles(binary, root) {
             } finally {client.close();}
         } finally {await server.stop();}
     }
-    const threadStatus = async (client,identity)=>(await client.send('get-background-tasks',identity)).isbnIndex;
+    const threadStatus = async(client,identity)=>(await client.send('get-background-tasks',identity)).isbnIndex;
     for (const restart of [false,true]) {
         const server = await start(binary,args,{INPX_RESOURCE_BACKGROUND:'2'});
         try {
@@ -3032,7 +3066,7 @@ async function verifyReaderTransfer(binary, root) {
     assert.equal(legacyProgress.revision,2);
     const args = ['--standalone','--data-dir='+data,'--config='+config,'--web-bundle='+web,'--admin-password=reader-transfer-admin'];
     let server = await start(binary,args);
-    const open = async () => {
+    const open = async() => {
         const cookie = await browserCookie(server.url), socket = await wsClient(server.url,cookie);
         const {csrfToken} = await socket.request({action:'get-config'});
         return {cookie,socket,csrfToken,send:(action,fields={})=>socket.request({action,csrfToken,userId:'default',...fields})};
@@ -3686,7 +3720,7 @@ async function verifyOpenAiSpeech(binary, root) {
     };
     const server = await start(binary,args,env);
     let ws;
-    const waitStatus = async (send, jobId, predicate, label) => {
+    const waitStatus = async(send, jobId, predicate, label) => {
         const deadline = Date.now() + 15000;
         while (Date.now() < deadline) {
             const status = await send('get-reader-audio-status',{jobId});
@@ -3851,7 +3885,7 @@ async function verifyAdminBackupHttpUpload(binary, root) {
         admin = await connect(server.url, '/reader');
         assert(admin.config.clientApi.features.includes('adminBackupHttpUpload'));
         const identity = await signIn(admin, 'admin', password);
-        const send = async (action, fields) => {
+        const send = async(action, fields) => {
             const result = await admin.send(action, {...identity,...fields});
             assert(!result.error, result.error);
             return result;
@@ -3861,7 +3895,7 @@ async function verifyAdminBackupHttpUpload(binary, root) {
             'x-inpx-csrf-token':admin.config.csrfToken,
             'x-inpx-profile-token':identity.profileAccessToken,
         };
-        const makeBackup = async () => {
+        const makeBackup = async() => {
             const {link} = await send('create-admin-backup');
             const response = await fetch(server.url+link, {headers:{cookie:admin.cookie}});
             assert.equal(response.status, 200);
@@ -3880,7 +3914,7 @@ async function verifyAdminBackupHttpUpload(binary, root) {
         const encrypted = await makeBackup();
         assert(encrypted.length > 13*1024*1024);
         const base = server.url+'/reader/admin-backups/';
-        const upload = async (operation, archive, headers, fields = {}, streamed = false) => {
+        const upload = async(operation, archive, headers, fields = {}, streamed = false) => {
             const form = new FormData();
             for (const [name,value] of Object.entries(fields)) form.append(name,value);
             form.append('file', new Blob([archive]), 'backup.zip');

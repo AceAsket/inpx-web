@@ -104,7 +104,8 @@ async function checkCatalogueUpdate(binary, directory) {
                 tables[table] = await db.select({table});
             const [stats] = await db.select({table:'config',where:"@@id('stats')"});
             const [update] = await db.select({table:'config',where:"@@id('indexUpdate')"});
-            const {updatedAt,...changes} = update.value;
+            const changes = {...update.value};
+            delete changes.updatedAt;
             return {tables,stats:stats.value,changes};
         } finally {await db.unlock();}
     };
@@ -175,7 +176,7 @@ async function checkCatalogueUpdate(binary, directory) {
         const initial = path.join(directory,'without-jemba-initial');
         const updated = path.join(directory,'without-jemba-updated');
         const open = dbPath => require('../server/core/WebWorker').prototype.openCatalogue.call({config:nativeConfig},dbPath);
-        const run = async (dbPath,work) => {
+        const run = async(dbPath,work) => {
             const Module = require('node:module');
             const load = Module._load;
             Module._load = function(specifier,...args) {
@@ -194,7 +195,7 @@ async function checkCatalogueUpdate(binary, directory) {
         await new (require('../server/core/AppLogger'))().init({...nativeConfig,loggingEnabled:false});
         await write([original,fixed,remove]);
         await buildIndexInWorker({...nativeConfig,lowMemoryMode:true},initial,null,()=>{});
-        const uid = await run(initial,async (db,searcher)=>{
+        const uid = await run(initial,async(db,searcher)=>{
             const {found} = await searcher.bookSearch({title:'~^чужая',limit:5});
             assert.equal(found.length,1);
             assert.equal(found[0].ext,'бро');
@@ -205,7 +206,7 @@ async function checkCatalogueUpdate(binary, directory) {
         const files = await fs.readdir(updated);
         assert(files.includes('catalogue.json') && files.includes('facets'));
         assert(!files.some(name=>['book','author','config','file_hash','query_cache','query_time'].includes(name)));
-        await run(updated,async (db,searcher)=>{
+        await run(updated,async(db,searcher)=>{
             const [row] = await db.booksByUids([uid[1]]);
             assert.equal(row.id,uid[0]);
             assert.equal(row.ext,'бро');
@@ -232,7 +233,7 @@ async function checkCatalogueUpdate(binary, directory) {
             await searcher.putCached('ids-c',Uint32Array.of(5));
             assert.equal(await searcher.getCached('ids-b'),null);
         });
-        await run(updated,async (db,searcher)=>{
+        await run(updated,async(db,searcher)=>{
             assert.deepEqual(await searcher.getCached('ids-a'),{ids:Uint32Array.of(2,3)});
             assert.deepEqual(await searcher.getCached('ids-c'),Uint32Array.of(5));
         });
@@ -261,14 +262,14 @@ async function checkFolderCatalogue(binary,directory) {
     process.env.INPX_RUST_CATALOG_BINARY=binary;
     try {
         const WebWorker=require('../server/core/WebWorker');
-        const read=async (folder,work)=>{
+        const read=async(folder,work)=>{
             const {db,searcher}=await WebWorker.prototype.openCatalogue.call({config},folder);
             try {return await work(db,searcher);}
             finally {try {await searcher.close();} finally {await db.unlock();}}
         };
         await buildIndexInWorker({...config,fullOptimization:true},previous,null,()=>{});
         assert((await fs.readdir(previous)).some(name=>name.startsWith('book-order-')));
-        const earlier=await read(previous,async (db,searcher)=>{
+        const earlier=await read(previous,async(db,searcher)=>{
             assert(db.nativeCatalogue);
             const {found}=await searcher.bookSearch({title:'=One',limit:10});
             assert.equal(found.length,1);
@@ -281,7 +282,7 @@ async function checkFolderCatalogue(binary,directory) {
         await fs.unlink(second);
         await fs.writeFile(path.join(libDir,'new.fb2'),book('Added'));
         await buildIndexInWorker(config,target,previous,()=>{});
-        await read(target,async (db,searcher)=>{
+        await read(target,async(db,searcher)=>{
             assert(db.nativeCatalogue);
             assert.equal(db.worker,null);
             const [updated]=await db.booksByUids([earlier._uid]);
@@ -322,6 +323,8 @@ async function checkFolderInventory(binary,directory) {
         const expected=await inventory(root);
         const expectedHash=await fingerprint({libDir:root});
         assert.equal(expected.length,5);
+        assert.deepEqual(expected.map(row=>row.relative).filter(name=>name.normalize('NFC')==='ё.epub'),
+            ['е\u0308.epub','ё.epub']);
         process.env.INPX_RUST_CATALOG_BINARY=binary;
         assert.deepEqual(await inventory(root),expected);
         assert.equal(await fingerprint({libDir:root}),expectedHash);
@@ -347,7 +350,7 @@ async function checkFolderRecordCache(binary,directory) {
     await fs.writeFile(first,book('  First &amp; original  '));
     await fs.writeFile(fallback,Buffer.from(book('Café','ISO-8859-1'),'latin1'));
     await fs.utimes(first,1700000000.123456,1700000000.654321);
-    const read=async (dataDir, check=()=>{})=>{
+    const read=async(dataDir, check=()=>{})=>{
         const rows=[];
         await new FolderIndexer(folder,{dataDir}).parse('',()=>{},chunk=>{
             rows.push(...chunk);
@@ -419,7 +422,7 @@ async function checkDirectFolderCatalogue(binary,directory) {
             return {rows,stats,inpxInfo,inpxHash,indexUpdate};
         } finally {try {await searcher.close();} finally {await db.unlock();}}
     };
-    const buildDirect=async (destination,previous)=>{
+    const buildDirect=async(destination,previous)=>{
         const state={};
         await buildIndexInWorker(config,destination,previous,frame=>Object.assign(state,frame));
         assert.equal(state.rustUpdateWarning,undefined);
@@ -465,7 +468,7 @@ async function checkDirectFolderCatalogue(binary,directory) {
         const applyOverrides = rows => {for (const row of rows) Object.assign(row,overrides[row._uid]);};
         const worker = {
             db,dbSearcher:searcher,libraryAssetGeneration:1,checkMyState(){},
-            applyMetadataOverridesToSearchResult: async ({found}) => applyOverrides(found),
+            applyMetadataOverridesToSearchResult: async({found}) => applyOverrides(found),
             async getSeriesBookList(name,query) {
                 const result = await searcher.getSeriesBookList(name,query);
                 applyOverrides(result.books);

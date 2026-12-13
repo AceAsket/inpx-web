@@ -62,14 +62,19 @@ pub(crate) struct Postings {
     runs: Vec<Vec<(u32, Label)>>,
 }
 
-fn read_binary_facets(mut reader: impl Read) -> Result<Vec<Row>> {
+fn read_binary_facets(mut reader: std::io::Take<impl Read>) -> Result<Vec<Row>> {
     let mut header = [0u8; 8];
     reader.read_exact(&mut header)?;
     if &header[0..4] != FACET_MAGIC {
         return Err("invalid binary facet header".into());
     }
     let count = u32::from_le_bytes(header[4..8].try_into()?) as usize;
-    let mut rows = Vec::with_capacity(count);
+    // At least id, label type, string length and book count per row.
+    if count as u64 > reader.limit() / 13 {
+        return Err("invalid binary facet row count".into());
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(count)?;
     let mut text_buf = Vec::new();
     let mut chunk = [0u8; 4 * 4096];
     for _ in 0..count {
@@ -81,6 +86,10 @@ fn read_binary_facets(mut reader: impl Read) -> Result<Vec<Row>> {
                 let mut len = [0u8; 4];
                 reader.read_exact(&mut len)?;
                 let len = u32::from_le_bytes(len) as usize;
+                if len as u64 + 4 > reader.limit() {
+                    return Err("invalid binary facet label length".into());
+                }
+                text_buf.try_reserve(len.saturating_sub(text_buf.len()))?;
                 text_buf.resize(len, 0);
                 reader.read_exact(&mut text_buf)?;
                 Label::Text(std::str::from_utf8(&text_buf)?.to_owned())
@@ -95,7 +104,11 @@ fn read_binary_facets(mut reader: impl Read) -> Result<Vec<Row>> {
         let mut books_len = [0u8; 4];
         reader.read_exact(&mut books_len)?;
         let books_len = u32::from_le_bytes(books_len) as usize;
-        let mut book_ids = Vec::with_capacity(books_len);
+        if books_len as u64 > reader.limit() / 4 {
+            return Err("invalid binary facet book count".into());
+        }
+        let mut book_ids = Vec::new();
+        book_ids.try_reserve_exact(books_len)?;
         let mut left = books_len;
         while left > 0 {
             let take = left.min(4096);
@@ -117,7 +130,35 @@ fn read_binary_facets(mut reader: impl Read) -> Result<Vec<Row>> {
             book_ids,
         });
     }
+    if reader.limit() != 0 {
+        return Err("trailing data in binary facet".into());
+    }
     Ok(rows)
+}
+
+#[test]
+fn binary_facets_reject_corrupt_lengths_and_trailing_rows() -> Result<()> {
+    let mut bytes = FACET_MAGIC.to_vec();
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&7u32.to_le_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(b"ru");
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&5u32.to_le_bytes());
+    let decode = |data: &[u8]| read_binary_facets(data.take(data.len() as u64));
+    assert_eq!(decode(&bytes)?[0].book_ids, [5]);
+    for i in 0..bytes.len() {
+        assert!(decode(&bytes[..i]).is_err());
+    }
+    for offset in [4, 13, 19] {
+        let mut bad = bytes.clone();
+        bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode(&bad).is_err());
+    }
+    bytes[4..8].fill(0);
+    assert!(decode(&bytes).is_err());
+    Ok(())
 }
 
 impl Postings {
@@ -126,7 +167,8 @@ impl Postings {
             Ok(file) => {
                 let mut reader = BufReader::with_capacity(128 * 1024, file);
                 let rows: Vec<Row> = if reader.fill_buf()?.starts_with(FACET_MAGIC) {
-                    read_binary_facets(&mut reader)?
+                    let length = reader.get_ref().metadata()?.len();
+                    read_binary_facets(reader.take(length))?
                 } else {
                     let mut rows: Vec<Row> = serde_json::from_reader(reader)?;
                     for row in &mut rows {

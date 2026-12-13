@@ -239,7 +239,10 @@ impl Document {
         if file.metadata()?.len() > MAX_BYTES {
             return Err(Failure::Limit.into());
         }
-        parse_reader(BufReader::with_capacity(64 * 1024, file.take(MAX_BYTES + 1)))
+        parse_reader(BufReader::with_capacity(
+            64 * 1024,
+            file.take(MAX_BYTES + 1),
+        ))
     }
 
     /// Streams an FB2 XML file to extract only the cover `<binary>` payload
@@ -610,6 +613,10 @@ fn scan_cover_bytes(input: impl BufRead) -> Result<CoverScan> {
                     if cover_id.is_none() {
                         return Ok(CoverScan::Found(None));
                     }
+                    if early_binary {
+                        // The first matching binary wins, including out-of-order FB2.
+                        return Ok(CoverScan::Fallback);
+                    }
                 }
                 depth -= 1;
                 continue;
@@ -709,10 +716,7 @@ fn scan_cover_bytes(input: impl BufRead) -> Result<CoverScan> {
                 }
             }
             4 => {
-                if cp_state == 1
-                    && !img_seen
-                    && raw.name().as_ref().eq_ignore_ascii_case("image")
-                {
+                if cp_state == 1 && !img_seen && raw.name().as_ref().eq_ignore_ascii_case("image") {
                     img_seen = true;
                     let elem = Element::from_start(&raw)?;
                     let href = elem
@@ -738,9 +742,6 @@ fn scan_cover_bytes(input: impl BufRead) -> Result<CoverScan> {
     }
     if !root_seen || depth != 0 {
         return Err(Failure::Unsupported.into());
-    }
-    if early_binary && cover_id.is_some() {
-        return Ok(CoverScan::Fallback);
     }
     Ok(CoverScan::Found(None))
 }
@@ -973,6 +974,11 @@ mod tests {
             r##"<FictionBook>
               <binary id="early.png">iVBORw0KGgo=</binary>
               <description><title-info><coverpage><image href="#early.png"/></coverpage></title-info></description>
+            </FictionBook>"##,
+            r##"<FictionBook>
+              <binary id="dup">AAEE</binary>
+              <description><title-info><coverpage><image href="#dup"/></coverpage></title-info></description>
+              <binary id="dup">AAEC</binary>
             </FictionBook>"##,
             // Missing target binary.
             r##"<FictionBook>

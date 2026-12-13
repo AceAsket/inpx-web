@@ -80,7 +80,38 @@ struct Feed {
     entries: Vec<Entry>,
 }
 
+type Previews = HashMap<String, OpdsPreview>;
+
+// Keep the catalogue and its read guard out of the optional archive work.
+// The HTTP task owns the page so it can render even when a decoder is stuck.
+pub(crate) enum Reply {
+    Ready(Response<Body>),
+    List {
+        rows: Vec<Value>,
+        finish: Box<dyn FnOnce(Previews) -> Result<Response<Body>> + Send>,
+    },
+}
+
 impl Feed {
+    fn annotate(&mut self, previews: Previews) {
+        for item in &mut self.entries {
+            let Some(preview) = previews.get(&item.uid) else {
+                continue;
+            };
+            if let Some(book) = &mut item.book {
+                book.published_year = preview.published_year.or(book.published_year);
+            }
+            if !preview.annotation.is_empty() {
+                let mut body = preview.annotation.clone();
+                if let Some(existing) = &item.description {
+                    body.push_str("\n\n");
+                    body.push_str(&existing.body);
+                }
+                item.description = Some(Description { body, html: false });
+            }
+        }
+    }
+
     fn new(id: &str, title: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -98,14 +129,28 @@ struct Page<'a> {
     uri: &'a Uri,
     query: HashMap<String, String>,
     json: bool,
-    inline_previews: bool,
+    headers: &'a HeaderMap,
+    head: bool,
+    private: bool,
     profile: Option<&'a Scope>,
     restriction: &'a GenreFilter,
 }
 
 impl Page<'_> {
+    fn finish(&self, data: Vec<u8>, media: &'static str) -> Result<Reply> {
+        finish_document(
+            data,
+            media,
+            self.json,
+            self.private,
+            self.headers,
+            self.head,
+        )
+        .map(Reply::Ready)
+    }
+
     fn page_size(&self, default: usize) -> usize {
-        if self.inline_previews {
+        if !self.json {
             PREVIEW_PAGE_SIZE
         } else {
             default
@@ -160,7 +205,7 @@ impl Page<'_> {
                     "",
                     Some((key, &page.to_string())),
                 );
-                if self.inline_previews {
+                if !self.json {
                     let mut link = Link::new(href.clone(), "subsection", NAV);
                     link.title = Some(
                         if rel == "next" {
@@ -213,15 +258,15 @@ impl Opds {
         grant: &Grant,
         reading: Option<&PublishedReading>,
         default_restriction: &GenreFilter,
-        previews: impl Fn(Vec<Value>, bool) -> Result<HashMap<String, OpdsPreview>>,
-    ) -> Result<Response<Body>> {
+        detail_preview: impl FnOnce(Vec<Value>) -> Result<Previews>,
+    ) -> Result<Reply> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
         match *request.method() {
             Method::GET | Method::HEAD => (),
             Method::POST if !json && self.tolino => (),
-            Method::POST => return Ok(error(StatusCode::METHOD_NOT_ALLOWED)),
-            _ => return Ok(error(StatusCode::NOT_FOUND)),
+            Method::POST => return Ok(Reply::Ready(error(StatusCode::METHOD_NOT_ALLOWED))),
+            _ => return Ok(Reply::Ready(error(StatusCode::NOT_FOUND))),
         }
         let mut query = HashMap::new();
         for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
@@ -240,34 +285,26 @@ impl Opds {
             uri,
             query,
             json,
-            inline_previews: !json && self.list_annotations,
+            headers: request.headers(),
+            head: *request.method() == Method::HEAD,
+            private: grant.private(),
             profile: grant.scope.as_ref(),
             restriction,
         };
-        let rendered = match self.render(catalogue, &page, reading, previews) {
+        let rendered = match self.render(catalogue, &page, reading, detail_preview) {
             Err(failure) if failure.is::<shelves::Unavailable>() => {
-                return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
+                return Ok(Reply::Ready(error(StatusCode::SERVICE_UNAVAILABLE)));
             }
             Err(failure)
                 if failure
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut) =>
             {
-                return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
+                return Ok(Reply::Ready(error(StatusCode::SERVICE_UNAVAILABLE)));
             }
             result => result?,
         };
-        let Some((data, media)) = rendered else {
-            return Ok(error(StatusCode::NOT_FOUND));
-        };
-        finish_document(
-            data,
-            media,
-            json,
-            grant.private(),
-            request.headers(),
-            *request.method() == Method::HEAD,
-        )
+        Ok(rendered.unwrap_or_else(|| Reply::Ready(error(StatusCode::NOT_FOUND))))
     }
 
     pub(crate) fn published_reading(&self, path: &str) -> Option<bool> {
@@ -307,12 +344,14 @@ impl Opds {
         guard: RwLockReadGuard<'_, Option<Catalogue>>,
         page: &Page<'_>,
         reading: Option<&PublishedReading>,
-        previews: impl Fn(Vec<Value>, bool) -> Result<HashMap<String, OpdsPreview>>,
-    ) -> Result<Option<(Vec<u8>, &'static str)>> {
+        detail_preview: impl FnOnce(Vec<Value>) -> Result<Previews>,
+    ) -> Result<Option<Reply>> {
         let catalogue = guard.as_ref().ok_or(shelves::Unavailable)?;
         if page.route == "/opensearch" && !page.json {
             let model = serde_json::to_vec(&json!({"root":page.root,"scope":page.scope()}))?;
-            return Ok(atom::opensearch(&model).map(|body| (body, SEARCH)));
+            return atom::opensearch(&model)
+                .map(|body| page.finish(body, SEARCH))
+                .transpose();
         }
         let updated = catalogue.index_update["updatedAt"]
             .as_str()
@@ -370,7 +409,7 @@ impl Opds {
             _ => return Ok(None),
         };
         let is_book = route == "/book";
-        if page.inline_previews && route == "/reading-progress" && !feed.entries.is_empty() {
+        if !page.json && route == "/reading-progress" && !feed.entries.is_empty() {
             let current = page.number("page");
             let start = (current - 1).saturating_mul(PREVIEW_PAGE_SIZE);
             let more = start.saturating_add(PREVIEW_PAGE_SIZE) < feed.entries.len();
@@ -382,10 +421,11 @@ impl Opds {
                 .collect();
             page.pages(&mut feed, "page", current, more);
         }
-        let is_list = detail.is_none();
-        let books = if let Some(book) = detail {
-            vec![book]
-        } else if page.inline_previews && !feed.entries.is_empty() {
+        let rows = if !page.json
+            && self.list_annotations
+            && detail.is_none()
+            && !feed.entries.is_empty()
+        {
             let ids = feed
                 .entries
                 .iter()
@@ -395,35 +435,18 @@ impl Opds {
                         .is_some_and(|book| matches!(book.extension.as_str(), "fb2" | "epub"))
                 })
                 .map(|item| item.uid.as_str());
-            catalogue.browser_books_by_uid(ids)?
+            catalogue
+                .browser_books_by_uid(ids)?
+                .into_iter()
+                .filter(|row| page.restriction.allows_book_value(row))
+                .collect()
         } else {
             Vec::new()
         };
         drop(guard);
         // Archive reads must happen after releasing the catalogue lock.
-        if !books.is_empty() {
-            let rows = books
-                .into_iter()
-                .filter(|row| page.restriction.allows_book_value(row))
-                .collect();
-            let previews = previews(rows, is_list)?;
-            for item in &mut feed.entries {
-                let Some(preview) = previews.get(&item.uid) else {
-                    continue;
-                };
-                if let Some(book) = &mut item.book {
-                    book.published_year = preview.published_year.or(book.published_year);
-                }
-                if preview.annotation.is_empty() {
-                    continue;
-                }
-                let mut body = preview.annotation.clone();
-                if let Some(existing) = &item.description {
-                    body.push_str("\n\n");
-                    body.push_str(&existing.body);
-                }
-                item.description = Some(Description { body, html: false });
-            }
+        if let Some(book) = detail {
+            feed.annotate(detail_preview(vec![book])?);
         }
         let content_type = if is_book { ACQ_FEED } else { NAV };
         feed.links.extend([
@@ -462,15 +485,25 @@ impl Opds {
         };
         if !page.json {
             let media = if single_entry { ATOM_ENTRY } else { ATOM };
-            return Ok(render_atom(
-                feed,
-                context,
-                updated,
-                self.tolino,
-                single_entry,
-                is_book || page.inline_previews,
-            )?
-            .map(|bytes| (bytes, media)));
+            let tolino = self.tolino;
+            if !rows.is_empty() {
+                let (private, head, headers) = (page.private, page.head, page.headers.clone());
+                return Ok(Some(Reply::List {
+                    rows,
+                    finish: Box::new(move |previews| {
+                        feed.annotate(previews);
+                        let Some(bytes) =
+                            render_atom(feed, context, updated, tolino, single_entry)?
+                        else {
+                            return Ok(error(StatusCode::NOT_FOUND));
+                        };
+                        finish_document(bytes, media, false, private, &headers, head)
+                    }),
+                }));
+            }
+            return render_atom(feed, context, updated, tolino, single_entry)?
+                .map(|bytes| page.finish(bytes, media))
+                .transpose();
         }
         let total = feed.entries.len();
         let current = page.number("v2page").min(total.div_ceil(PAGE_SIZE).max(1));
@@ -490,16 +523,14 @@ impl Opds {
             total,
             page: current,
         };
-        Ok(super::render(model).map(|bytes| {
-            (
-                bytes,
-                if is_book {
-                    super::PUBLICATION
-                } else {
-                    super::FEED
-                },
-            )
-        }))
+        let media = if is_book {
+            super::PUBLICATION
+        } else {
+            super::FEED
+        };
+        super::render(model)
+            .map(|bytes| page.finish(bytes, media))
+            .transpose()
     }
 }
 
@@ -607,7 +638,7 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
     let all = !page.text("all").is_empty();
     if !series.is_empty() || raw.starts_with('=') {
         let current = page.number("page");
-        let range = if page.inline_previews {
+        let range = if !page.json {
             let start = (current - 1).saturating_mul(PREVIEW_PAGE_SIZE);
             start..start.saturating_add(PREVIEW_PAGE_SIZE)
         } else {
@@ -647,7 +678,7 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
                 kind.key != "author" || !series.is_empty(),
             ));
         }
-        if page.inline_previews && listing.total > 0 {
+        if !page.json && listing.total > 0 {
             page.pages(&mut feed, "page", current, range.end < listing.total);
         }
         return Ok(feed);
@@ -909,7 +940,6 @@ fn render_atom(
     updated: Option<String>,
     tolino: bool,
     single_entry: bool,
-    show_series: bool,
 ) -> Result<Option<Vec<u8>>> {
     let updated = updated.as_deref().unwrap_or("1970-01-01T00:00:00Z");
     let mut entries: Vec<_> = feed.navigation.into_iter().map(|link| {
@@ -944,16 +974,14 @@ fn render_atom(
             links.extend(acquisition(&context, &uid, &edition.extension));
             links.push(context.cover_link(&uid));
             if !edition.series.is_empty() {
-                if show_series {
-                    let mut line = format!("Серия: {}", edition.series);
-                    if let Some(position) = edition.position {
-                        line.push_str(&format!(" · Том {position}"));
-                    }
-                    if published_year.is_some() {
-                        content.insert(0, line);
-                    } else {
-                        content.push(line);
-                    }
+                let mut line = format!("Серия: {}", edition.series);
+                if let Some(position) = edition.position {
+                    line.push_str(&format!(" · Том {position}"));
+                }
+                if published_year.is_some() {
+                    content.insert(0, line);
+                } else {
+                    content.push(line);
                 }
                 links.push(Link::new(
                     context.catalog("/series", Some(("series", &format!("={}", edition.series)))),

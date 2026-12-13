@@ -304,6 +304,20 @@ impl Budget {
         (0..count).map(|_| Permit(self, kind)).collect()
     }
 
+    /// Optional OPDS list annotations must never queue behind an active reader.
+    pub(crate) fn try_archive(&self) -> Option<Permit<'_>> {
+        let mut q = self.queue.try_lock().ok()?;
+        let limits = q.policy.selected.limits;
+        if !q.waiting.is_empty()
+            || q.active.iter().sum::<usize>() >= limits.total
+            || q.active[Kind::Archives as usize] >= limits.reviews
+        {
+            return None;
+        }
+        q.active[Kind::Archives as usize] += 1;
+        Some(Permit(self, Kind::Archives))
+    }
+
     pub(crate) fn acquire(&self, kind: Kind) -> Result<Permit<'_>> {
         let mut queue = self.queue.lock().expect("resource queue");
         let timeout = queue.policy.timeout;
@@ -663,8 +677,10 @@ mod tests {
         let background = budget.acquire(Kind::Background).unwrap();
         assert!(budget.spare_background(3).is_empty());
         let image = budget.acquire(Kind::Images).unwrap();
+        assert!(budget.try_archive().is_none());
         assert!(budget.acquire(Kind::Conversions).is_err());
         drop(image);
+        assert!(budget.try_archive().is_some());
         assert!(budget.acquire(Kind::Background).is_err());
         let archive = budget.acquire(Kind::Archives).unwrap();
         assert_eq!(

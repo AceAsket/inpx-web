@@ -1,4 +1,5 @@
 const assert = require('assert');
+const {EventEmitter} = require('node:events');
 const he = require('he');
 const express = require('express');
 const XmlParser = require('../server/core/xml/XmlParser');
@@ -28,7 +29,7 @@ function fixture(options = {}) {
         getGenreMap:async() => new Map([['sf','Фантастика']]),
         getGenreTree:async() => ({genreTree:[]}),
         getBookRecordByUid:async uid => books.find(item => item._uid === uid),
-        getBookPreview:async () => ({bookPreview:{annotation:'Первая строка & продолжение.\n\nТекст <примера>.',publishedYear:'2013'}}),
+        getBookPreview:async() => ({bookPreview:{annotation:'Первая строка & продолжение.\n\nТекст <примера>.',publishedYear:'2013'}}),
         applyMetadataOverridesToSearchResult:async() => {},
         getBookCardInfo:async(uid,settings) => {assert.deepStrictEqual(settings,{lazyExtras:!options.remote},'Local OPDS skips reviews; remote OPDS retains its existing metadata path'); calls.info++; return {bookInfo:{book:books.find(item => item._uid === uid), fb2:options.fb2 || false}};},
         getAuthorBookList:async(id, name) => {calls.authors.push(name); return {books:books.filter(item => item.author.split(',').includes(name))};},
@@ -214,6 +215,8 @@ async function testAlReaderXInlinePreview() {
     const disabledBook = disabled.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
     assert.ok(!disabledBook.text('/dc:issued'), 'The INPX addition date is not the publication year');
     assert.ok(!(disabledBook.text('/content') || '').includes('Описание'));
+    assert.equal(he.decode(disabledBook.text('/content')), 'Серия: Мир & «Полдень» · Том 2');
+    assert(disabled.$$array('feed/link').some(link => link.attrs().rel === 'next'));
     // Enabled globally: ordinary OPDS 1.2 clients (without AlReaderX User-Agent) get inline previews and 20-book pages.
     page.config.opds = {...page.config.opds, listAnnotations:true};
     const first = readXml(await page.body(req));
@@ -222,6 +225,7 @@ async function testAlReaderXInlinePreview() {
     assert.strictEqual(he.decode(firstBook.text('/content')), 'Год: 2018\n\nСерия: Мир & «Полдень» · Том 2\n\nОписание <one> & текст');
     assert.equal(firstBook.text('/dc:issued'), '2018');
     const links = firstBook.$$array('/link').map(link => link.attrs());
+    assert.deepEqual(disabledBook.$$array('/link').map(link => link.attrs()), links);
     const download = links.find(link => link.rel === 'http://opds-spec.org/acquisition');
     assert.strictEqual(new URL(he.decode(download.href), 'http://localhost').searchParams.get('user'), 'reader');
     const next = first.$$array('feed/link').map(link => link.attrs()).find(link => link.rel === 'next');
@@ -233,6 +237,28 @@ async function testAlReaderXInlinePreview() {
     assert(second.$$array('feed/entry').some(entry => entry.text('/id') === 'book-21'));
 }
 
-module.exports = [testAlReaderXInlinePreview, testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,
+async function testOpdsDisconnectStopsListWithoutCancellingSharedPreview() {
+    const value = fixture();
+    const page = value.pages.get('series');
+    const req = value.request('series', {series:'=' + value.book.series});
+    req.socket = new EventEmitter();
+    let calls = 0, finish;
+    const shared = new Promise(resolve => { finish = resolve; });
+    page.webWorker.getBookPreview = () => {
+        calls++;
+        setImmediate(() => req.socket.emit('close'));
+        return shared;
+    };
+    const response = await page.body(req);
+    assert.strictEqual(calls, 1);
+    assert.strictEqual(req.socket.listenerCount('close'), 0);
+    const book = readXml(response).$$array('feed/entry').find(entry => entry.text('/id') === 'one');
+    assert(book.$$array('/link').some(link => link.attrs().rel === 'http://opds-spec.org/acquisition'));
+    finish({bookPreview:{annotation:'shared'}});
+    assert.strictEqual((await shared).bookPreview.annotation, 'shared');
+}
+
+module.exports = [testAlReaderXInlinePreview, testOpdsDisconnectStopsListWithoutCancellingSharedPreview,
+    testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,
     testOpdsFb2AuthorsAndMultipleSeriesAreClickable, testOpdsFb2YearWithoutPublicationInfo,
     testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues];

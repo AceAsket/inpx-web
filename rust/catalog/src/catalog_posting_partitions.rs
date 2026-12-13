@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -159,13 +159,21 @@ impl Partitions {
     }
 }
 
+type PartitionReader = std::io::Take<BufReader<File>>;
+
+fn partition_reader(path: &Path) -> Result<PartitionReader> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    Ok(BufReader::with_capacity(BUFFER, file).take(size))
+}
+
 fn aggregate(path: &Path, dir: &Path, part: usize, sizes: &mut [usize; 4]) -> Result<usize> {
-    let mut input = BufReader::with_capacity(BUFFER, File::open(path)?);
+    let mut input = partition_reader(path)?;
     let mut tables: [Table<Rc<str>>; 4] = Default::default();
     let mut first: [Vec<u64>; 4] = Default::default();
     let mut bytes = Vec::new();
     let mut authors = 0;
-    while !input.fill_buf()?.is_empty() {
+    while input.limit() > 0 {
         let mut header = [0; 18];
         input.read_exact(&mut header)?;
         let ordinal = u64::from_le_bytes(header[..8].try_into()?);
@@ -173,6 +181,10 @@ fn aggregate(path: &Path, dir: &Path, part: usize, sizes: &mut [usize; 4]) -> Re
         let kind = header[12] as usize;
         let deleted = header[13] != 0;
         let length = u32::from_le_bytes(header[14..].try_into()?) as usize;
+        if length as u64 > input.limit() {
+            return Err("invalid partition label length".into());
+        }
+        bytes.try_reserve(length.saturating_sub(bytes.len()))?;
         bytes.resize(length, 0);
         input.read_exact(&mut bytes)?;
         let name = std::str::from_utf8(&bytes)?;
@@ -201,7 +213,11 @@ fn aggregate(path: &Path, dir: &Path, part: usize, sizes: &mut [usize; 4]) -> Re
         );
         for (ordinal, row) in ordinals.into_iter().zip(table.rows) {
             let (name, active, deleted) = match row.counts.as_ref() {
-                Some(counts) => (counts.name.as_str(), counts.book_count, counts.book_del_count),
+                Some(counts) => (
+                    counts.name.as_str(),
+                    counts.book_count,
+                    counts.book_del_count,
+                ),
                 None => ("", 0, 0),
             };
             run.write_all(&ordinal.to_le_bytes())?;
@@ -234,8 +250,8 @@ fn merge(
 ) -> Result<()> {
     let mut inputs = Vec::new();
     let mut pending = BinaryHeap::new();
-    let advance = |input: &mut BufReader<File>, part, heap: &mut BinaryHeap<_>| -> Result<()> {
-        if !input.fill_buf()?.is_empty() {
+    let advance = |input: &mut PartitionReader, part, heap: &mut BinaryHeap<_>| -> Result<()> {
+        if input.limit() > 0 {
             let mut bytes = [0; 8];
             input.read_exact(&mut bytes)?;
             heap.push(Reverse((u64::from_le_bytes(bytes), part)));
@@ -243,8 +259,7 @@ fn merge(
         Ok(())
     };
     for part in parts {
-        let mut input =
-            BufReader::with_capacity(BUFFER, File::open(dir.join(format!("{table}-{part}")))?);
+        let mut input = partition_reader(&dir.join(format!("{table}-{part}")))?;
         advance(&mut input, inputs.len(), &mut pending)?;
         inputs.push(input);
     }
@@ -280,11 +295,20 @@ fn merge(
             let active = u32::from_le_bytes(header[8..12].try_into()?);
             let deleted = u32::from_le_bytes(header[12..16].try_into()?);
             let book_count = u32::from_le_bytes(header[16..20].try_into()?) as usize;
+            let book_bytes = book_count
+                .checked_mul(4)
+                .ok_or("partition book count overflow")?;
+            if label_len as u64 + name_len as u64 + book_bytes as u64 > input.limit() {
+                return Err("truncated posting partition".into());
+            }
+            label_buf.try_reserve(label_len.saturating_sub(label_buf.len()))?;
+            name_buf.try_reserve(name_len.saturating_sub(name_buf.len()))?;
+            books_raw.try_reserve(book_bytes.saturating_sub(books_raw.len()))?;
             label_buf.resize(label_len, 0);
             input.read_exact(&mut label_buf)?;
             name_buf.resize(name_len, 0);
             input.read_exact(&mut name_buf)?;
-            books_raw.resize(book_count * 4, 0);
+            books_raw.resize(book_bytes, 0);
             input.read_exact(&mut books_raw)?;
             books.clear();
             books.extend(

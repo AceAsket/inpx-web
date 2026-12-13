@@ -556,23 +556,22 @@ impl Previous {
         }
         if prior.is_none() {
             let fallback = if is_folder {
-                match self.resolve_fallback(&self.fallback_folder, fallbacks.folder_rel, &has_seen)?
-                {
+                match self.resolve_fallback(
+                    &self.fallback_folder,
+                    fallbacks.folder_rel,
+                    &has_seen,
+                )? {
                     Some(index) => Some(index),
-                    None => self.resolve_fallback(
-                        &self.fallback_file,
-                        fallbacks.file_size,
-                        &has_seen,
-                    )?,
+                    None => {
+                        self.resolve_fallback(&self.fallback_file, fallbacks.file_size, &has_seen)?
+                    }
                 }
             } else {
                 match self.resolve_fallback(&self.fallback_libid, fallbacks.libid, &has_seen)? {
                     Some(index) => Some(index),
-                    None => self.resolve_fallback(
-                        &self.fallback_file,
-                        fallbacks.file_size,
-                        &has_seen,
-                    )?,
+                    None => {
+                        self.resolve_fallback(&self.fallback_file, fallbacks.file_size, &has_seen)?
+                    }
                 }
             };
             if let Some(index) = fallback {
@@ -953,9 +952,8 @@ fn scan_archive(
             && request.include_authors.is_none()
             && request.exclude_authors.is_empty())
         .then_some(source.id.as_str());
-        let reading = scope.spawn(move || {
-            read_archive_batches(archive, sender, projection_source, batch_size)
-        });
+        let reading = scope
+            .spawn(move || read_archive_batches(archive, sender, projection_source, batch_size));
         let imported = (|| -> Result<()> {
             for batch in &receiver {
                 match batch {

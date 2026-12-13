@@ -225,7 +225,7 @@ pub(crate) fn read_member<T>(
 
 static LOW_MEMORY_TEMP_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-/// In low-memory mode, spill staged 7z EPUB previews to a disk-backed directory
+/// In low-memory mode, spill staged EPUBs for previews and ISBN indexing to disk
 /// (such as `<data-dir>/tmp`) instead of the system `TMPDIR`, which is often `tmpfs`.
 pub fn set_low_memory_temp_dir(directory: Option<PathBuf>) {
     LOW_MEMORY_MODE.store(directory.is_some(), Ordering::Relaxed);
@@ -253,28 +253,7 @@ fn initial_seven_zip_memory_kib() -> usize {
     }
 }
 
-pub(crate) enum StagedEpub {
-    Spooled(tempfile::SpooledTempFile),
-    Disk(File),
-}
-
-impl Read for StagedEpub {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Spooled(file) => file.read(buf),
-            Self::Disk(file) => file.read(buf),
-        }
-    }
-}
-
-impl Seek for StagedEpub {
-    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-        match self {
-            Self::Spooled(file) => file.seek(pos),
-            Self::Disk(file) => file.seek(pos),
-        }
-    }
-}
+pub(crate) type StagedEpub = tempfile::SpooledTempFile;
 
 pub(crate) enum PreviewMember<'a> {
     Stream(u64, &'a mut dyn Read),
@@ -285,28 +264,43 @@ fn stage_epub(size: u64, reader: &mut dyn Read, memory: usize) -> Extraction<Sta
     if size > crate::book_preview::EPUB_BYTES {
         return Err(Failure::Limit);
     }
-    if size > memory as u64 {
-        let temp_dir = LOW_MEMORY_TEMP_DIR
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(dir) = temp_dir
-            && std::fs::create_dir_all(&dir).is_ok()
-            && let Ok(mut file) = tempfile::tempfile_in(&dir)
-        {
-            if io::copy(&mut reader.take(size + 1), &mut file)? != size {
-                return Err(io::Error::other("Неверный размер EPUB").into());
+    stage_epub_file(size, reader, memory)
+}
+
+// ISBN extraction validates its own size limit before visiting the block.
+fn stage_epub_file(size: u64, reader: &mut dyn Read, memory: usize) -> Extraction<StagedEpub> {
+    // Take one snapshot of the live setting, including the directory.
+    let temp_dir = LOW_MEMORY_TEMP_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    stage_epub_in(size, reader, memory, temp_dir.as_deref())
+}
+
+fn stage_epub_in(
+    size: u64,
+    reader: &mut dyn Read,
+    memory: usize,
+    low_memory_dir: Option<&Path>,
+) -> Extraction<StagedEpub> {
+    let mut file = match low_memory_dir {
+        Some(dir) => {
+            let memory = memory.min(1024 * 1024);
+            let mut file = tempfile::spooled_tempfile_in(memory, dir);
+            if size > memory as u64 {
+                // Start on disk instead of allocating and copying the first MiB.
+                fs::create_dir_all(dir)?;
+                file.roll()?;
             }
-            file.rewind()?;
-            return Ok(StagedEpub::Disk(file));
+            file
         }
-    }
-    let mut file = tempfile::spooled_tempfile(memory);
-    if io::copy(&mut reader.take(size + 1), &mut file)? != size {
+        None => tempfile::spooled_tempfile(memory),
+    };
+    if io::copy(&mut reader.take(size.saturating_add(1)), &mut file)? != size {
         return Err(io::Error::other("Неверный размер EPUB").into());
     }
     file.rewind()?;
-    Ok(StagedEpub::Spooled(file))
+    Ok(file)
 }
 
 pub(crate) fn preview_epub(path: &Path, file: File, name: &str) -> Extraction<StagedEpub> {
@@ -329,14 +323,14 @@ pub(crate) fn visit_preview_members(
     members: &[(&str, &str)],
     visit: impl FnMut(usize, std::result::Result<PreviewMember<'_>, &Failure>),
 ) -> Extraction<()> {
-    visit_preview_members_limited(path, file, members, MAX_SOLID_SCAN, &|| false, visit)
+    visit_preview_members_limited(path, file, members, None, &|| false, visit)
 }
 
 pub(crate) fn visit_preview_members_limited(
     path: &Path,
     file: File,
     members: &[(&str, &str)],
-    solid_scan_limit: u64,
+    mut solid_scan_left: Option<&mut u64>,
     should_stop: &dyn Fn() -> bool,
     mut visit: impl FnMut(usize, std::result::Result<PreviewMember<'_>, &Failure>),
 ) -> Extraction<()> {
@@ -375,16 +369,17 @@ pub(crate) fn visit_preview_members_limited(
             visit(i, Err(&Failure::InvalidType));
         }
     }
-    let scan_limit = solid_scan_limit.min(MAX_SOLID_SCAN);
     for (block, mut targets) in blocks {
         if should_stop() {
             break;
         }
         let memory = if targets.len() == 1 { 1024 * 1024 } else { 0 };
         let mut epubs = Vec::new();
-        let mut scanned = 0u64;
+        let mut block_left = MAX_SOLID_SCAN;
+        let optional = solid_scan_left.is_some();
+        let remaining = solid_scan_left.as_deref_mut().unwrap_or(&mut block_left);
         // A corrupt block should not hide annotations in independent blocks.
-        let result = seven.visit_block(source, block, |index, entry, reader, _| {
+        let result = seven.visit_block(source, block, optional, |index, entry, reader, _| {
             if should_stop() {
                 return Ok(false);
             }
@@ -397,10 +392,18 @@ pub(crate) fn visit_preview_members_limited(
                     visit(i, Ok(PreviewMember::Stream(entry.size, reader)));
                 }
             }
-            scanned = scanned.saturating_add(entry.size);
-            Ok(!targets.is_empty() && scanned <= scan_limit && !should_stop())
+            // Only continuing to another entry requires inflating the entire
+            // current one. Share that cost across all solid blocks on the page.
+            if targets.is_empty() || should_stop() || entry.size > *remaining {
+                return Ok(false);
+            }
+            *remaining -= entry.size;
+            Ok(true)
         });
         for (i, epub) in epubs {
+            if should_stop() {
+                return Ok(());
+            }
             match epub {
                 Ok(file) => visit(i, Ok(PreviewMember::Epub(file))),
                 Err(error) => visit(i, Err(&error)),
@@ -1129,7 +1132,7 @@ impl SevenZip {
                 break;
             }
             let mut epubs = Vec::new();
-            let _ = self.visit_block(source, *block, |index, entry, reader, large| {
+            let _ = self.visit_block(source, *block, false, |index, entry, reader, large| {
                 if cancelled() {
                     return Ok(false);
                 }
@@ -1145,10 +1148,7 @@ impl SevenZip {
                         } else {
                             0
                         };
-                        let mut file = tempfile::spooled_tempfile(memory);
-                        if io::copy(&mut reader.take(entry.size.saturating_add(1)), &mut file)
-                            .is_ok_and(|n| n == entry.size)
-                        {
+                        if let Ok(file) = stage_epub_file(entry.size, reader, memory) {
                             epubs.push((index, file));
                         }
                     } else if let Ok(numbers) = format.isbn_numbers(entry.size, reader, limit) {
@@ -1159,12 +1159,11 @@ impl SevenZip {
                 }
                 Ok(remaining != 0)
             });
-            for (index, mut file) in epubs {
+            for (index, file) in epubs {
                 if cancelled() {
                     break;
                 }
-                if file.rewind().is_ok()
-                    && let Ok(data) = book_metadata::read_epub(BufReader::new(file), true)
+                if let Ok(data) = book_metadata::read_epub(BufReader::new(file), true)
                     && let Ok(numbers) = serde_json::from_value::<Vec<String>>(data)
                 {
                     for member in &targets[&index] {
@@ -1180,15 +1179,15 @@ impl SevenZip {
         let limit = initial_seven_zip_memory_kib();
         let archive = match Archive::read_with_memory_limit(reader, &password, limit) {
             Err(sevenz_rust2::Error::MaxMemLimited { .. }) => {
-                let archive = {
+                let result = {
                     let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
                     reader.rewind()?;
-                    Archive::read_with_memory_limit(reader, &password, LARGE_DECODER_KIB)?
+                    Archive::read_with_memory_limit(reader, &password, LARGE_DECODER_KIB)
                 };
                 if LOW_MEMORY_MODE.load(Ordering::Relaxed) {
                     crate::standalone_catalogue::collect_unused_memory();
                 }
-                archive
+                result?
             }
             result => result?,
         };
@@ -1225,18 +1224,23 @@ impl SevenZip {
         let block = self.archive.stream_map.file_block_index[index].ok_or(Failure::Missing)?;
         let mut result = Err(Failure::Missing);
         let mut scanned = 0u64;
-        self.visit_block(source, block, |position, candidate, reader, _large| {
-            if position != index {
-                scanned = scanned.saturating_add(candidate.size);
-                if scanned > MAX_SOLID_SCAN {
-                    result = Err(Failure::Limit);
-                    return Ok(false);
+        self.visit_block(
+            source,
+            block,
+            false,
+            |position, candidate, reader, _large| {
+                if position != index {
+                    scanned = scanned.saturating_add(candidate.size);
+                    if scanned > MAX_SOLID_SCAN {
+                        result = Err(Failure::Limit);
+                        return Ok(false);
+                    }
+                    return Ok(true);
                 }
-                return Ok(true);
-            }
-            result = process(entry.size, reader);
-            Ok(false)
-        })?;
+                result = process(entry.size, reader);
+                Ok(false)
+            },
+        )?;
         result
     }
 
@@ -1244,6 +1248,7 @@ impl SevenZip {
         &self,
         source: &mut (impl Read + Seek),
         block: usize,
+        optional: bool,
         mut visit: impl FnMut(
             usize,
             &sevenz_rust2::ArchiveEntry,
@@ -1274,13 +1279,21 @@ impl SevenZip {
         let limit = initial_seven_zip_memory_kib();
         match decode(limit) {
             Err(sevenz_rust2::Error::MaxMemLimited { .. }) => {
-                {
-                    let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
-                    decode(LARGE_DECODER_KIB)?;
-                }
+                let result = {
+                    let _guard = if optional {
+                        let Ok(guard) = LARGE_DECODER.try_lock() else {
+                            return Ok(());
+                        };
+                        guard
+                    } else {
+                        LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner())
+                    };
+                    decode(LARGE_DECODER_KIB)
+                };
                 if LOW_MEMORY_MODE.load(Ordering::Relaxed) {
                     crate::standalone_catalogue::collect_unused_memory();
                 }
+                result?;
             }
             other => {
                 other?;
@@ -1351,6 +1364,65 @@ mod tests {
             "0eYAFwaBKwEJVgAHCwEAASMDAQEFXQAQAAAMcgoBXLv88QAA",
         );
         STANDARD.decode(encoded).unwrap()
+    }
+
+    #[test]
+    fn low_memory_staging_uses_the_data_disk_and_rewinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tmp");
+        let size = 1024 * 1024 + 1;
+        let stage = |path| {
+            stage_epub_in(
+                size as u64,
+                &mut io::repeat(7).take(size as u64),
+                size,
+                path,
+            )
+        };
+        assert!(!stage(None).unwrap().is_rolled());
+        let mut file = stage(Some(&tmp)).unwrap();
+        assert!(tmp.is_dir());
+        assert!(file.is_rolled());
+        let mut byte = [0];
+        file.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [7]);
+        let invalid = dir.path().join("file");
+        fs::write(&invalid, b"").unwrap();
+        assert!(stage(Some(&invalid)).is_err());
+    }
+
+    #[test]
+    fn solid_scan_budget_is_shared_across_archives_and_keeps_direct_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = nested_epubs();
+        let seven = SevenZip::open(&mut Cursor::new(&archive)).unwrap();
+        let mut left = seven
+            .archive
+            .files
+            .iter()
+            .find(|f| f.has_stream)
+            .unwrap()
+            .size;
+        assert!(left > 0);
+        for (name, expected) in [("first.7z", 2), ("second.7z", 1)] {
+            let path = dir.path().join(name);
+            fs::write(&path, &archive).unwrap();
+            let mut count = 0;
+            visit_preview_members_limited(
+                &path,
+                File::open(&path).unwrap(),
+                &[("one.epub", "epub"), ("two.epub", "epub")],
+                Some(&mut left),
+                &|| false,
+                |_, result| {
+                    assert!(result.is_ok());
+                    count += 1;
+                },
+            )
+            .unwrap();
+            assert_eq!(count, expected);
+            assert_eq!(left, 0);
+        }
     }
 
     fn check_nested_previews(page: bool) {
