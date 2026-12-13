@@ -8,7 +8,10 @@ use sevenz_rust2::{ArchiveReader, Password};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, result::ZipError, write::SimpleFileOptions};
 
 use crate::Result;
+use crate::book_archive::{self, Failure};
+use crate::book_source::Input;
 use crate::epub_input::EpubInput;
+use crate::legacy_library_files::Covers;
 
 const MIMETYPE: &str = "application/epub+zip";
 const CONTAINER: &str = "META-INF/container.xml";
@@ -88,6 +91,101 @@ pub(crate) fn repack(input: &Path, output: &Path) -> Result<Prepared> {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("7z")),
         output,
     )
+}
+
+/// Rebuild the private staging file before it is hashed or sent to the reader.
+/// Ordinary EPUB downloads retain their original bytes.
+pub(crate) fn restore(
+    raw: &Path,
+    decoder: &Covers,
+    cache: &Path,
+    covers: Vec<Input>,
+    illustrations: Vec<Input>,
+    cap: u64,
+) -> Result<()> {
+    let output = raw.with_extension("epub");
+    let mut input = EpubInput::open(raw)?;
+    let seven = input.fill_buf()?.starts_with(b"7z\xbc\xaf\x27\x1c");
+    let prepared = if seven {
+        book_archive::with_large_decoder(|| repack_from(input, true, &output))?
+    } else {
+        // A regular ZIP needs rebuilding only if its images were split out.
+        let Ok(archive) = ZipArchive::new(input) else {
+            // Preserve the original download for unrecognized files. The
+            // reader will still validate them before attempting conversion.
+            return Ok(());
+        };
+        if !archive.file_names().flatten().any(|name| {
+            name.rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(INDEX))
+        }) {
+            return Ok(());
+        }
+        try_repack(Source::Zip(Box::new(archive)), &output)?
+    };
+    let Prepared::Repacked {
+        images,
+        mut remaining,
+    } = prepared
+    else {
+        return Err(Failure::Unsupported.into());
+    };
+    if !images.is_empty() {
+        let file = OpenOptions::new().read(true).write(true).open(&output)?;
+        let mut zip = ZipWriter::new_append(file)?;
+        for (inputs, is_cover) in [(covers, true), (illustrations, false)] {
+            let mut missing: Vec<_> = images
+                .iter()
+                .filter(|img| (img.num == -1.0) == is_cover)
+                .collect();
+            for input in inputs {
+                if missing.is_empty() {
+                    break;
+                }
+                let Some(stem) = input.member else { continue };
+                let names: Vec<_> = missing
+                    .iter()
+                    .map(|img| {
+                        if is_cover {
+                            stem.clone()
+                        } else {
+                            format!("{stem}/{}", img.num)
+                        }
+                    })
+                    .collect();
+                let mut found = HashSet::new();
+                book_archive::visit_images(
+                    &input.path,
+                    input.file,
+                    &names,
+                    IMAGE_LIMIT,
+                    |i, bytes| {
+                        let name = &missing[i].name;
+                        let Some(image) =
+                            decoder.epub_image(bytes, name, cache, IMAGE_LIMIT as usize)?
+                        else {
+                            return Ok(());
+                        };
+                        remaining = remaining
+                            .checked_sub(image.bytes.len() as u64)
+                            .ok_or(OutputLimit)?;
+                        zip.start_file(name.as_str(), zip_options())?;
+                        zip.write_all(&image.bytes)?;
+                        found.insert(name.as_str());
+                        Ok(())
+                    },
+                )?;
+                missing.retain(|img| !found.contains(img.name.as_str()));
+            }
+        }
+        zip.finish()?.flush()?;
+    }
+    if output.metadata()?.len() > cap {
+        return Err(OutputLimit.into());
+    }
+    std::fs::rename(output, raw)?;
+    Ok(())
 }
 
 pub(crate) fn repack_bytes(input: Vec<u8>, output: &Path) -> Result<Prepared> {
@@ -493,4 +591,20 @@ fn unsupported(error: &(dyn std::error::Error + 'static)) -> bool {
                 | PasswordRequired
         )
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::epub_fb2_input::parse_xml;
+
+    #[test]
+    fn missing_div_end_in_xhtml_heading_preserves_following_text() {
+        let (doc, _) =
+            parse_xml(b"<html><body><h1><div><p>A</p><br/></h1><p>B</p></body></html>").unwrap();
+        assert_eq!(doc.all("h1")[0].plain(), "A");
+        assert_eq!(doc.all("p")[1].plain(), "B");
+        assert!(parse_xml(b"<package><h1><div></h1></package>").is_err());
+        assert!(parse_xml(b"<html><body><p><div></p></body></html>").is_err());
+        assert!(parse_xml(b"<html><h1><div></h1><h2><div></h2></html>").is_err());
+    }
 }

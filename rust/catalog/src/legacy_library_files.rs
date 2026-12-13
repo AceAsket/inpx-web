@@ -21,6 +21,8 @@ use crate::reader_document::{COVER_LIMIT, Document, Image, fb2_cover};
 
 const FB2_LIMIT: u64 = 64 * 1024 * 1024;
 pub const NATIVE_JXL_WORKER: &str = "--inpx-native-jxl-worker";
+pub const NATIVE_JXL_BATCH: &str = "--inpx-native-jxl-batch";
+pub const JXL_BATCH_COUNT: usize = 8;
 pub const NATIVE_JXL_LIMIT: i32 = 42;
 
 pub fn reader_lab_source(library: &Path, requested: &str) -> io::Result<File> {
@@ -126,7 +128,7 @@ impl Covers {
                     && source.is_none_or(|id| id == archives.sources[archive.source].id)
             }) {
                 if let Ok(Some(bytes)) = archive.read(&name, covers) {
-                    match self.normalize(bytes, cache, COVER_LIMIT) {
+                    match self.normalize(bytes, cache, COVER_LIMIT, false) {
                         Ok(Some(image)) => return Ok(Some(image)),
                         Err(error) if error.is::<MissingDecoder>() => missing_decoder = true,
                         _ => {}
@@ -198,12 +200,66 @@ impl Covers {
         if self.webp.is_none() && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
             return Ok(Image::from_bytes_limited(bytes, limit));
         }
-        self.normalize(bytes, cache, limit)
+        self.normalize(bytes, cache, limit, false)
     }
 
-    fn normalize(&self, bytes: Vec<u8>, cache: &Path, limit: usize) -> Result<Option<Image>> {
+    pub(crate) fn batchable(&self, bytes: &[u8]) -> bool {
+        self.native_jxl.is_some() && self.prefer_native.load(Ordering::Relaxed) && is_jxl(bytes)
+    }
+
+    // Keep process isolation, the decoder queue and the per-job deadline.
+    // A bad frame must not prevent the other images from being restored.
+    pub(crate) fn fb2_batch(
+        &self,
+        cache: &Path,
+        items: &[(usize, Vec<u8>)],
+        limit: usize,
+    ) -> Result<tempfile::TempDir> {
+        let exe = self.native_jxl.as_ref().ok_or(MissingDecoder)?;
+        let temp = tempfile::tempdir_in(cache)?;
+        let _decoder = self.decoders.enter(temp.path())?;
+        for (i, (_, bytes)) in items.iter().enumerate() {
+            fs::write(temp.path().join(format!("{i}.jxl")), bytes)?;
+        }
+        let mut worker = Command::new(exe);
+        worker
+            .arg(NATIVE_JXL_BATCH)
+            .arg(temp.path())
+            .arg(items.len().to_string())
+            .arg(limit.to_string());
+        run(worker, Instant::now() + Duration::from_secs(15))?;
+        drop(_decoder);
+        Ok(temp)
+    }
+
+    pub(crate) fn epub_image(
+        &self,
+        bytes: Vec<u8>,
+        name: &str,
+        cache: &Path,
+        limit: usize,
+    ) -> Result<Option<Image>> {
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if ext.eq_ignore_ascii_case("webp") {
+            return Ok(Image::from_bytes_limited(bytes, limit));
+        }
+        // The OPF and XHTML refer to the original filename and MIME type.
+        let jpeg = ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg");
+        self.normalize(bytes, cache, limit, jpeg)
+    }
+
+    fn normalize(
+        &self,
+        bytes: Vec<u8>,
+        cache: &Path,
+        limit: usize,
+        jpeg: bool,
+    ) -> Result<Option<Image>> {
         let webp = bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP");
-        let jxl = bytes.starts_with(b"\xff\x0a") || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n");
+        let jxl = is_jxl(&bytes);
         let (extension, tool) = match (webp, jxl) {
             (true, _) => ("webp", self.webp.as_ref()),
             (_, true) => ("jxl", self.jxl.as_ref()),
@@ -212,7 +268,7 @@ impl Covers {
         let native = self
             .native_jxl
             .as_ref()
-            .filter(|_| jxl && self.prefer_native.load(Ordering::Relaxed));
+            .filter(|_| jxl && !jpeg && self.prefer_native.load(Ordering::Relaxed));
         if tool.is_none() && native.is_none() {
             return Err(MissingDecoder.into());
         }
@@ -220,7 +276,11 @@ impl Covers {
         // Cover decoding can also be reached from book preparation and gallery requests.
         let _decoder = self.decoders.enter(temp.path())?;
         let input = temp.path().join(format!("cover.{extension}"));
-        let output = temp.path().join("cover.png");
+        let output = temp.path().join(if jxl && jpeg {
+            "cover.jpg"
+        } else {
+            "cover.png"
+        });
         fs::write(&input, bytes)?;
         let deadline = Instant::now() + Duration::from_secs(15);
         if let Some(executable) = native {
@@ -252,11 +312,22 @@ impl Covers {
             command.arg("--num_threads=1");
         }
         run(command, deadline)?;
+        if jxl && jpeg {
+            if output.metadata()?.len() > limit as u64 {
+                return Ok(None);
+            }
+            return Ok(Image::from_bytes_limited(fs::read(output)?, limit)
+                .filter(|image| image.content_type == "image/jpeg"));
+        }
         read_png(&output, limit)
     }
 }
 
-fn read_png(path: &Path, limit: usize) -> Result<Option<Image>> {
+fn is_jxl(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xff\x0a") || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
+}
+
+pub(crate) fn read_png(path: &Path, limit: usize) -> Result<Option<Image>> {
     let output = File::open(path)?;
     if output.metadata()?.len() > limit as u64 {
         return Ok(None);

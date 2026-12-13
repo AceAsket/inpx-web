@@ -481,6 +481,86 @@ async function verifyEpubReader(binary, root) {
         assert(feed.publications[0].links.some(link=>link.type==='application/fb2+xml'));
     } finally { await override.stop(); }
     console.log('ok standalone EPUB reader conversion, acquisition and original download');
+    await verifyIllustratedBooks(binary, root, args, settings);
+}
+
+async function verifyIllustratedBooks(binary, root, args, settings) {
+    const source = join(root, 'split');
+    const picture = await fs.readFile(join(__dirname, '../client/assets/pwa-icon-192.png'));
+    const entries = [
+        ['1/mimetype', 'application/epub+zip'],
+        ['1/META-INF/container.xml', '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>'],
+        ['1/book.opf', '<package><metadata><title>Illustrated</title></metadata><manifest>'+
+            '<item id="c" href="ch.xhtml" media-type="application/xhtml+xml"/>'+
+            '<item id="img" href="image.png" media-type="image/png"/>'+
+            '<item id="lost" href="absent.xhtml" media-type="application/xhtml+xml"/></manifest>'+
+            '<spine><itemref idref="c"/><itemref idref="lost"/></spine></package>'],
+        ['1/ch.xhtml', '<html><body><h1><div>Heading</h1><p>Chapter text<img src="image.png"/></p></body></html>'],
+        ['1/image.png', ''],
+        ['FLibraryImageIndex.json', JSON.stringify([{id:'cover.png',num:-1},{id:'1/image.png',num:0}])],
+    ];
+    let inner = await zip(entries);
+    const tool = require('../server/core/ExternalTools').sevenZipCommandCandidates()
+        .find(exe=>spawnSync(exe,['i'],{windowsHide:true,stdio:'ignore'}).status===0);
+    if (tool) {
+        await fs.mkdir(join(source, '1', 'META-INF'), {recursive:true});
+        for (const [file, value] of entries) await fs.writeFile(join(source, file), value);
+        const archive = join(root, 'inner.7z');
+        execFileSync(tool,['a','-t7z','-mmt=1',archive,'1','FLibraryImageIndex.json'],{cwd:source,windowsHide:true,stdio:'ignore'});
+        inner = await fs.readFile(archive);
+    }
+    const row = (id,ext)=>['Test,Author:','prose:','Illustrated '+ext,'','0',id,100,id,0,ext,'2026-11-16','en',0,''].join('\x04');
+    const rows = [row('1','epub'),row('2','fb2')].join('\n')+'\n';
+    const refs = Array.from({length:9},(_,i)=>'<image l:href="#'+i+'"/>').join('');
+    const fb2 = '<FictionBook xmlns:l="http://www.w3.org/1999/xlink"><body><section>'+refs+'</section></body></FictionBook>';
+    await fs.writeFile(join(root,'epub.inpx'),await zip([['collection.info','Pictures'],['epub.inp',rows]]));
+    await fs.writeFile(join(root,'epub.zip'),await zip([['1.epub',inner],['2.fb2',fb2]]));
+    for (const kind of ['covers','images']) await fs.mkdir(join(root,kind));
+    const jxl = require('../server/core/benchmarkFixture');
+    const pictures = Array.from({length:9},(_,i)=>['2/'+i,jxl]);
+    await fs.writeFile(join(root,'images','epub.zip'),await zip([['1/0',picture],...pictures]));
+    const covers = join(root,'covers','epub.zip');
+    await fs.writeFile(covers,await zip([['1',picture]]));
+    await fs.writeFile(join(root,'config.json'),JSON.stringify(settings));
+    const server = await start(binary,args,{INPX_LOW_MEMORY_MODE:'true',INPX_JXL_DECODER:'native'});
+    try {
+        const ws = await wsClient(server.url,await browserCookie(server.url));
+        try {
+            const result = await ws.request({action:'bookSearch',query:{title:'Illustrated',limit:10}});
+            const uid = ext=>result.found.find(book=>book.ext===ext)._uid;
+            const link = async ext=>(await ws.request({action:'get-book-link',bookUid:uid(ext)})).link;
+            const initial = await link('epub');
+            const download = await bytes(await fetch(server.url+initial));
+            assert.equal(download.subarray(0,2).toString(),'PK');
+            const file = join(root,'restored.epub');
+            await fs.writeFile(file,download);
+            const ZipReader = require('node-stream-zip').async;
+            const reader = new ZipReader({file});
+            try {
+                const files = await reader.entries();
+                assert.equal(files.mimetype.offset,0);
+                assert.equal(files.mimetype.method,0);
+                assert(!files['FLibraryImageIndex.json']);
+                for (const name of ['image.png','cover.png']) {
+                    assert.deepEqual(await reader.entryData(name),picture);
+                }
+            } finally { await reader.close(); }
+            const doc = await ws.request({action:'get-book-info',bookUid:uid('epub'),readerOnly:true});
+            assert.match(JSON.stringify(doc.bookInfo?.fb2),/Chapter text/,doc.error);
+            assert.match(JSON.stringify(doc.bookInfo.fb2),/В исходном EPUB отсутствует глава/);
+            const query = new URLSearchParams({uid:uid('epub'),format:'fb2'});
+            const strict = await fetch(server.url+'/reader/book/by-uid?'+query);
+            assert.equal(strict.status,415,'An incomplete reading copy must never be exported as a full FB2');
+            await strict.body?.cancel();
+            await fs.writeFile(covers,await zip([['1',await fs.readFile(join(__dirname,'../client/assets/pwa-icon-512.png'))]]));
+            const updated = await link('epub');
+            assert(updated && updated!==initial);
+            const text = await (await fetch(server.url+await link('fb2'))).text();
+            assert.equal((text.match(/<binary /g)||[]).length,9);
+            assert.equal((text.match(/content-type="image\/png"/g)||[]).length,9);
+        } finally { ws.close(); }
+    } finally { await server.stop(); }
+    console.log('ok standalone repacked EPUB, cover invalidation and batched FB2 illustrations');
 }
 
 async function verifyDownloads(url, card, root, archive, loose, folderUid, looseBytes) {

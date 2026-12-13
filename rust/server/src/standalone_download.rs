@@ -234,7 +234,7 @@ impl Downloads {
             &self.covers,
             Some(inpx_catalog::ebook_text::FILE_LIMIT),
         )?;
-        let path = cached.reader_file(&self.cache, &book.ext)?;
+        let path = cached.online_reader_file(&self.cache, &book.ext)?;
         inpx_catalog::ebook_text::read(&path)
     }
 
@@ -615,7 +615,7 @@ impl Downloads {
         if cached.size() > 32 * 1024 * 1024 {
             return Ok(Some(json!({"images":[],"limited":true,"omitted":1})));
         }
-        let file = cached.reader_file(&self.cache, &book.ext)?;
+        let file = cached.online_reader_file(&self.cache, &book.ext)?;
         Ok(Some(Document::read(&file)?.gallery()))
     }
 
@@ -633,7 +633,7 @@ impl Downloads {
         }
         let source = book.source(sources).ok_or("404 Файл не найден")?;
         let cached = self.cache_book(&book, source)?;
-        let path = cached.reader_file(&self.cache, &book.ext)?;
+        let path = cached.online_reader_file(&self.cache, &book.ext)?;
         let format = if epub {
             "epub-reader-v2"
         } else {
@@ -662,7 +662,7 @@ impl Downloads {
         } else {
             self.cache_book(book, source)?
         };
-        let path = cached.reader_file(&self.cache, &book.ext)?;
+        let path = cached.online_reader_file(&self.cache, &book.ext)?;
         Ok(Some((path, cached)))
     }
 

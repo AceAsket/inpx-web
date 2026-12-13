@@ -17,6 +17,14 @@ use crate::{Result, book_names, book_source, crypto_support, fb2_prepare, jemba_
 const ASSET_VERSION: &str = "rust-original-v1";
 const MAX_FB2: u64 = 500 * 1024 * 1024;
 
+fn asset_version(extension: &str) -> &'static str {
+    if extension.eq_ignore_ascii_case("epub") {
+        "rust-epub-v2"
+    } else {
+        ASSET_VERSION
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Book {
@@ -255,6 +263,7 @@ impl LocalBooks {
         const MAX_BOOK: u64 = 2 * 1024 * 1024 * 1024;
         let extension = book.extension().ok_or(Failure::InvalidType)?;
         let fb2 = extension.eq_ignore_ascii_case("fb2");
+        let epub = extension.eq_ignore_ascii_case("epub");
         let cap = limit.unwrap_or(if fb2 { MAX_FB2 } else { MAX_BOOK });
         let mut key = DefaultHasher::new();
         book.uid.hash(&mut key);
@@ -263,8 +272,8 @@ impl LocalBooks {
             .map_err(|_| "Book cache unavailable")?;
         let lib_file = format!("{}.{extension}", book.file);
         let input = book_source::resolve(&source.lib_dir, &book.folder, &lib_file)?;
-        let (covers, images) = if fb2 {
-            book_source::fb2_inputs(&source.lib_dir, &book.folder, &book.file, &input)?
+        let (covers, images) = if fb2 || epub {
+            book_source::sidecar_inputs(&source.lib_dir, &book.folder, &book.file, &input)?
         } else {
             (vec![], vec![])
         };
@@ -310,7 +319,9 @@ impl LocalBooks {
         if fb2 && fb2_prepare::normalize_bounded(&raw, cap)?.is_none() {
             return Err(Failure::Unsupported.into());
         }
-        if fb2 && (!covers.is_empty() || !images.is_empty()) {
+        if epub {
+            crate::epub_prepare::restore(&raw, decoder, directory, covers, images, cap)?;
+        } else if fb2 && (!covers.is_empty() || !images.is_empty()) {
             crate::fb2_sidecars::restore(&raw, decoder, directory, covers, images, cap)?;
         }
         let result = publish(directory, book, source, &raw)?;
@@ -367,7 +378,7 @@ fn publish(directory: &Path, book: &Book, source: &Source, raw: &Path) -> Result
             .ok_or("Invalid library directory")?
             .into(),
         down_file_name: book_names::filename(book, "", extension)?,
-        asset_version: ASSET_VERSION.into(),
+        asset_version: asset_version(extension).into(),
         size: 0,
     };
     let token = crypto_support::hex(&crypto_support::random::<16>()?);
@@ -390,6 +401,14 @@ impl Cached {
     }
 
     pub fn reader_file(&self, directory: &Path, extension: &str) -> Result<PathBuf> {
+        self.document_file(directory, extension, false)
+    }
+
+    pub fn online_reader_file(&self, directory: &Path, extension: &str) -> Result<PathBuf> {
+        self.document_file(directory, extension, true)
+    }
+
+    fn document_file(&self, directory: &Path, extension: &str, online: bool) -> Result<PathBuf> {
         let raw = self.file(directory, "", Representation::Raw)?;
         if extension.eq_ignore_ascii_case("fb2") {
             return Ok(raw);
@@ -398,31 +417,41 @@ impl Cached {
             return Err(Failure::Unsupported.into());
         }
         let target = directory.join(format!("{}.reader-epub-fb2-v1.fb2", self.hash));
-        if book_cache::regular_file(&target, true)?.is_some() {
-            return Ok(target);
+        let partial =
+            online.then(|| directory.join(format!("{}.partial-epub-fb2-v1.fb2", self.hash)));
+        let existing = || -> Result<Option<PathBuf>> {
+            for path in std::iter::once(&target).chain(&partial) {
+                if book_cache::regular_file(path, true)?.is_some() {
+                    return Ok(Some(path.clone()));
+                }
+            }
+            Ok(None)
+        };
+        if let Some(path) = existing()? {
+            return Ok(path);
         }
         let source = book_cache::regular_file(&raw, false)?.ok_or(Failure::Missing)?;
         let token = crypto_support::hex(&crypto_support::random::<16>()?);
-        match book_cache::convert_epub(
+        match book_cache::render_epub(
             std::io::BufReader::new(source),
             &target,
             &token,
             crate::epub_fb2::MAX_OUTPUT,
+            partial.as_deref(),
         ) {
             Err(error)
                 if error
                     .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == ErrorKind::AlreadyExists)
-                    && book_cache::regular_file(&target, true)?.is_some() => {}
-            result => {
-                result?;
+                    .is_some_and(|error| error.kind() == ErrorKind::AlreadyExists) =>
+            {
+                existing()?.ok_or(error)
             }
+            result => result,
         }
-        Ok(target)
     }
 
     pub fn matches(&self, book: &Book, source: &Source) -> bool {
-        self.descriptor.asset_version == ASSET_VERSION
+        self.descriptor.asset_version == asset_version(&book.ext)
             && self.uid() == book.uid
             && self.descriptor.lib_folder == book.folder
             && Path::new(&self.descriptor.source_lib_dir) == source.lib_dir
@@ -463,6 +492,9 @@ pub enum DownloadError {
 }
 
 pub fn classify(error: &(dyn std::error::Error + 'static)) -> DownloadError {
+    if error.is::<crate::epub_prepare::OutputLimit>() {
+        return DownloadError::Limit;
+    }
     if error.is::<crate::epub_fb2::Invalid>() {
         return DownloadError::Unsupported;
     }

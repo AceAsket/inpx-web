@@ -7,9 +7,9 @@ use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use quick_xml::{Reader, events::Event};
 
 use crate::Result;
-use crate::book_archive::{Failure, input_directory};
+use crate::book_archive::{Failure, visit_images};
 use crate::book_source::Input;
-use crate::legacy_library_files::{Covers, read_member};
+use crate::legacy_library_files::{Covers, JXL_BATCH_COUNT, read_png};
 use crate::reader_document::Image;
 
 // Keep full-sized illustrations in the downloaded book. The gallery applies
@@ -170,26 +170,65 @@ pub(crate) fn restore(
             break;
         }
         let Some(stem) = input.member else { continue };
-        let Ok(mut archive) = input_directory(&input.path, input.file) else {
-            continue;
-        };
+        let ids: Vec<_> = layout.images.iter().collect();
+        let names: Vec<_> = ids.iter().map(|id| format!("{stem}/{id}")).collect();
         let mut found = Vec::new();
-        for id in &layout.images {
-            let name = format!("{stem}/{id}");
-            let data =
-                read_member(&mut archive, &name, ASSET_LIMIT as u64).or_else(|error| match error {
-                    Failure::Missing => {
-                        read_member(&mut archive, &format!("{stem}\\{id}"), ASSET_LIMIT as u64)
-                    }
-                    other => Err(other),
-                });
-            if let Ok(bytes) = data
-                && let Ok(Some(image)) = decoder.browser_image(bytes, cache, ASSET_LIMIT)
-            {
-                append(id, image)?;
-                found.push(id.clone());
+        let mut pending = Vec::new();
+        let mut buffered = 0;
+        let mut flush = |pending: &mut Vec<(usize, Vec<u8>)>| -> Result<()> {
+            let batch = if pending.len() > 1 {
+                decoder.fb2_batch(cache, pending, ASSET_LIMIT).ok()
+            } else {
+                None
+            };
+            for (n, (index, bytes)) in pending.drain(..).enumerate() {
+                let image = batch
+                    .as_ref()
+                    .and_then(|dir| {
+                        read_png(&dir.path().join(format!("{n}.png")), ASSET_LIMIT)
+                            .ok()
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        decoder
+                            .browser_image(bytes, cache, ASSET_LIMIT)
+                            .ok()
+                            .flatten()
+                    });
+                if let Some(image) = image {
+                    append(ids[index], image)?;
+                    found.push(ids[index].clone());
+                }
             }
-        }
+            Ok(())
+        };
+        // Bound compressed inputs too. Large images and non-native formats
+        // still use the single-image path and retain their original ordering.
+        const BATCH_BYTES: usize = 1024 * 1024;
+        visit_images(
+            &input.path,
+            input.file,
+            &names,
+            ASSET_LIMIT as u64,
+            |index, bytes| {
+                let single = bytes.len() > BATCH_BYTES || !decoder.batchable(&bytes);
+                if single
+                    || pending.len() == JXL_BATCH_COUNT
+                    || buffered + bytes.len() > BATCH_BYTES
+                {
+                    flush(&mut pending)?;
+                    buffered = 0;
+                }
+                buffered += bytes.len();
+                pending.push((index, bytes));
+                if single {
+                    flush(&mut pending)?;
+                    buffered = 0;
+                }
+                Ok(())
+            },
+        )?;
+        flush(&mut pending)?;
         for id in found {
             layout.images.remove(&id);
         }

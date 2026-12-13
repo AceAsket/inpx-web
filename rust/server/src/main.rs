@@ -85,6 +85,13 @@ impl Config {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag, directory, count, limit] = args.as_slice()
+        && flag == inpx_catalog::legacy_library_files::NATIVE_JXL_BATCH
+    {
+        let count = count.to_str().ok_or("invalid batch size")?.parse()?;
+        let limit = limit.to_str().ok_or("invalid batch limit")?.parse()?;
+        return native_jxl::batch(directory.as_ref(), count, limit);
+    }
     if let [flag, input, output, limit] = args.as_slice()
         && flag == inpx_catalog::legacy_library_files::NATIVE_JXL_WORKER
     {

@@ -238,6 +238,19 @@ pub fn is_low_memory_mode() -> bool {
     LOW_MEMORY_MODE.load(Ordering::Relaxed)
 }
 
+// The inner EPUB decoder can allocate the full 256 MiB model. Call only after
+// the outer archive has been extracted and before opening any sidecars.
+pub(crate) fn with_large_decoder<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+    let result = {
+        let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
+        read()
+    };
+    if is_low_memory_mode() {
+        crate::standalone_catalogue::collect_unused_memory();
+    }
+    result
+}
+
 fn initial_seven_zip_memory_kib() -> usize {
     #[cfg(test)]
     {
@@ -330,24 +343,80 @@ pub(crate) fn visit_preview_members_limited(
     path: &Path,
     file: File,
     members: &[(&str, &str)],
-    mut solid_scan_left: Option<&mut u64>,
+    solid_scan_left: Option<&mut u64>,
     should_stop: &dyn Fn() -> bool,
-    mut visit: impl FnMut(usize, std::result::Result<PreviewMember<'_>, &Failure>),
+    visit: impl FnMut(usize, std::result::Result<PreviewMember<'_>, &Failure>),
 ) -> Extraction<()> {
     if should_stop() {
         return Ok(());
     }
     let mut directory = input_directory(path, file)?;
-    let Directory::SevenZip(source, seven) = &mut directory else {
-        for (i, &(name, _)) in members.iter().enumerate() {
+    visit_members(&mut directory, members, solid_scan_left, should_stop, visit)
+}
+
+/// Read each solid block just once. Keep only the current illustration in RAM.
+pub(crate) fn visit_images(
+    path: &Path,
+    file: File,
+    names: &[String],
+    limit: u64,
+    mut write: impl FnMut(usize, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    // Missing or damaged optional image archives must not hide the book.
+    let Ok(mut directory) = input_directory(path, file) else {
+        return Ok(());
+    };
+    let members: Vec<_> = names.iter().map(|name| (name.as_str(), "image")).collect();
+    let failed = std::cell::Cell::new(false);
+    let mut result = Ok(());
+    visit_members(
+        &mut directory,
+        &members,
+        None,
+        &|| failed.get(),
+        |index, entry| {
+            let Ok(PreviewMember::Stream(size, reader)) = entry else {
+                return;
+            };
+            if size == 0 || size > limit {
+                return;
+            }
+            let mut bytes = Vec::new();
+            if reader.take(size + 1).read_to_end(&mut bytes).is_ok() && bytes.len() as u64 == size {
+                result = write(index, bytes);
+                failed.set(result.is_err());
+            }
+        },
+    )?;
+    result
+}
+
+fn visit_members(
+    directory: &mut Directory<impl Read + Seek>,
+    members: &[(&str, &str)],
+    mut solid_scan_left: Option<&mut u64>,
+    should_stop: &dyn Fn() -> bool,
+    mut visit: impl FnMut(usize, std::result::Result<PreviewMember<'_>, &Failure>),
+) -> Extraction<()> {
+    let Directory::SevenZip(source, seven) = directory else {
+        for (i, &(name, kind)) in members.iter().enumerate() {
             if should_stop() {
                 break;
             }
             let legacy = legacy_zip_name(name);
-            if let Err(error) = directory.read(name, legacy.as_deref(), |size, reader| {
-                visit(i, Ok(PreviewMember::Stream(size, reader)));
-                Ok(())
-            }) {
+            let mut read = |key: &str| {
+                directory.read(key, legacy.as_deref(), |size, reader| {
+                    visit(i, Ok(PreviewMember::Stream(size, reader)));
+                    Ok(())
+                })
+            };
+            let result = match read(name) {
+                Err(Failure::Missing) if kind == "image" && name.contains('/') => {
+                    read(&name.replace('/', "\\"))
+                }
+                other => other,
+            };
+            if let Err(error) = result {
                 visit(i, Err(&error));
             }
         }

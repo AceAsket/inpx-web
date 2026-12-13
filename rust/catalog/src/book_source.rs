@@ -70,7 +70,7 @@ pub(crate) fn cover_inputs(library: &Path, folder: &str, file: &str) -> io::Resu
     asset_inputs(&root, &archive, file, "covers")
 }
 
-pub(crate) fn fb2_inputs(
+pub(crate) fn sidecar_inputs(
     library: &Path,
     folder: &str,
     file: &str,
