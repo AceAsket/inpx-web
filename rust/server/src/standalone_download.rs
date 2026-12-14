@@ -58,6 +58,13 @@ pub(crate) struct Requested {
     scoped: bool,
 }
 
+impl Requested {
+    pub(super) fn requires_conversion(&self) -> bool {
+        self.format
+            .is_some_and(|format| format.resource() == Kind::Conversions)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     Raw,
@@ -96,6 +103,16 @@ enum Target {
     ByUid,
     DirectByUid,
     Hash(String),
+}
+
+enum DownloadSource<'a> {
+    Live(&'a RwLock<Option<Catalogue>>),
+    Sample {
+        catalogue: &'a Catalogue,
+        books: &'a book_delivery::LocalBooks,
+        directory: &'a Path,
+        max_bytes: u64,
+    },
 }
 
 pub(crate) enum Prepared {
@@ -811,10 +828,7 @@ impl Downloads {
         })
     }
 
-    pub(crate) fn request(
-        &self,
-        request: &Request<Incoming>,
-    ) -> Option<Result<Requested, StatusCode>> {
+    pub(crate) fn request<B>(&self, request: &Request<B>) -> Option<Result<Requested, StatusCode>> {
         let pathname = request
             .uri()
             .path()
@@ -933,18 +947,90 @@ impl Downloads {
         restriction: &GenreFilter,
         profile_id: Option<&str>,
     ) -> Result<Prepared, StatusCode> {
+        self.prepare_from(
+            request,
+            DownloadSource::Live(catalogue),
+            sources,
+            sync,
+            restriction,
+            profile_id,
+        )
+    }
+
+    // The sample runs under the benchmark's permit. It uses the original
+    // OPDS link and redirect but cannot write to the live cache or KOSync.
+    pub(crate) fn sample_acquisition(
+        &self,
+        uid: &str,
+        catalogue: &Catalogue,
+        source: &Source,
+        books: &book_delivery::LocalBooks,
+        directory: &Path,
+        max_bytes: u64,
+    ) -> CatalogueResult<Prepared> {
+        let path = crate::opds::original_acquisition(&self.root, uid);
+        let prepare = |path: &str| -> CatalogueResult<Prepared> {
+            let http = Request::get(path).body(())?;
+            let request = self
+                .request(&http)
+                .and_then(Result::ok)
+                .filter(|r| r.uid.as_deref() == Some(uid) && r.format == Some(Format::Raw))
+                .ok_or("Недоступна ссылка OPDS на оригинал")?;
+            self.prepare_from(
+                request,
+                DownloadSource::Sample {
+                    catalogue,
+                    books,
+                    directory,
+                    max_bytes,
+                },
+                std::slice::from_ref(source),
+                None,
+                &GenreFilter::none(),
+                None,
+            )
+            .map_err(|status| format!("Ошибка выдачи OPDS ({status})").into())
+        };
+        let Prepared::Redirect(href) = prepare(&path)? else {
+            return Err("Не получена ссылка на файл OPDS".into());
+        };
+        prepare(&href)
+    }
+
+    fn prepare_from(
+        &self,
+        request: Requested,
+        origin: DownloadSource<'_>,
+        sources: &[Source],
+        sync: Option<&Access>,
+        restriction: &GenreFilter,
+        profile_id: Option<&str>,
+    ) -> Result<Prepared, StatusCode> {
+        let cache = match &origin {
+            DownloadSource::Live(_) => self.cache(),
+            DownloadSource::Sample { directory, .. } => *directory,
+        };
         let initial = match &request.target {
             Target::ByUid | Target::DirectByUid => None,
-            Target::Hash(hash) => book_delivery::cached(&self.cache, hash).map_err(failure)?,
+            Target::Hash(hash) => book_delivery::cached(cache, hash).map_err(failure)?,
         };
         let uid = request
             .uid
             .as_deref()
             .or_else(|| initial.as_ref().map(book_delivery::Cached::uid))
             .ok_or(StatusCode::NOT_FOUND)?;
-        let book = load_book(catalogue, uid)
-            .map_err(failure)?
-            .ok_or(StatusCode::NOT_FOUND)?;
+        let book = match &origin {
+            DownloadSource::Live(catalogue) => load_book(catalogue, uid),
+            DownloadSource::Sample { catalogue, .. } => {
+                catalogue.browser_book(uid).and_then(|row| {
+                    row.map(serde_json::from_value)
+                        .transpose()
+                        .map_err(Into::into)
+                })
+            }
+        }
+        .map_err(failure)?
+        .ok_or(StatusCode::NOT_FOUND)?;
         if !restriction.allows_book_genres(&book.genre) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -958,8 +1044,16 @@ impl Downloads {
         let cached = match initial {
             Some(cached) if cached.matches(&book, source) => cached,
             _ => {
-                let _permit = self.resources.acquire(Kind::Archives).map_err(failure)?;
-                let cached = self.cache_book(&book, source).map_err(failure)?;
+                let cached = match &origin {
+                    DownloadSource::Live(_) => {
+                        let _permit = self.resources.acquire(Kind::Archives).map_err(failure)?;
+                        self.cache_book(&book, source)
+                    }
+                    DownloadSource::Sample {
+                        books, max_bytes, ..
+                    } => books.prepare(cache, &book, source, &self.covers, Some(*max_bytes)),
+                }
+                .map_err(failure)?;
                 if let Target::Hash(hash) = &request.target
                     && *hash != cached.hash
                 {
@@ -999,9 +1093,13 @@ impl Downloads {
             return Ok(Prepared::Redirect(href));
         }
         let compressed = request.format.is_none() && request.gzip;
-        let path = self
-            .variant(&book, &cached, &name, request.format, compressed)
-            .map_err(failure)?;
+        let path = match origin {
+            DownloadSource::Live(_) => {
+                self.variant(&book, &cached, &name, request.format, compressed)
+            }
+            DownloadSource::Sample { .. } => cached.file(cache, &name, Representation::Raw),
+        }
+        .map_err(failure)?;
         let mut headers = HeaderMap::new();
         let media_type = if request.format == Some(Format::Zip) {
             name.push_str(".zip");

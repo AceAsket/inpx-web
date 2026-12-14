@@ -16,7 +16,7 @@ function normalizeVersion(value = '') {
 }
 
 function isRcVersion(value = '') {
-    return /-rc(?:[.\-]?\d+)?$/i.test(normalizeVersion(value));
+    return /-rc(?:[.-]?\d+)?$/i.test(normalizeVersion(value));
 }
 
 function resolveUpdateChannel(config = {}) {
@@ -180,11 +180,13 @@ class ConfigManager {
                 if (Object.prototype.hasOwnProperty.call(config, 'telegramIpFamily'))
                     config.telegramIpFamily = require('../../shared/TelegramNetwork').normalizeIpFamily(config.telegramIpFamily);
                 Object.assign(config,require('../../shared/TelegramNetwork').normalizeProxyConfig({...this._config,...config}));
+                // Keep the historical fallback for existing installations.
+                this._config.resourceProfileDefault = config.resourceProfileDefault === 'auto' ? 'auto' : 'unlimited';
                 this.config = config;
                 this._config.discovery = discovery;
             }
             require('../core/ResourceRuntime').configure(require('../core/ResourcePolicy').resolve(
-                process.env, undefined, this._config.resourceProfile
+                process.env, undefined, this._config.resourceProfile, this._config.resourceProfileDefault, this._config.resourceCustomLimits
             ));
             this._config.updateChannel = resolveUpdateChannel(this._config);
             this._config.installMode = await resolveInstallMode(this._config);

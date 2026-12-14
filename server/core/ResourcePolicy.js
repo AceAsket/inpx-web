@@ -5,9 +5,9 @@ const crypto = require('crypto');
 
 const MiB = 1024 * 1024;
 const profiles = {
-    economy: {name:'Бережный', total:2, images:1, reviews:2, conversions:1, background:1},
-    balanced: {name:'Сбалансированный', total:4, images:2, reviews:4, conversions:2, background:1},
-    performance: {name:'Производительный', total:6, images:3, reviews:6, conversions:3, background:2},
+    economy: {name:'Бережный', total:2, images:2, reviews:2, conversions:2, background:2},
+    balanced: {name:'Сбалансированный', total:4, images:4, reviews:4, conversions:4, background:4},
+    performance: {name:'Производительный', total:12, images:6, reviews:12, conversions:6, background:6},
     unlimited: {name:'Без ограничений', total:Infinity, images:Infinity, reviews:Infinity, conversions:Infinity, background:Infinity},
 };
 
@@ -108,14 +108,30 @@ function integer(env, name, fallback, min, max) {
     return n;
 }
 
-function resolve(env = process.env, machine = hardware(), storedProfile = null) {
-    const requested = storedProfile ?? (env.INPX_RESOURCE_PROFILE || 'unlimited');
-    if (requested !== 'auto' && !Object.hasOwn(profiles, requested)) throw new Error('INPX_RESOURCE_PROFILE: auto, economy, balanced, performance or unlimited required');
+function validateCustomLimits(limits, maximum) {
+    const result = {};
+    for (const key of ['total', 'images', 'reviews', 'conversions', 'background']) {
+        const value = limits?.[key];
+        const max = result.total ?? maximum;
+        if (!Number.isInteger(value) || value < 1 || value > max)
+            throw new Error(`Укажите целый лимит ${key} от 1 до ${max}`);
+        result[key] = value;
+    }
+    return result;
+}
+
+function resolve(env = process.env, machine = hardware(), storedProfile = null, launchDefault = 'auto', savedLimits = null) {
+    const fallback = launchDefault === 'auto' ? 'auto' : 'unlimited';
+    const requested = storedProfile ?? (env.INPX_RESOURCE_PROFILE || fallback);
+    if (requested !== 'auto' && requested !== 'custom' && !Object.hasOwn(profiles, requested))
+        throw new Error('INPX_RESOURCE_PROFILE: auto, economy, balanced, performance, unlimited or custom required');
     const automatic = machine.cpu < 2 || machine.memoryLimit < 2 * 1024 * MiB ? 'economy' : 'balanced';
     const selected = requested === 'auto' ? automatic : requested;
-    const estimated = Math.max(1, Math.min(8, Math.ceil(machine.cpu * 2), Math.floor((machine.memoryLimit * 0.7) / (256 * MiB))));
+    const memorySlots = Math.floor((machine.memoryLimit * 0.7) / (256 * MiB));
+    const estimated = Math.max(1, Math.min(8, Math.ceil(machine.cpu * 2), memorySlots));
+    const throughput = Math.max(1, Math.min(12, Math.ceil(machine.cpu * 6), memorySlots));
     const explicitMax = integer(env, 'INPX_RESOURCE_MAX_PROCESSES', undefined, 1, 16);
-    const hardMax = explicitMax ?? estimated;
+    const hardMax = explicitMax ?? throughput;
     const overrides = {};
     if (env.INPX_RESOURCE_TOTAL !== undefined && env.INPX_RESOURCE_TOTAL !== '')
         overrides.total = integer(env, 'INPX_RESOURCE_TOTAL', 1, 1, 16);
@@ -124,14 +140,22 @@ function resolve(env = process.env, machine = hardware(), storedProfile = null) 
     }
     if (overrides.conversions === undefined && env.INPX_CONVERSION_CONCURRENCY)
         overrides.conversions = integer(env, 'INPX_CONVERSION_CONCURRENCY', undefined, 1, 16);
+    const customLimits = savedLimits == null ? null : validateCustomLimits(savedLimits, 16);
+    if (selected === 'custom' && !customLimits) throw new Error('Задайте лимиты своего режима');
     const choices = Object.entries(profiles).map(([id, item]) => {
+        const capacity = id === 'performance' ? throughput : estimated;
         const total = id === 'unlimited' ? Math.min(overrides.total ?? Infinity, explicitMax ?? Infinity)
-            : Math.min(overrides.total ?? Math.min(item.total, estimated), hardMax);
+            : Math.min(overrides.total ?? Math.min(item.total, capacity), hardMax);
         const limits = {total};
         for (const key of ['images','reviews','conversions','background']) limits[key] = Math.min(overrides[key] || item[key], limits.total);
         return {id, name:item.name, limits};
     });
-    const current = choices.find(item => item.id === selected);
+    const current = selected === 'custom' ? {limits:{...customLimits, ...overrides}} : choices.find(item => item.id === selected);
+    if (selected === 'custom') {
+        current.limits.total = Math.min(current.limits.total, hardMax);
+        for (const key of ['images', 'reviews', 'conversions', 'background'])
+            current.limits[key] = Math.min(current.limits[key], current.limits.total);
+    }
     const launchEnv = {};
     for (const name of ['INPX_RESOURCE_MAX_PROCESSES', 'INPX_RESOURCE_TOTAL', 'INPX_RESOURCE_IMAGES', 'INPX_RESOURCE_REVIEWS',
         'INPX_RESOURCE_CONVERSIONS', 'INPX_RESOURCE_BACKGROUND', 'INPX_RESOURCE_TASK_TIMEOUT_MS', 'INPX_RESOURCE_BENCH_TIMEOUT_MS']) {
@@ -140,7 +164,7 @@ function resolve(env = process.env, machine = hardware(), storedProfile = null) 
     if (env.INPX_RESOURCE_BENCH_ENABLED !== undefined) launchEnv.INPX_RESOURCE_BENCH_ENABLED = env.INPX_RESOURCE_BENCH_ENABLED === 'false' ? 'false' : 'true';
     if (!env.INPX_RESOURCE_CONVERSIONS && env.INPX_CONVERSION_CONCURRENCY)
         launchEnv.INPX_CONVERSION_CONCURRENCY = String(overrides.conversions);
-    return {requested, storedProfile, selected, automatic, limits:current.limits, hardMax, hardwareMax:estimated, overrides, profiles:choices,
+    return {requested, storedProfile, selected, automatic, customLimits, limits:current.limits, hardMax, hardwareMax:throughput, overrides, profiles:choices,
         launchEnv,
         taskTimeoutMs:integer(env, 'INPX_RESOURCE_TASK_TIMEOUT_MS', 120000, 1000, 3600000),
         benchmarkTimeoutMs:integer(env, 'INPX_RESOURCE_BENCH_TIMEOUT_MS', 60000, 10000, 180000),
@@ -148,7 +172,7 @@ function resolve(env = process.env, machine = hardware(), storedProfile = null) 
 }
 
 function fingerprint(config, policy, machine, source = {}) {
-    return crypto.createHash('sha256').update(JSON.stringify({schema:1, cpu:machine.cpu,
+    return crypto.createHash('sha256').update(JSON.stringify({schema:2, cpu:machine.cpu,
         memory:machine.memoryLimit, platform:machine.platform, arch:machine.architecture, version:config.version,
         tools:config.converterPaths || {}, fb2cng:config.fb2cngVersion, conversionEnabled:config.conversionEnabled,
         node:process.versions.node, memoryScope:machine.memoryScope, cgroupVersion:machine.cgroupVersion,
@@ -162,4 +186,4 @@ function isResourceError(error) {
     return /^INPX_RESOURCE_|^INPX_CONVERSION_TIMEOUT$|^ABORT_ERR$/.test(error?.code || '');
 }
 
-module.exports = {resolve, hardware, fingerprint, isResourceError};
+module.exports = {resolve, hardware, fingerprint, isResourceError, validateCustomLimits};

@@ -7,7 +7,7 @@ use inpx_catalog::Result;
 use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::library_sources::{Kind, Source};
 use inpx_catalog::opds_catalogue::{EntityRequest, Field};
-use inpx_catalog::standalone_catalogue::{Catalogue, CatalogueFiles};
+use inpx_catalog::standalone_catalogue::{Catalogue, CatalogueFiles, IdlePolicy};
 use serde_json::{Value, json};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -71,13 +71,13 @@ fn indexed_counts_pages_and_title_books_match_record_checks() -> Result<()> {
     ];
     let mut catalogue = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
     let before = catalogue.browser_facets()?;
-    assert!(!catalogue.release_if_idle());
+    assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
     assert_eq!(catalogue.browser_facets()?, before);
-    assert!(!catalogue.release_if_idle());
-    assert!(catalogue.release_if_idle());
-    assert!(!catalogue.release_if_idle());
+    assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
+    assert!(catalogue.release_if_idle(IdlePolicy::LowMemory));
+    assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
     assert_eq!(catalogue.browser_facets()?, before);
-    assert!(!catalogue.release_if_idle());
+    assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
     let profiles = [
         GenreFilter::none(),
         GenreFilter::from_input(&json!({"mode":"allow","genres":["sf"]}), false)?,
@@ -149,20 +149,20 @@ fn quiet_catalogue_closes_files_without_releasing_lease_and_wakes_concurrently()
     let expected = catalogue.browser_books(query.as_object().unwrap())?;
     assert_eq!(expected["totalFound"], 1);
     let signature = catalogue.refresh_isbn_signature(&sources)?;
-    assert!(!catalogue.release_if_idle());
-    assert!(catalogue.release_if_idle());
+    assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
+    assert!(catalogue.release_if_idle(IdlePolicy::LowMemory));
     for _ in 2..5 {
         catalogue.check_maintenance_lease()?;
         assert_eq!(catalogue.refresh_isbn_signature(&sources)?, signature);
-        assert!(!catalogue.release_if_idle());
+        assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
     }
     assert!(catalogue.store.read_cache_bytes() > 0);
     let rebuilding = catalogue.store.clone();
-    assert!(!catalogue.release_if_idle());
+    assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
     drop(rebuilding);
-    assert!(catalogue.release_if_idle());
+    assert!(catalogue.release_if_idle(IdlePolicy::LowMemory));
     assert_eq!(catalogue.store.read_cache_bytes(), 0);
-    assert!(!catalogue.release_if_idle());
+    assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
     assert!(files.open_or_create(&sources, |_| Ok(())).is_err());
     assert_eq!(catalogue.store.read_cache_bytes(), 0);
     let barrier = std::sync::Barrier::new(4);
@@ -178,7 +178,74 @@ fn quiet_catalogue_closes_files_without_releasing_lease_and_wakes_concurrently()
         }
     });
     assert!(catalogue.store.read_cache_bytes() > 0);
-    assert!(!catalogue.release_if_idle());
+    assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
+    Ok(())
+}
+
+#[test]
+fn balanced_closes_after_twenty_quiet_minutes_and_preserves_search_and_shelves() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sources = [source(
+        root.path(),
+        "books",
+        "Автор:|sf:|Сон|Цикл|1|10|200|101|0|fb2|2024-01-01|ru|2|лес\n",
+    )?];
+    let mut files = files(root.path());
+    files.low_memory = false;
+    let mut catalogue = files.open_or_create(&sources, |_| Ok(()))?;
+    let query = json!({"title":"=Сон","del":0});
+    let books = |c: &Catalogue| c.browser_books(query.as_object().unwrap());
+    let shelves = |c: &Catalogue| -> Result<_> {
+        let response = c.local_overview(10, 10, &HashMap::new())?;
+        Ok(response["shelves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|shelf| shelf["items"].clone())
+            .collect::<Vec<_>>())
+    };
+    let expected = books(&catalogue)?;
+    let overview = shelves(&catalogue)?;
+    assert_eq!(expected["totalFound"], 1);
+    for _ in 0..2 {
+        // The minute containing the last read isn't a full quiet interval.
+        assert!(!catalogue.release_if_idle(IdlePolicy::Balanced));
+        for _ in 1..20 {
+            catalogue.check_maintenance_lease()?;
+            assert!(!catalogue.release_if_idle(IdlePolicy::Balanced));
+        }
+        assert!(catalogue.store.read_cache_bytes() > 0);
+        assert_eq!(books(&catalogue)?, expected);
+    }
+    for _ in 0..25 {
+        assert!(!catalogue.release_if_idle(IdlePolicy::KeepWarm));
+    }
+    for _ in 1..20 {
+        assert!(!catalogue.release_if_idle(IdlePolicy::Balanced));
+    }
+    let rebuilding = catalogue.store.clone();
+    assert!(!catalogue.release_if_idle(IdlePolicy::Balanced));
+    drop(rebuilding);
+    assert!(catalogue.release_if_idle(IdlePolicy::Balanced));
+    assert_eq!(catalogue.store.read_cache_bytes(), 0);
+    assert!(!catalogue.release_if_idle(IdlePolicy::Balanced));
+    assert!(files.open_or_create(&sources, |_| Ok(())).is_err());
+    // A diagnostic run must not wake the user's database, reset its idle
+    // counter or acquire a second lease. Each run starts with new handles.
+    for _ in 0..2 {
+        catalogue.with_benchmark_view(16 * 1024 * 1024, false, |view| {
+            assert!(!std::sync::Arc::ptr_eq(&view.store, &catalogue.store));
+            assert_eq!(books(view)?, expected);
+            assert_eq!(shelves(view)?, overview);
+            assert!(view.store.read_cache_bytes() > 0);
+            assert_eq!(catalogue.store.read_cache_bytes(), 0);
+            Ok(())
+        })?;
+        assert_eq!(catalogue.store.read_cache_bytes(), 0);
+    }
+    assert_eq!(books(&catalogue)?, expected);
+    assert_eq!(shelves(&catalogue)?, overview);
+    assert!(catalogue.store.read_cache_bytes() > 0);
     Ok(())
 }
 
@@ -234,12 +301,12 @@ fn low_memory_repack_preserves_uid_and_matches_standard_orders() -> Result<()> {
         ] {
             let page = catalogue.browser_books(query.as_object().unwrap())?;
             if low_memory {
-                assert!(!catalogue.release_if_idle());
-                assert!(catalogue.release_if_idle());
+                assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
+                assert!(catalogue.release_if_idle(IdlePolicy::LowMemory));
                 for _ in 2..5 {
-                    assert!(!catalogue.release_if_idle());
+                    assert!(!catalogue.release_if_idle(IdlePolicy::LowMemory));
                 }
-                assert!(catalogue.release_if_idle());
+                assert!(catalogue.release_if_idle(IdlePolicy::LowMemory));
                 assert_eq!(catalogue.store.read_cache_bytes(), 0);
                 assert_eq!(catalogue.browser_books(query.as_object().unwrap())?, page);
             }

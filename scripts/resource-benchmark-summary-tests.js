@@ -19,6 +19,16 @@ async function testBenchmarkCustomScreenshotExplainsResponseThresholdWithoutSele
 }
 
 async function testBenchmarkSummaryChecksStrictLimitsTimeoutsAndSuccessfulSamples() {
+    const processOnly=summarizeReport(report({engine:'rust',machine:{memoryScope:'process'},
+        rows:[row({memoryScope:'process',memoryRatio:null,probeP95Ms:0.08})]}));
+    assert.equal(processOnly.status,'insufficient');
+    assert.equal(processOnly.rows[0].checks.probe.status,'pass');
+    assert(processOnly.rows[0].notes.some(note=>note.includes('лимита контейнера')));
+    assert(!processOnly.rows[0].notes.some(note=>note.includes('отклика')));
+    const partial=summarizeReport(report({engine:'rust',mode:'compare',rows:['economy','balanced','performance']
+        .map(profile=>row({profile,memoryScope:'process',memoryRatio:null}))}));
+    assert.equal(partial.notes.filter(note=>note.includes('лимита контейнера')).length,1);
+    assert(partial.rows.every(entry=>!entry.notes.length && entry.status==='insufficient'));
     for(const extra of [{probeP95Ms:100},{timerLagP95Ms:100},{memoryRatio:0.85},{probeTimeouts:1},{probeFailures:1}])
         assert.equal(summarizeReport(report({rows:[row(extra)]})).rows[0].status,'attention');
     const clean=summarizeReport(report({mode:'profile',rows:[row({profile:'balanced',probeP95Ms:99.9,timerLagP95Ms:99.9,memoryRatio:.849})]}));

@@ -461,6 +461,10 @@ pub struct BookStore {
 }
 
 impl BookStore {
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub(crate) fn release_idle_views(&mut self, lookup: &mut Arc<LookupIndex>, close: bool) {
         if close {
             self.base.release();

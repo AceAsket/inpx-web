@@ -82,6 +82,8 @@ module.exports = {
 
     maxPayloadSize: 500,//in MB
     resourceProfile: null,
+    resourceProfileDefault: 'auto',
+    resourceCustomLimits: null,
     isbnThreads: null,
     wsMessageLimitMb: numberFromEnv('INPX_WS_MESSAGE_LIMIT_MB', 1),
     importLimitMb: numberFromEnv('INPX_IMPORT_LIMIT_MB', 16),

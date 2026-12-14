@@ -470,6 +470,17 @@ fn unique(links: &mut Vec<Link>) {
     }
 }
 
+fn acquisition_path(book_path: &str, encoded_uid: &str) -> String {
+    format!("{book_path}/by-uid?uid={encoded_uid}")
+}
+
+pub(crate) fn original_acquisition(book_path: &str, uid: &str) -> String {
+    format!(
+        "{}&format=raw",
+        acquisition_path(book_path, &urls::component(uid))
+    )
+}
+
 fn acquisition(context: &Context, uid: &str, extension: &str) -> Vec<Link> {
     let preferred = &context.preference;
     let mut offered = vec![extension];
@@ -483,7 +494,7 @@ fn acquisition(context: &Context, uid: &str, extension: &str) -> Vec<Link> {
     if let Some(index) = offered.iter().position(|format| format == preferred) {
         offered[..=index].rotate_right(1);
     }
-    let base = format!("{}/by-uid?uid={uid}", context.book_path);
+    let base = acquisition_path(&context.book_path, uid);
     let mut links = Vec::new();
     for format in offered {
         let title = format.to_uppercase()

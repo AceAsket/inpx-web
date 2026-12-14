@@ -245,9 +245,9 @@ pub(crate) fn with_large_decoder<T>(read: impl FnOnce() -> Result<T>) -> Result<
         let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
         read()
     };
-    if is_low_memory_mode() {
-        crate::standalone_catalogue::collect_unused_memory();
-    }
+    // Collect on the thread that owned the large model. The idle task runs
+    // on a different worker and cannot purge this worker's mimalloc heap.
+    crate::standalone_catalogue::collect_unused_memory();
     result
 }
 
@@ -1253,9 +1253,7 @@ impl SevenZip {
                     reader.rewind()?;
                     Archive::read_with_memory_limit(reader, &password, LARGE_DECODER_KIB)
                 };
-                if LOW_MEMORY_MODE.load(Ordering::Relaxed) {
-                    crate::standalone_catalogue::collect_unused_memory();
-                }
+                crate::standalone_catalogue::collect_unused_memory();
                 result?
             }
             result => result?,
@@ -1359,9 +1357,7 @@ impl SevenZip {
                     };
                     decode(LARGE_DECODER_KIB)
                 };
-                if LOW_MEMORY_MODE.load(Ordering::Relaxed) {
-                    crate::standalone_catalogue::collect_unused_memory();
-                }
+                crate::standalone_catalogue::collect_unused_memory();
                 result?;
             }
             other => {

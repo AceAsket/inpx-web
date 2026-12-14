@@ -416,7 +416,20 @@ impl Settings {
                             .get("profile")
                             .filter(|value| value.is_null() || value.is_string())
                             .ok_or("Выберите профиль сервера")?;
-                        json!({"resourceProfile":profile})
+                        let mut patch = json!({"resourceProfile":profile});
+                        if let Some(limits) = request.get("limits") {
+                            if profile != "custom" {
+                                return Err(
+                                    "Лимиты можно сохранить только для своего режима".into()
+                                );
+                            }
+                            let limits = super::resources::Limits::custom(
+                                limits,
+                                state.resources.policy().hard_max,
+                            )?;
+                            patch["resourceCustomLimits"] = json!(limits);
+                        }
+                        patch
                     }
                     "set-admin-isbn-threads" => {
                         let value = request.get("workers").ok_or("Укажите число потоков ISBN")?;
@@ -709,7 +722,9 @@ impl Settings {
                         .downloads
                         .configure_names_and_covers(&current, compact);
                     if memory_changed {
-                        super::resources::configure_memory_pages(compact);
+                        super::resources::configure_memory_pages(
+                            compact || policy.selected.id == "balanced",
+                        );
                         inpx_catalog::book_archive::set_low_memory_temp_dir(
                             compact.then(|| self.data.join("tmp")),
                         );

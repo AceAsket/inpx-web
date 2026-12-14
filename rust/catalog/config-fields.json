@@ -2,6 +2,8 @@
     "properties": [
         "dataDir",
         "resourceProfile",
+        "resourceProfileDefault",
+        "resourceCustomLimits",
         "isbnThreads",
         "wsMessageLimitMb",
         "importLimitMb",

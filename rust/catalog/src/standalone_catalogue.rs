@@ -57,6 +57,13 @@ struct Filter {
     filter: Option<Value>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IdlePolicy {
+    LowMemory,
+    Balanced,
+    KeepWarm,
+}
+
 pub struct Catalogue {
     pub store: Arc<BookStore>,
     pub(crate) lookup: Arc<LookupIndex>,
@@ -80,7 +87,7 @@ pub struct Catalogue {
     pub(crate) isbn_inputs: Option<IsbnInputs>,
     pub(crate) isbn_revision: Mutex<Option<String>>,
     pub(crate) isbn_revision_check: Mutex<()>,
-    lease: CatalogueLease,
+    lease: Arc<CatalogueLease>,
 }
 
 #[derive(Clone)]
@@ -527,20 +534,21 @@ impl Catalogue {
             .as_ref()
     }
 
-    /// Called once per minute under the catalogue write lock in low memory mode.
-    /// Drop derived views after one quiet interval. After five, also close
-    /// read handles. The catalogue lease stays live throughout both stages.
-    pub fn release_if_idle(&mut self) -> bool {
-        if self.accessed.swap(false, Ordering::Relaxed) {
+    /// Called once per minute under the catalogue write lock. Count only full
+    /// quiet intervals. The catalogue lease stays live even with closed files.
+    pub fn release_if_idle(&mut self, policy: IdlePolicy) -> bool {
+        if self.accessed.swap(false, Ordering::Relaxed) || policy == IdlePolicy::KeepWarm {
             self.quiet_minutes = 0;
             return false;
         }
-        const CLOSE_AFTER: u8 = 5;
-        if self.quiet_minutes >= CLOSE_AFTER {
+        let low_memory = policy == IdlePolicy::LowMemory;
+        let close_after = if low_memory { 5 } else { 20 };
+        if self.quiet_minutes >= close_after {
             return false;
         }
         let next = self.quiet_minutes + 1;
-        if next != 1 && next != CLOSE_AFTER {
+        let close = next == close_after;
+        if !(close || low_memory && next == 1) {
             self.quiet_minutes = next;
             return false;
         }
@@ -549,7 +557,6 @@ impl Catalogue {
         let Some(store) = Arc::get_mut(&mut self.store) else {
             return false;
         };
-        let close = next == CLOSE_AFTER;
         self.quiet_minutes = next;
         if let Some(directory) = &self.browse_directory {
             self.prepared_browse.take();
@@ -559,7 +566,7 @@ impl Catalogue {
                 );
             }
         }
-        self.overview_cache = crate::catalog_overview::ShelfCache::new(true);
+        self.overview_cache = crate::catalog_overview::ShelfCache::new(low_memory);
         self.recommendation_cache = Mutex::default();
         self.search_orders = Mutex::default();
         self.opds_order = Mutex::default();
@@ -568,17 +575,39 @@ impl Catalogue {
         true
     }
 
-    fn open_with_on_lost(
+    /// Use separate read-only redb handles and fresh application caches. The
+    /// caller retains the catalogue read lock until this view has been dropped.
+    /// Never acquire a second writer lease, rebuild files or reset live caches.
+    pub fn with_benchmark_view<T>(
+        &self,
+        cache_bytes: usize,
+        low_memory: bool,
+        run: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        self.check_maintenance_lease()?;
+        let mut view = Self::open_view(
+            self.store.directory(),
+            cache_bytes,
+            low_memory,
+            false,
+            self.lease.clone(),
+        )?;
+        if view.generation != self.generation || view.lookup_generation != self.lookup_generation {
+            return Err("Каталог изменился во время проверки".into());
+        }
+        view.browse_directory.clone_from(&self.browse_directory);
+        run(&view)
+    }
+
+    fn open_view(
         directory: &Path,
         cache_bytes: usize,
         low_memory: bool,
         created: bool,
-        on_lost: Option<OnLost>,
-        report: &mut impl FnMut(Value) -> Result<()>,
+        lease: Arc<CatalogueLease>,
     ) -> Result<Self> {
-        let lease = CatalogueLease::open_with_on_lost(directory, on_lost)?;
         let (store, lookup, header) = Self::load(directory, cache_bytes)?;
-        let mut catalogue = Self {
+        Ok(Self {
             store: Arc::new(store),
             lookup,
             lookup_generation: header.rust_lookup_generation,
@@ -602,7 +631,19 @@ impl Catalogue {
             isbn_revision: Mutex::default(),
             isbn_revision_check: Mutex::default(),
             lease,
-        };
+        })
+    }
+
+    fn open_with_on_lost(
+        directory: &Path,
+        cache_bytes: usize,
+        low_memory: bool,
+        created: bool,
+        on_lost: Option<OnLost>,
+        report: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<Self> {
+        let lease = Arc::new(CatalogueLease::open_with_on_lost(directory, on_lost)?);
+        let mut catalogue = Self::open_view(directory, cache_bytes, low_memory, created, lease)?;
         let mut browse = PreparedBrowse::load(directory, &catalogue.generation, low_memory)
             .unwrap_or_else(|error| {
                 eprintln!("Cannot read prepared browser catalogue: {error}");

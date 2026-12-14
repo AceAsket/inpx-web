@@ -24,7 +24,16 @@ const MiB=1024**2;
                 INPX_ADMIN_PASSWORD:'performance-browser-fixture',INPX_REQUIRE_AUTH:'false',INPX_AUTH_MODE:'local',INPX_TELEGRAM_BOT_ENABLED:'false'}});
         for(const stream of [child.stdout,child.stderr])stream.on('data',data=>{output=(output+data).slice(-10000);});
         let ready=false;
-        for(let i=0;i<120;i++) {try {const response=await fetch(base+'/ready');ready=response.ok&&(await response.json()).ready;}catch{}if(ready||child.exitCode!==null)break;await pause(500);}
+        for(let i=0;i<120;i++) {
+            try {
+                const response=await fetch(base+'/ready');
+                ready=response.ok&&(await response.json()).ready;
+            } catch {
+                // The server can still be starting.
+            }
+            if(ready||child.exitCode!==null)break;
+            await pause(500);
+        }
         assert(ready,output);
         browser=await chromium.launch({headless:true,executablePath:process.env.INPX_CHROMIUM_PATH || undefined});
         const context=await browser.newContext({viewport:{width:1280,height:1000}});
@@ -34,7 +43,7 @@ const MiB=1024**2;
         },preferenceKey);
         page=await context.newPage();
         const errors=[],requests=[];let storedProfile=null,reads=0,sourceIds=['one','two'],legacy=false,compare=false,jobState='idle';
-        let lowMemoryMode=null, memoryLocked=false;
+        let lowMemoryMode=null, memoryLocked=false, measured=false;
         const report=()=>({schema:legacy ? 1:2,legacy,mode:'custom',measuredAt:'2026-11-07T10:00:00.000Z',source:{id:'one',name:'Первое хранилище'},
             machine:{memoryScope:'cgroup'},confidence:'partial',criteria:{probeP95Ms:100,timerLagP95Ms:100,memoryRatio:.85,minProbeSamples:5},
             recommendation:{profile:'balanced',measured:false},rows:[{profile:'custom',completed:true,limits:{total:8,images:4,reviews:8,conversions:3},
@@ -49,23 +58,34 @@ const MiB=1024**2;
                 if(request.action==='get-admin-performance') {
                     reads++;
                     const saved = report();
+                    if (requests.at(-1)?.sourceId === 'two') saved.source = {id:'two',name:'Второе хранилище'};
                     if (compare) {
                         saved.mode='compare';
+                        saved.engine='rust';
+                        saved.machine.memoryScope=measured ? 'cgroup' : 'process';
+                        saved.confidence=measured ? 'measured' : 'partial';
+                        if(measured) Object.assign(saved,{scenarioVersion:2,parallelReaders:4,privateReadCacheBytes:32*MiB,warmupRounds:1,
+                            criteria:{...saved.criteria,minGainMs:20,minGainRatio:0.15,performanceRatio:0.75,requiredWins:5}});
                         saved.rows=['economy','balanced','performance'].map((profile,i)=>({...saved.rows[0],profile,
-                            probeP95Ms:[12,8,19][i],peakMemory:[429,470,526][i]*MiB}));
+                            probeP95Ms:[0.08,0.001,19][i],peakMemory:[429,470,526][i]*MiB,memoryScope:saved.machine.memoryScope,
+                            ...(measured?{searchMs:0.21,wideSearchMs:3.5,overviewMs:2.1,bookMs:6.4,coverMs:null,
+                                memoryBefore:132*MiB,memoryAfter:141*MiB,cardMs:4.7,opdsMs:2.9,opdsBytes:3*MiB,opdsDownloads:6,
+                                coversFound:0,coverChecks:24,cold:{overviewMs:125,searchMs:3,wideSearchMs:190,bookMs:235,elapsedMs:382,cardMs:70,opdsMs:18}}:{}),
+                            elapsedMs:[65,62,61][i],memoryRatio:measured ? .3 : null,rounds:6,tasksPerPass:measured?8:24,tasksPerStage:measured?4:12}));
                     }
-                    value={machine:{cpu:4,memoryLimit:2048*MiB,memoryUsed:700*MiB,memoryScope:'cgroup',cpuUsageUs:reads*100000},
+                    value={...(measured?{benchmarkScenarioVersion:2,benchmarkSampleSize:4}:{}),machine:{cpu:4,memoryLimit:2048*MiB,memoryUsed:700*MiB,memoryScope:'cgroup',cpuUsageUs:reads*100000},
                         indexMemory:{active:false,selected:lowMemoryMode,byProfile:false,next:memoryLocked || !!lowMemoryMode,locked:memoryLocked},
                         processMemory:{rss:100*MiB},runtime:{active:0,queued:0},databaseCache:{available:true},report:saved,
                         job:jobState==='idle' ? null:{state:jobState,stage:'Готово',progress:0,message:jobState==='failed' ? 'Предыдущая попытка не завершилась':''},
-                        recommendation:{profile:'balanced',measured:false,reason:'Рекомендация не меняет параметры теста.'},
+                        recommendation:compare ? {profile:'economy',measured,suggested:true,reason:'В пределах 10% от лучшего времени.',elapsedMs:65,bestMs:61}
+                            : {profile:'balanced',measured:false,reason:'Рекомендация не меняет параметры теста.'},
                         sources:sourceIds.map(id=>({id,name:id==='one' ? 'Первое хранилище':'Второе хранилище'})),
-                        settings:{storedProfile,requested:storedProfile || 'balanced',automatic:'balanced',selected:storedProfile && storedProfile !== 'auto' ? storedProfile : 'balanced',limits:{total:4,images:2,reviews:4,conversions:2,background:1},hardMax:12,
+                        settings:{native:measured,customLimits:null,overrides:{images:2},storedProfile,requested:storedProfile || 'balanced',automatic:'balanced',selected:storedProfile && storedProfile !== 'auto' ? storedProfile : 'balanced',limits:{total:4,images:4,reviews:4,conversions:4,background:4},hardMax:12,
                             benchmarkEnabled:true,benchmarkTimeoutMs:60000,launchEnv:{},profiles:[
-                                {id:'economy',name:'Бережный',limits:{total:2,images:1,reviews:2,conversions:1}},
-                                {id:'balanced',name:'Сбалансированный',limits:{total:4,images:2,reviews:4,conversions:2}},
-                                {id:'performance',name:'Производительный',limits:{total:6,images:3,reviews:6,conversions:3}},
-                                {id:'unlimited',name:'Без ограничений',limits:{total:null,images:null,reviews:null,conversions:null}}]}};
+                                {id:'economy',name:'Бережный',limits:{total:2,images:2,reviews:2,conversions:2,background:2}},
+                                {id:'balanced',name:'Сбалансированный',limits:{total:4,images:4,reviews:4,conversions:4,background:4}},
+                                {id:'performance',name:'Производительный',limits:{total:12,images:6,reviews:12,conversions:6,background:6}},
+                                {id:'unlimited',name:'Без ограничений',limits:{total:null,images:null,reviews:null,conversions:null,background:null}}]}};
                 } else if(request.action==='set-admin-resource-profile') {storedProfile=request.profile;value={success:true};}
                 else if(request.action==='update-admin-runtime' && Object.hasOwn(request.settings,'lowMemoryMode')) {
                     assert(!memoryLocked);
@@ -118,7 +138,26 @@ const MiB=1024**2;
         assert.deepEqual(requests.at(-1),{sourceId:'one',mode:'profile',profileId:'economy'});
         const serverProfile=panel.getByLabel('Режим сервера',{exact:true});
         assert.equal(await serverProfile.inputValue(),'balanced');
-        assert.deepEqual(await serverProfile.locator('option').evaluateAll(options=>options.map(o=>o.value)),['auto','economy','balanced','performance','unlimited']);
+        assert.deepEqual(await serverProfile.locator('option').evaluateAll(options=>options.map(o=>o.value)),['auto','economy','balanced','performance','unlimited','custom']);
+        await serverProfile.selectOption('custom');
+        const editor=panel.getByTestId('custom-profile-editor');
+        const saveProfile=editor.getByRole('button',{name:'Сохранить и включить'});
+        const background=editor.getByRole('spinbutton',{name:'Фон'});
+        assert.equal(await editor.getByRole('spinbutton').count(),5);
+        const images=editor.getByRole('spinbutton',{name:'Обложки'});
+        assert(await images.isDisabled());
+        assert.equal(await images.inputValue(),'2');
+        assert(await editor.getByText(/Лимиты очередей/).isVisible());
+        await background.fill('5');
+        assert(await saveProfile.isDisabled());
+        await background.fill('2');
+        await refreshMemory.click();
+        await page.waitForFunction(()=>document.querySelector('#performance-server-profile')?.disabled===false);
+        assert.equal(await background.inputValue(),'2');
+        assert(await saveProfile.isEnabled());
+        await editor.getByRole('button',{name:'Отмена'}).click();
+        assert.equal(await serverProfile.inputValue(),'balanced');
+        assert.equal(storedProfile,null);
         await serverProfile.selectOption('auto');
         await page.waitForFunction(()=>document.querySelector('#performance-server-profile')?.disabled===false);
         assert.equal(storedProfile,'auto');assert.equal(await choice.inputValue(),'economy');
@@ -157,7 +196,11 @@ const MiB=1024**2;
                 .slice(0,12).map(child=>({tag:child.tagName,class:child.className,text:(child.textContent||'').slice(0,70)}))};});
         assert(geometry.scroll<=geometry.width+1 && geometry.cards.every(card=>card.left>=0 && card.right<=geometry.view),JSON.stringify(geometry));
         await page.screenshot({path:path.join(directory,'performance-result-320.png')});
-        await details.locator('summary').click();await details.locator('table').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(directory,'performance-metrics-320.png')});
+        await details.locator('summary').click();
+        const readings=details.locator('.performance-readings').first();
+        await readings.scrollIntoViewIfNeeded();
+        assert(await readings.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await page.screenshot({path:path.join(directory,'performance-metrics-320.png')});
         await panel.getByRole('spinbutton',{name:'Изображения',exact:true}).fill('1.5');await close();await open();
         assert.equal(await panel.getByRole('spinbutton',{name:'Изображения',exact:true}).inputValue(),'1.5');assert(await panel.getByTestId('performance-start').isDisabled());
         await panel.getByRole('spinbutton',{name:'Изображения',exact:true}).fill('3');
@@ -171,13 +214,50 @@ const MiB=1024**2;
         await panel.getByTestId('performance-start').click();
         await panel.getByRole('button',{name:'Обновить показатели производительности'}).click();
         await page.evaluate(()=>document.querySelector('#app').__vue_app__.config.globalProperties.$store.commit('setSettings',{darkTheme:true}));
-        const comparison=panel.locator('.performance-comparison');
+        const comparison=panel.getByRole('table',{name:'Результаты по режимам'});
         await comparison.getByText('Сбалансированный',{exact:true}).waitFor();
+        await comparison.getByText('80 мкс',{exact:true}).waitFor();
+        await comparison.getByText('1 мкс',{exact:true}).waitFor();
+        await details.getByText(/только процесс сервера \(RSS\)/).waitFor({state:'attached'});
+        await panel.getByText('Предварительно рекомендуем «Бережный»',{exact:true}).waitFor();
+        assert.equal(await panel.getByTestId('performance-apply').count(),0);
+        measured=true;await refreshMemory.click();
+        await panel.getByText('Рекомендуем «Бережный»',{exact:true}).waitFor();
+        const limits=panel.getByRole('table',{name:'Лимиты одновременных задач'});
+        await limits.waitFor();
+        assert.equal(await limits.locator('tbody tr').count(),4);
+        assert.equal(await comparison.locator('tbody tr').count(),3);
+        assert.deepEqual(await limits.locator('tbody tr').last().locator('td').allTextContents(),['∞','∞','∞','∞','∞']);
+        assert.deepEqual(await limits.locator('tbody tr').first().locator('td').allTextContents(),['8','8','4','3','—']);
+        assert.equal(await panel.getByTestId('performance-result').getByText(/Кэш операционной системы/).count(),0);
+        await details.getByText(/Кэш операционной системы/).waitFor({state:'attached'});
+        await comparison.getByRole('columnheader',{name:'Первый проход'}).waitFor({state:'attached'});
+        await comparison.getByText('382 мс',{exact:true}).first().waitFor();
+        await comparison.getByText('2,9 мс',{exact:true}).first().waitFor();
+        await comparison.getByText('4,7 мс',{exact:true}).first().waitFor();
+        assert.equal(await serverProfile.inputValue(),'balanced');
+        await comparison.getByRole('columnheader',{name:'Широкий поиск'}).waitFor({state:'attached'});
+        await comparison.getByText('210 мкс',{exact:true}).first().waitFor();
+        await details.locator('summary').click();
+        await details.getByText('Нет в выборке',{exact:true}).first().waitFor();
+        await details.getByText('Первый широкий поиск',{exact:true}).first().waitFor();
+        const reading = label => details.locator('dt').filter({hasText:label}).first().locator('..').locator('dd').innerText();
+        assert.equal(await reading('Проход без прогрева'),'382 мс');
+        assert.equal(await reading('После прогрева, медиана'),'65 мс');
+        assert.equal(await reading('Первая загрузка OPDS'),'18 мс');
+        assert.equal(await reading('Получено по OPDS'),'3 МиБ');
+        assert.equal(await reading('После нагрузки'),'141 МиБ');
+        await details.locator('summary').click();
         for (const width of [320,1280]) {
             await page.setViewportSize({width,height:width === 320 ? 1400 : 980});
             assert(await panel.evaluate(node=>node.scrollWidth<=node.clientWidth+1));
+            const memory=width===320 ? comparison : panel.getByRole('table',{name:'Расход памяти'});
+            for(const value of ['132 МиБ','141 МиБ','429 МиБ']) await memory.getByText(value,{exact:true}).first().waitFor();
             await panel.screenshot({path:path.join(directory,'performance-compact-'+width+'.png')});
         }
+        await panel.getByTestId('performance-apply').click();
+        await panel.getByText('Уже включён',{exact:true}).waitFor();
+        assert.equal(storedProfile,'economy');assert.equal(await serverProfile.inputValue(),'economy');
         const stored=await page.evaluate(key=>JSON.parse(localStorage.getItem(key)),preferenceKey);
         assert.equal(stored.entries.length,2);assert(stored.entries.some(entry=>entry.scope==='["","another-profile"]' && entry.draft.customLimits.total===9));
         for(const entry of stored.entries)assert.deepEqual(Object.keys(entry.draft).sort(),['customLimits','selected','sourceId']);

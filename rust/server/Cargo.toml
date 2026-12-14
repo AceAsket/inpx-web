@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+tempfile = "3"
 semver = "1"
 base64 = "0.22"
 bytemuck = "1"

@@ -22,7 +22,7 @@
 
 Совместный поиск поддерживает название, автора, ключевые слова, форматы и ISBN. Форматы скачивания, Email, Telegram и OPDS настраиваются отдельно. Интерактивный Telegram-бот выдаёт книги по личному Chat ID.
 
-Профиль `unlimited` используется по умолчанию. В администрировании можно выбрать `auto`, `economy`, `balanced` или `performance`. [Профили ресурсов](https://github.com/AceAsket/inpx-web/blob/v2.0.5/docs/resource-profiles.md)
+С 2.0.6-rc.16 новые установки выбирают режим по CPU и памяти (`auto`). При обновлении настройки сохраняются. Администратор может выбрать `economy`, `balanced`, `performance`, `unlimited` или задать свои лимиты (`custom`).
 
 Android-клиент подключается по QR с адресом без паролей. API поддерживает восстановление сессий, события чтения, быстрый снимок главной и отмену озвучки. Для остановки синтеза обновите основной контейнер и Silero. HTTP разрешён с предупреждением; HTTPS поддерживается через reverse proxy. [Контракт клиента](https://github.com/AceAsket/inpx-web/blob/v2.0.5/docs/native-client-protocol.md).
 
@@ -165,7 +165,7 @@ A self-hosted web catalog for your ebook library with a built-in FB2 reader. Sup
 
 Combine title, author, keywords, formats and ISBN in search. Set separate formats for downloads, email, Telegram and OPDS. The interactive Telegram bot delivers books to the profile's personal chat.
 
-The default resource profile is `unlimited`. Administrators can select `auto`, `economy`, `balanced` or `performance`. [Resource profiles](https://github.com/AceAsket/inpx-web/blob/v2.0.5/docs/resource-profiles.md)
+From 2.0.6-rc.16, new installs use `auto` based on CPU and RAM. Upgrades keep existing settings. Admins can choose `economy`, `balanced`, `performance`, `unlimited` or set `custom` limits.
 
 Connect Android through a QR containing the server address without credentials. The compatible API adds session resume, reading events, fast home snapshots and speech cancellation. Update both the web and Silero containers to stop synthesis. HTTP remains allowed with a warning; HTTPS works through a reverse proxy. [Client contract](https://github.com/AceAsket/inpx-web/blob/v2.0.5/docs/native-client-protocol.md).
 

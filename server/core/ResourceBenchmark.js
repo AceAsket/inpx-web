@@ -15,7 +15,8 @@ const median = items => {
     const sorted = items.slice().sort((a,b) => a-b), middle = Math.floor(sorted.length / 2);
     return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
-const criteria = Object.freeze({probeP95Ms:100, probeTimeoutMs:250, timerLagP95Ms:100, memoryRatio:0.85, minProbeSamples:5});
+const criteria = Object.freeze({probeP95Ms:100, probeTimeoutMs:250, timerLagP95Ms:100, memoryRatio:0.85, minProbeSamples:5,
+    performanceRatio:0.75, minGainRatio:0.15, minGainMs:20, requiredWins:5});
 const memoryValue = value => Number.isFinite(value) && value >= 0;
 const memorySample = machine => memoryValue(machine.memoryUsed) && Number.isFinite(machine.memoryLimit) && machine.memoryLimit > 0;
 const lowMemoryReserve = machine => memoryValue(machine.memoryAvailable) && machine.memoryAvailable < 128 * 1024 * 1024;
@@ -33,8 +34,21 @@ function customProfile(limits, settings) {
             throw new Error('Лимит отдельного вида задач не должен превышать общий лимит');
         result[name] = value;
     }
-    result.background = Math.min(settings.limits.background, result.total);
+    if (limits.background !== undefined && (!Number.isInteger(limits.background) || limits.background < 1 || limits.background > result.total))
+        throw new Error('Лимит фоновых задач должен быть целым числом в пределах общего лимита');
+    result.background = limits.background ?? Math.min(settings.limits.background, result.total);
     return {id:'custom', name:'Свои значения', limits:result};
+}
+
+// Match the native decision thresholds. A short run is enough to report
+// measurements, but not to claim that a faster preset wins consistently.
+function sustainedLead(candidate, alternatives) {
+    const beats = (a,b) => Number.isFinite(a) && a>0 && Number.isFinite(b)
+        && b-a >= Math.max(criteria.minGainMs, b*criteria.minGainRatio);
+    const valid = row => row.roundTimesMs?.length >= 6 && row.roundTimesMs.slice(0,6).every(ms=>Number.isFinite(ms) && ms>0);
+    if (!valid(candidate) || !alternatives.length || alternatives.some(other => !valid(other)
+        || candidate.tasksPerPass !== other.tasksPerPass || !beats(candidate.elapsedMs,other.elapsedMs))) return false;
+    return candidate.roundTimesMs.slice(0,6).filter((ms,i) => alternatives.every(r=>beats(ms,r.roundTimesMs[i]))).length >= criteria.requiredWins;
 }
 
 function recommend(rows, automatic) {
@@ -42,11 +56,15 @@ function recommend(rows, automatic) {
         && row.probeSamples >= criteria.minProbeSamples && row.probeP95Ms < criteria.probeP95Ms
         && row.timerLagP95Ms < criteria.timerLagP95Ms && row.memoryRatio < criteria.memoryRatio
         && row.probeTimeouts === 0 && row.probeFailures === 0);
-    if (!safe.length) return {profile:automatic, measured:false, reason:'Недостаточно устойчивых замеров; предложен осторожный профиль по ресурсам.'};
-    const best = Math.min(...safe.map(row => row.elapsedMs));
-    const selected = safe.find(row => row.elapsedMs <= best * 1.1);
-    return {profile:selected.profile, measured:true,
-        reason:'Минимальная параллельность в пределах 10% от лучшего результата, с запасом памяти и сохранением отклика каталога.'};
+    const [economy,balanced,performance] = ['economy','balanced','performance'].map(profile => safe.find(row => row.profile === profile));
+    if (performance && performance.memoryRatio <= criteria.performanceRatio && rows.length === 3
+        && sustainedLead(performance, rows.filter(r=>r.profile !== 'performance')))
+        return {profile:'performance', measured:true, reason:'Устойчивое ускорение с запасом памяти не менее 25%.'};
+    if (balanced && !(economy && sustainedLead(economy,[balanced])))
+        return {profile:'balanced', measured:true, reason:'Сбалансированный режим прошёл проверку. У других режимов нет подтверждённого преимущества с запасом памяти.'};
+    if (economy) return {profile:'economy', measured:true, reason:balanced
+        ? 'Бережный режим стабильно быстрее сбалансированного.' : 'Бережный режим прошёл доступные проверки отклика и памяти.'};
+    return {profile:automatic, measured:false, reason:'Для выбора профиля недостаточно устойчивых замеров с запасом памяти.'};
 }
 
 class ResourceBenchmark {
@@ -270,6 +288,7 @@ class ResourceBenchmark {
         if (probeError) throw probeError;
         const {metrics} = sample();
         return {profile:profile.id, limits:profile.limits, completed:true, elapsedMs:median(rounds.slice(1)),
+            roundTimesMs:rounds.slice(1), memoryAfter:metrics.memoryUsed,
             rounds:rounds.length, totalDurationMs:Date.now() - start, tasksPerStage:tasksPerStage(profile.limits.total),
             tasksPerPass:stages.length * tasksPerStage(profile.limits.total), memoryBefore:before.memoryUsed, memoryScope:before.memoryScope,
             firstPassMs:rounds[0], repeatPassMs:rounds[1], probeP95Ms:percentile(probes), probeSamples:probes.length,

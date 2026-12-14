@@ -626,8 +626,8 @@ class Api {
         return await this.request({action:'get-admin-performance'}, 30);
     }
 
-    async setAdminResourceProfile(profile) {
-        return await this.request({action:'set-admin-resource-profile', profile}, 30);
+    async setAdminResourceProfile(profile, limits) {
+        return await this.request({action:'set-admin-resource-profile', profile, limits}, 30);
     }
 
     async startAdminBenchmark(options = {}) {

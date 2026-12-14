@@ -4642,13 +4642,20 @@ class WebWorker {
                 authors:{bytes:this.authorInfoCache?.bytes || 0, entries:this.authorInfoCache?.size || 0}}};
     }
 
-    async setAdminResourceProfile(userId, profileAccessToken, profile) {
+    async setAdminResourceProfile(userId, profileAccessToken, profile, limits) {
         await this.requireAdmin(userId, profileAccessToken);
         if (profile !== null && (typeof profile !== 'string' || !profile))
             throw new Error('Выберите профиль сервера');
         return withFileTransaction(this.config.configFile, async() => {
-            const settings = require('./ResourcePolicy').resolve(process.env, undefined, profile);
-            await this.saveRuntimeConfigPatch({resourceProfile: profile});
+            const policy = require('./ResourcePolicy');
+            const patch = {resourceProfile:profile};
+            if (limits !== undefined) {
+                if (profile !== 'custom') throw new Error('Лимиты можно сохранить только для своего режима');
+                patch.resourceCustomLimits = policy.validateCustomLimits(limits, resourceRuntime.settings.hardMax);
+            }
+            const settings = policy.resolve(process.env, undefined, profile, this.config.resourceProfileDefault,
+                patch.resourceCustomLimits ?? this.config.resourceCustomLimits);
+            await this.saveRuntimeConfigPatch(patch);
             resourceRuntime.configure(settings);
             imageRuntime.drain();
             reviewRuntime.drain();

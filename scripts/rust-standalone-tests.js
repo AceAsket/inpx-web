@@ -532,11 +532,14 @@ async function verifyIllustratedBooks(binary, root, args, settings) {
     const covers = join(root,'covers','epub.zip');
     await fs.writeFile(covers,await zip([['1',picture]]));
     await fs.writeFile(join(root,'config.json'),JSON.stringify(settings));
-    const server = await start(binary,args,{INPX_LOW_MEMORY_MODE:'true',INPX_JXL_DECODER:'native'});
+    // This fixture replaced epub.inpx. A normal restart may serve the previous
+    // catalogue until its asynchronous refresh has finished.
+    const server = await start(binary,[...args,'--recreate'],{INPX_LOW_MEMORY_MODE:'true',INPX_JXL_DECODER:'native'});
     try {
         const ws = await wsClient(server.url,await browserCookie(server.url));
         try {
             const result = await ws.request({action:'bookSearch',query:{title:'Illustrated',limit:10}});
+            assert.deepEqual(result.found.map(book=>book.ext).sort(),['epub','fb2']);
             const uid = ext=>result.found.find(book=>book.ext===ext)._uid;
             const link = async ext=>(await ws.request({action:'get-book-link',bookUid:uid(ext)})).link;
             const initial = await link('epub');
@@ -603,6 +606,13 @@ async function verifyDownloads(url, card, root, archive, loose, folderUid, loose
     assert.equal((await fetch(url+target,{cache:'force-cache',headers:{'if-none-match':etag}})).status,304);
     const rawWhole = await fetch(url+target);
     assert.deepEqual(await bytes(rawWhole),original);
+    // The test server runs one archive task at a time. Send more requests
+    // than download slots so both OPDS acquisition stages have to queue.
+    await Promise.all(Array.from({length:6},async() => {
+        const response = await fetch(url+raw.href);
+        assert.equal(response.status,200);
+        assert.deepEqual(await bytes(response),original);
+    }));
 
     const uid = new URL(target,url).searchParams.get('uid');
     const untyped = await fetch(url+'/reader/book/by-uid?'+new URLSearchParams({uid}),{redirect:'manual'});
@@ -1275,7 +1285,7 @@ async function verify(binary, root) {
             [doc]:{...legacyProgress,timestamp:123456789,device_id:'before-upgrade'},
         }},
     },books:{}}));
-    const first = await start(binary,args);
+    const first = await start(binary,args,{INPX_RESOURCE_TOTAL:'1'});
     let generation, detail, listId;
     try {
         assert.equal(first.ready.recsLoaded,2);
@@ -3024,6 +3034,27 @@ async function verifyResourceProfiles(binary, root) {
     const configFile = join(data,'config.json');
     const args = ['--standalone','--host=127.0.0.1','--data-dir='+data,'--config='+configFile,'--lib-dir='+library,
         '--web-bundle='+web,'--admin-password='+probe.password];
+    // A fresh data directory remembers the launch fallback, not an explicit
+    // profile that would shadow later INPX_RESOURCE_PROFILE overrides.
+    for (const [env,expected] of [
+        [{},'auto'],
+        [{INPX_RESOURCE_PROFILE:'performance'},'performance'],
+        [{INPX_RESOURCE_PROFILE:''},'auto'],
+    ]) {
+        const server = await start(binary,args,env);
+        try {
+            const client = await connect(server.url);
+            try {
+                const identity = await signIn(client,'admin',probe.password);
+                const {settings} = await client.send('get-admin-performance',identity);
+                assert.equal(settings.requested,expected);
+                assert.equal(settings.selected,expected==='auto' ? settings.automatic : expected);
+                assert.equal(settings.storedProfile,null);
+                assert.equal((await readJson(configFile)).resourceProfileDefault,'auto');
+            } finally {client.close();}
+        } finally {await server.stop();}
+    }
+    console.log('ok fresh automatic profile, environment precedence and restart');
     for (const [saved, overrides, expected] of [
         [2, {}, null],
         [1, {}, 1],
@@ -3071,7 +3102,7 @@ async function verifyResourceProfiles(binary, root) {
     console.log('ok migrated and explicit concurrency limits for the unlimited profile');
     if (process.platform === 'win32') return;
     for (const [profile, total, expected] of [
-        ['economy',6,1],['economy',null,1],['performance',6,3],['performance',1,1],[null,null,null],['unlimited',null,null],[null,2,2],
+        ['economy',6,2],['economy',null,2],['performance',6,6],['performance',1,1],[null,null,null],['unlimited',null,null],[null,2,2],
     ]) {
         const dir = join(root,profile+'-'+total);
         await probe.fixture(dir);

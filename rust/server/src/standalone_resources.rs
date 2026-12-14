@@ -38,6 +38,24 @@ fn limit_value<S: Serializer>(
 }
 
 impl Limits {
+    pub(crate) fn custom(value: &Value, max: usize) -> Result<Self> {
+        let field = |key: &str, ceiling: usize| -> Result<usize> {
+            value[key]
+                .as_u64()
+                .filter(|n| (1..=ceiling as u64).contains(n))
+                .map(|n| n as usize)
+                .ok_or_else(|| format!("Укажите целый лимит {key} от 1 до {ceiling}").into())
+        };
+        let total = field("total", max)?;
+        Ok(Self {
+            total,
+            images: field("images", total)?,
+            reviews: field("reviews", total)?,
+            conversions: field("conversions", total)?,
+            background: field("background", total)?,
+        })
+    }
+
     fn category(self, kind: Kind) -> usize {
         match kind {
             Kind::Archives => self.reviews,
@@ -69,6 +87,8 @@ pub(crate) struct Policy {
     pub automatic: &'static str,
     pub selected: Profile,
     pub profiles: [Profile; 4],
+    pub custom_limits: Option<Limits>,
+    pub overrides: Value,
     pub hard_max: usize,
     pub launch_env: Value,
     pub file_conversion_limit: Option<usize>,
@@ -139,33 +159,45 @@ impl Policy {
             2
         } else if profile == "balanced" {
             4
+        } else if profile == "custom" {
+            self.selected.limits.total.min(8)
         } else {
             8
         }
     }
 
+    fn launch_profile(config: &Value, env: Option<String>) -> String {
+        // The pre-runtime probe uses null for a missing config. Existing
+        // installations without a marker keep the former launch default.
+        let default = if config.is_null() || config["resourceProfileDefault"] == "auto" {
+            "auto"
+        } else {
+            "unlimited"
+        };
+        config["resourceProfile"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| env.filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| default.to_owned())
+    }
+
     pub(crate) fn new(cpu: usize, memory: Option<u64>, config: &Value) -> Result<Self> {
+        #[cfg(windows)]
+        let memory = memory.or_else(super::metrics::process::physical_memory);
         let mib = 1024 * 1024;
         let automatic = if cpu < 2 || memory.is_some_and(|size| size < 2048 * mib) {
             "economy"
         } else {
             "balanced"
         };
-        let requested = config["resourceProfile"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| {
-                std::env::var("INPX_RESOURCE_PROFILE")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "unlimited".into());
-        let estimated = cpu
-            .saturating_mul(2)
-            .min(memory.map_or(8, |size| ((size / mib * 7 / 10) / 256).min(8) as usize))
-            .clamp(1, 8);
+        let requested = Self::launch_profile(config, std::env::var("INPX_RESOURCE_PROFILE").ok());
+        // Allow more concurrent I/O for the throughput profile while keeping
+        // the same per-task memory budget and the existing auto limits.
+        let memory_slots = memory.map_or(8, |size| ((size / mib * 7 / 10) / 256).min(12) as usize);
+        let estimated = cpu.saturating_mul(2).min(memory_slots).clamp(1, 8);
+        let throughput = cpu.saturating_mul(6).min(memory_slots).clamp(1, 12);
         let explicit_max = number("INPX_RESOURCE_MAX_PROCESSES", 1, 16)?;
-        let hard_max = explicit_max.unwrap_or(estimated);
+        let hard_max = explicit_max.unwrap_or(throughput);
         let mut launch_env = json!({});
         let mut read = |key, min, max| -> Result<Option<usize>> {
             let value = number(key, min, max)?;
@@ -211,9 +243,9 @@ impl Policy {
             launch_env["INPX_RESOURCE_MAX_PROCESSES"] = hard_max.to_string().into();
         }
         let profiles = [
-            ("economy", "Бережный", 2, 1, 1),
-            ("balanced", "Сбалансированный", 4, 2, 1),
-            ("performance", "Производительный", 6, 3, 2),
+            ("economy", "Бережный", 2, 2, 2),
+            ("balanced", "Сбалансированный", 4, 4, 4),
+            ("performance", "Производительный", 12, 6, 6),
             (
                 "unlimited",
                 "Без ограничений",
@@ -228,7 +260,12 @@ impl Policy {
                     .unwrap_or(UNLIMITED)
                     .min(explicit_max.unwrap_or(UNLIMITED))
             } else {
-                total.unwrap_or(count.min(estimated)).min(hard_max)
+                let capacity = if id == "performance" {
+                    throughput
+                } else {
+                    estimated
+                };
+                total.unwrap_or(count.min(capacity)).min(hard_max)
             };
             Profile {
                 id,
@@ -242,23 +279,47 @@ impl Policy {
                 },
             }
         });
-        let selected = profiles
-            .iter()
-            .find(|p| {
-                p.id == if requested == "auto" {
-                    automatic
-                } else {
-                    requested.as_str()
-                }
-            })
-            .ok_or("INPX_RESOURCE_PROFILE: auto, economy, balanced, performance или unlimited")?
-            .clone();
+        // Keep the saved draft independent of the four built-in profiles. A
+        // smaller container can load it again without losing the original values.
+        let custom_limits = config
+            .get("resourceCustomLimits")
+            .filter(|value| !value.is_null())
+            .map(|value| Limits::custom(value, 16))
+            .transpose()?;
+        let overrides = json!({"total":total,"images":images,"reviews":reviews,
+            "conversions":conversion_env.or_else(|| local("resourceConversions")),"background":background});
+        let selected = if requested == "custom" {
+            let saved = custom_limits.ok_or("Задайте лимиты своего режима")?;
+            let total = total.unwrap_or(saved.total).min(hard_max);
+            Profile {
+                id: "custom",
+                name: "Свой режим",
+                limits: Limits {
+                    total,
+                    images: images.unwrap_or(saved.images).min(total),
+                    reviews: reviews.unwrap_or(saved.reviews).min(total),
+                    conversions: conversions.unwrap_or(saved.conversions).min(total),
+                    background: background.unwrap_or(saved.background).min(total),
+                },
+            }
+        } else {
+            let id = if requested == "auto" {
+                automatic
+            } else {
+                requested.as_str()
+            };
+            profiles.iter().find(|p| p.id == id)
+                .ok_or("INPX_RESOURCE_PROFILE: auto, economy, balanced, performance, unlimited или custom")?
+                .clone()
+        };
         Ok(Self {
             stored: config["resourceProfile"].as_str().map(str::to_owned),
             requested,
             automatic,
             selected,
             profiles,
+            custom_limits,
+            overrides,
             hard_max,
             launch_env,
             file_conversion_limit,
@@ -282,6 +343,15 @@ impl Budget {
 
     pub(crate) fn policy(&self) -> Policy {
         self.queue.lock().expect("resource queue").policy.clone()
+    }
+
+    pub(crate) fn selected_profile(&self) -> &'static str {
+        self.queue
+            .lock()
+            .expect("resource queue")
+            .policy
+            .selected
+            .id
     }
 
     pub(crate) fn configure(&self, policy: Policy) {
@@ -318,6 +388,20 @@ impl Budget {
         Some(Permit(self, Kind::Archives))
     }
 
+    /// A benchmark tests the candidate's limits, not the current preset. Count
+    /// real work in the same budget and never jump ahead of a waiting request.
+    pub(crate) fn try_benchmark(&self, kind: Kind, limits: Limits) -> Option<Permit<'_>> {
+        let mut q = self.queue.lock().expect("resource queue");
+        if !q.waiting.is_empty()
+            || q.active.iter().sum::<usize>() >= limits.total.min(q.policy.hard_max)
+            || q.active[kind as usize] >= limits.category(kind)
+        {
+            return None;
+        }
+        q.active[kind as usize] += 1;
+        Some(Permit(self, kind))
+    }
+
     pub(crate) fn acquire(&self, kind: Kind) -> Result<Permit<'_>> {
         let mut queue = self.queue.lock().expect("resource queue");
         let timeout = queue.policy.timeout;
@@ -348,6 +432,15 @@ impl Budget {
         queue.active[kind as usize] += 1;
         self.changed.notify_all();
         Ok(Permit(self, kind))
+    }
+
+    pub(crate) fn has_waiters(&self) -> bool {
+        !self
+            .queue
+            .lock()
+            .expect("resource queue")
+            .waiting
+            .is_empty()
     }
 
     pub(crate) fn runtime(&self) -> Value {
@@ -660,6 +753,107 @@ mod tests {
         slots.resize(2, false);
         assert!(pending.await.unwrap().is_some());
         drop(held);
+    }
+
+    #[test]
+    fn throughput_scales_with_memory_and_never_changes_the_balanced_budget() {
+        let limits = |mib, id| {
+            let policy = Policy::new(2, Some(mib * 1024 * 1024), &Value::Null).unwrap();
+            policy
+                .profiles
+                .into_iter()
+                .find(|p| p.id == id)
+                .unwrap()
+                .limits
+        };
+        let values = |l: Limits| [l.total, l.reviews, l.images, l.conversions, l.background];
+        assert_eq!(values(limits(8192_u64, "economy")), [2; 5]);
+        assert_eq!(values(limits(8192, "balanced")), [4; 5]);
+        assert_eq!(values(limits(8192, "performance")), [12, 12, 6, 6, 6]);
+        assert_eq!(limits(3072, "balanced").total, 4);
+        assert_eq!(limits(3072, "performance").total, 8);
+        for size in [256, 512] {
+            for id in ["economy", "balanced", "performance"] {
+                assert_eq!(values(limits(size, id)), [1; 5]);
+            }
+            assert_eq!(limits(size, "unlimited").total, UNLIMITED);
+        }
+    }
+
+    #[test]
+    fn custom_limits_require_all_categories_and_survive_a_smaller_memory_budget() {
+        let saved = json!({"total":5,"images":3,"reviews":4,"conversions":2,"background":1});
+        let mut config = json!({"resourceProfile":"custom","resourceCustomLimits":saved});
+        let policy = Policy::new(4, Some(8192 << 20), &config).unwrap();
+        assert_eq!(policy.selected.id, "custom");
+        assert_eq!(json!(policy.selected.limits), saved);
+        assert!(Limits::custom(&saved, 4).is_err());
+        for invalid in [json!(0), json!(6), json!(1.5), json!("2"), Value::Null] {
+            let mut limits = saved.clone();
+            limits["background"] = invalid;
+            assert!(Limits::custom(&limits, 12).is_err());
+        }
+        let small = Policy::new(2, Some(256 << 20), &config).unwrap();
+        assert_eq!(small.selected.limits.total, 1);
+        assert_eq!(small.selected.limits.images, 1);
+        assert_eq!(json!(small.custom_limits), saved);
+        config["resourceProfile"] = json!("balanced");
+        let balanced = Policy::new(4, Some(8192 << 20), &config).unwrap();
+        assert_eq!(balanced.selected.limits.images, 4);
+        assert_eq!(json!(balanced.custom_limits), saved);
+    }
+
+    #[test]
+    fn fresh_installations_use_auto_without_overriding_saved_or_launch_profiles() {
+        let new = serde_json::json!({"resourceProfileDefault":"auto","resourceProfile":null});
+        assert_eq!(Policy::launch_profile(&Value::Null, None), "auto");
+        assert_eq!(Policy::launch_profile(&new, Some(String::new())), "auto");
+        assert_eq!(
+            Policy::launch_profile(&new, Some("balanced".to_owned())),
+            "balanced"
+        );
+        let old = serde_json::json!({"resourceProfile":null});
+        assert_eq!(Policy::launch_profile(&old, None), "unlimited");
+        assert_eq!(
+            Policy::launch_profile(&old, Some("auto".to_owned())),
+            "auto"
+        );
+        let saved =
+            serde_json::json!({"resourceProfileDefault":"auto","resourceProfile":"unlimited"});
+        assert_eq!(
+            Policy::launch_profile(&saved, Some("economy".to_owned())),
+            "unlimited"
+        );
+    }
+
+    #[test]
+    fn benchmark_shares_capacity_but_uses_its_own_limits_and_yields_to_waiters() {
+        let mut policy = Policy::new(8, None, &Value::Null).unwrap();
+        policy.hard_max = 3;
+        policy.selected.limits.total = 1;
+        policy.selected.limits.reviews = 1;
+        let mut limits = policy.selected.limits;
+        limits.total = 6;
+        limits.reviews = 2;
+        let budget = Budget::new(policy);
+        let first = budget.try_benchmark(Kind::Archives, limits).unwrap();
+        let second = budget.try_benchmark(Kind::Archives, limits).unwrap();
+        assert!(budget.try_benchmark(Kind::Archives, limits).is_none());
+        let real = budget.try_benchmark(Kind::Conversions, limits).unwrap();
+        assert!(budget.try_benchmark(Kind::Images, limits).is_none());
+        assert_eq!(budget.policy().selected.limits.total, 1);
+        drop((first, second, real));
+        let image = budget.acquire(Kind::Images).unwrap();
+        limits.total = 1;
+        assert!(budget.try_benchmark(Kind::Archives, limits).is_none());
+        drop(image);
+        budget
+            .queue
+            .lock()
+            .unwrap()
+            .waiting
+            .push_back((1, Kind::Images));
+        assert!(budget.try_benchmark(Kind::Archives, limits).is_none());
     }
 
     #[test]

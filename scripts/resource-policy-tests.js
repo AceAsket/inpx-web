@@ -22,16 +22,22 @@ async function temporary(task) {
 async function testLaunchResourceProfilesAndOverrides() {
     const lowSpec = {...machine(), cpu:0.5, memoryLimit:512 * 1024 * 1024};
     const defaults = policy.resolve({}, lowSpec);
-    assert.strictEqual(defaults.requested,'unlimited');
-    assert(Object.values(defaults.limits).every(limit=>limit === Infinity));
-    assert.deepStrictEqual(policy.resolve({INPX_RESOURCE_PROFILE:'unlimited'},lowSpec).limits,defaults.limits);
-    const legacy = policy.resolve({INPX_CONVERSION_CONCURRENCY:'2'}, lowSpec);
+    assert.strictEqual(defaults.requested,'auto');
+    assert.strictEqual(defaults.selected,'economy');
+    assert.strictEqual(policy.resolve({},machine()).selected,'balanced');
+    assert.strictEqual(policy.resolve({INPX_RESOURCE_PROFILE:''},machine()).requested,'auto');
+    assert.strictEqual(policy.resolve({},lowSpec,null,'unlimited').requested,'unlimited');
+    assert.strictEqual(policy.resolve({INPX_RESOURCE_PROFILE:'auto'},lowSpec,null,'unlimited').selected,'economy');
+    assert.strictEqual(policy.resolve({INPX_RESOURCE_PROFILE:'economy'},lowSpec,'performance','auto').selected,'performance');
+    const unlimited = policy.resolve({INPX_RESOURCE_PROFILE:'unlimited'},lowSpec);
+    assert(Object.values(unlimited.limits).every(limit=>limit === Infinity));
+    const legacy = policy.resolve({INPX_CONVERSION_CONCURRENCY:'2'}, lowSpec, 'unlimited');
     assert.strictEqual(legacy.limits.conversions, 2);
     assert.strictEqual(legacy.launchEnv.INPX_CONVERSION_CONCURRENCY, '2');
-    const modern = policy.resolve({INPX_RESOURCE_CONVERSIONS:'3', INPX_CONVERSION_CONCURRENCY:'2'}, lowSpec);
+    const modern = policy.resolve({INPX_RESOURCE_CONVERSIONS:'3', INPX_CONVERSION_CONCURRENCY:'2'}, lowSpec, 'unlimited');
     assert.strictEqual(modern.limits.conversions, 3);
     assert.strictEqual(modern.launchEnv.INPX_CONVERSION_CONCURRENCY, undefined);
-    const unbounded = new ResourceRuntime(defaults);
+    const unbounded = new ResourceRuntime(unlimited);
     let release;
     const gate = new Promise(resolve=>{release=resolve;});
     const requests = Array.from({length:20},()=>unbounded.run(()=>gate,{kind:'images'}));
@@ -39,10 +45,27 @@ async function testLaunchResourceProfilesAndOverrides() {
     const small = policy.resolve({INPX_RESOURCE_PROFILE:'auto'}, lowSpec);
     assert.strictEqual(small.selected, 'economy');
     assert.strictEqual(small.hardMax, 1);
+    const manual = {total:8,reviews:6,images:4,conversions:3,background:2};
+    const custom = policy.resolve({},machine(),'custom','auto',manual);
+    assert.deepStrictEqual(custom.limits,manual);
+    assert.deepStrictEqual(custom.profiles,policy.resolve({},machine()).profiles);
+    assert.deepStrictEqual(policy.resolve({},lowSpec,'custom','auto',manual).limits,{total:1,reviews:1,images:1,conversions:1,background:1});
+    assert.deepStrictEqual(policy.resolve({},lowSpec,'balanced','auto',manual).customLimits,manual);
+    assert.equal(policy.resolve({INPX_RESOURCE_IMAGES:'2'},machine(),'custom','auto',manual).limits.images,2);
+    assert.throws(()=>policy.resolve({},machine(),'custom'),/лимиты/);
+    assert.throws(()=>policy.validateCustomLimits(manual,4),/лимит/);
+    for (const background of [0,1.5,9,undefined,'1']) assert.throws(()=>policy.validateCustomLimits({...manual,background},12),/лимит/);
+    const fast = (cpu,memoryLimit) => policy.resolve({}, {...machine(),cpu,memoryLimit},'performance');
+    assert.deepStrictEqual(policy.resolve({},machine(),'economy').limits,{total:2,images:2,reviews:2,conversions:2,background:2});
+    assert.deepStrictEqual(policy.resolve({},machine(),'balanced').limits,{total:4,images:4,reviews:4,conversions:4,background:4});
+    assert.deepStrictEqual(fast(2,8*GiB).limits,{total:12,images:6,reviews:12,conversions:6,background:6});
+    assert.equal(fast(2,3*GiB).limits.total,8);
+    assert.equal(fast(2,GiB/2).limits.total,1);
+    assert.equal(policy.resolve({}, {...machine(),cpu:2},'balanced').limits.total,4);
     const settings = policy.resolve({INPX_RESOURCE_PROFILE:'performance', INPX_RESOURCE_MAX_PROCESSES:'3',
         INPX_RESOURCE_IMAGES:'1', INPX_RESOURCE_REVIEWS:'8', INPX_RESOURCE_BENCH_ENABLED:'false',
         SECRET_OTHER_VARIABLE:'do not export'}, machine());
-    assert.deepStrictEqual(settings.limits, {total:3, images:1, reviews:3, conversions:3, background:2});
+    assert.deepStrictEqual(settings.limits, {total:3, images:1, reviews:3, conversions:3, background:3});
     assert.strictEqual(settings.benchmarkEnabled, false);
     assert(!JSON.stringify(settings).includes('do not export'));
     assert.strictEqual(settings.launchEnv.INPX_RESOURCE_REVIEWS, '8');
@@ -185,10 +208,18 @@ async function testNativeOutputCaptureLimitsAndAbortTree() {
     });
 }
 
-async function testRecommendationPrefersSmallestSafeNearBestProfile() {
+async function testRecommendationRequiresSustainedGainAndMemoryHeadroom() {
     const row = (profile, elapsedMs, extra = {}) => ({profile, elapsedMs, completed:true, probeSamples:10,
         probeP95Ms:5, timerLagP95Ms:2, memoryRatio:0.4, probeTimeouts:0, probeFailures:0, ...extra});
-    assert.strictEqual(recommend([row('economy', 200), row('balanced', 105), row('performance', 100)], 'economy').profile, 'balanced');
+    assert.strictEqual(recommend([row('economy', 103), row('balanced', 105), row('performance', 100)], 'economy').profile, 'balanced');
+    const timings = (name,time,extra) => row(name,time,{roundTimesMs:Array(6).fill(time), ...extra});
+    const pick = extra => recommend([timings('economy',180),timings('balanced',150),timings('performance',100,extra)],'balanced').profile;
+    assert.equal(pick({memoryRatio:0.75}),'performance');
+    assert.equal(pick({memoryRatio:0.76}),'balanced');
+    assert.equal(pick({roundTimesMs:[100,100,100,100,130,130]}),'balanced');
+    assert.equal(pick({roundTimesMs:[100,100,100,100,100]}),'balanced');
+    assert.equal(pick({tasksPerPass:12}),'balanced');
+    assert.equal(recommend([timings('economy',80),timings('balanced',150),timings('performance',160)],'balanced').profile,'economy');
     assert.strictEqual(recommend([row('economy', 200), row('balanced', 150), row('performance', 100, {memoryRatio:0.95})], 'economy').profile, 'balanced');
     assert.strictEqual(recommend([row('performance', 10, {probeP95Ms:500})], 'economy').measured, false);
     assert.strictEqual(recommend([row('performance', 10, {probeTimeouts:1})], 'economy').measured, false);
@@ -276,13 +307,15 @@ async function testChangingResourceProfileDrainsWaitingWork() {
     const releases = [];
     const task = () => runtime.run(() => new Promise(resolve => releases.push(resolve)), {kind:'images'});
     const work = [task(),task(),task()];
-    assert.equal(releases.length,1);
+    assert.equal(releases.length,2);
     runtime.configure(select('unlimited'));
     assert.equal(releases.length,3);
     runtime.configure(select('economy'));
     work.push(task());
-    releases[0](); releases[1]();
-    await Promise.all(work.slice(0,2));
+    releases[0](); await work[0];
+    assert.equal(releases.length,3);
+    runtime.configure(policy.resolve({},machine(),'custom','auto',{total:4,images:1,reviews:4,conversions:2,background:1}));
+    releases[1](); await work[1];
     assert.equal(releases.length,3);
     releases[2](); await work[2];
     assert.equal(releases.length,4);
@@ -540,7 +573,7 @@ async function testBenchmarkDatabaseFailureStopsBeforeFurtherCandidates() {
 module.exports = [testLaunchResourceProfilesAndOverrides, testCgroupV2InheritedCpuAndMemoryLimits, testCgroupV1QuotasAndEscapedMountPaths,
     testGlobalResourceAdmissionAndForegroundPriority, testChangingResourceProfileDrainsWaitingWork,
     testResourceQueueCancellationAndCallerContext, testRuntimeFailureDiagnosticsAreBoundedAndExcludePayloads, testNativeOutputCaptureLimitsAndAbortTree,
-    testRecommendationPrefersSmallestSafeNearBestProfile, testBenchmarkPercentileKeepsRareSlowProbesVisible,
+    testRecommendationRequiresSustainedGainAndMemoryHeadroom, testBenchmarkPercentileKeepsRareSlowProbesVisible,
     testSelectedProfileRunsOnlySelectedLimitsAndLegacyReportsNeedRetest, testBenchmarkPersistsResultsAndDetectsChangedEnvironment,
     testBenchmarkUnknownMemoryDoesNotBecomeZeroOrForceCancellation,
     testBenchmarkCancellationDrainsProcessesBeforeCleanup, testPerformanceEndpointsRequireAdministratorAndCsrf,

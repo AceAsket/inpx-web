@@ -251,7 +251,7 @@ class WebSocketController {
                 case 'get-admin-performance':
                     this.send(await this.webWorker.getAdminPerformance(req.userId, req.profileAccessToken), req, ws); break;
                 case 'set-admin-resource-profile':
-                    this.send(await this.webWorker.setAdminResourceProfile(req.userId, req.profileAccessToken, req.profile), req, ws); break;
+                    this.send(await this.webWorker.setAdminResourceProfile(req.userId, req.profileAccessToken, req.profile, req.limits), req, ws); break;
                 case 'start-admin-benchmark':
                     this.send(await this.webWorker.startAdminBenchmark(req.userId, req.profileAccessToken, req.options || {}), req, ws); break;
                 case 'cancel-admin-benchmark':

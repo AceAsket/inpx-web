@@ -269,6 +269,10 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         "opds":{"enabled":true,"root":"/opds","user":"","password":""},"inpxCheckInterval":60,
     });
     let fresh = saved.is_none();
+    if fresh {
+        // Persist the installation default separately so a launch variable still wins.
+        config["resourceProfileDefault"] = "auto".into();
+    }
     if let Some(saved) = saved {
         config
             .as_object_mut()
@@ -388,9 +392,10 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     let sources = settings.sources(&config)?;
     let index_files = settings.index_files(&config, policy.selected.id);
     let compact = index_files.low_memory;
-    resources::configure_memory_pages(compact);
+    resources::configure_memory_pages(compact || policy.selected.id == "balanced");
     inpx_catalog::book_archive::set_low_memory_temp_dir(compact.then(|| data.join("tmp")));
-    let read_cache = index::read_cache_bytes(&config, index_files.low_memory, memory);
+    let read_cache =
+        index::read_cache_bytes(&config, index_files.low_memory, memory, policy.selected.id);
     let index = index::Index::new(
         index_files,
         sources,
@@ -564,7 +569,10 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
                 let state = state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     state.downloads.expire_covers();
-                    if state.index.release_if_idle() {
+                    if state
+                        .index
+                        .release_if_idle(state.resources.selected_profile())
+                    {
                         state.downloads.local_books.release_idle();
                         state.downloads.clear_cover_lookup();
                         inpx_catalog::standalone_catalogue::collect_unused_memory();
@@ -950,8 +958,12 @@ impl State {
 
     fn update_read_cache(&self, config: &Value, low_memory: bool) {
         let (_, memory) = diagnostics::hardware();
-        self.index
-            .set_cache_bytes(index::read_cache_bytes(config, low_memory, memory));
+        self.index.set_cache_bytes(index::read_cache_bytes(
+            config,
+            low_memory,
+            memory,
+            self.resources.selected_profile(),
+        ));
     }
 
     fn reindex(self: &Arc<Self>) -> Result<Value> {
@@ -1387,11 +1399,13 @@ impl State {
                 Err(status) => return Ok(error(status)),
             };
             let download = requested.is_some() && !head;
-            let slots = self.download_slots.clone();
-            let permit = if cover.is_some() {
-                slots.take().await
+            // OPDS acquisitions may arrive while readers occupy every slot.
+            // Queue originals and covers behind readers, keeping conversion
+            // admission fail-fast when the server is saturated.
+            let permit = if requested.as_ref().is_some_and(|r| r.requires_conversion()) {
+                self.download_slots.try_take()
             } else {
-                slots.try_take()
+                self.download_slots.take().await
             };
             let Some(permit) = permit else {
                 return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
