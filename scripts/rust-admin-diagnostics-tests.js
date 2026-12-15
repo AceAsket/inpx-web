@@ -283,9 +283,11 @@ async function browser(base) {
         await page.getByRole('button',{name:'OK',exact:true}).click();
         await page.locator('.profile-bottom .profile-logout').waitFor();
         await page.locator('.library-shell__header').getByRole('button',{name:'Настройки библиотеки',exact:true}).click();
-        await page.getByRole('button',{name:/^Администрирование/}).click();
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Производительность',exact:true}).click();
         await page.getByRole('heading',{name:'Производительность',exact:true}).waitFor();
         await page.getByTestId('performance-active').waitFor();
+        await page.locator('.performance-check > summary').click();
         await page.getByTestId('performance-result').waitFor();
         await page.getByText('Ресурсы и лимиты',{exact:true}).click();
         await page.getByText('RSS Rust',{exact:false}).waitFor();

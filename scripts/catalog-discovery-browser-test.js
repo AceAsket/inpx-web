@@ -542,6 +542,8 @@ async function fixture(directory) {
         await page.getByText('Интерактивный бот выключен.', {exact: false}).waitFor();
         await page.setViewportSize({width: 1440, height: 1000});
         await page.getByRole('button', {name: 'Настройки библиотеки', exact: true}).click();
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Обслуживание',exact:true}).click();
         const backupHeading = page.locator('.admin-collapse-head').filter({hasText: /Бэкап|Резерв/}).first();
         await backupHeading.click();
         const panel = page.locator('.backup-panel'); await panel.getByRole('heading', {name: 'Защита и расписание'}).waitFor();

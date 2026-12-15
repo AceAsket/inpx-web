@@ -346,6 +346,8 @@ if (require.main === module) (async() => {
         await desktopSettings.waitFor();
         assert.equal(await desktopSettings.locator('.settings-group[open]').count(), 0);
         await desktopSettings.screenshot({path:path.join(directory,'settings-desktop.png')});
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Библиотека',exact:true}).click();
         await desktopSettings.getByRole('button', {name:/Внешний источник витрины/}).click();
         const sourceDialog = page.locator('.library-dialog-card').filter({has:page.getByText('Тип источника', {exact:true})});
         await sourceDialog.waitFor();
@@ -363,6 +365,7 @@ if (require.main === module) (async() => {
         await sourceDialog.getByRole('button', {name:'Удалить источник',exact:true}).click();
         await page.setViewportSize({width:1440, height:1000});
         await sourceDialog.getByRole('button', {name:'Закрыть окно',exact:true}).click();
+        await desktopSettings.getByRole('tab',{name:'Личные настройки'}).click();
         await page.locator('summary').filter({hasText:'Каталог и карточки'}).click();
         for (const name of ['Автоматически загружать отзывы и оценки', 'Автоматически загружать сведения об авторе']) {
             const option = page.getByRole('checkbox', {name, exact:true});
@@ -609,7 +612,7 @@ if (require.main === module) (async() => {
                 const opdsSwitch = panel.getByRole('switch', {name: 'Показывать профиль в OPDS', exact: true});
                 for (const enabled of [true, false]) {
                     assert.equal(await opdsSwitch.getAttribute('aria-checked'), String(enabled));
-                    const geometry = await opdsSwitch.evaluate(async (node, enabled) => {
+                    const geometry = await opdsSwitch.evaluate(async(node, enabled) => {
                         const thumb = node.querySelector('.q-toggle__thumb');
                         await Promise.all(thumb.getAnimations().map(animation => animation.finished));
                         const track = node.querySelector('.q-toggle__track').getBoundingClientRect();

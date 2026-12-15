@@ -11,14 +11,14 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
     await fs.ensureDir(directory);let child, browser, output = '';
     try {
         const library = path.join(directory,'library'), data = path.join(directory,'data');await fixture(library);
-        await fs.copy(path.resolve('dist/tmp/public'),path.join(data,'public'));
+        await fs.copy(path.join(require('../build/dist-dir'), 'tmp/public'),path.join(data,'public'));
         const port = await unusedPort(), base = `http://127.0.0.1:${port}`;
         child = spawn(process.execPath,[path.resolve('server'),`--data-dir=${data}`,`--config=${library}/config.json`,`--lib-dir=${library}`,`--port=${port}`,'--host=127.0.0.1'],
             {windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...process.env,INPX_LIBRARY_SOURCES:'',LIBRARY_SOURCES:'',INPX_ADMIN_PASSWORD:'appearance-local-test',
                 INPX_REQUIRE_AUTH:'false',INPX_AUTH_MODE:'local',INPX_ALLOW_ANONYMOUS_ACCESS:'true',INPX_TTS_ENABLED:'false',INPX_TELEGRAM_BOT_ENABLED:'false',TELEGRAM_BOT_TOKEN:''}});
         for (const stream of [child.stdout,child.stderr]) stream.on('data',part => {output = (output + part).slice(-6000);});
         let ready = false;
-        for (let i=0;i<120;i++) {try {const r=await fetch(base+'/ready');ready=r.ok&&(await r.json()).ready;}catch {}if(ready||child.exitCode!==null)break;await pause(500);}
+        for (let i=0;i<120;i++) {try {const r=await fetch(base+'/ready');ready=r.ok&&(await r.json()).ready;}catch { /* The fixture may still be starting. */ }if(ready||child.exitCode!==null)break;await pause(500);}
         assert(ready,output);
         browser = await chromium.launch({headless:true,executablePath:process.env.INPX_CHROMIUM_PATH || undefined});
         const page = await browser.newPage({viewport:{width:1440,height:1000}}), errors = [], actions = [];
@@ -40,7 +40,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
                 server.send(message);
             });
             server.onMessage(message => {
-                try {const response=JSON.parse(String(message));if(response.adminIntegrations){response.adminIntegrations={...response.adminIntegrations,...integrations()};socket.send(JSON.stringify(response));return;}}catch {}
+                try {const response=JSON.parse(String(message));if(response.adminIntegrations){response.adminIntegrations={...response.adminIntegrations,...integrations()};socket.send(JSON.stringify(response));return;}}catch { /* Forward non-JSON frames unchanged. */ }
                 socket.send(message);
             });
         });
@@ -53,10 +53,12 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
         await page.getByRole('navigation',{name:'Разделы библиотеки'}).waitFor();
         const open = async() => {
             await page.locator('.library-shell__header').getByRole('button',{name:'Настройки библиотеки',exact:true}).click();
+            await page.getByRole('tab',{name:'Управление сервером'}).click();
+            await page.getByRole('button',{name:'Интеграции',exact:true}).click();
             if(!await page.locator('.telegram-status').isVisible())await page.getByRole('button',{name:/^Отправка книг/}).click();
             await page.locator('.telegram-status').waitFor();
         };
-        const probe = () => page.locator('.admin-mail-section').first().getByRole('button',{name:'Проверить',exact:true});
+        const probe = () => page.locator('.admin-mail-section').first().getByRole('button',{name:'Сохранить и проверить',exact:true});
         const colors = () => page.locator('.app-notification').evaluate(node => ({background:getComputedStyle(node).backgroundColor,color:getComputedStyle(node).color}));
         await page.getByRole('button',{name:'Включить тёмную тему',exact:true}).click();
         await open();await probe().click();

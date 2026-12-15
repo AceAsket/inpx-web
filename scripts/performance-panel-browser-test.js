@@ -80,7 +80,7 @@ const MiB=1024**2;
                         recommendation:compare ? {profile:'economy',measured,suggested:true,reason:'В пределах 10% от лучшего времени.',elapsedMs:65,bestMs:61}
                             : {profile:'balanced',measured:false,reason:'Рекомендация не меняет параметры теста.'},
                         sources:sourceIds.map(id=>({id,name:id==='one' ? 'Первое хранилище':'Второе хранилище'})),
-                        settings:{native:measured,customLimits:null,overrides:{images:2},storedProfile,requested:storedProfile || 'balanced',automatic:'balanced',selected:storedProfile && storedProfile !== 'auto' ? storedProfile : 'balanced',limits:{total:4,images:4,reviews:4,conversions:4,background:4},hardMax:12,
+                        settings:{native:measured,customLimits:null,overrides:{images:2},storedProfile,requested:storedProfile || 'balanced',automatic:'balanced',selected:storedProfile && storedProfile !== 'auto' ? storedProfile : 'balanced',limits:{total:4,images:2,reviews:4,conversions:4,background:4},hardMax:12,
                             benchmarkEnabled:true,benchmarkTimeoutMs:60000,launchEnv:{},profiles:[
                                 {id:'economy',name:'Бережный',limits:{total:2,images:2,reviews:2,conversions:2,background:2}},
                                 {id:'balanced',name:'Сбалансированный',limits:{total:4,images:4,reviews:4,conversions:4,background:4}},
@@ -109,11 +109,16 @@ const MiB=1024**2;
         const panel=page.locator('.performance-panel');
         const open=async()=>{
             await page.locator('.library-shell__header').getByRole('button',{name:'Настройки библиотеки',exact:true}).click();
-            if(!await panel.count())await page.getByRole('button',{name:'Производительность',exact:true}).click();
+            await page.getByRole('tab',{name:'Управление сервером'}).click();
+            await page.getByRole('button',{name:'Производительность',exact:true}).click();
+            await panel.locator('.performance-check > summary').click();
             await panel.getByLabel('Режим сервера',{exact:true}).waitFor();
         };
         const choice=panel.getByLabel('Режим проверки',{exact:true}), source=panel.getByLabel('Хранилище',{exact:true});
-        const close=()=>page.getByRole('button',{name:'OK',exact:true}).click();
+        const close=async()=>{
+            await page.getByRole('button',{name:'OK',exact:true}).click();
+            await panel.waitFor({state:'detached'});
+        };
         await open();
         const memory=panel.getByLabel('Экономия памяти при индексации',{exact:true});
         assert.equal(await memory.inputValue(),'auto');
@@ -147,7 +152,7 @@ const MiB=1024**2;
         const images=editor.getByRole('spinbutton',{name:'Обложки'});
         assert(await images.isDisabled());
         assert.equal(await images.inputValue(),'2');
-        assert(await editor.getByText(/Лимиты очередей/).isVisible());
+        assert(await editor.getByText(/Лимит для всех режимов/).isVisible());
         await background.fill('5');
         assert(await saveProfile.isDisabled());
         await background.fill('2');
@@ -181,7 +186,7 @@ const MiB=1024**2;
         for(const [label,value] of [['Всего одновременно','8'],['Изображения','3'],['Архивы','5'],['Конвертация','2']])assert.equal(await panel.getByRole('spinbutton',{name:label,exact:true}).inputValue(),value);
         await panel.getByTestId('performance-start').click();assert.deepEqual(requests.at(-1),{sourceId:'two',mode:'custom',limits:{total:8,images:3,reviews:5,conversions:2}});
         await panel.getByTestId('performance-result').getByText('Свои значения — отклик 168 мс при пороге 100 мс',{exact:true}).waitFor();
-        const details = panel.locator('details').filter({has:page.getByText('Подробности проверки',{exact:true})});
+        const details = panel.locator('details.performance-details').filter({has:page.getByText('Подробности проверки',{exact:true})});
         assert.equal(await details.getAttribute('open'),null);
         await details.locator('summary').click();
         await details.getByText(/Внутренний отклик p95: 168 мс/).waitFor();

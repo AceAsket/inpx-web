@@ -43,6 +43,34 @@ function testSmallBenchmarkValuesRemainDistinctFromZeroAndMissingData() {
     for (const field of ['duration','bytes','cores']) assert.equal(view[field](null),'—');
 }
 
+async function testOnlyFileLimitsCanBeResetFromThePerformancePanel() {
+    const info=snapshot(), patches=[], updates=[];
+    Object.assign(info.settings,{native:true,overrides:{images:1,background:2,conversions:3},
+        launchEnv:{INPX_RESOURCE_BACKGROUND:'2',INPX_CONVERSION_CONCURRENCY:'3'}});
+    const {view}=component({read:async()=>info});
+    view.restorePreferences();await view.refresh();
+    const [images,conversions,background]=view.fixedLimits;
+    assert.equal(view.limitSource(background),'INPX_RESOURCE_BACKGROUND');
+    assert.equal(view.limitSource(conversions),'INPX_CONVERSION_CONCURRENCY');
+    await view.clearLimit(background);
+    await view.clearLimit(conversions);
+    view.$root.stdDialog={confirm:async()=>false};
+    await view.clearLimit(images);
+    assert.equal(view.error,'');
+    view.$root.stdDialog.confirm=async()=>true;
+    const runtime={settings:{resourceImages:null}};
+    view.$root.api.saveAdminRuntime=async patch=>{
+        patches.push(patch);
+        info.settings.overrides.images=null;
+        return {runtime};
+    };
+    view.$emit=(...args)=>updates.push(args);
+    await view.clearLimit(images);
+    assert.deepEqual(patches,[{resourceImages:null}]);
+    assert.deepEqual(updates,[['runtime-updated',runtime]]);
+    assert.deepEqual(view.fixedLimits.map(field=>field.key),['conversions','background']);
+}
+
 async function testServerProfileDraftIsIndependentAndRejectsInvalidLimits() {
     const info=snapshot(), calls=[];
     info.settings.overrides={images:3};
@@ -69,7 +97,15 @@ async function testServerProfileDraftIsIndependentAndRejectsInvalidLimits() {
     assert.deepEqual(view.profileLimits,expected);
     view.$root.api.setAdminResourceProfile=async(profile,limits)=>calls.push({profile,limits});
     await view.saveProfile();
-    assert.deepEqual(calls[1],{profile:'custom',limits:expected});
+    assert.deepEqual(calls[1],{profile:'custom',limits:{...expected,images:4}},'A forced image limit must not replace the saved custom limit');
+    assert.equal(view.profileDraft,null);
+    info.settings.overrides={total:4,images:2};
+    view.editProfile();
+    assert.equal(view.profileLimits.total,4);
+    assert.equal(view.profileLimits.reviews,4);
+    view.profileDraft.background=1;
+    await view.saveProfile();
+    assert.deepEqual(calls[2],{profile:'custom',limits:{...info.settings.customLimits,background:1}});
     assert.equal(view.profileDraft,null);
     view.editProfile();view.restorePreferences();
     assert.equal(view.profileDraft,null);
@@ -246,7 +282,8 @@ async function testPerformanceProfileChangesIgnoreLateMetricsAndActions() {
     assert.equal(page.timers.size,0,'A late action must not revive polling after closing the panel');
 }
 
-module.exports=[testSmallBenchmarkValuesRemainDistinctFromZeroAndMissingData,testServerProfileDraftIsIndependentAndRejectsInvalidLimits,testNativeComparisonAndRecommendationGuards,
+module.exports=[testSmallBenchmarkValuesRemainDistinctFromZeroAndMissingData,testServerProfileDraftIsIndependentAndRejectsInvalidLimits,
+    testOnlyFileLimitsCanBeResetFromThePerformancePanel,testNativeComparisonAndRecommendationGuards,
     testUnlimitedConversionLimitSource,testPerformancePreferencesAreBoundedWhitelistedAndProfileScoped,testPerformanceDraftReopensAndInvalidLimitsRemainVisible,
     testPerformancePresetCustomCompareSendExplicitPlansAndErrorsResumePolling,testPerformanceProfileChangesIgnoreLateMetricsAndActions];
 if(require.main===module)(async()=>{for(const test of module.exports){await test();console.log('ok '+test.name);}})()

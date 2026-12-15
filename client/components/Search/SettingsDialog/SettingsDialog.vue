@@ -7,117 +7,112 @@
         <div class="settings-dialog-body">
             <StorageWarningBanner v-if="canEditExternalDiscovery && config.adminLaunch?.dataStorageWarning"
                 :warning="config.adminLaunch.dataStorageWarning" />
-            <h2 class="settings-heading">Личные настройки</h2>
-            <details class="settings-group">
-                <summary><q-icon name="la la-palette" />Оформление и интерфейс</summary>
-                <div class="settings-group-body">
-                    <ThemeAppearancePanel compact />
-                    <div class="settings-fields settings-divider">
-                        <q-select v-model="startPage" :options="startPageOptions" label="Стартовая страница" outlined dense emit-value map-options />
-                        <q-select v-model="bookClickAction" :options="bookClickActionOptions" label="Нажатие на книгу" outlined dense emit-value map-options />
-                    </div>
-                </div>
-            </details>
-
-            <details class="settings-group">
-                <summary><q-icon name="la la-book-open" />Каталог и карточки</summary>
-                <div class="settings-group-body">
-                    <div class="settings-fields">
-                        <q-select v-model="limit" :options="limitOptions" label="Книг на странице" outlined dense emit-value map-options />
-                        <div class="settings-card-view">
-                            <span>Вид каталога</span>
-                            <q-btn-toggle v-model="bookCardView" class="settings-card-view-toggle" toggle-color="primary"
-                                :options="bookCardViewOptions" no-caps unelevated />
+            <div v-if="canEditExternalDiscovery" class="settings-tabs" role="tablist" aria-label="Разделы настроек"
+                @keydown.left.prevent="switchTab(!serverTab)" @keydown.right.prevent="switchTab(!serverTab)">
+                <button id="settings-personal-tab" ref="personalTab" type="button" role="tab" aria-controls="settings-personal"
+                    :aria-selected="!serverTab" :tabindex="serverTab ? -1 : 0" @click="switchTab(false)">Личные настройки</button>
+                <button id="settings-server-tab" ref="serverTabButton" type="button" role="tab" aria-controls="settings-server"
+                    :aria-selected="serverTab" :tabindex="serverTab ? 0 : -1" @click="switchTab(true)">Управление сервером</button>
+            </div>
+            <div v-show="!serverTab" id="settings-personal" class="settings-page" :role="canEditExternalDiscovery ? 'tabpanel' : undefined"
+                :aria-labelledby="canEditExternalDiscovery ? 'settings-personal-tab' : undefined">
+                <h2 v-if="!canEditExternalDiscovery" class="settings-heading">Личные настройки</h2>
+                <details class="settings-group">
+                    <summary><q-icon name="la la-palette" />Оформление и интерфейс</summary>
+                    <div class="settings-group-body">
+                        <ThemeAppearancePanel compact />
+                        <div class="settings-fields settings-divider">
+                            <q-select v-model="startPage" :options="startPageOptions" label="Стартовая страница" outlined dense emit-value map-options />
+                            <q-select v-model="bookClickAction" :options="bookClickActionOptions" label="Нажатие на книгу" outlined dense emit-value map-options />
                         </div>
                     </div>
-                    <div class="settings-checks">
-                        <q-checkbox v-model="showDeleted" size="36px" label="Показывать удалённые книги" />
-                        <q-checkbox v-model="showCounts" size="36px" label="Показывать количество книг" />
-                        <q-checkbox v-model="showRates" size="36px" label="Показывать оценки" />
-                        <q-checkbox v-model="showGenres" size="36px" label="Показывать жанры" />
-                        <q-checkbox v-model="showDates" size="36px" label="Показывать даты поступления" />
-                        <q-checkbox v-model="showInfo" size="36px" label="Показывать кнопку «Инфо»" />
-                        <q-checkbox v-model="abCacheEnabled" size="36px" label="Кэшировать запросы" />
-                    </div>
-                    <div class="settings-checks settings-divider">
-                        <q-checkbox v-model="autoLoadBookReviews" size="36px" label="Автоматически загружать отзывы и оценки" />
-                        <q-checkbox v-model="autoLoadAuthorInfo" size="36px" label="Автоматически загружать сведения об авторе" />
-                    </div>
-                </div>
-            </details>
+                </details>
 
-            <details v-if="discoveryEnabled" class="settings-group">
-                <summary><q-icon name="la la-bookmark" />Полки и витрины</summary>
-                <div class="settings-group-body">
-                    <div class="settings-checks">
-                        <q-checkbox v-model="showDiscoveryNewest" size="36px" label="Новинки" />
-                        <q-checkbox v-model="showDiscoveryPopular" size="36px" label="Популярное" />
-                        <q-checkbox v-model="showDiscoveryContinueReading" size="36px" label="Продолжить чтение" />
-                        <q-checkbox v-model="showDiscoveryFromLists" size="36px" label="Из ваших списков" />
-                        <q-checkbox v-model="showDiscoveryUnfinishedSeries" size="36px" label="Незаконченные серии" />
-                        <q-checkbox v-model="showDiscoverySimilar" size="36px" label="Похоже на то, что вы читали" />
-                        <q-checkbox v-if="effectiveExternalDiscoveryAvailable" v-model="showDiscoveryExternal" size="36px" label="Внешняя подборка" />
+                <details class="settings-group">
+                    <summary><q-icon name="la la-book-open" />Каталог и карточки</summary>
+                    <div class="settings-group-body">
+                        <div class="settings-fields">
+                            <q-select v-model="limit" :options="limitOptions" label="Книг на странице" outlined dense emit-value map-options />
+                            <div class="settings-card-view">
+                                <span>Вид каталога</span>
+                                <q-btn-toggle v-model="bookCardView" class="settings-card-view-toggle" toggle-color="primary"
+                                    :options="bookCardViewOptions" no-caps unelevated />
+                            </div>
+                        </div>
+                        <div class="settings-checks">
+                            <q-checkbox v-model="showDeleted" size="36px" label="Показывать удалённые книги" />
+                            <q-checkbox v-model="showCounts" size="36px" label="Показывать количество книг" />
+                            <q-checkbox v-model="showRates" size="36px" label="Показывать оценки" />
+                            <q-checkbox v-model="showGenres" size="36px" label="Показывать жанры" />
+                            <q-checkbox v-model="showDates" size="36px" label="Показывать даты поступления" />
+                            <q-checkbox v-model="showInfo" size="36px" label="Показывать кнопку «Инфо»" />
+                            <q-checkbox v-model="abCacheEnabled" size="36px" label="Кэшировать данные каталога на этом устройстве" />
+                        </div>
+                        <div class="settings-checks settings-divider">
+                            <q-checkbox v-model="autoLoadBookReviews" size="36px" label="Автоматически загружать отзывы и оценки" />
+                            <q-checkbox v-model="autoLoadAuthorInfo" size="36px" label="Автоматически загружать сведения об авторе" />
+                        </div>
                     </div>
-                    <div class="settings-checks settings-divider">
-                        <q-checkbox v-model="showDiscoveryUnreadOnly" size="36px" label="Только непрочитанное в «Для вас»" />
-                        <q-checkbox v-model="compactDiscoveryCards" size="36px" label="Компактные карточки" />
-                    </div>
-                    <div class="settings-fields">
-                        <q-select v-model="discoveryNewestLimit" :options="discoveryLimitOptions" label="Минимум книг в «Новинках»" outlined dense emit-value map-options />
-                        <q-select v-model="discoveryPopularLimit" :options="discoveryLimitOptions" label="Минимум книг в «Популярном»" outlined dense emit-value map-options />
-                    </div>
-                </div>
-            </details>
+                </details>
 
-            <details class="settings-group">
-                <summary><q-icon name="la la-mobile" />Приложение и загрузки</summary>
-                <div class="settings-group-body">
-                    <AppConnectionSettings />
-                    <q-checkbox v-model="downloadAsZip" size="36px" label="Скачивать книги в ZIP" />
-                    <q-checkbox v-if="config.latestVersion" v-model="showNewReleaseAvailable" size="36px" label="Уведомлять о новой версии" />
-                </div>
-            </details>
+                <details v-if="discoveryEnabled" class="settings-group">
+                    <summary><q-icon name="la la-bookmark" />Полки и витрины</summary>
+                    <div class="settings-group-body">
+                        <div class="settings-checks">
+                            <q-checkbox v-model="showDiscoveryNewest" size="36px" label="Новинки" />
+                            <q-checkbox v-model="showDiscoveryPopular" size="36px" label="Популярное" />
+                            <q-checkbox v-model="showDiscoveryContinueReading" size="36px" label="Продолжить чтение" />
+                            <q-checkbox v-model="showDiscoveryFromLists" size="36px" label="Из ваших списков" />
+                            <q-checkbox v-model="showDiscoveryUnfinishedSeries" size="36px" label="Незаконченные серии" />
+                            <q-checkbox v-model="showDiscoverySimilar" size="36px" label="Похоже на то, что вы читали" />
+                            <q-checkbox v-if="effectiveExternalDiscoveryAvailable" v-model="showDiscoveryExternal" size="36px" label="Внешняя подборка" />
+                        </div>
+                        <div class="settings-checks settings-divider">
+                            <q-checkbox v-model="showDiscoveryUnreadOnly" size="36px" label="Только непрочитанное в «Для вас»" />
+                            <q-checkbox v-model="compactDiscoveryCards" size="36px" label="Компактные карточки" />
+                        </div>
+                        <div class="settings-fields">
+                            <q-select v-model="discoveryNewestLimit" :options="discoveryLimitOptions" label="Лимит книг в «Новинках»" outlined dense emit-value map-options />
+                            <q-select v-model="discoveryPopularLimit" :options="discoveryLimitOptions" label="Лимит книг в «Популярном»" outlined dense emit-value map-options />
+                        </div>
+                    </div>
+                </details>
 
-            <h2 v-if="canEditExternalDiscovery" class="settings-heading">Управление библиотекой</h2>
-            <ServerSettingsPanel v-if="dialogVisible && canEditExternalDiscovery && config.adminRuntime" :config="config" />
-            <button v-if="canEditExternalDiscovery" type="button" class="settings-task-link" @click="$emit('open-library-tasks')">
-                <q-icon name="la la-tasks" />Задачи и состояние библиотеки<q-icon name="la la-angle-right" />
-            </button>
-            <div v-if="canEditExternalDiscovery && adminDashboardAvailable" class="admin-mail-box admin-collapse-box">
-                <button class="admin-collapse-head" type="button" :aria-expanded="performanceExpanded" @click="performanceExpanded = !performanceExpanded">
-                    <q-icon class="settings-icon" name="la la-tachometer-alt" />
-                    <span class="admin-collapse-copy">Производительность</span>
-                    <q-icon class="admin-collapse-icon" :name="performanceExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
-                </button>
-                <PerformancePanel v-if="dialogVisible && performanceExpanded" />
+                <details class="settings-group">
+                    <summary><q-icon name="la la-mobile" />Приложение и загрузки</summary>
+                    <div class="settings-group-body">
+                        <AppConnectionSettings />
+                        <q-checkbox v-model="downloadAsZip" size="36px" label="Скачивать книги в ZIP" />
+                        <q-checkbox v-if="config.latestVersion" v-model="showNewReleaseAvailable" size="36px" label="Уведомлять о новой версии" />
+                    </div>
+                </details>
             </div>
-            <button v-if="canEditExternalDiscovery && discoveryEnabled" type="button" class="settings-task-link" @click="discoverySourceDialogVisible = true">
-                <q-icon name="la la-globe" />
-                <span>Внешний источник витрины<small class="settings-source-name">{{ externalDiscoverySummary }}</small></span>
-                <q-icon name="la la-angle-right" />
-            </button>
-            <div v-if="canEditExternalDiscovery" class="admin-mail-box admin-collapse-box">
-                <button class="admin-collapse-head" type="button" :aria-expanded="adminExpanded" @click="toggleAdminExpanded">
-                    <q-icon class="settings-icon" name="la la-server" />
-                    <div class="admin-collapse-copy">
-                        <div class="admin-mail-title">{{ adminUi.title }}</div>
-                    </div>
-                    <q-icon class="admin-collapse-icon" :name="adminExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
-                </button>
+            <div v-if="dialogVisible && canEditExternalDiscovery" v-show="serverTab" id="settings-server" ref="serverView"
+                class="settings-page" role="tabpanel" aria-labelledby="settings-server-tab">
+                <nav v-if="!serverPage" class="server-menu" aria-label="Разделы управления сервером">
+                    <button v-for="item in serverSections" :key="item.id" type="button" class="server-link"
+                        :aria-label="item.title" :data-section="item.id" @click="openServerPage(item.id)">
+                        <span class="server-icon"><q-icon :name="item.icon" /></span>
+                        <span class="server-label">{{ item.title }}<small>{{ item.hint }}</small></span>
+                        <q-icon class="server-next" name="la la-angle-right" />
+                    </button>
+                </nav>
+                <div v-else class="server-heading">
+                    <button type="button" class="server-back" @click="openServerPage('')">
+                        <q-icon name="la la-arrow-left" />Все разделы
+                    </button>
+                    <h2 ref="sectionTitle" tabindex="-1">{{ currentSection.title }}</h2>
+                </div>
 
-                <div v-show="adminExpanded" class="admin-collapse-body">
+                <div v-if="adminExpanded" class="settings-page">
+                    <button type="button" class="settings-task-link" @click="$emit('open-library-tasks')">
+                        <q-icon name="la la-tasks" />Задачи и состояние библиотеки<q-icon name="la la-angle-right" />
+                    </button>
                     <div class="admin-toolbar">
-                        <q-btn outline color="primary" dense no-caps icon="la la-sync" :loading="adminLoading" @click="loadAdminPanel">
+                        <q-btn outline color="primary" dense no-caps icon="la la-sync" :loading="adminLoading" @click="loadAdminPanel()">
                             {{ adminUi.refresh }}
                         </q-btn>
-                        <q-btn outline color="primary" dense no-caps icon="la la-broom" :loading="adminCleanLoading" @click="cleanAdminCache('all')">
-                            Очистить оба кэша
-                        </q-btn>
-                        <q-btn outline color="negative" dense no-caps icon="la la-database" :loading="adminReindexLoading" :disable="adminIndexBusy" @click="reindexAdmin">
-                            {{ adminUi.reindex }}
-                        </q-btn>
                     </div>
-
                     <div v-if="adminIndexStatusVisible" class="admin-index-status" :class="{'admin-index-status--busy': adminIndexBusy}">
                         <q-spinner v-if="adminIndexBusy" color="primary" size="22px" />
                         <q-icon v-else name="la la-check-circle" size="22px" />
@@ -127,7 +122,6 @@
                             <q-linear-progress v-if="adminIndexBusy" rounded size="6px" :value="adminIndexProgress" color="primary" />
                         </div>
                     </div>
-
                     <div class="admin-dashboard-sections">
                         <section class="admin-dashboard-section">
                             <div class="admin-dashboard-section-title">Библиотека</div>
@@ -233,7 +227,7 @@
                         </section>
 
                         <section class="admin-dashboard-section admin-dashboard-section--wide">
-                            <div class="admin-dashboard-section-title">Качество рекомендаций</div>
+                            <div class="admin-dashboard-section-title">Статистика рекомендаций</div>
                             <div class="admin-dashboard-grid admin-dashboard-grid--runtime">
                                 <div class="admin-stat">
                                     <div class="admin-stat-label">Показы</div>
@@ -241,7 +235,7 @@
                                     <div class="admin-stat-hint">{{ adminDiscovery.profiles || 0 }} профилей с событиями</div>
                                 </div>
                                 <div class="admin-stat">
-                                    <div class="admin-stat-label">CTR открытий</div>
+                                    <div class="admin-stat-label">Доля открытий</div>
                                     <div class="admin-stat-value">{{ discoveryRateText('ctr') }}</div>
                                     <div class="admin-stat-hint">{{ discoveryMetric('open') }} открытий</div>
                                 </div>
@@ -293,37 +287,154 @@
                             </div>
                         </section>
                     </div>
-
                     <div class="admin-subsection">
                         <div class="admin-subsection-head">
-                            <div>
-                                <div class="admin-mail-title">Ротация кэша</div>
-                                <div class="admin-mail-subtitle">Лимиты задаются в мегабайтах. Плановая ротация запускается в выбранное время по локальным часам сервера.</div>
+                            <div class="admin-mail-title">{{ adminUi.tasks }}</div>
+                        </div>
+                        <div class="admin-task-list">
+                            <div v-for="task in adminTasks" :key="task.id" class="admin-task-row" :class="{'admin-task-row--active': task.active}">
+                                <div class="admin-task-main">
+                                    <div class="admin-task-title">{{ task.title }}</div>
+                                    <div class="admin-task-message">{{ task.message || task.state || adminUi.noTaskMessage }}</div>
+                                    <q-linear-progress v-if="task.active" rounded size="6px" :value="taskProgress(task)" color="primary" />
+                                    <div v-if="task.lastError" class="admin-task-error">{{ task.lastError }}</div>
+                                </div>
                             </div>
-                            <q-btn outline color="primary" dense no-caps icon="la la-save" :loading="adminCacheSaveLoading" @click="saveAdminCacheSettings">
-                                Сохранить
-                            </q-btn>
-                        </div>
-                        <div class="admin-cache-settings-grid">
-                            <q-input v-model.number="adminCacheSettings.bookCacheSizeMb" outlined dense type="number" min="1" label="Книжный кэш, MB" />
-                            <q-input v-model.number="adminCacheSettings.coverCacheSizeMb" outlined dense type="number" min="1" label="Кэш обложек, MB" />
-                            <q-checkbox class="admin-cache-enabled-toggle" v-model="adminCacheSettings.cacheCleanEnabled" size="32px" label="Плановая ротация" />
-                            <q-select v-model="adminCacheSettings.cacheCleanFrequency" :options="adminCacheFrequencyOptions" outlined dense emit-value map-options label="Периодичность" :disable="!adminCacheSettings.cacheCleanEnabled" />
-                            <q-select v-if="adminCacheSettings.cacheCleanFrequency === 'weekly'" v-model="adminCacheSettings.cacheCleanWeekDay" :options="adminCacheWeekDayOptions" outlined dense emit-value map-options label="День недели" :disable="!adminCacheSettings.cacheCleanEnabled" />
-                            <q-select v-if="adminCacheSettings.cacheCleanFrequency === 'monthly'" v-model="adminCacheSettings.cacheCleanMonthDay" :options="adminCacheMonthDayOptions" outlined dense emit-value map-options label="Число месяца" :disable="!adminCacheSettings.cacheCleanEnabled" />
-                            <q-input v-if="adminCacheSettings.cacheCleanFrequency !== 'interval'" class="admin-cache-time-input" v-model="adminCacheSettings.cacheCleanTime" outlined dense type="time" label="Время запуска" hint="По времени сервера" persistent-hint :disable="!adminCacheSettings.cacheCleanEnabled || adminCacheSettings.cacheCleanFrequency === 'advanced'" />
-                            <q-input v-model.number="adminCacheSettings.cacheCleanTargetPercent" outlined dense type="number" min="10" max="100" label="Цель после чистки, %" />
-                        </div>
-                        <div class="admin-cache-actions">
-                            <q-btn outline color="primary" dense no-caps icon="la la-book" :loading="adminCleanBookCacheLoading" @click="cleanAdminCache('book')">
-                                Очистить книжный кэш
-                            </q-btn>
-                            <q-btn outline color="primary" dense no-caps icon="la la-image" :loading="adminCleanCoverCacheLoading" @click="cleanAdminCache('cover')">
-                                Очистить кэш обложек
-                            </q-btn>
                         </div>
                     </div>
+                </div>
 
+                <div v-if="serverPage === 'library'" class="settings-page">
+                    <button v-if="discoveryEnabled" type="button" class="settings-task-link" @click="discoverySourceDialogVisible = true">
+                        <q-icon name="la la-globe" />
+                        <span>Внешний источник витрины<small class="settings-source-name">{{ externalDiscoverySummary }}</small></span>
+                        <q-icon name="la la-angle-right" />
+                    </button>
+                    <details class="settings-group">
+                        <summary><q-icon name="la la-database" />{{ adminUi.sources }}</summary>
+                        <div class="settings-group-body">
+                            <div class="admin-subsection-head">
+
+                                <q-btn v-if="!config.adminSourcesOrigin?.override" flat dense no-caps color="primary" icon="la la-plus" @click="addAdminSource">
+                                    {{ adminUi.addSource }}
+                                </q-btn>
+                            </div>
+                            <p v-if="config.adminSourcesOrigin?.override" class="admin-mail-subtitle">
+                                    Источники заданы при запуске · {{ config.adminSourcesOrigin.override }}
+                            </p>
+                            <p v-else-if="config.adminSourcesOrigin?.fallback?.length" class="admin-mail-subtitle">
+                                    Пути по умолчанию · {{ config.adminSourcesOrigin.fallback.map(source => source.from + ' ' + source.value).join(' · ') }}
+                            </p>
+                            <div class="admin-source-list">
+                                <div v-for="(source, index) in adminSources" :key="index" class="admin-source-row">
+                                    <q-checkbox v-model="source.enabled" size="32px" :disable="!!config.adminSourcesOrigin?.override" />
+                                    <q-input v-model="source.name" outlined dense :label="adminUi.sourceName" :readonly="!!config.adminSourcesOrigin?.override" />
+                                    <q-select v-model="source.type" outlined dense emit-value map-options label="Тип" :readonly="!!config.adminSourcesOrigin?.override" :options="[{label: 'INPX', value: 'inpx'}, {label: 'Папка FB2/EPUB', value: 'folder'}]" />
+                                    <q-input v-if="source.type !== 'folder'" v-model="source.inpx" outlined dense :label="adminUi.sourceInpx" :readonly="!!config.adminSourcesOrigin?.override" />
+                                    <q-input v-model="source.libDir" outlined dense :label="adminUi.sourceLibDir" :readonly="!!config.adminSourcesOrigin?.override" />
+                                    <q-btn flat dense round color="primary" icon="la la-search" :loading="source.diagnosticsLoading" @click="diagnoseAdminSource(index)">
+                                        <q-tooltip>{{ adminUi.checkSource }}</q-tooltip>
+                                    </q-btn>
+                                    <q-btn v-if="!config.adminSourcesOrigin?.override" flat dense round color="negative" icon="la la-trash" @click="removeAdminSource(index)" />
+                                    <div class="admin-source-diagnostics">
+                                        <span v-if="source.type !== 'folder'" :class="source.inpxExists ? 'text-positive' : 'text-negative'">INPX</span>
+                                        <span :class="source.libDirExists ? 'text-positive' : 'text-negative'">{{ adminUi.folder }}</span>
+                                        <span>{{ adminUi.archives }}: {{ source.archiveCount || 0 }}{{ source.archiveCountTruncated ? '+' : '' }}</span>
+                                        <span>covers: {{ source.hasCovers ? 'ok' : '-' }}</span>
+                                        <span>etc: {{ source.hasEtc ? 'ok' : '-' }}</span>
+                                        <span>images: {{ source.hasImages ? 'ok' : '-' }}</span>
+                                        <span>bin: {{ source.hasBin ? 'ok' : '-' }}</span>
+                                        <span v-if="source.foundInpx && source.foundInpx.length">{{ adminUi.foundInpx }}: {{ source.foundInpx.length }}</span>
+                                    </div>
+                                </div>
+                            </div>
+                            <div v-if="adminSourcesChanged || adminSourcesReindexNeeded" class="admin-source-warning">
+                                <q-icon name="la la-exclamation-triangle" size="18px" />
+                                <span>{{ adminSourcesChanged ? 'Сохраните источники перед переиндексацией.' : adminUi.sourcesNeedReindex }}</span>
+                            </div>
+                            <div v-if="!config.adminSourcesOrigin?.override" class="admin-mail-actions">
+                                <q-btn color="primary" dense no-caps icon="la la-save" :loading="adminSourcesLoading" @click="saveAdminSources">
+                                    {{ adminUi.saveSources }}
+                                </q-btn>
+                            </div>
+                            <div class="admin-toolbar">
+                                <q-btn outline color="negative" dense no-caps icon="la la-database" :loading="adminReindexLoading" :disable="adminIndexBusy" @click="reindexAdmin">
+                                    {{ adminUi.reindex }}
+                                </q-btn>
+                            </div>
+                            <div v-if="adminIndexStatusVisible" class="admin-index-status" :class="{'admin-index-status--busy': adminIndexBusy}">
+                                <q-spinner v-if="adminIndexBusy" color="primary" size="22px" />
+                                <q-icon v-else name="la la-check-circle" size="22px" />
+                                <div class="admin-index-status-copy">
+                                    <div class="admin-index-status-title">{{ adminIndexStatusTitle }}</div>
+                                    <div class="admin-index-status-text">{{ adminIndexStatusText }}</div>
+                                    <q-linear-progress v-if="adminIndexBusy" rounded size="6px" :value="adminIndexProgress" color="primary" />
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+                </div>
+                <div v-show="serverPage === 'library'" v-if="config.clientApi?.features?.includes('adminBookUploadHttp')" class="admin-mail-box admin-collapse-box">
+                    <button class="admin-collapse-head" type="button" :aria-expanded="uploadExpanded" @click="uploadExpanded = !uploadExpanded">
+                        <q-icon class="settings-icon" name="la la-cloud-upload-alt" />
+                        <div class="admin-collapse-copy">
+                            <div class="admin-mail-title">Загрузка книг в библиотеку</div>
+                        </div>
+                        <q-icon class="admin-collapse-icon" :name="uploadExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
+                    </button>
+
+                    <div v-show="uploadExpanded" class="admin-collapse-body">
+                        <UploadBooksPanel v-if="uploadExpanded" :sources="adminDashboard.sources || config.adminLibrarySources || []" />
+                    </div>
+                </div>
+                <KeepAlive>
+                    <PerformancePanel v-if="serverPage === 'performance' && adminDashboardAvailable"
+                        :key="config.currentUserProfile.id" ref="performance" @runtime-updated="syncRuntime" />
+                </KeepAlive>
+                <template v-if="serverPage === 'performance'">
+                    <details class="settings-group" @toggle="openCacheSettings">
+                        <summary><q-icon name="la la-archive" />Управление кэшем</summary>
+                        <div class="settings-group-body">
+                            <div class="admin-subsection">
+                                <div class="admin-subsection-head">
+                                    <div>
+                                        <div class="admin-mail-title">Ротация кэша</div>
+                                        <div class="admin-mail-subtitle">Очистка дискового кэша идёт по времени сервера. Кэш обложек в памяти настраивается в разделе «Чтение и конвертация».</div>
+                                    </div>
+                                    <q-btn outline color="primary" dense no-caps icon="la la-save" :loading="adminCacheSaveLoading" @click="saveAdminCacheSettings">
+                                        Сохранить
+                                    </q-btn>
+                                </div>
+                                <div class="admin-cache-settings-grid">
+                                    <q-input v-model.number="adminCacheSettings.bookCacheSizeMb" outlined dense type="number" min="1" label="Книги на диске, МиБ" />
+                                    <q-input v-model.number="adminCacheSettings.coverCacheSizeMb" outlined dense type="number" min="1" label="Обложки на диске, МиБ" />
+                                    <q-checkbox class="admin-cache-enabled-toggle" v-model="adminCacheSettings.cacheCleanEnabled" size="32px" label="Очистка по расписанию" />
+                                    <q-select v-model="adminCacheSettings.cacheCleanFrequency" :options="adminCacheFrequencyOptions" outlined dense emit-value map-options label="Периодичность" :disable="!adminCacheSettings.cacheCleanEnabled" />
+                                    <q-select v-if="adminCacheSettings.cacheCleanFrequency === 'weekly'" v-model="adminCacheSettings.cacheCleanWeekDay" :options="adminCacheWeekDayOptions" outlined dense emit-value map-options label="День недели" :disable="!adminCacheSettings.cacheCleanEnabled" />
+                                    <q-select v-if="adminCacheSettings.cacheCleanFrequency === 'monthly'" v-model="adminCacheSettings.cacheCleanMonthDay" :options="adminCacheMonthDayOptions" outlined dense emit-value map-options label="Число месяца" :disable="!adminCacheSettings.cacheCleanEnabled" />
+                                    <q-input v-if="adminCacheSettings.cacheCleanFrequency !== 'interval'" class="admin-cache-time-input" v-model="adminCacheSettings.cacheCleanTime" outlined dense type="time" label="Время запуска" hint="По времени сервера" persistent-hint :disable="!adminCacheSettings.cacheCleanEnabled || adminCacheSettings.cacheCleanFrequency === 'advanced'" />
+                                    <q-input v-model.number="adminCacheSettings.cacheCleanTargetPercent" outlined dense type="number" min="10" max="100" label="Оставить от лимита, %" />
+                                </div>
+                                <div class="admin-cache-actions">
+                                    <q-btn outline color="primary" dense no-caps icon="la la-book" :loading="adminCleanBookCacheLoading" @click="cleanAdminCache('book')">
+                                        Очистить книжный кэш
+                                    </q-btn>
+                                    <q-btn outline color="primary" dense no-caps icon="la la-image" :loading="adminCleanCoverCacheLoading" @click="cleanAdminCache('cover')">
+                                        Очистить кэш обложек
+                                    </q-btn>
+                                </div>
+                            </div>
+                            <div class="admin-toolbar">
+                                <q-btn outline color="primary" dense no-caps icon="la la-broom" :loading="adminCleanLoading" @click="cleanAdminCache('all')">
+                                        Очистить оба кэша
+                                </q-btn>
+                            </div>
+                        </div>
+                    </details>
+                </template>
+
+                <details v-if="serverPage === 'reading'" class="settings-group">
+                    <summary><q-icon name="la la-image" />Диагностика обложек</summary>
                     <div class="admin-subsection">
                         <div class="admin-subsection-head">
                             <div>
@@ -362,275 +473,202 @@
                         <div v-if="adminCoverErrors.length" class="admin-event-list admin-event-list--compact">
                             <div v-for="event in adminCoverErrors" :key="event.id" class="admin-event-row" :class="`admin-event-row--${event.level}`">
                                 <div class="admin-event-meta">
-                                    {{ formatDateTime(event.time) }} · {{ event.level }} · {{ event.category }}
+                                        {{ formatDateTime(event.time) }} · {{ event.level }} · {{ event.category }}
                                 </div>
                                 <div class="admin-event-message">{{ event.message }}</div>
                             </div>
                         </div>
                     </div>
+                </details>
 
-                    <div class="admin-subsection">
-                        <div class="admin-subsection-head">
-                            <div class="admin-mail-title">{{ adminUi.tasks }}</div>
-                        </div>
-                        <div class="admin-task-list">
-                            <div v-for="task in adminTasks" :key="task.id" class="admin-task-row" :class="{'admin-task-row--active': task.active}">
-                                <div class="admin-task-main">
-                                    <div class="admin-task-title">{{ task.title }}</div>
-                                    <div class="admin-task-message">{{ task.message || task.state || adminUi.noTaskMessage }}</div>
-                                    <q-linear-progress v-if="task.active" rounded size="6px" :value="taskProgress(task)" color="primary" />
-                                    <div v-if="task.lastError" class="admin-task-error">{{ task.lastError }}</div>
-                                </div>
-                                <q-btn flat dense no-caps :disable="true" icon="la la-ban">
-                                    {{ task.cancellable ? adminUi.cancel : adminUi.noCancel }}
-                                </q-btn>
+                <div v-if="serverPage === 'integrations'" class="settings-page">
+                    <div class="admin-mail-box admin-collapse-box">
+                        <button class="admin-collapse-head" type="button" :aria-expanded="opdsExpanded" @click="opdsExpanded = !opdsExpanded">
+                            <q-icon class="settings-icon" name="la la-rss" />
+                            <div class="admin-collapse-copy">
+                                <div class="admin-mail-title">{{ opdsUi.title }}</div>
                             </div>
-                        </div>
-                    </div>
-
-                    <div class="admin-subsection">
-                        <div class="admin-subsection-head">
-                            <div class="admin-mail-title">{{ adminUi.sources }}</div>
-                            <q-btn v-if="!config.adminSourcesOrigin?.override" flat dense no-caps color="primary" icon="la la-plus" @click="addAdminSource">
-                                {{ adminUi.addSource }}
-                            </q-btn>
-                        </div>
-                        <p v-if="config.adminSourcesOrigin?.override" class="admin-mail-subtitle">
-                            Источники заданы при запуске · {{ config.adminSourcesOrigin.override }}
-                        </p>
-                        <p v-else-if="config.adminSourcesOrigin?.fallback?.length" class="admin-mail-subtitle">
-                            Пути по умолчанию · {{ config.adminSourcesOrigin.fallback.map(source => source.from + ' ' + source.value).join(' · ') }}
-                        </p>
-                        <div class="admin-source-list">
-                            <div v-for="(source, index) in adminSources" :key="index" class="admin-source-row">
-                                <q-checkbox v-model="source.enabled" size="32px" :disable="!!config.adminSourcesOrigin?.override" />
-                                <q-input v-model="source.name" outlined dense :label="adminUi.sourceName" :readonly="!!config.adminSourcesOrigin?.override" />
-                                <q-select v-model="source.type" outlined dense emit-value map-options label="Тип" :readonly="!!config.adminSourcesOrigin?.override" :options="[{label: 'INPX', value: 'inpx'}, {label: 'Папка FB2/EPUB', value: 'folder'}]" />
-                                <q-input v-if="source.type !== 'folder'" v-model="source.inpx" outlined dense :label="adminUi.sourceInpx" :readonly="!!config.adminSourcesOrigin?.override" />
-                                <q-input v-model="source.libDir" outlined dense :label="adminUi.sourceLibDir" :readonly="!!config.adminSourcesOrigin?.override" />
-                                <q-btn flat dense round color="primary" icon="la la-search" :loading="source.diagnosticsLoading" @click="diagnoseAdminSource(index)">
-                                    <q-tooltip>{{ adminUi.checkSource }}</q-tooltip>
-                                </q-btn>
-                                <q-btn v-if="!config.adminSourcesOrigin?.override" flat dense round color="negative" icon="la la-trash" @click="removeAdminSource(index)" />
-                                <div class="admin-source-diagnostics">
-                                    <span v-if="source.type !== 'folder'" :class="source.inpxExists ? 'text-positive' : 'text-negative'">INPX</span>
-                                    <span :class="source.libDirExists ? 'text-positive' : 'text-negative'">{{ adminUi.folder }}</span>
-                                    <span>{{ adminUi.archives }}: {{ source.archiveCount || 0 }}{{ source.archiveCountTruncated ? '+' : '' }}</span>
-                                    <span>covers: {{ source.hasCovers ? 'ok' : '-' }}</span>
-                                    <span>etc: {{ source.hasEtc ? 'ok' : '-' }}</span>
-                                    <span>images: {{ source.hasImages ? 'ok' : '-' }}</span>
-                                    <span>bin: {{ source.hasBin ? 'ok' : '-' }}</span>
-                                    <span v-if="source.foundInpx && source.foundInpx.length">{{ adminUi.foundInpx }}: {{ source.foundInpx.length }}</span>
-                                </div>
-                            </div>
-                        </div>
-                        <div v-if="adminSourcesChanged || adminSourcesReindexNeeded" class="admin-source-warning">
-                            <q-icon name="la la-exclamation-triangle" size="18px" />
-                            <span>{{ adminUi.sourcesNeedReindex }}</span>
-                        </div>
-                        <div v-if="!config.adminSourcesOrigin?.override" class="admin-mail-actions">
-                            <q-btn color="primary" dense no-caps icon="la la-save" :loading="adminSourcesLoading" @click="saveAdminSources">
-                                {{ adminUi.saveSources }}
-                            </q-btn>
-                        </div>
-                    </div>
-
-                    <div class="admin-subsection">
-                        <div class="admin-subsection-head">
-                            <div class="admin-mail-title">{{ adminUi.events }}</div>
-                            <div class="admin-event-filters">
-                                <q-checkbox v-model="adminEventLogEnabled" size="32px" :label="adminUi.eventLogEnabled" @update:model-value="saveAdminEventLog" />
-                                <q-select v-model="adminEventLogSize" :options="adminEventLogSizeOptions" outlined dense emit-value map-options @update:model-value="saveAdminEventLog" />
-                                <q-select v-model="adminEventLevel" :options="adminEventLevelOptions" outlined dense emit-value map-options @update:model-value="refreshAdminEvents" />
-                                <q-select v-model="adminEventCategory" :options="adminEventCategoryOptions" outlined dense emit-value map-options @update:model-value="refreshAdminEvents" />
-                                <q-btn flat dense no-caps color="primary" icon="la la-bug" :loading="adminTestEventLoading" @click="addAdminTestEvent">
-                                    {{ adminUi.testEvent }}
-                                </q-btn>
-                            </div>
-                        </div>
-                        <div v-if="adminEventsLoading" class="admin-empty">{{ adminUi.eventsLoading }}</div>
-                        <div v-else-if="!adminEventLogEnabled" class="admin-empty">{{ adminUi.eventsDisabled }}</div>
-                        <div v-else-if="!adminEvents.length" class="admin-empty">{{ adminUi.noEvents }}</div>
-                        <div v-else class="admin-event-list">
-                            <div v-for="event in adminEvents" :key="event.id" class="admin-event-row" :class="`admin-event-row--${event.level}`">
-                                <div class="admin-event-meta">
-                                    {{ formatDateTime(event.time) }} · {{ event.level }} · {{ event.category }}
-                                </div>
-                                <div class="admin-event-message">{{ event.message }}</div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <div v-if="canEditExternalDiscovery && config.clientApi?.features?.includes('adminBookUploadHttp')" class="admin-mail-box admin-collapse-box">
-                <button class="admin-collapse-head" type="button" :aria-expanded="uploadExpanded" @click="uploadExpanded = !uploadExpanded">
-                    <q-icon class="settings-icon" name="la la-cloud-upload-alt" />
-                    <div class="admin-collapse-copy">
-                        <div class="admin-mail-title">Загрузка книг в библиотеку</div>
-                    </div>
-                    <q-icon class="admin-collapse-icon" :name="uploadExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
-                </button>
-
-                <div v-show="uploadExpanded" class="admin-collapse-body">
-                    <UploadBooksPanel v-if="uploadExpanded" :sources="adminDashboard.sources || config.adminLibrarySources || []" />
-                </div>
-            </div>
-
-            <div v-if="canEditExternalDiscovery" class="admin-mail-box admin-collapse-box">
-                <button class="admin-collapse-head" type="button" :aria-expanded="backupExpanded" @click="backupExpanded = !backupExpanded">
-                    <q-icon class="settings-icon" name="la la-archive" />
-                    <div class="admin-collapse-copy">
-                        <div class="admin-mail-title">{{ backupUi.title }}</div>
-                    </div>
-                    <q-icon class="admin-collapse-icon" :name="backupExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
-                </button>
-
-                <div v-show="backupExpanded" class="admin-collapse-body">
-                    <BackupPanel v-if="backupExpanded" />
-                    <div class="admin-backup-note">
-                        <strong>Перенос только настроек</strong>
-                        <div>{{ backupUi.settingsBackupInfo }}</div>
-                    </div>
-                    <div class="admin-backup-actions">
-                        <q-btn outline color="primary" dense no-caps icon="la la-file-export" :loading="settingsExportLoading" @click="exportSettings">
-                            {{ backupUi.settings }}
-                        </q-btn>
-                        <q-btn outline color="primary" dense no-caps icon="la la-file-import" :loading="settingsImportLoading" @click="openSettingsImport">
-                            {{ backupUi.settingsImport }}
-                        </q-btn>
-                        <input
-                            ref="settingsImportInput"
-                            type="file"
-                            accept="application/json,.json"
-                            style="display: none"
-                            @change="onSettingsImportSelected"
-                        />
-                    </div>
-                </div>
-            </div>
-
-            <div v-if="canEditExternalDiscovery" class="admin-mail-box admin-collapse-box">
-                <button class="admin-collapse-head" type="button" :aria-expanded="opdsExpanded" @click="opdsExpanded = !opdsExpanded">
-                    <q-icon class="settings-icon" name="la la-rss" />
-                    <div class="admin-collapse-copy">
-                        <div class="admin-mail-title">{{ opdsUi.title }}</div>
-                    </div>
-                    <q-icon class="admin-collapse-icon" :name="opdsExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
-                </button>
-                <div v-show="opdsExpanded" class="admin-collapse-body">
-                    <p v-if="!config.adminCache" class="admin-mail-subtitle">{{ opdsUi.subtitle }}</p>
-                    <div class="admin-mail-grid">
-                        <q-checkbox v-model="opdsSettings.enabled" size="34px" :label="opdsUi.enabled" />
-                        <q-checkbox v-model="opdsSettings.listAnnotations" size="34px" label="Загружать аннотации в списках OPDS" />
-                        <q-input v-model="opdsSettings.root" outlined dense clearable :label="opdsUi.root" />
-                        <q-input v-model="opdsSettings.user" outlined dense clearable :label="opdsUi.user" />
-                        <template v-if="config.adminRuntime">
-                            <q-select v-model="opdsSettings.compatibility" :options="opdsModes" outlined dense emit-value map-options
-                                label="Совместимость OPDS" :disable="opdsSettings.compatibilityLocked"
-                                :hint="opdsSettings.compatibilityLocked ? 'INPX_OPDS_COMPATIBILITY · окружение' : undefined" />
-                            <q-input v-model="opdsSettings.feedsFile" outlined dense label="JSON-файл общих подборок"
-                                :disable="opdsSettings.feedsFileLocked"
-                                :hint="opdsSettings.feedsFileLocked ? 'INPX_OPDS_FEEDS_FILE · окружение' : 'Путь на сервере, относительно каталога данных или абсолютный'" />
-                        </template>
-                        <q-input v-model="opdsSettings.password" outlined dense clearable :type="opdsPasswordVisible ? 'text' : 'password'" :label="opdsUi.password">
-                            <template #append>
-                                <q-icon :name="opdsPasswordVisible ? 'la la-eye-slash' : 'la la-eye'" class="password-visibility-toggle" @click="opdsPasswordVisible = !opdsPasswordVisible" />
-                            </template>
-                        </q-input>
-                    </div>
-                    <div class="admin-mail-actions">
-                        <q-btn color="primary" dense no-caps icon="la la-save" :loading="opdsSaveLoading" @click="saveOpdsSettings">
-                            {{ opdsUi.save }}
-                        </q-btn>
-                    </div>
-                </div>
-            </div>
-
-            <div v-if="canEditExternalDiscovery" class="admin-mail-box admin-collapse-box">
-                <button class="admin-collapse-head" type="button" :aria-expanded="mailExpanded" @click="mailExpanded = !mailExpanded">
-                    <q-icon class="settings-icon" name="la la-paper-plane" />
-                    <div class="admin-collapse-copy">
-                        <div class="admin-mail-title">{{ mailUi.title }}</div>
-                    </div>
-                    <q-icon class="admin-collapse-icon" :name="mailExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
-                </button>
-
-                <div v-show="mailExpanded" class="admin-collapse-body">
-                    <div class="admin-mail-section">
-                        <div class="admin-mail-section-head">
-                            <q-checkbox v-model="integrations.telegramShareEnabled" size="34px" :label="mailUi.telegramEnabled" />
-                            <q-btn flat dense no-caps color="primary" icon="la la-plug" :loading="telegramTestLoading" @click="testTelegram">
-                                {{ mailUi.test }}
-                            </q-btn>
-                        </div>
-                        <div class="admin-mail-grid">
-                            <q-input v-model="integrations.telegramBotToken" outlined dense clearable :type="telegramTokenVisible ? 'text' : 'password'" :label="mailUi.telegramToken">
-                                <template #append>
-                                    <q-icon :name="telegramTokenVisible ? 'la la-eye-slash' : 'la la-eye'" class="password-visibility-toggle" @click="telegramTokenVisible = !telegramTokenVisible" />
+                            <q-icon class="admin-collapse-icon" :name="opdsExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
+                        </button>
+                        <div v-show="opdsExpanded" class="admin-collapse-body">
+                            <p v-if="!config.adminCache" class="admin-mail-subtitle">{{ opdsUi.subtitle }}</p>
+                            <div class="admin-mail-grid">
+                                <q-checkbox v-model="opdsSettings.enabled" size="34px" :label="opdsUi.enabled" />
+                                <q-checkbox v-model="opdsSettings.listAnnotations" size="34px" label="Загружать аннотации в списках OPDS" />
+                                <q-input v-model="opdsSettings.root" outlined dense clearable :label="opdsUi.root" />
+                                <q-input v-model="opdsSettings.user" outlined dense clearable :label="opdsUi.user" />
+                                <template v-if="config.adminRuntime">
+                                    <q-select v-model="opdsSettings.compatibility" :options="opdsModes" outlined dense emit-value map-options
+                                        label="Совместимость OPDS" :disable="opdsSettings.compatibilityLocked"
+                                        :hint="opdsSettings.compatibilityLocked ? 'INPX_OPDS_COMPATIBILITY · окружение' : undefined" />
+                                    <q-input v-model="opdsSettings.feedsFile" outlined dense label="JSON-файл общих подборок"
+                                        :disable="opdsSettings.feedsFileLocked"
+                                        :hint="opdsSettings.feedsFileLocked ? 'INPX_OPDS_FEEDS_FILE · окружение' : 'Путь на сервере, относительно каталога данных или абсолютный'" />
                                 </template>
-                            </q-input>
-                            <template v-if="integrations.telegramApiMode">
-                                <q-select v-model="integrations.telegramApiMode" outlined dense emit-value map-options behavior="dialog"
-                                    label="Telegram Bot API" :options="telegramApiModes" :disable="integrations.telegramApiModeLocked"
-                                    :hint="integrations.telegramApiModeLocked ? 'Задано через INPX_TELEGRAM_API_MODE' : undefined" />
-                                <q-input v-if="integrations.telegramApiMode === 'local'" v-model="integrations.telegramApiUrl"
-                                    outlined dense label="Адрес локального Bot API" placeholder="http://telegram-bot-api:8081"
-                                    :disable="integrations.telegramApiUrlLocked" autocomplete="off" spellcheck="false"
-                                    :hint="integrations.telegramApiUrlLocked ? 'Задано через INPX_TELEGRAM_API_URL' : undefined" />
-                            </template>
-                            <q-select v-model="integrations.telegramProxyMode" outlined dense emit-value map-options behavior="dialog" label="Маршрут Telegram" :options="telegramProxyModes" />
-                            <q-select v-model="integrations.telegramIpFamily" outlined dense emit-value map-options behavior="dialog"
-                                label="IP-семейство Telegram" :options="[{label:'Авто (IPv4 / IPv6)',value:'auto'},{label:'Только IPv4',value:'4'},{label:'Только IPv6',value:'6'}]" />
-                            <p class="admin-mail-wide admin-mail-subtitle telegram-connection-hint">{{ telegramConnectionHint }}</p>
-                            <template v-if="integrations.telegramProxyMode === 'custom'">
-                                <q-select v-model="integrations.telegramProxyProtocol" outlined dense emit-value map-options behavior="dialog" label="Протокол прокси" :options="telegramProxyProtocols" />
-                                <q-input v-model="integrations.telegramProxyHost" outlined dense clearable label="Адрес прокси" placeholder="Имя сервера или IP" maxlength="253" autocomplete="off" spellcheck="false" />
-                                <q-input v-model.number="integrations.telegramProxyPort" outlined dense type="number" min="1" max="65535" label="Порт прокси" />
-                                <q-input v-model="integrations.telegramProxyUsername" outlined dense clearable label="Пользователь прокси" autocomplete="off" maxlength="1024" />
-                                <q-input v-model="integrations.telegramProxyPassword" outlined dense clearable :type="telegramProxyPasswordVisible ? 'text' : 'password'" label="Пароль прокси" autocomplete="new-password" maxlength="1024" :hint="integrations.telegramProxyPassword === '__KEEP__' ? 'Пароль сохранён. Введите новый или очистите поле.' : undefined">
+                                <q-input v-model="opdsSettings.password" outlined dense clearable :type="opdsPasswordVisible ? 'text' : 'password'" :label="opdsUi.password">
                                     <template #append>
-                                        <q-icon :name="telegramProxyPasswordVisible ? 'la la-eye-slash' : 'la la-eye'" class="password-visibility-toggle" @click="telegramProxyPasswordVisible = !telegramProxyPasswordVisible" />
+                                        <q-icon :name="opdsPasswordVisible ? 'la la-eye-slash' : 'la la-eye'" class="password-visibility-toggle" @click="opdsPasswordVisible = !opdsPasswordVisible" />
                                     </template>
                                 </q-input>
-                            </template>
-                            <q-input class="admin-mail-wide" v-model="integrations.telegramCaptionTemplate" outlined dense clearable :label="mailUi.telegramCaption" />
-                        </div>
-                        <q-toggle v-model="integrations.telegramBotEnabled" :disable="!integrations.telegramShareEnabled" label="Интерактивный бот: поиск, списки и получение книг" />
-                        <p class="admin-mail-subtitle">Используйте отдельного бота без webhook. Если в профиле указан личный Chat ID, дополнительная привязка не нужна. Если Chat ID не заполнен, подключите чат одноразовой ссылкой из профиля.</p>
-                        <TelegramBotStatus v-if="mailExpanded && dialogVisible" ref="telegramBotStatus" />
-                    </div>
-
-                    <div class="admin-mail-section">
-                        <div class="admin-mail-section-head">
-                            <q-checkbox v-model="integrations.emailShareEnabled" size="34px" :label="mailUi.smtpEnabled" />
-                            <q-btn flat dense no-caps color="primary" icon="la la-plug" :loading="smtpTestLoading" @click="testSmtp">
-                                {{ mailUi.test }}
-                            </q-btn>
-                        </div>
-                        <div class="admin-mail-grid">
-                            <q-input v-model="integrations.smtpHost" outlined dense clearable :label="mailUi.smtpHost" />
-                            <q-input v-model.number="integrations.smtpPort" outlined dense type="number" :label="mailUi.smtpPort" />
-                            <q-input v-model="integrations.smtpUser" outlined dense clearable :label="mailUi.smtpUser" />
-                            <q-input v-model="integrations.smtpPass" outlined dense clearable :type="smtpPassVisible ? 'text' : 'password'" :label="mailUi.smtpPass">
-                                <template #append>
-                                    <q-icon :name="smtpPassVisible ? 'la la-eye-slash' : 'la la-eye'" class="password-visibility-toggle" @click="smtpPassVisible = !smtpPassVisible" />
-                                </template>
-                            </q-input>
-                            <q-input v-model="integrations.emailFrom" outlined dense clearable :label="mailUi.emailFrom" />
-                            <q-input v-model="integrations.emailTo" outlined dense clearable :label="mailUi.emailTo" />
-                            <q-checkbox v-model="integrations.smtpSecure" size="34px" :label="mailUi.smtpSecure" />
+                            </div>
+                            <div class="admin-mail-actions">
+                                <q-btn color="primary" dense no-caps icon="la la-save" :loading="opdsSaveLoading" @click="saveOpdsSettings">
+                                    {{ opdsUi.save }}
+                                </q-btn>
+                            </div>
                         </div>
                     </div>
 
-                    <div class="admin-mail-actions">
-                        <q-btn color="primary" dense no-caps icon="la la-save" :loading="integrationSaveLoading" @click="saveIntegrations">
-                            {{ mailUi.save }}
-                        </q-btn>
+                    <div class="admin-mail-box admin-collapse-box">
+                        <button class="admin-collapse-head" type="button" :aria-expanded="mailExpanded" @click="mailExpanded = !mailExpanded">
+                            <q-icon class="settings-icon" name="la la-paper-plane" />
+                            <div class="admin-collapse-copy">
+                                <div class="admin-mail-title">{{ mailUi.title }}</div>
+                            </div>
+                            <q-icon class="admin-collapse-icon" :name="mailExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
+                        </button>
+
+                        <div v-show="mailExpanded" class="admin-collapse-body">
+                            <p class="admin-mail-subtitle">Перед проверкой сохраняются настройки обоих каналов — Telegram и почты.</p>
+                            <div class="admin-mail-section">
+                                <div class="admin-mail-section-head">
+                                    <q-checkbox v-model="integrations.telegramShareEnabled" size="34px" :label="mailUi.telegramEnabled" />
+                                    <q-btn flat dense no-caps color="primary" icon="la la-plug" :loading="telegramTestLoading" @click="testTelegram">
+                                        {{ mailUi.test }}
+                                    </q-btn>
+                                </div>
+                                <div class="admin-mail-grid">
+                                    <q-input v-model="integrations.telegramBotToken" outlined dense clearable :type="telegramTokenVisible ? 'text' : 'password'" :label="mailUi.telegramToken">
+                                        <template #append>
+                                            <q-icon :name="telegramTokenVisible ? 'la la-eye-slash' : 'la la-eye'" class="password-visibility-toggle" @click="telegramTokenVisible = !telegramTokenVisible" />
+                                        </template>
+                                    </q-input>
+                                    <template v-if="integrations.telegramApiMode">
+                                        <q-select v-model="integrations.telegramApiMode" outlined dense emit-value map-options behavior="dialog"
+                                            label="Telegram Bot API" :options="telegramApiModes" :disable="integrations.telegramApiModeLocked"
+                                            :hint="integrations.telegramApiModeLocked ? 'Задано через INPX_TELEGRAM_API_MODE' : undefined" />
+                                        <q-input v-if="integrations.telegramApiMode === 'local'" v-model="integrations.telegramApiUrl"
+                                            outlined dense label="Адрес локального Bot API" placeholder="http://telegram-bot-api:8081"
+                                            :disable="integrations.telegramApiUrlLocked" autocomplete="off" spellcheck="false"
+                                            :hint="integrations.telegramApiUrlLocked ? 'Задано через INPX_TELEGRAM_API_URL' : undefined" />
+                                    </template>
+                                    <q-select v-model="integrations.telegramProxyMode" outlined dense emit-value map-options behavior="dialog" label="Маршрут Telegram" :options="telegramProxyModes" />
+                                    <q-select v-model="integrations.telegramIpFamily" outlined dense emit-value map-options behavior="dialog"
+                                        label="IP-семейство Telegram" :options="[{label:'Авто (IPv4 / IPv6)',value:'auto'},{label:'Только IPv4',value:'4'},{label:'Только IPv6',value:'6'}]" />
+                                    <p class="admin-mail-wide admin-mail-subtitle telegram-connection-hint">{{ telegramConnectionHint }}</p>
+                                    <template v-if="integrations.telegramProxyMode === 'custom'">
+                                        <q-select v-model="integrations.telegramProxyProtocol" outlined dense emit-value map-options behavior="dialog" label="Протокол прокси" :options="telegramProxyProtocols" />
+                                        <q-input v-model="integrations.telegramProxyHost" outlined dense clearable label="Адрес прокси" placeholder="Имя сервера или IP" maxlength="253" autocomplete="off" spellcheck="false" />
+                                        <q-input v-model.number="integrations.telegramProxyPort" outlined dense type="number" min="1" max="65535" label="Порт прокси" />
+                                        <q-input v-model="integrations.telegramProxyUsername" outlined dense clearable label="Пользователь прокси" autocomplete="off" maxlength="1024" />
+                                        <q-input v-model="integrations.telegramProxyPassword" outlined dense clearable :type="telegramProxyPasswordVisible ? 'text' : 'password'" label="Пароль прокси" autocomplete="new-password" maxlength="1024" :hint="integrations.telegramProxyPassword === '__KEEP__' ? 'Пароль сохранён. Введите новый или очистите поле.' : undefined">
+                                            <template #append>
+                                                <q-icon :name="telegramProxyPasswordVisible ? 'la la-eye-slash' : 'la la-eye'" class="password-visibility-toggle" @click="telegramProxyPasswordVisible = !telegramProxyPasswordVisible" />
+                                            </template>
+                                        </q-input>
+                                    </template>
+                                    <q-input class="admin-mail-wide" v-model="integrations.telegramCaptionTemplate" outlined dense clearable :label="mailUi.telegramCaption" />
+                                </div>
+                                <q-toggle v-model="integrations.telegramBotEnabled" :disable="!integrations.telegramShareEnabled" label="Интерактивный бот: поиск, списки и получение книг" />
+                                <p class="admin-mail-subtitle">Используйте отдельного бота без webhook. Если в профиле указан личный Chat ID, дополнительная привязка не нужна. Если Chat ID не заполнен, подключите чат одноразовой ссылкой из профиля.</p>
+                                <TelegramBotStatus v-if="mailExpanded && dialogVisible" ref="telegramBotStatus" />
+                            </div>
+
+                            <div class="admin-mail-section">
+                                <div class="admin-mail-section-head">
+                                    <q-checkbox v-model="integrations.emailShareEnabled" size="34px" :label="mailUi.smtpEnabled" />
+                                    <q-btn flat dense no-caps color="primary" icon="la la-plug" :loading="smtpTestLoading" @click="testSmtp">
+                                        {{ mailUi.test }}
+                                    </q-btn>
+                                </div>
+                                <div class="admin-mail-grid">
+                                    <q-input v-model="integrations.smtpHost" outlined dense clearable :label="mailUi.smtpHost" />
+                                    <q-input v-model.number="integrations.smtpPort" outlined dense type="number" :label="mailUi.smtpPort" />
+                                    <q-input v-model="integrations.smtpUser" outlined dense clearable :label="mailUi.smtpUser" />
+                                    <q-input v-model="integrations.smtpPass" outlined dense clearable :type="smtpPassVisible ? 'text' : 'password'" :label="mailUi.smtpPass">
+                                        <template #append>
+                                            <q-icon :name="smtpPassVisible ? 'la la-eye-slash' : 'la la-eye'" class="password-visibility-toggle" @click="smtpPassVisible = !smtpPassVisible" />
+                                        </template>
+                                    </q-input>
+                                    <q-input v-model="integrations.emailFrom" outlined dense clearable :label="mailUi.emailFrom" />
+                                    <q-input v-model="integrations.emailTo" outlined dense clearable :label="mailUi.emailTo" />
+                                    <q-checkbox v-model="integrations.smtpSecure" size="34px" :label="mailUi.smtpSecure" />
+                                </div>
+                            </div>
+
+                            <div class="admin-mail-actions">
+                                <q-btn color="primary" dense no-caps icon="la la-save" :loading="integrationSaveLoading" @click="saveIntegrations">
+                                    {{ mailUi.save }}
+                                </q-btn>
+                            </div>
+                        </div>
                     </div>
                 </div>
-            </div>
+                <div v-if="serverPage === 'service'" class="settings-page">
+                    <div class="admin-mail-box admin-collapse-box">
+                        <button class="admin-collapse-head" type="button" :aria-expanded="backupExpanded" @click="backupExpanded = !backupExpanded">
+                            <q-icon class="settings-icon" name="la la-archive" />
+                            <div class="admin-collapse-copy">
+                                <div class="admin-mail-title">{{ backupUi.title }}</div>
+                            </div>
+                            <q-icon class="admin-collapse-icon" :name="backupExpanded ? 'la la-angle-up' : 'la la-angle-down'" size="20px" />
+                        </button>
 
+                        <div v-show="backupExpanded" class="admin-collapse-body">
+                            <BackupPanel v-if="backupExpanded" />
+                            <div class="admin-backup-note">
+                                <strong>Перенос только настроек</strong>
+                                <div>{{ backupUi.settingsBackupInfo }}</div>
+                            </div>
+                            <div class="admin-backup-actions">
+                                <q-btn outline color="primary" dense no-caps icon="la la-file-export" :loading="settingsExportLoading" @click="exportSettings">
+                                    {{ backupUi.settings }}
+                                </q-btn>
+                                <q-btn outline color="primary" dense no-caps icon="la la-file-import" :loading="settingsImportLoading" @click="openSettingsImport">
+                                    {{ backupUi.settingsImport }}
+                                </q-btn>
+                                <input
+                                    ref="settingsImportInput"
+                                    type="file"
+                                    accept="application/json,.json"
+                                    style="display: none"
+                                    @change="onSettingsImportSelected"
+                                />
+                            </div>
+                        </div>
+                    </div>
+                    <details v-if="adminDashboardAvailable" class="settings-group" @toggle="toggleEventLog">
+                        <summary><q-icon name="la la-file-alt" />Журнал событий</summary>
+                        <div class="admin-subsection">
+                            <div class="admin-subsection-head">
+                                <div class="admin-mail-title">{{ adminUi.events }}</div>
+                                <div class="admin-event-filters">
+                                    <q-checkbox v-model="adminEventLogEnabled" size="32px" :label="adminUi.eventLogEnabled" @update:model-value="saveAdminEventLog" />
+                                    <q-select v-model="adminEventLogSize" :options="adminEventLogSizeOptions" outlined dense emit-value map-options @update:model-value="saveAdminEventLog" />
+                                    <q-select v-model="adminEventLevel" :options="adminEventLevelOptions" outlined dense emit-value map-options @update:model-value="refreshAdminEvents" />
+                                    <q-select v-model="adminEventCategory" :options="adminEventCategoryOptions" outlined dense emit-value map-options @update:model-value="refreshAdminEvents" />
+                                    <q-btn flat dense no-caps color="primary" icon="la la-bug" :loading="adminTestEventLoading" @click="addAdminTestEvent">
+                                        {{ adminUi.testEvent }}
+                                    </q-btn>
+                                </div>
+                            </div>
+                            <div v-if="adminEventsLoading" class="admin-empty">{{ adminUi.eventsLoading }}</div>
+                            <div v-else-if="!adminEventLogEnabled" class="admin-empty">{{ adminUi.eventsDisabled }}</div>
+                            <div v-else-if="!adminEvents.length" class="admin-empty">{{ adminUi.noEvents }}</div>
+                            <div v-else class="admin-event-list">
+                                <div v-for="event in adminEvents" :key="event.id" class="admin-event-row" :class="`admin-event-row--${event.level}`">
+                                    <div class="admin-event-meta">
+                                            {{ formatDateTime(event.time) }} · {{ event.level }} · {{ event.category }}
+                                    </div>
+                                    <div class="admin-event-message">{{ event.message }}</div>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+                </div>
+                <ServerSettingsPanel v-if="config.adminRuntime" :config="config" :section="serverPage"
+                    @runtime-updated="syncRuntime" />
+            </div>
         </div>
         <template #footer>
             <q-btn class="settings-ok-btn" color="primary" unelevated no-caps label="OK" @click="okClick" />
@@ -675,18 +713,18 @@ const componentOptions = {
         modelValue(newValue) {
             this.dialogVisible = newValue;
         },
+        canEditExternalDiscovery(allowed) {
+            if (!allowed) this.resetServerView();
+        },
         dialogVisible(newValue) {
             this.$emit('update:modelValue', newValue);
             if (!newValue) {
-                this.stopAdminMetricsPolling();
-                this.stopAdminIndexPolling();
+                this.resetServerView();
                 return;
             }
 
             this.loadIntegrations();
             this.loadOpdsSettings();
-            if (this.adminExpanded && this.adminDashboard.generatedAt)
-                this.startAdminMetricsPolling();
         },
         settings() {
             this.loadSettings();
@@ -826,8 +864,18 @@ class SettingsDialog {
     opdsPasswordVisible = false;
     opdsExpanded = false;
     mailExpanded = false;
-    adminExpanded = false;
-    performanceExpanded = false;
+    serverTab = false;
+    serverPage = '';
+    eventLogOpen = false;
+    allServerSections = [
+        {id:'status', title:'Состояние сервера', icon:'la la-chart-line', hint:'Нагрузка, активность пользователей и фоновые задачи'},
+        {id:'library', title:'Библиотека', icon:'la la-database', hint:'Источники, индексация, загрузка книг, поиск и витрины'},
+        {id:'performance', title:'Производительность', icon:'la la-tachometer-alt', hint:'Режим работы, лимиты, память, кэш и тест'},
+        {id:'reading', title:'Чтение и конвертация', icon:'la la-book-open', hint:'Читалка, форматы книг, fb2cng и обложки'},
+        {id:'integrations', title:'Интеграции', icon:'la la-plug', hint:'OPDS, Telegram, почта, KOReader, Audiobookshelf и озвучка'},
+        {id:'access', title:'Доступ и безопасность', icon:'la la-shield-alt', hint:'Правила входа, гостевой доступ, прокси и SSO'},
+        {id:'service', title:'Обслуживание', icon:'la la-cog', hint:'Резервные копии, журналы, Prometheus и параметры запуска'},
+    ];
     adminLoading = false;
     adminCleanLoading = false;
     adminCleanBookCacheLoading = false;
@@ -848,6 +896,7 @@ class SettingsDialog {
     adminMetricsPollInFlight = false;
     adminDashboard = {};
     adminCacheSettings = this.makeDefaultAdminCacheSettings();
+    savedCacheForm = '';
     adminSources = [];
     adminEvents = [];
     adminEventLevel = 'all';
@@ -861,20 +910,19 @@ class SettingsDialog {
     opdsSettings = this.makeDefaultOpdsSettings();
     opdsModes = [{label: 'Стандартный', value: 'standard'}, {label: 'Tolino', value: 'tolino'}];
     adminUi = {
-        title: 'Администрирование',
         refresh: 'Обновить',
         cleanCache: 'Очистить кэш',
         reindex: 'Переиндексировать',
         books: 'Книги',
         authors: 'Авторы',
         series: 'Серии',
-        uptime: 'Uptime',
-        memory: 'Память',
+        uptime: 'Время работы',
+        memory: 'Память процесса (RSS)',
         cpu: 'CPU процесса',
         requests: 'Запросы',
-        actionsTotal: 'WebSocket action',
-        eventLoopLag: 'Event loop',
-        lastSlowAction: 'Медленный action',
+        actionsTotal: 'Запросы WebSocket',
+        eventLoopLag: 'Задержка обработки',
+        lastSlowAction: 'Последний медленный запрос',
         dbSize: 'База',
         bookCache: 'Книжный кэш',
         coverCache: 'Кэш обложек',
@@ -885,12 +933,12 @@ class SettingsDialog {
         coverDiagnosticsHint: 'Размер кэша, последние ошибки и ручное обслуживание обложек.',
         coverBookUid: 'UID книги для пересборки обложки',
         rebuildCover: 'Пересобрать обложку',
-        cleanBrokenCovers: 'Очистить битые',
+        cleanBrokenCovers: 'Удалить повреждённые обложки',
         sources: 'Источники библиотек',
         addSource: 'Добавить',
         saveSources: 'Сохранить источники',
         sourceName: 'Название',
-        sourceInpx: 'INPX файл',
+        sourceInpx: 'Файл INPX',
         sourceLibDir: 'Папка библиотеки',
         folder: 'Папка',
         archives: 'Архивы',
@@ -915,8 +963,6 @@ class SettingsDialog {
         brokenCoversCleaned: 'Битые файлы обложек очищены',
         tasks: 'Задачи и фоновые процессы',
         noTaskMessage: 'Нет активной задачи',
-        cancel: 'Отменить',
-        noCancel: 'Отмена недоступна',
     };
     adminEventLevelOptions = [
         {label: 'Все уровни', value: 'all'},
@@ -953,19 +999,19 @@ class SettingsDialog {
     mailUi = {
         title: 'Отправка книг',
         telegramEnabled: 'Включить Telegram',
-        telegramToken: 'Telegram bot token',
-        telegramChatId: 'Telegram chat id задаётся в профиле пользователя',
-        telegramCaption: 'Подпись Telegram',
-        smtpEnabled: 'Включить email',
-        smtpHost: 'SMTP host',
-        smtpPort: 'SMTP port',
-        smtpUser: 'SMTP user',
-        smtpPass: 'SMTP password',
-        smtpSecure: 'SMTP secure / SSL',
-        emailFrom: 'Email from',
-        emailTo: 'Email to по умолчанию',
+        telegramToken: 'Токен бота Telegram',
+        telegramChatId: 'Chat ID задаётся в профиле пользователя',
+        telegramCaption: 'Подпись к книге в Telegram',
+        smtpEnabled: 'Включить отправку по почте',
+        smtpHost: 'SMTP-сервер',
+        smtpPort: 'Порт SMTP',
+        smtpUser: 'Логин SMTP',
+        smtpPass: 'Пароль SMTP',
+        smtpSecure: 'Защищённое соединение (TLS)',
+        emailFrom: 'Адрес отправителя',
+        emailTo: 'Адрес получателя по умолчанию',
         save: 'Сохранить',
-        test: 'Проверить',
+        test: 'Сохранить и проверить',
         saved: 'Настройки отправки сохранены',
         errorTitle: 'Ошибка',
     };
@@ -1266,6 +1312,7 @@ class SettingsDialog {
             cacheCleanAdvancedSchedule: schedule.advancedSchedule,
             cacheCleanTargetPercent: Math.max(10, Math.min(100, Math.round(ratio * 100))),
         };
+        this.savedCacheForm = JSON.stringify(this.adminCacheSettings);
     }
 
     parseAdminCacheSchedule(schedule = '') {
@@ -1360,11 +1407,12 @@ class SettingsDialog {
     }
 
     formatBytes(value) {
-        let size = Number(value || 0);
+        if (value == null || !Number.isFinite(Number(value))) return '—';
+        let size = Number(value);
         if (!(size > 0))
-            return '0 MB';
+            return '0 МиБ';
 
-        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const units = ['Б', 'КиБ', 'МиБ', 'ГиБ', 'ТиБ'];
         let unit = 0;
         while (size >= 1024 && unit < units.length - 1) {
             size /= 1024;
@@ -1385,7 +1433,9 @@ class SettingsDialog {
         }
     }
 
-    formatDuration(seconds = 0) {
+    formatDuration(seconds) {
+        if (seconds == null || !Number.isFinite(Number(seconds))) return '—';
+        if (seconds < 60) return `${Math.max(0, Math.floor(seconds))} с`;
         let total = Math.max(0, Math.round(Number(seconds || 0)));
         const days = Math.floor(total / 86400);
         total -= days * 86400;
@@ -1394,26 +1444,23 @@ class SettingsDialog {
         const minutes = Math.floor(total / 60);
 
         return [
-            days ? `${days}д` : '',
-            hours ? `${hours}ч` : '',
-            `${minutes}м`,
+            days ? `${days} д` : '',
+            hours ? `${hours} ч` : '',
+            `${minutes} мин`,
         ].filter(Boolean).join(' ');
     }
 
-    formatMilliseconds(value = 0) {
-        const ms = Number(value);
-        if (!Number.isFinite(ms) || ms <= 0)
-            return '0 ms';
-        if (ms < 1000)
-            return `${ms.toFixed(ms >= 10 ? 0 : 1)} ms`;
-
-        return `${(ms / 1000).toFixed(1)} s`;
+    formatMilliseconds(ms) {
+        if (!Number.isFinite(ms) || ms < 0) return '—';
+        if (ms > 0 && ms < 0.1) return '< 0,1 мс';
+        if (ms < 1000) return ms.toLocaleString('ru-RU', {maximumFractionDigits:ms >= 10 ? 0 : 1}) + ' мс';
+        return (ms / 1000).toLocaleString('ru-RU', {maximumFractionDigits:1}) + ' с';
     }
 
     adminStat(name) {
         const stats = (this.adminDashboard && this.adminDashboard.stats) || {};
         const value = stats[name];
-        return (value === undefined || value === null ? '0' : String(value));
+        return value == null ? '—' : String(value);
     }
 
     adminCacheLimitText(kind = '') {
@@ -1531,20 +1578,20 @@ class SettingsDialog {
 
     get adminCpuText() {
         const cpu = (this.adminDashboard && this.adminDashboard.cpu) || {};
-        const percent = Number.isFinite(Number(cpu.currentPercent)) ? Number(cpu.currentPercent) : Number(cpu.averagePercent);
+        const percent = cpu.currentPercent ?? cpu.averagePercent;
         if (!Number.isFinite(percent))
-            return '0%';
+            return '—';
 
         return `${percent.toFixed(percent >= 10 ? 0 : 1)}%`;
     }
 
     get adminCpuHint() {
         const cpu = (this.adminDashboard && this.adminDashboard.cpu) || {};
-        const average = Number(cpu.averagePercent);
-        const averageText = Number.isFinite(average) ? `Среднее: ${average.toFixed(average >= 10 ? 0 : 1)}% · ` : '';
-        const totalSeconds = Number(cpu.totalSeconds);
+        const average = cpu.averagePercent;
+        const averageText = Number.isFinite(average) ? `Среднее ${average.toFixed(average >= 10 ? 0 : 1)}%` : '';
+        const totalSeconds = cpu.totalSeconds;
         const totalText = Number.isFinite(totalSeconds) ? `CPU-время: ${this.formatDuration(totalSeconds)}` : '';
-        return `${averageText}${totalText}`.trim();
+        return [averageText, totalText].filter(Boolean).join(' · ');
     }
 
     get adminRuntime() {
@@ -1579,7 +1626,7 @@ class SettingsDialog {
     }
 
     get runtimeLagHint() {
-        return `p95: ${this.formatMilliseconds(this.adminRuntime.eventLoopLagP95Ms)}`;
+        return this.adminRuntime.eventLoopLagP95Ms == null ? '' : `p95 ${this.formatMilliseconds(this.adminRuntime.eventLoopLagP95Ms)}`;
     }
 
     get runtimeLastSlowActionText() {
@@ -1590,7 +1637,7 @@ class SettingsDialog {
     get runtimeLastSlowActionHint() {
         const slow = this.adminRuntime.lastSlowAction || {};
         if (!slow.action)
-            return 'Порог: 1.5 s';
+            return 'Дольше 1,5 с';
 
         const time = slow.at ? this.formatDateTime(slow.at) : '';
         return `${this.formatMilliseconds(slow.durationMs)}${time ? ` · ${time}` : ''}`;
@@ -1601,7 +1648,12 @@ class SettingsDialog {
     }
 
     actionDurationText(item = {}) {
-        return `p95 ${this.formatMilliseconds(item.p95Ms)} · max ${this.formatMilliseconds(item.maxMs)} · ${item.count || 0}`;
+        const parts = [];
+        if (Number.isFinite(item.p95Ms)) parts.push('p95 ' + this.formatMilliseconds(item.p95Ms));
+        else if (Number.isFinite(item.avgMs)) parts.push('среднее ' + this.formatMilliseconds(item.avgMs));
+        if (Number.isFinite(item.maxMs)) parts.push('макс. ' + this.formatMilliseconds(item.maxMs));
+        if (item.count != null) parts.push('запросов ' + item.count);
+        return parts.join(' · ') || '—';
     }
 
     get adminIndex() {
@@ -1664,7 +1716,7 @@ class SettingsDialog {
     }
 
     get adminSourcesChanged() {
-        const original = ((this.adminDashboard && this.adminDashboard.sources) || [])
+        const original = (this.adminDashboard.sources || this.config.adminLibrarySources || [])
             .map(source => this.normalizeAdminSourceForCompare(source));
         const current = (this.adminSources || [])
             .map(source => this.normalizeAdminSourceForCompare(source));
@@ -1704,27 +1756,79 @@ class SettingsDialog {
         }));
     }
 
-    async toggleAdminExpanded() {
-        this.adminExpanded = !this.adminExpanded;
-        if (!this.adminExpanded) {
-            this.stopAdminMetricsPolling();
-            return;
-        }
-
-        if (!this.adminDashboard.generatedAt)
-            await this.loadAdminPanel();
-        else
-            this.startAdminMetricsPolling();
+    get serverSections() {
+        return this.config.adminRuntime ? this.allServerSections : this.allServerSections.filter(item => item.id !== 'access');
     }
 
-    async loadAdminPanel() {
+    get currentSection() {
+        return this.serverSections.find(item => item.id === this.serverPage);
+    }
+
+    get adminExpanded() {
+        return this.serverPage === 'status' && this.serverTab && this.canEditExternalDiscovery;
+    }
+
+    resetServerView() {
+        this.serverTab = false;
+        this.serverPage = '';
+        this.adminDashboard = {};
+        this.savedCacheForm = '';
+        this.eventLogOpen = false;
+        this.stopAdminMetricsPolling();
+        this.stopAdminIndexPolling();
+    }
+
+    switchTab(server) {
+        this.serverTab = server && this.canEditExternalDiscovery;
+        this.openServerPage('', true);
+    }
+
+    openServerPage(page, fromTab = false) {
+        const previous = this.serverPage;
+        this.serverPage = page;
+        this.eventLogOpen = false;
+        this.stopAdminMetricsPolling();
+        this.$nextTick(() => {
+            const panel = this.$refs.serverView;
+            if (!panel) return;
+            panel.closest('.dialog-body').scrollTop = 0;
+            const target = fromTab ? (this.serverTab ? this.$refs.serverTabButton : this.$refs.personalTab)
+                : this.$refs.sectionTitle || panel.querySelector('[data-section="' + previous + '"]');
+            target?.focus({preventScroll: true});
+            if (!page && !fromTab) target?.scrollIntoView({block:'nearest'});
+        });
+        if (['status', 'library', 'reading'].includes(page) && !this.savedCacheForm && !this.adminLoading)
+            this.loadAdminPanel();
+        else if (this.adminExpanded && this.adminDashboardAvailable)
+            this.startAdminMetricsPolling(0);
+    }
+
+    openCacheSettings(event) {
+        if (event.target.open && !this.savedCacheForm && !this.adminLoading) this.loadAdminPanel();
+    }
+
+    toggleEventLog(event) {
+        this.eventLogOpen = event.target.open && this.serverPage === 'service';
+        if (this.eventLogOpen) {
+            this.refreshAdminEvents();
+            this.startAdminMetricsPolling();
+        } else {
+            this.stopAdminMetricsPolling();
+        }
+    }
+
+    syncRuntime(runtime, group) {
+        if (!this.config.adminRuntime || !runtime?.settings || !this.canEditExternalDiscovery) return;
+        this.commit('setConfig', {...this.config, adminRuntime:runtime});
+        if (group === 'limits') this.$refs.performance?.refresh();
+    }
+
+    async loadAdminPanel(savedForm) {
         this.adminLoading = true;
         try {
-            await this.refreshAdminDashboard(true);
-            if (this.adminDashboardAvailable) {
-                this.refreshAdminEvents();
+            await this.refreshAdminDashboard(savedForm);
+            if (this.adminDashboardAvailable && this.adminExpanded)
                 this.startAdminMetricsPolling();
-            }
         } catch (e) {
             this.$root.stdDialog.alert(e.message, this.mailUi.errorTitle);
         } finally {
@@ -1732,16 +1836,24 @@ class SettingsDialog {
         }
     }
 
-    async refreshAdminDashboard(syncSources = false) {
+    async refreshAdminDashboard(savedForm) {
+        const profileId = this.config.currentUserProfile?.id;
+        let dashboard;
         if (this.adminDashboardAvailable) {
-            this.adminDashboard = await this.api.getAdminDashboard();
+            dashboard = await this.api.getAdminDashboard();
         } else {
             const status = await this.api.request({action: 'get-worker-state', workerId: 'server_state'});
-            this.adminDashboard = {index: {...status, ready: status.state === 'normal' && !status.updating}};
+            dashboard = {index: {...status, ready: status.state === 'normal' && !status.updating}};
         }
-        this.syncAdminCacheSettings();
-        if (syncSources)
-            this.syncAdminSources();
+        if (!this.dialogVisible || !this.canEditExternalDiscovery || profileId !== this.config.currentUserProfile?.id) return;
+
+        // A refresh from another page must not replace unsaved form values.
+        const firstLoad = !this.savedCacheForm;
+        const syncSources = firstLoad || savedForm === 'sources' || !this.adminSourcesChanged;
+        const syncCache = firstLoad || savedForm === 'cache' || JSON.stringify(this.adminCacheSettings) === this.savedCacheForm;
+        this.adminDashboard = dashboard;
+        if (syncCache) this.syncAdminCacheSettings();
+        if (syncSources) this.syncAdminSources();
     }
 
     get adminDashboardAvailable() {
@@ -1753,14 +1865,18 @@ class SettingsDialog {
         this.adminDashboard = Object.assign({}, this.adminDashboard, metrics);
     }
 
+    get adminPollingActive() {
+        return this.dialogVisible && (this.adminExpanded || this.eventLogOpen);
+    }
+
     startAdminMetricsPolling(delay = 5000) {
         this.stopAdminMetricsPolling();
-        if (!this.dialogVisible || !this.adminExpanded)
+        if (!this.adminPollingActive)
             return;
 
         this.adminMetricsPollTimer = setTimeout(async() => {
             this.adminMetricsPollTimer = null;
-            if (!this.dialogVisible || !this.adminExpanded)
+            if (!this.adminPollingActive)
                 return;
 
             if (this.adminMetricsPollInFlight || this.adminIndexBusy || this.adminReindexInProgress) {
@@ -1770,15 +1886,15 @@ class SettingsDialog {
 
             this.adminMetricsPollInFlight = true;
             try {
-                await this.refreshAdminMetrics();
-                await this.refreshAdminEvents({quiet: true});
+                if (this.adminExpanded) await this.refreshAdminMetrics();
+                if (this.eventLogOpen) await this.refreshAdminEvents({quiet: true});
             } catch (e) {
                 // Keep the settings panel quiet; the next tick or manual refresh can recover.
             } finally {
                 this.adminMetricsPollInFlight = false;
             }
 
-            if (this.dialogVisible && this.adminExpanded)
+            if (this.adminPollingActive)
                 this.startAdminMetricsPolling();
         }, delay);
     }
@@ -1797,11 +1913,11 @@ class SettingsDialog {
             return;
         this.adminIndexPollTimer = setTimeout(async() => {
             this.adminIndexPollTimer = null;
-            if (this._unmounted || !this.dialogVisible || (!this.adminExpanded && !this.adminReindexInProgress))
+            if (this._unmounted || !this.dialogVisible || (!this.adminExpanded && this.serverPage !== 'library' && !this.adminReindexInProgress))
                 return;
 
             try {
-                await this.refreshAdminDashboard(false);
+                await this.refreshAdminDashboard();
                 if (this._unmounted || !this.dialogVisible)
                     return;
                 if (this.adminIndexBusy) {
@@ -1810,8 +1926,7 @@ class SettingsDialog {
                     if (this.adminReindexInProgress && this.adminIndex.ready)
                         await this.api.updateConfig({skipProfileLogin: true});
                     this.adminReindexInProgress = false;
-                    if (this.adminDashboardAvailable)
-                        this.refreshAdminEvents();
+                    if (this.eventLogOpen) this.refreshAdminEvents();
                 }
             } catch (e) {
                 this.adminReindexInProgress = false;
@@ -1935,7 +2050,7 @@ class SettingsDialog {
             const needsReindex = this.adminSourcesChanged;
             await this.api.updateAdminLibrarySources(this.adminSources);
             await this.api.updateConfig();
-            await this.loadAdminPanel();
+            await this.loadAdminPanel('sources');
             this.adminSourcesReindexNeeded = this.adminSourcesReindexNeeded || needsReindex;
             this.$root.notify.success(this.adminUi.savedSources);
         } catch (e) {
@@ -1967,7 +2082,7 @@ class SettingsDialog {
                 cacheCleanTargetPercent: this.adminCacheSettings.cacheCleanTargetPercent,
             });
             await this.api.updateConfig();
-            await this.refreshAdminDashboard(false);
+            await this.refreshAdminDashboard('cache');
             this.$root.notify.success('Настройки ротации кэша сохранены');
         } catch (e) {
             this.$root.stdDialog.alert(e.message, this.mailUi.errorTitle);
@@ -2024,7 +2139,7 @@ class SettingsDialog {
         this.adminCoverRebuildLoading = true;
         try {
             const result = await this.api.adminRebuildCover(bookUid);
-            await this.refreshAdminDashboard(false);
+            await this.refreshAdminDashboard();
             if (result.rebuilt === false) {
                 this.$root.notify.info('В источнике книги не найдена новая обложка.');
                 return;
@@ -2050,7 +2165,7 @@ class SettingsDialog {
                 throw new Error('Индекс уже обновляется. Повторите после завершения.');
             this.adminSourcesReindexNeeded = false;
             this.adminReindexInProgress = true;
-            await this.refreshAdminDashboard(false);
+            await this.refreshAdminDashboard();
             this.scheduleAdminIndexPolling(1500);
             this.$root.notify.success(this.adminUi.reindexStarted);
         } catch (e) {
@@ -2232,6 +2347,82 @@ export default vueComponent(SettingsDialog);
     min-width: 0;
     color: var(--app-text);
     font-size: 14px;
+}
+.settings-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 4px;
+    margin-bottom: 6px;
+    border-radius: 12px;
+    background: var(--app-surface-2);
+}
+.settings-tabs button, .server-link, .server-back {
+    cursor: pointer;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 0;
+}
+.settings-tabs button {
+    border-radius: 9px;
+    min-height: 40px;
+    padding: 6px 12px;
+    line-height: 1.3;
+    font-weight: 600;
+    color: var(--app-muted);
+}
+.settings-tabs button[aria-selected="true"] {
+    background: var(--app-surface);
+    box-shadow: 0 1px 5px #0001, inset 0 0 0 1px var(--app-border);
+    color: var(--app-link);
+}
+.settings-page, .server-menu {display: grid; min-width: 0; gap: 8px; grid-template-columns:minmax(0, 1fr);}
+.server-link {
+    display: grid;
+    align-items: center;
+    grid-template-columns: auto minmax(0,1fr) auto;
+    gap: 14px;
+    min-height: 62px;
+    padding: 10px 16px 10px 12px;
+    border: 1px solid var(--app-border);
+    border-radius: 12px;
+    background: var(--app-surface);
+    text-align: left;
+}
+.server-link:hover, .server-back:hover {background: var(--app-surface-2);}
+.server-link:hover {border-color: var(--app-primary);}
+.server-icon {
+    display: grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: var(--app-surface-2);
+    color: var(--app-primary);
+    font-size: 21px;
+}
+.server-label {font-size: 15px; font-weight: 600; line-height: 1.35;}
+.server-label small {display: block; margin-top: 2px; color: var(--app-muted); font-weight: 400; font-size: 13px;}
+.server-next {font-size: 18px; color: var(--app-muted);}
+.settings-tabs button:focus-visible, .server-link:focus-visible, .server-back:focus-visible {
+    outline: 2px solid var(--app-link);
+    outline-offset: 1px;
+}
+.server-heading {display:flex; align-items:center; flex-wrap:wrap; gap:6px 16px; margin-bottom: 4px;}
+.server-heading h2 {margin:0; font-size:18px; font-weight:650; line-height:1.35; letter-spacing:normal; outline:0;}
+.server-back {display:inline-flex; gap:8px; align-items:center; border-radius:8px; padding:8px; color:var(--app-link); font-weight:600;}
+.server-back .q-icon {font-size:16px;}
+.settings-group > .admin-subsection {margin:0; padding:0 14px 14px;}
+@media (max-width: 520px) {
+    .settings-tabs button {font-size:13px; padding:5px 3px;}
+    .server-label {font-size:14px;}
+    .server-label small {display:none;}
+    .server-link {gap:10px; min-height:54px; padding:9px 10px;}
+    .server-icon {width:32px; height:32px; font-size:18px;}
+    .server-heading {display:grid; justify-items:start; gap:2px;}
+    .server-back {margin-left:-8px;}
+    .settings-page {gap:7px;}
 }
 .settings-heading {
     margin: 12px 0 2px;
@@ -2812,6 +3003,15 @@ export default vueComponent(SettingsDialog);
         grid-column: 1 / 4;
     }
 
+    .admin-runtime-row {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 2px;
+    }
+
+    .admin-runtime-value {
+        white-space: normal;
+    }
+
     .admin-cover-actions,
     .admin-task-row {
         grid-template-columns: 1fr;
@@ -2829,5 +3029,9 @@ export default vueComponent(SettingsDialog);
     .admin-mail-actions {
         justify-content: flex-start;
     }
+}
+
+@media (max-width: 480px) {
+    .admin-cache-settings-grid {grid-template-columns: minmax(0, 1fr);}
 }
 </style>

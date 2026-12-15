@@ -111,7 +111,7 @@ function observeProfileSession(page) {
             loggingEnabled: false, opds: {enabled: true}, adminPassword: 'profile-toolbar-test', allowAnonymousAccess: true,
         });
         const dataDir = path.join(directory, 'data');
-        await fs.copy(path.resolve('dist/tmp/public'), path.join(dataDir, 'public'));
+        await fs.copy(path.join(require('../build/dist-dir'), 'tmp/public'), path.join(dataDir, 'public'));
         const port = await unusedPort(), base = `http://127.0.0.1:${port}`;
         child = spawn(process.execPath, [path.resolve('server'), `--data-dir=${dataDir}`, `--config=${library}/config.json`,
             `--lib-dir=${library}`, `--port=${port}`, '--host=127.0.0.1'], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
@@ -281,7 +281,8 @@ function observeProfileSession(page) {
         await darkMode.click();
         await page.locator('body.body--dark').waitFor();
         assert.equal(await darkMode.getAttribute('aria-pressed'), 'true');
-        await page.getByRole('button', {name: /Администрирование/}).click();
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Состояние сервера',exact:true}).click();
         const activity = page.getByRole('region', {name: 'Активность пользователей', exact: true});
         await activity.getByText('С последнего запуска сервера', {exact: true}).waitFor();
         const downloads = activity.locator('.admin-stat').filter({hasText: 'Скачано книг'}).locator('.admin-stat-value');
@@ -317,7 +318,9 @@ function observeProfileSession(page) {
         await pause(350);
         await page.screenshot({path: path.join(directory, 'admin-tasks.png')});
         await page.getByRole('button', {name: 'Закрыть задачи', exact: true}).click();
-        await page.getByRole('button', {name: 'Производительность', exact: true}).click();
+        await page.getByRole('button',{name:'Все разделы',exact:true}).click();
+        await page.getByRole('button',{name:'Производительность',exact:true}).click();
+        await page.locator('.performance-check > summary').click();
         const performancePanel = page.locator('.performance-panel');
         const testMode = performancePanel.getByLabel('Режим проверки',{exact:true});
         await testMode.selectOption('custom');
@@ -334,8 +337,8 @@ function observeProfileSession(page) {
         await performancePanel.getByRole('button', {name: 'Остановить', exact: true}).waitFor();
         assert.deepEqual(benchmarkOptions, {sourceId: 'browser-fixture', mode: 'custom', limits: {total: 3, images: 2, reviews: 1, conversions: 1}});
         await performancePanel.getByText(/Проверка своих значений.*40%/).waitFor();
-        const resources = performancePanel.locator('details').filter({has:page.getByText('Ресурсы и лимиты',{exact:true})});
-        await resources.locator('summary').click();
+        const resources = performancePanel.locator('details.performance-details').filter({has:page.getByText('Ресурсы и лимиты',{exact:true})});
+        await resources.locator(':scope > summary').click();
         const cpu = resources.getByText(/^CPU, ядер/);
         await cpu.waitFor();
         assert(!(await cpu.innerText()).includes('—'), 'CPU is computed from successive counter samples');
@@ -343,6 +346,8 @@ function observeProfileSession(page) {
         await performancePanel.screenshot({path: path.join(directory, 'performance-custom-run.png')});
         await performancePanel.getByRole('button', {name: 'Остановить', exact: true}).click();
         await runBenchmark.waitFor(); assert.equal(benchmarkState, 'cancelled');
+        await page.getByRole('button',{name:'Все разделы',exact:true}).click();
+        await page.getByRole('button',{name:'Интеграции',exact:true}).click();
         await page.getByRole('button', {name: /^Отправка книг/}).click();
         await page.getByRole('combobox', {name: 'IP-семейство Telegram', exact: true}).click();
         await page.getByRole('option', {name: 'Только IPv6', exact: true}).click();
@@ -358,7 +363,7 @@ function observeProfileSession(page) {
         await telegramSettings.getByRole('textbox', {name:'Пользователь прокси',exact:true}).fill('fixture-user');
         const proxyPassword = telegramSettings.getByLabel('Пароль прокси', {exact:true});
         await proxyPassword.fill('client-proxy-browser-fixture');
-        const testTelegram = telegramSettings.getByRole('button', {name:'Проверить',exact:true});
+        const testTelegram = telegramSettings.getByRole('button', {name:'Сохранить и проверить',exact:true});
         await testTelegram.click();
         await page.locator('.app-notification--success').getByText('Подключение к Telegram проверено', {exact:true}).waitFor();
         assert((await page.locator('.app-notification--success').innerText()).includes('@fixture_bot'));
@@ -398,6 +403,8 @@ function observeProfileSession(page) {
         await page.reload();
         await profileLogout(page).waitFor();
         await openSettings();
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Интеграции',exact:true}).click();
         await page.getByRole('button', {name: /^Отправка книг/}).click();
         await deliverySettings.getByText('Только IPv6', {exact: true}).waitFor();
         await telegramSettings.getByText('Прокси окружения сервера', {exact:true}).waitFor();
@@ -423,9 +430,9 @@ function observeProfileSession(page) {
         assert.equal(await saveSearch.count(), 0, 'Guests cannot save a search as a private shelf');
         await openProfile(page);
         await openSettings();
-        assert.equal(await page.getByRole('button', {name: /Администрирование/}).count(), 0, 'Guests cannot see administration');
+        assert.equal(await page.getByRole('tab', {name:'Управление сервером'}).count(), 0, 'Guests cannot see administration');
         assert.equal(await page.getByRole('button', {name:'Производительность',exact:true}).count(), 0);
-        assert.equal(await page.getByRole('heading', {name:'Управление библиотекой'}).count(), 0);
+        assert.equal(await page.locator('#settings-server').count(), 0);
         assert.equal(await page.getByRole('button', {name:/Внешний источник витрины/}).count(), 0);
         await page.getByRole('button', {name: 'OK', exact: true}).click();
         assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('inpx-web-profile-session') || '{}').profileAccessToken || ''), '');

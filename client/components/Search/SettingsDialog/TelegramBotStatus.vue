@@ -2,7 +2,7 @@
     <div class="telegram-status" aria-label="Состояние интерактивного бота">
         <template v-if="status">
             <p class="telegram-status__heading" :class="{'telegram-status__heading--error': status.state === 'error'}" role="status"><q-icon :name="status.state === 'error' ? 'la la-exclamation-circle' : 'lab la-telegram-plane'" size="22px" /><strong>{{ labels[status.state] || status.state }}</strong><span v-if="status.username"> · @{{ status.username }}</span></p>
-            <p class="telegram-status__scope">Это состояние приёма сообщений. Кнопка «Проверить» отдельно проверяет токен и подключение.</p><p v-if="status.error" role="alert" class="telegram-status__error">
+            <p class="telegram-status__scope">Здесь показан приём сообщений. Кнопка «Сохранить и проверить» проверяет токен и подключение.</p><p v-if="status.error" role="alert" class="telegram-status__error">
                 {{ status.error }}
             </p><p v-if="status.lastPollAt">
                 Последний успешный приём обновлений: {{ new Date(status.lastPollAt).toLocaleString('ru') }}
