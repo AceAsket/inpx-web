@@ -45,9 +45,9 @@ struct FacetSearch<'a> {
 }
 
 impl FacetSearch<'_> {
-    // At PREPARED_ORDER_MIN the candidate intersection cannot have stopped at
-    // the short-list threshold. Only omit checks the postings prove exactly.
-    fn proven_by_postings(&self) -> bool {
+    // Above SHORT_LIST all terms have been intersected. Matches from shorter
+    // roots still need to be verified against the original text.
+    fn can_use_postings(&self) -> bool {
         self.source_exact
             && self.comparisons.iter().all(|(field, name)| {
                 // Author labels also include individual co-authors.
@@ -56,10 +56,8 @@ impl FacetSearch<'_> {
                     && !name.matches("?")
             })
             && self.filters.iter().all(|filter| {
-                matches!(filter, Filter::Terms { field, terms }
-                    if matches!(field.as_str(), "author" | "title" | "series")
-                        && terms.iter().all(|[word, stem]|
-                            shorter_search_roots(word, stem).next().is_none()))
+                matches!(filter, Filter::Terms { field, .. }
+                    if matches!(field.as_str(), "author" | "title" | "series"))
             })
     }
 }
@@ -101,6 +99,7 @@ impl NameScope<'_> {
 pub(crate) type SearchOrders = VecDeque<(String, Arc<OnceCell<Arc<Vec<u32>>>>)>;
 const DIRECT_ROW_LIMIT: usize = 65_536;
 const PREPARED_ORDER_MIN: usize = 4_096;
+const SHORT_LIST: usize = 1_024;
 
 impl Search {
     fn with_restriction(
@@ -296,9 +295,16 @@ impl Catalogue {
         })
     }
 
-    fn search_candidates(&self, search: &Search) -> Result<Option<Vec<u32>>> {
+    fn search_candidates(
+        &self,
+        search: &Search,
+        mut ambiguous: Option<&mut HashSet<u32>>,
+    ) -> Result<Option<Vec<u32>>> {
         let mut candidates = self.extra_candidates(search)?;
-        if candidates.as_ref().is_some_and(|ids| ids.len() <= 1024) {
+        if candidates
+            .as_ref()
+            .is_some_and(|ids| ids.len() <= SHORT_LIST)
+        {
             let mut ids: Vec<_> = candidates
                 .take()
                 .expect("selected candidates")
@@ -316,7 +322,7 @@ impl Catalogue {
                 slot @ None => slot.insert(books),
             };
             // Rechecking a short list is cheaper than reading more posting lists.
-            selected.len() <= 1024
+            selected.len() <= SHORT_LIST
         };
         'indexed: {
             for (field, query) in &search.comparisons {
@@ -364,12 +370,30 @@ impl Catalogue {
                     let prefixes: Vec<_> = std::iter::once(prefix.as_str())
                         .chain(shorter.iter().map(String::as_str))
                         .collect();
-                    let books = self.lookup.browser_candidates(
+                    let mut books = HashSet::new();
+                    self.lookup.visit_name_candidates(
                         &self.lookup_generation,
                         Table::Word,
                         &prefixes,
                         |label| {
                             label.starts_with(&prefix) || shorter.iter().any(|root| root == label)
+                        },
+                        |_, label, _, _, ids| {
+                            let rows = ids.iter().copied().map(u32::from_le_bytes);
+                            if !label.starts_with(&prefix)
+                                && let Some(check) = ambiguous.as_deref_mut()
+                            {
+                                // Keep the side list bounded. Overflow falls back to
+                                // the ordinary full record checks below.
+                                for id in rows.clone() {
+                                    if check.len() > SHORT_LIST {
+                                        break;
+                                    }
+                                    check.insert(id);
+                                }
+                            }
+                            books.extend(rows);
+                            Ok(())
                         },
                     )?;
                     if narrow(books) {
@@ -484,10 +508,11 @@ impl Catalogue {
 
     fn ordered_books(&self, query: &Map<String, Value>, search: &Search) -> Result<Arc<Vec<u32>>> {
         let compute = || {
-            let mut candidates = self.search_candidates(search)?;
+            let mut ambiguous = HashSet::new();
+            let mut candidates = self.search_candidates(search, Some(&mut ambiguous))?;
             let mut plan = self.facet_search(
                 search,
-                candidates.as_ref().is_none_or(|ids| ids.len() > 1024),
+                candidates.as_ref().is_none_or(|ids| ids.len() > SHORT_LIST),
             )?;
             let check_record = !plan.filters.is_empty() || !plan.comparisons.is_empty();
             let size = plan.selected.as_ref().map_or(0, SelectedBooks::len);
@@ -514,11 +539,28 @@ impl Catalogue {
                     candidates = Some(ids);
                 }
             }
-            if let Some(ids) = &candidates
-                && ids.len() >= PREPARED_ORDER_MIN
-                && plan.proven_by_postings()
+            if let Some(ids) = &mut candidates
+                && ids.len() > SHORT_LIST
+                && ambiguous.len() <= SHORT_LIST
+                && plan.can_use_postings()
                 && let Some(order) = self.prepared_browse().and_then(|b| b.facet_order.as_ref())
             {
+                if !ambiguous.is_empty() {
+                    let check: Vec<_> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| ambiguous.contains(id))
+                        .collect();
+                    self.store
+                        .visit_search_rows(&self.generation, Some(&check), |id, bytes| {
+                            let row = serde_json::from_slice(bytes)?;
+                            if plan.filters.iter().all(|filter| filter.matches(&row)) {
+                                ambiguous.remove(&id);
+                            }
+                            Ok(())
+                        })?;
+                    ids.retain(|id| !ambiguous.contains(id));
+                }
                 let selected = SelectedBooks::from_postings(vec![ids], None);
                 // A query without del=0 may include deleted records. The prepared
                 // order covers active rows only, so prove coverage or fall back.
@@ -1329,7 +1371,7 @@ impl Catalogue {
         table: Table,
         term: &NameQuery,
     ) -> Result<HashMap<u32, bool>> {
-        let mut candidates = self.search_candidates(search)?;
+        let mut candidates = self.search_candidates(search, None)?;
         if candidates.is_none() && !term.matches("") {
             // Use the group's postings when metadata filters alone would scan the catalogue.
             let mut ids = Vec::new();

@@ -382,6 +382,38 @@ fn wide_text_pages_match_full_checks_for_copies_profiles_and_deleted_rows() -> R
 }
 
 #[test]
+fn mid_size_search_verifies_ambiguous_stems_and_preserves_page_order() -> Result<()> {
+    use std::fmt::Write as _;
+    let root = tempfile::tempdir()?;
+    let mut lines = String::new();
+    for i in 0..1800 {
+        // The last two titles both have the indexed stem "учен". Only one
+        // starts with "учениям". Neither may change the other matches.
+        let word = match i {
+            1798 => "Учениями",
+            1799 => "Учены",
+            _ => "Учениям",
+        };
+        writeln!(
+            lines,
+            "Анна:|sf:|Книга {word} {i}|Цикл|1|{i}|100|{i}|0|fb2|2024-01-01|ru|4|"
+        )?;
+    }
+    let input = source(root.path(), "books", &lines)?;
+    let catalog = files(root.path()).open_or_create(&[input], |_| Ok(()))?;
+    for offset in [0, 900, 1780] {
+        let mut query = json!({"title":"Книга Учениям","del":0,"offset":offset,"limit":30});
+        let indexed = catalog.browser_books(query.as_object().unwrap())?;
+        query["size"] = "0..".into();
+        let verified = catalog.browser_books(query.as_object().unwrap())?;
+        assert_eq!(indexed["totalFound"], 1799);
+        assert_eq!(indexed["totalFound"], verified["totalFound"]);
+        assert_eq!(indexed["found"], verified["found"]);
+    }
+    Ok(())
+}
+
+#[test]
 fn opds_pages_filter_before_sorting_and_isolate_profile_and_author() -> Result<()> {
     let root = tempfile::tempdir()?;
     let input = source(
