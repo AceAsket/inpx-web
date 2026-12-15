@@ -195,6 +195,12 @@ async function checkStandaloneBookCards(port, listAnnotations) {
         const xml = atom.body.toString();
         const nodes = validateXml(xml);
         assert(nodes.some(node => node.attributes.rel === 'http://opds-spec.org/acquisition'));
+        const hasImage = links => links.some(node => node.attributes.rel === 'http://opds-spec.org/image');
+        if ([0, 2, 3].includes(index)) {
+            // A completed FB2 description can prove absence. A missing member cannot.
+            assert.equal(!!card.images?.length, index === 3);
+            assert.equal(hasImage(nodes), index === 3);
+        }
         const document = new XmlParser();
         document.fromString(xml);
         const volume = book.position ? ' · Том ' + book.position : '';
@@ -214,6 +220,11 @@ async function checkStandaloneBookCards(port, listAnnotations) {
         assert.equal(preview.text('feed/entry/dc:issued') || '', listAnnotations && book.year || '');
         assert.equal(he.decode(preview.text('feed/entry/content') || ''), listAnnotations ? expected : seriesLine || '');
         assert(validateXml(search.body.toString()).some(node => node.attributes.rel === 'http://opds-spec.org/acquisition'));
+        if ([0, 2, 3].includes(index)) {
+            assert.equal(hasImage(validateXml(search.body.toString())), index === 3);
+            const refreshed = await rawRequest(port, '/opds/v2/title?' + new URLSearchParams({title:'=' + title}));
+            assert.equal(!!JSON.parse(refreshed.body).publications[0].images?.length, index === 3);
+        }
         const alternates = validateXml(search.body.toString()).filter(node => node.attributes.rel === 'alternate');
         assert.equal(alternates.length, 1);
         const [alternate] = alternates;

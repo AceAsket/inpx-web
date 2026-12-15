@@ -218,6 +218,38 @@ impl AnnotationCache {
         })
     }
 
+    // Only the detail route checks sidecar directories. A missing annotation
+    // or an incomplete FB2 prefix is never evidence of a missing cover.
+    pub fn confirmed_missing_cover(&self, book: &Book, sources: &[Source]) -> bool {
+        let Some(source) = book.source(sources).filter(|s| !s.remote) else {
+            return false;
+        };
+        if !book.ext.eq_ignore_ascii_case("fb2") {
+            return false;
+        }
+        let Ok(input) = open(book, sources) else {
+            return false;
+        };
+        let entry = self.input_entry(&input, "fb2");
+        if !entry
+            .try_lock()
+            .is_ok_and(|cached| matches!(&*cached, Cached::Ready(preview) if preview.no_cover))
+        {
+            return false;
+        }
+        let Ok(covers) =
+            crate::book_source::cover_inputs(&source.lib_dir, &book.folder, &book.file)
+        else {
+            return false;
+        };
+        covers.into_iter().all(|input| {
+            input.member.is_some_and(|name| {
+                crate::book_archive::input_directory(&input.path, input.file)
+                    .is_ok_and(|mut dir| !dir.has_image(&name))
+            })
+        })
+    }
+
     // Called only for a local FB2 after the separate cover lookup missed.
     // A missing annotation says nothing about the presence of a cover.
     pub(crate) fn extract_for_cover(
@@ -327,6 +359,10 @@ impl AnnotationCache {
         acquire: impl Fn() -> Result<P>,
         mut emit: impl FnMut(&str, OpdsPreview),
     ) -> Result<()> {
+        // A caller may explicitly request warm hits only. During an active
+        // request stop even metadata lookups when the client or deadline wins.
+        let cache_only = limits.stopped();
+        let expired = || !cache_only && limits.stopped();
         let mut folders = HashMap::new();
         for book in books {
             let (Some(format), Some(source)) = (preview_format(&book.ext), book.source(sources))
@@ -345,21 +381,81 @@ impl AnnotationCache {
                     format,
                 });
         }
+        // On network shares resolving every folder can consume the whole list
+        // budget. Names only prioritize work. Always recheck path and stamp.
+        let mut folders: Vec<_> = folders.into_iter().collect();
+        if limits.best_effort
+            && folders.len() > 1
+            && let Ok(entries) = self.entries.try_lock()
+        {
+            let warm: std::collections::HashSet<_> = entries
+                .iter()
+                .filter(|(_, entry)| {
+                    entry
+                        .try_lock()
+                        .is_ok_and(|v| matches!(&*v, Cached::Ready(_)))
+                })
+                .filter_map(|(key, _)| {
+                    key.member
+                        .as_deref()
+                        .or_else(|| key.path.file_name()?.to_str())
+                })
+                .collect();
+            folders.sort_by_cached_key(|(_, members)| {
+                !members
+                    .iter()
+                    .any(|member| warm.contains(member.name.as_str()))
+            });
+        }
         let mut archives = HashMap::new();
         let mut loose_pending = Vec::new();
         for ((root, name), members) in folders {
+            if expired() {
+                return Ok(());
+            }
             let Ok(folder) = Folder::resolve(root, name) else {
                 continue;
             };
             if folder.archived {
                 // Use canonical paths so ZIP-to-7z aliases share one open file too.
-                archives
-                    .entry(folder.path.clone())
-                    .or_insert_with(|| (folder, Vec::new()))
-                    .1
-                    .extend(members);
+                use std::collections::hash_map::Entry;
+                let (_, version, reads) = match archives.entry(folder.path.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let Ok(file) = folder.open_archive() else {
+                            continue;
+                        };
+                        let version = stamp(&file).ok();
+                        entry.insert((file, version, Vec::new()))
+                    }
+                };
+                for member in members {
+                    let entry = version
+                        .as_ref()
+                        .map(|version| {
+                            self.entry(Key {
+                                path: folder.path.clone(),
+                                member: Some(member.name.clone()),
+                                version: version.clone(),
+                                format: member.format,
+                            })
+                        })
+                        .unwrap_or_default();
+                    let Some(cached) = limits.lock(&entry) else {
+                        continue;
+                    };
+                    if cached.needs_read() {
+                        drop(cached);
+                        reads.push((member, entry));
+                    } else if let Some(data) = cached.result() {
+                        emit(member.uid, data);
+                    }
+                }
             } else {
                 for member in members {
+                    if expired() {
+                        return Ok(());
+                    }
                     let Ok(input) = folder.open(member.name) else {
                         continue;
                     };
@@ -380,40 +476,7 @@ impl AnnotationCache {
                 }
             }
         }
-        // Publish warm hits from both loose files and archives before waiting for I/O.
-        let mut archive_reads = Vec::new();
-        for (path, (folder, books)) in archives {
-            let Ok(file) = folder.open_archive() else {
-                continue;
-            };
-            let version = stamp(&file).ok();
-            let mut reads = Vec::new();
-            for member in books {
-                let entry = version
-                    .as_ref()
-                    .map(|version| {
-                        self.entry(Key {
-                            path: path.clone(),
-                            member: Some(member.name.clone()),
-                            version: version.clone(),
-                            format: member.format,
-                        })
-                    })
-                    .unwrap_or_default();
-                let Some(cached) = limits.lock(&entry) else {
-                    continue;
-                };
-                if cached.needs_read() {
-                    drop(cached);
-                    reads.push((member, entry));
-                } else if let Some(data) = cached.result() {
-                    emit(member.uid, data);
-                }
-            }
-            if !reads.is_empty() {
-                archive_reads.push((path, file, reads));
-            }
-        }
+        // All verified cache hits have been emitted before starting extraction.
         for (uid, input, format, entry) in loose_pending {
             if limits.stopped() {
                 break;
@@ -438,9 +501,12 @@ impl AnnotationCache {
         }
         let mut scan_limit = limits.solid_scan_limit;
         let stopped = || limits.stopped();
-        for (path, file, mut reads) in archive_reads {
+        for (path, (file, _, mut reads)) in archives {
             if stopped() {
                 break;
+            }
+            if reads.is_empty() {
+                continue;
             }
             let _permit = match acquire() {
                 Ok(permit) => permit,
@@ -740,6 +806,23 @@ mod tests {
         assert_eq!(full.len(), 3);
         assert_eq!(full["u1"].annotation, "Text 1");
         assert_eq!(full["u3"].annotation, "Text 3");
+        cancelled.store(false, Ordering::Relaxed);
+        let mut emitted = 0;
+        cache.visit_page_limited(
+            &books,
+            &sources,
+            &PagePreviewLimits {
+                cancelled: Some(&cancelled),
+                best_effort: true,
+                ..Default::default()
+            },
+            || Ok(()),
+            |_, _| {
+                emitted += 1;
+                cancelled.store(true, Ordering::Relaxed);
+            },
+        )?;
+        assert_eq!(emitted, 1);
         Ok(())
     }
 }

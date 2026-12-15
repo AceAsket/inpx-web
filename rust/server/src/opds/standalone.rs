@@ -82,6 +82,11 @@ struct Feed {
 
 type Previews = HashMap<String, OpdsPreview>;
 
+pub(crate) struct BookExtras<'a> {
+    pub detail: &'a dyn Fn(Value) -> Result<Previews>,
+    pub missing_cover: &'a dyn Fn(&str) -> bool,
+}
+
 // Keep the catalogue and its read guard out of the optional archive work.
 // The HTTP task owns the page so it can render even when a decoder is stuck.
 pub(crate) enum Reply {
@@ -258,7 +263,7 @@ impl Opds {
         grant: &Grant,
         reading: Option<&PublishedReading>,
         default_restriction: &GenreFilter,
-        detail_preview: impl FnOnce(Vec<Value>) -> Result<Previews>,
+        extras: BookExtras<'_>,
     ) -> Result<Reply> {
         let uri = request.uri();
         let (root, route, json) = self.route(uri.path());
@@ -291,7 +296,7 @@ impl Opds {
             profile: grant.scope.as_ref(),
             restriction,
         };
-        let rendered = match self.render(catalogue, &page, reading, detail_preview) {
+        let rendered = match self.render(catalogue, &page, reading, extras) {
             Err(failure) if failure.is::<shelves::Unavailable>() => {
                 return Ok(Reply::Ready(error(StatusCode::SERVICE_UNAVAILABLE)));
             }
@@ -344,7 +349,7 @@ impl Opds {
         guard: RwLockReadGuard<'_, Option<Catalogue>>,
         page: &Page<'_>,
         reading: Option<&PublishedReading>,
-        detail_preview: impl FnOnce(Vec<Value>) -> Result<Previews>,
+        extras: BookExtras<'_>,
     ) -> Result<Option<Reply>> {
         let catalogue = guard.as_ref().ok_or(shelves::Unavailable)?;
         if page.route == "/opensearch" && !page.json {
@@ -446,7 +451,7 @@ impl Opds {
         drop(guard);
         // Archive reads must happen after releasing the catalogue lock.
         if let Some(book) = detail {
-            feed.annotate(detail_preview(vec![book])?);
+            feed.annotate((extras.detail)(book)?);
         }
         let content_type = if is_book { ACQ_FEED } else { NAV };
         feed.links.extend([
@@ -484,6 +489,11 @@ impl Opds {
             fallback_cover: None,
         };
         if !page.json {
+            for entry in &mut feed.entries {
+                if let Some(book) = &mut entry.book {
+                    book.missing_cover = (extras.missing_cover)(&entry.uid);
+                }
+            }
             let media = if single_entry { ATOM_ENTRY } else { ATOM };
             let tolino = self.tolino;
             if !rows.is_empty() {
@@ -519,6 +529,12 @@ impl Opds {
                 .into_iter()
                 .skip((current - 1) * PAGE_SIZE)
                 .take(PAGE_SIZE)
+                .map(|mut entry| {
+                    if let Some(book) = &mut entry.book {
+                        book.missing_cover = (extras.missing_cover)(&entry.uid);
+                    }
+                    entry
+                })
                 .collect(),
             total,
             page: current,
@@ -746,6 +762,7 @@ fn entry(row: &Value, listing: bool) -> Entry {
             character.is_ascii_alphanumeric() || matches!(character, b'-' | b'_')
         }))
     .then(|| Book {
+        missing_cover: false,
         extension,
         series: series.into(),
         position,
@@ -972,7 +989,9 @@ fn render_atom(
         if let Some(edition) = book.book {
             let uid = urls::component(&book.uid);
             links.extend(acquisition(&context, &uid, &edition.extension));
-            links.push(context.cover_link(&uid));
+            if !edition.missing_cover {
+                links.push(context.cover_link(&uid));
+            }
             if !edition.series.is_empty() {
                 let mut line = format!("Серия: {}", edition.series);
                 if let Some(position) = edition.position {

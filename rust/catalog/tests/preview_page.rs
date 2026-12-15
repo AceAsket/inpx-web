@@ -5,7 +5,7 @@ use std::path::Path;
 
 use inpx_catalog::Result;
 use inpx_catalog::book_delivery::{Book, LocalBooks, cache_directory};
-use inpx_catalog::book_preview::AnnotationCache;
+use inpx_catalog::book_preview::{AnnotationCache, PagePreviewLimits};
 use inpx_catalog::legacy_library_files::Covers;
 use inpx_catalog::library_sources::Source;
 use serde_json::json;
@@ -105,6 +105,57 @@ fn archive_page_shares_permit_preserves_order_and_rechecks_replaced_files() -> R
         let hit = cache.read_page::<()>(&books, &sources, || panic!("cache hit used a slot"))?;
         assert_eq!(result, hit);
     }
+    Ok(())
+}
+
+#[test]
+fn list_emits_warm_archive_before_other_folders_and_checks_the_file_stamp() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sources = [Source {
+        kind: None,
+        id: "local".into(),
+        name: "Library".into(),
+        inpx: Default::default(),
+        inpx_file: Default::default(),
+        lib_dir: dir.path().to_owned(),
+        remote: false,
+        enabled: true,
+    }];
+    create_archive(dir.path(), "Warm annotation")?;
+    let mut books = Vec::<Book>::new();
+    for (folder, file) in [("other.zip", "b"), ("books.zip", "a")] {
+        books.push(serde_json::from_value(json!({
+            "_uid":file, "folder":folder, "file":file, "ext":"fb2"
+        }))?);
+    }
+    let cache = AnnotationCache::default();
+    let warm = cache.read_page(&books[1..], &sources, || Ok(()))?;
+    let other = dir.path().join("other.zip");
+    std::fs::copy(dir.path().join("books.zip"), &other)?;
+    let limits = PagePreviewLimits {
+        best_effort: true,
+        ..Default::default()
+    };
+    // At the time of the hit the other archive must not have been opened yet.
+    // Replacing it here makes its old member unavailable to the rest of the page.
+    let mut emitted = Vec::new();
+    cache.visit_page_limited(
+        &books,
+        &sources,
+        &limits,
+        || Ok(()),
+        |uid, value| {
+            if uid == "a" {
+                std::fs::remove_file(&other).unwrap();
+            }
+            emitted.push((uid.to_string(), value));
+        },
+    )?;
+    assert_eq!(emitted, [("a".to_string(), warm["a"].clone())]);
+    create_archive(dir.path(), "Completely different book")?;
+    let no_slots =
+        cache.read_page_limited(&books, &sources, &limits, || Err::<(), _>("busy".into()))?;
+    assert!(no_slots.is_empty());
     Ok(())
 }
 
@@ -377,6 +428,7 @@ fn missing_fb2_cover_and_empty_preview_share_one_read_in_either_order() -> Resul
     let preview = &local.previews;
     for (index, book) in books.iter().enumerate() {
         let rows = std::slice::from_ref(book);
+        assert!(!preview.confirmed_missing_cover(book, &sources));
         let web = || preview.read_web(&book.uid, Some(book), &sources);
         if index == 0 {
             assert!(preview.read_page(rows, &sources, || Ok(()))?.is_empty());
@@ -394,11 +446,21 @@ fn missing_fb2_cover_and_empty_preview_share_one_read_in_either_order() -> Resul
                 .is_empty()
         );
         let data = web();
+        assert!(preview.confirmed_missing_cover(book, &sources));
         assert_eq!(data["bookPreview"]["annotationStatus"], "empty");
         assert_eq!(data["bookPreview"]["keywords"], "test");
         assert_eq!(data["bookPreview"]["bookUid"], book.uid);
     }
     assert!(std::fs::read_dir(&cache)?.next().is_none());
+    // An external image takes precedence over a cached FB2 with no coverpage.
+    let external = dir.path().join("covers");
+    std::fs::create_dir(&external)?;
+    let mut sidecar = ZipWriter::new(File::create(external.join("books.zip"))?);
+    sidecar.start_file("second", SimpleFileOptions::default())?;
+    sidecar.write_all(b"external cover")?;
+    sidecar.finish()?;
+    assert!(!preview.confirmed_missing_cover(&books[1], &sources));
+    assert!(preview.confirmed_missing_cover(&books[0], &sources));
     // Missing covers must never suppress a download or a replacement archive.
     let book = &books[0];
     assert!(
@@ -423,6 +485,7 @@ fn missing_fb2_cover_and_empty_preview_share_one_read_in_either_order() -> Resul
         xml
     );
     let web = preview.read_web("alias", Some(book), &sources);
+    assert!(!preview.confirmed_missing_cover(book, &sources));
     assert_eq!(web["bookPreview"]["bookUid"], "alias");
     assert_eq!(web["bookPreview"]["publishedYear"], "1998");
     Ok(())

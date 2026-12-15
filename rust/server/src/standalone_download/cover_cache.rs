@@ -65,6 +65,15 @@ impl Default for CoverCache {
 }
 
 impl CoverCache {
+    pub(super) fn missing(&self, generation: u64, uid: &str) -> bool {
+        self.rows.iter().any(|e| {
+            e.generation == generation
+                && e.uid == uid
+                && e.file.is_none()
+                && e.stored.elapsed() < MISSING_TTL
+        })
+    }
+
     pub(super) fn get(&mut self, generation: u64, uid: &str) -> Option<Option<CoverFile>> {
         let now = Instant::now();
         let index = self
@@ -194,9 +203,12 @@ mod tests {
         let mut cache = CoverCache::default();
         let epoch = cache.epoch;
         cache.put(epoch, 1, "book", None);
+        assert!(cache.missing(1, "book"));
+        assert!(!cache.missing(2, "book"));
         assert!(matches!(cache.get(1, "book"), Some(None)));
         assert!(cache.get(2, "book").is_none());
         cache.rows[0].stored -= MISSING_TTL;
+        assert!(!cache.missing(1, "book"));
         assert!(cache.get(1, "book").is_none());
         cache.clear();
         cache.put(epoch, 1, "book", None);

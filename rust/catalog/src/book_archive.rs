@@ -1390,16 +1390,13 @@ impl SevenZip {
         };
         let limit = initial_seven_zip_memory_kib();
         match decode(limit) {
+            // A listing must not allocate a 256 MiB PPMd dictionary for a
+            // speculative annotation. Leave the slot pending. Explicit book
+            // requests can still use the serialized large decoder below.
+            Err(sevenz_rust2::Error::MaxMemLimited { .. }) if optional => return Ok(()),
             Err(sevenz_rust2::Error::MaxMemLimited { .. }) => {
                 let result = {
-                    let _guard = if optional {
-                        let Ok(guard) = LARGE_DECODER.try_lock() else {
-                            return Ok(());
-                        };
-                        guard
-                    } else {
-                        LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner())
-                    };
+                    let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
                     decode(LARGE_DECODER_KIB)
                 };
                 crate::standalone_catalogue::collect_unused_memory();
@@ -1499,6 +1496,32 @@ mod tests {
         let invalid = dir.path().join("file");
         fs::write(&invalid, b"").unwrap();
         assert!(stage(Some(&invalid)).is_err());
+    }
+
+    #[test]
+    fn optional_preview_skips_large_decoder_without_blocking_explicit_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("books.7z");
+        fs::write(&path, nested_epubs()).unwrap();
+        let members = [("one.epub", "epub")];
+        let old_limit = BLOCK_LIMIT_KIB.replace(32);
+        let mut budget = u64::MAX;
+        visit_preview_members_limited(
+            &path,
+            File::open(&path).unwrap(),
+            &members,
+            Some(&mut budget),
+            &|| false,
+            |_, _| panic!("the list must skip blocks requiring the large decoder"),
+        )
+        .unwrap();
+        let mut read = false;
+        visit_preview_members(&path, File::open(&path).unwrap(), &members, |_, result| {
+            read = result.is_ok();
+        })
+        .unwrap();
+        BLOCK_LIMIT_KIB.set(old_limit);
+        assert!(read);
     }
 
     #[test]

@@ -77,6 +77,8 @@ struct Description {
 
 #[derive(Deserialize)]
 struct Book {
+    #[serde(skip)]
+    missing_cover: bool,
     extension: String,
     series: String,
     position: Option<f64>,
@@ -413,7 +415,7 @@ fn publication(entry: Entry, context: &Context) -> Publication {
                 links.push(link);
             }
         }
-        if images.is_empty() && context.fallback_cover.unwrap_or(true) {
+        if images.is_empty() && !book.missing_cover && context.fallback_cover.unwrap_or(true) {
             let mut cover = context.cover_link(&uid);
             cover.rel = None;
             images.push(cover);

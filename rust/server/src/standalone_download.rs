@@ -794,6 +794,33 @@ impl Downloads {
         })
     }
 
+    pub(super) fn missing_cover(&self, generation: u64, uid: &str) -> bool {
+        self.recent_covers
+            .lock()
+            .expect("cover cache")
+            .missing(generation, uid)
+    }
+
+    pub(super) fn check_detail_cover(&self, generation: u64, book: &Book, sources: &[Source]) {
+        let epoch = {
+            let mut cache = self.recent_covers.lock().expect("cover cache");
+            if cache.get(generation, &book.uid).is_some() {
+                return;
+            }
+            cache.epoch
+        };
+        if self
+            .local_books
+            .previews
+            .confirmed_missing_cover(book, sources)
+        {
+            let mut cache = self.recent_covers.lock().expect("cover cache");
+            if cache.get(generation, &book.uid).is_none() {
+                cache.put(epoch, generation, &book.uid, None);
+            }
+        }
+    }
+
     pub(crate) fn cover(
         &self,
         uid: &str,

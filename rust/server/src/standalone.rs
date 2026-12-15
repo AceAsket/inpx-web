@@ -112,6 +112,7 @@ struct State {
     assets: Assets,
     legacy: legacy_http::Routes,
     opds_slots: Arc<Semaphore>,
+    opds_list_workers: Arc<Semaphore>,
     access: Access,
     socket: socket::Socket,
     events: events::Events,
@@ -483,6 +484,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         assets,
         legacy: legacy_http::Routes::new(prefix),
         opds_slots: Arc::new(Semaphore::new(8)),
+        opds_list_workers: Arc::new(Semaphore::new(2)),
         access,
         socket,
         events: events::Events::new(),
@@ -626,17 +628,30 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     }
 }
 
+// List annotations are optional. A direct book request still reads full metadata.
+const OPDS_LIST_PREVIEW_BUDGET: Duration = Duration::from_millis(250);
+
 // A synchronous filesystem read or decompression cannot always be interrupted.
 // Only the bounded preview worker waits for it. Publish each hit independently.
 async fn list_previews(
+    workers: &Arc<Semaphore>,
     budget: Duration,
     cancelled: Arc<AtomicBool>,
     read: impl FnOnce(&PagePreviewLimits<'_>, &mut dyn FnMut(&str, OpdsPreview)) + Send + 'static,
 ) -> HashMap<String, OpdsPreview> {
+    // Slow network filesystems can outlive the response. Bound those workers
+    // separately so an optional annotation cannot block catalogue navigation.
+    let Ok(permit) = workers.clone().try_acquire_owned() else {
+        return HashMap::new();
+    };
     let deadline = Instant::now() + budget;
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = cancelled.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return;
+        }
         let scan_mib = if inpx_catalog::book_archive::is_low_memory_mode() {
             32
         } else {
@@ -664,6 +679,7 @@ async fn list_previews(
 
 #[tokio::test]
 async fn list_deadline_returns_partial_results_while_decoder_is_busy() {
+    let workers = Arc::new(Semaphore::new(1));
     let stop = Arc::new(AtomicBool::new(false));
     let (release, wait) = std::sync::mpsc::channel();
     let hit = OpdsPreview {
@@ -673,13 +689,35 @@ async fn list_deadline_returns_partial_results_while_decoder_is_busy() {
     let expected = hit.clone();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        list_previews(Duration::from_millis(100), stop.clone(), move |_, emit| {
-            emit("warm", hit.clone());
-            let _ = wait.recv_timeout(Duration::from_secs(3));
-            emit("late", hit);
-        }),
+        list_previews(
+            &workers,
+            Duration::from_millis(100),
+            stop.clone(),
+            move |_, emit| {
+                emit("warm", hit.clone());
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+                emit("late", hit);
+            },
+        ),
     )
     .await;
+    assert_eq!(workers.available_permits(), 0);
+    let skipped = list_previews(
+        &workers,
+        OPDS_LIST_PREVIEW_BUDGET,
+        Arc::new(AtomicBool::new(false)),
+        |_, emit| {
+            emit(
+                "unexpected",
+                OpdsPreview {
+                    annotation: "busy".into(),
+                    published_year: None,
+                },
+            )
+        },
+    )
+    .await;
+    assert!(skipped.is_empty());
     let _ = release.send(());
     assert_eq!(result.unwrap(), HashMap::from([("warm".into(), expected)]));
     assert!(stop.load(Ordering::Relaxed));
@@ -1209,7 +1247,7 @@ impl State {
             let Ok(permit) = self.opds_slots.clone().try_acquire_owned() else {
                 return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
             };
-            use crate::opds::standalone::Reply;
+            use crate::opds::standalone::{BookExtras, Reply};
             use std::ops::ControlFlow::{Break, Continue};
             struct CancelOnDrop(Arc<AtomicBool>);
             impl Drop for CancelOnDrop {
@@ -1259,33 +1297,43 @@ impl State {
                 };
                 let catalogue = state.index.catalogue.read().expect("open catalogue");
                 let sources = state.index.sources();
+                let generation = state.index.generation();
                 match opds.serve(
                     &request,
                     catalogue,
                     &grant,
                     reading.as_ref(),
                     &default_restriction,
-                    |rows| {
-                        let books: Vec<_> = rows
-                            .into_iter()
-                            .filter_map(|row| serde_json::from_value(row).ok())
-                            .collect();
-                        let limits = PagePreviewLimits {
-                            cancelled: Some(&detail_cancelled),
-                            ..Default::default()
-                        };
-                        state.downloads.local_books.previews.read_page_limited(
-                            &books,
-                            &sources,
-                            &limits,
-                            || {
-                                let slot = tokio::runtime::Handle::current()
-                                    .block_on(state.socket.previews.take())
-                                    .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
-                                let permit = state.resources.acquire(resources::Kind::Archives)?;
-                                Ok((slot, permit))
-                            },
-                        )
+                    BookExtras {
+                        missing_cover: &|uid| state.downloads.missing_cover(generation, uid),
+                        detail: &|row| {
+                            let Ok(book) = serde_json::from_value(row) else {
+                                return Ok(HashMap::new());
+                            };
+                            let limits = PagePreviewLimits {
+                                cancelled: Some(&detail_cancelled),
+                                ..Default::default()
+                            };
+                            let result = state.downloads.local_books.previews.read_page_limited(
+                                std::slice::from_ref(&book),
+                                &sources,
+                                &limits,
+                                || {
+                                    let slot = tokio::runtime::Handle::current()
+                                        .block_on(state.socket.previews.take())
+                                        .ok_or(std::io::Error::from(
+                                            std::io::ErrorKind::TimedOut,
+                                        ))?;
+                                    let permit =
+                                        state.resources.acquire(resources::Kind::Archives)?;
+                                    Ok((slot, permit))
+                                },
+                            )?;
+                            state
+                                .downloads
+                                .check_detail_cover(generation, &book, &sources);
+                            Ok(result)
+                        },
                     },
                 ) {
                     Ok(Reply::Ready(response)) => Break(response),
@@ -1303,39 +1351,42 @@ impl State {
                 Err(_) => return Ok(error(StatusCode::INTERNAL_SERVER_ERROR)),
             };
             let state = self.clone();
-            let previews = list_previews(Duration::from_secs(4), cancelled, move |limits, emit| {
-                // A slow read keeps its admission permit even after HTTP has returned.
-                let _permit = permit;
-                let books: Vec<_> = rows
-                    .into_iter()
-                    .filter_map(|row| serde_json::from_value(row).ok())
-                    .collect();
-                let _ = state.downloads.local_books.previews.visit_page_limited(
-                    &books,
-                    &sources,
-                    limits,
-                    || {
-                        let remaining = limits
-                            .deadline
-                            .unwrap()
-                            .saturating_duration_since(Instant::now());
-                        let slot = tokio::runtime::Handle::current()
-                            .block_on(tokio::time::timeout(
-                                remaining,
-                                state.socket.previews.take(),
-                            ))
-                            .ok()
-                            .flatten()
-                            .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
-                        let archive = state
-                            .resources
-                            .try_archive()
-                            .ok_or(std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
-                        Ok((slot, archive))
-                    },
-                    emit,
-                );
-            })
+            let previews = list_previews(
+                &self.opds_list_workers,
+                OPDS_LIST_PREVIEW_BUDGET,
+                cancelled,
+                move |limits, emit| {
+                    let books: Vec<_> = rows
+                        .into_iter()
+                        .filter_map(|row| serde_json::from_value(row).ok())
+                        .collect();
+                    let _ = state.downloads.local_books.previews.visit_page_limited(
+                        &books,
+                        &sources,
+                        limits,
+                        || {
+                            let remaining = limits
+                                .deadline
+                                .unwrap()
+                                .saturating_duration_since(Instant::now());
+                            let slot = tokio::runtime::Handle::current()
+                                .block_on(tokio::time::timeout(
+                                    remaining,
+                                    state.socket.previews.take(),
+                                ))
+                                .ok()
+                                .flatten()
+                                .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+                            let archive = state
+                                .resources
+                                .try_archive()
+                                .ok_or(std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
+                            Ok((slot, archive))
+                        },
+                        emit,
+                    );
+                },
+            )
             .await;
             return Ok(
                 finish(previews).unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR))
