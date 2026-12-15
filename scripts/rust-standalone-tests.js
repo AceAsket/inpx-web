@@ -4201,6 +4201,7 @@ async function verifyReaderBookHttp(binary, root) {
         const endpoint = `${protectedServer.url}/reader/reader-book?uid=${encodeURIComponent(uid)}`;
         const noAccess = await rawGet(endpoint, {'accept-encoding': 'identity'});
         assert.equal(noAccess.status, 401);
+        assert.equal((await rawGet(endpoint + '&image=0&version=test', {})).status, 401);
         assert.equal(JSON.parse(noAccess.body.toString('utf8')).error, 'need_access_token');
 
         const cookie = await browserCookie(protectedServer.url);
@@ -4394,6 +4395,7 @@ async function verifyProfileGenreFilters(binary, root) {
         const kidHttpHeaders = {cookie: kidClient.cookie, 'x-inpx-profile-token': kidLogin.profileAccessToken};
         assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
         assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
+        assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(eroticaUid)}&image=0&version=test`, {headers: kidHttpHeaders})).status, 403);
         assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
         assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
         assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);

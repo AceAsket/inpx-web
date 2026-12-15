@@ -360,17 +360,26 @@ pub(crate) fn visit_images(
     file: File,
     names: &[String],
     limit: u64,
-    mut write: impl FnMut(usize, Vec<u8>) -> Result<()>,
+    write: impl FnMut(usize, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     // Missing or damaged optional image archives must not hide the book.
     let Ok(mut directory) = input_directory(path, file) else {
         return Ok(());
     };
+    visit_image_entries(&mut directory, names, limit, write)
+}
+
+pub(crate) fn visit_image_entries(
+    directory: &mut Directory<impl Read + Seek>,
+    names: &[String],
+    limit: u64,
+    mut write: impl FnMut(usize, Vec<u8>) -> Result<()>,
+) -> Result<()> {
     let members: Vec<_> = names.iter().map(|name| (name.as_str(), "image")).collect();
     let failed = std::cell::Cell::new(false);
     let mut result = Ok(());
     visit_members(
-        &mut directory,
+        directory,
         &members,
         None,
         &|| failed.get(),
@@ -1002,6 +1011,42 @@ fn zip_member_index<R: Read + Seek>(
 }
 
 impl<R: Read + Seek> Directory<R> {
+    // Never inflate a solid 7z block just to lay out an illustration.
+    pub(crate) fn image_header(&mut self, name: &str) -> Option<Vec<u8>> {
+        if !matches!(self, Self::Zip(..)) {
+            return None;
+        }
+        let legacy = legacy_zip_name(name);
+        let mut read = |key: &str| {
+            self.read(key, legacy.as_deref(), |_, reader| {
+                let mut prefix = Vec::new();
+                reader.take(256).read_to_end(&mut prefix)?;
+                Ok(prefix)
+            })
+        };
+        match read(name) {
+            Err(Failure::Missing) => read(&name.replace('/', "\\")).ok(),
+            result => result.ok(),
+        }
+    }
+
+    // A card only needs the central directory. Opening each individual member
+    // here would turn a metadata request into hundreds of seeks on a NAS.
+    pub(crate) fn has_image(&mut self, name: &str) -> bool {
+        match self {
+            Self::Zip(zip, decoded) => {
+                let legacy = legacy_zip_name(name);
+                zip_member_index(zip, decoded, name, legacy.as_deref()).is_some()
+                    || zip_member_index(zip, decoded, &name.replace('/', "\\"), legacy.as_deref())
+                        .is_some()
+            }
+            Self::SevenZip(_, seven) => seven.names.get(name).is_some_and(|&index| {
+                let entry = &seven.archive.files[index];
+                regular_7z(entry) && entry.has_stream
+            }),
+        }
+    }
+
     fn check_member(&mut self, member: &str, legacy: Option<&str>) -> Extraction<()> {
         let regular = match self {
             Self::Zip(archive, decoded) => {

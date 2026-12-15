@@ -15,6 +15,9 @@ use crate::book_archive::Failure;
 use crate::fb2_prepare::js_space;
 use crate::{Result, book_cache};
 
+mod card;
+pub(crate) use card::ReaderImages;
+
 #[path = "reader_speech.rs"]
 mod speech;
 pub use speech::{SpeechMode, SpeechPart, speech_anchor_key};
@@ -157,6 +160,7 @@ pub struct BookInfoResponse {
     annotation_meta: Option<Value>,
     content_version: Option<String>,
     gallery_count: Option<usize>,
+    lazy_images: Option<Vec<card::Illustration>>,
     card: bool,
 }
 
@@ -170,6 +174,7 @@ impl BookInfoResponse {
             annotation_meta: None,
             content_version: None,
             gallery_count: None,
+            lazy_images: None,
             card,
         }
     }
@@ -199,7 +204,11 @@ impl Serialize for BookInfoBody<'_> {
                     })
                     .collect()
             });
-            let mut map = serializer.serialize_map(Some(10))?;
+            let mut map =
+                serializer.serialize_map(Some(10 + usize::from(inner.lazy_images.is_some())))?;
+            if let Some(images) = &inner.lazy_images {
+                map.serialize_entry("lazyImages", images)?;
+            }
             map.serialize_entry("annotationMeta", &inner.annotation_meta)?;
             map.serialize_entry("book", &inner.book)?;
             map.serialize_entry("contentVersion", &inner.content_version)?;
@@ -284,6 +293,7 @@ impl Document {
             annotation_meta,
             content_version: Some(version),
             gallery_count,
+            lazy_images: None,
             card,
         }
     }
@@ -426,40 +436,61 @@ impl Document {
         self.root.children("binary").filter(move |node| {
             let id = node.attr("id");
             let mime = node.attr("content-type").to_ascii_lowercase();
-            !id.is_empty()
+            gallery_id(id)
                 && id != cover
-                && id.encode_utf16().count() <= 128
-                && !id
-                    .chars()
-                    .any(|c| c <= ' ' || "\u{7f}<>\u{22}'&\\".contains(c))
                 && (mime.starts_with("image/") || mime == "application/octet-stream")
         })
     }
 
     pub fn gallery(&self) -> Value {
-        let mut images = Vec::new();
+        self.embedded_gallery().response()
+    }
+
+    fn embedded_gallery(&self) -> Gallery {
+        let mut gallery = Gallery::default();
         let mut seen = HashSet::new();
-        let mut omitted = 0;
-        let mut size = 0;
         for node in self.images() {
             let id = node.attr("id");
             if !seen.insert(id) {
                 continue;
             }
             if seen.len() > GALLERY_LIMIT {
-                omitted += 1;
+                gallery.omitted += 1;
                 break;
             }
-            if let Some(image) =
-                decode_image(node).filter(|image| size + image.bytes.len() <= GALLERY_BYTES)
-            {
-                size += image.bytes.len();
-                images.push(json!({"id":id,"contentType":image.content_type,"data":STANDARD.encode(&image.bytes)}));
-            } else {
-                omitted += 1;
-            }
+            gallery.add(id, decode_image(node));
         }
-        json!({"images":images,"limited":omitted>0,"omitted":omitted})
+        gallery
+    }
+}
+
+fn gallery_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.encode_utf16().count() <= 128
+        && !id
+            .chars()
+            .any(|c| c <= ' ' || "\u{7f}<>\u{22}'&\\".contains(c))
+}
+
+#[derive(Default)]
+struct Gallery {
+    images: Vec<Value>,
+    omitted: usize,
+    size: usize,
+}
+
+impl Gallery {
+    fn add(&mut self, id: &str, image: Option<Image>) {
+        if let Some(image) = image.filter(|image| self.size + image.bytes.len() <= GALLERY_BYTES) {
+            self.size += image.bytes.len();
+            self.images.push(json!({"id":id,"contentType":image.content_type,"data":STANDARD.encode(&image.bytes)}));
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    fn response(self) -> Value {
+        json!({"images":self.images,"limited":self.omitted>0,"omitted":self.omitted})
     }
 }
 
@@ -564,19 +595,23 @@ fn push_base64_chunk(encoded: &mut String, text: &str, maximum: usize) {
 }
 
 fn scan_cover_bytes(input: impl BufRead) -> Result<CoverScan> {
+    scan_binary(input, None, COVER_LIMIT)
+}
+
+fn scan_binary(input: impl BufRead, id: Option<&str>, limit: usize) -> Result<CoverScan> {
     let mut reader = Reader::from_reader(input);
     let mut buf = Vec::with_capacity(4096);
     let mut depth = 0usize;
     let mut root_seen = false;
-    let mut desc_state = 0u8;
+    let mut desc_state = if id.is_some() { 2u8 } else { 0u8 };
     let mut ti_state = 0u8;
     let mut cp_state = 0u8;
     let mut img_seen = false;
-    let mut cover_id: Option<String> = None;
+    let mut cover_id = id.map(str::to_owned);
     let mut early_binary = false;
     let mut capturing_binary = false;
     let mut encoded = String::new();
-    let maximum = COVER_LIMIT.div_ceil(3) * 4;
+    let maximum = limit.div_ceil(3) * 4;
 
     loop {
         buf.clear();
@@ -600,7 +635,7 @@ fn scan_cover_bytes(input: impl BufRead) -> Result<CoverScan> {
                         STANDARD
                             .decode(&encoded)
                             .ok()
-                            .filter(|bytes| bytes.len() <= COVER_LIMIT)
+                            .filter(|bytes| bytes.len() <= limit)
                     };
                     return Ok(CoverScan::Found(decoded));
                 }
@@ -820,7 +855,16 @@ fn parse(xml: &str) -> Result<Document> {
 }
 
 fn parse_reader(input: impl BufRead) -> Result<Document> {
+    parse_document(input, false, None)
+}
+
+fn parse_document(
+    input: impl BufRead,
+    metadata_only: bool,
+    mut spans: Option<&mut Vec<std::ops::Range<u64>>>,
+) -> Result<Document> {
     let mut reader = Reader::from_reader(input);
+    let mut binary_start = 0;
     let mut buf = Vec::with_capacity(4096);
     let mut stack = Vec::<Element>::new();
     let mut root = None;
@@ -828,11 +872,37 @@ fn parse_reader(input: impl BufRead) -> Result<Document> {
     let mut has_text = false;
     loop {
         buf.clear();
+        let start = reader.buffer_position();
         let event = reader
             .read_event_into(&mut buf)
             .map_err(|_| Failure::Unsupported)?;
         if reader.buffer_position() > MAX_BYTES {
             return Err(Failure::Limit.into());
+        }
+        if metadata_only
+            && stack.len() == 2
+            && stack[1].name == "binary"
+            && matches!(
+                event,
+                Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)
+            )
+        {
+            // Retain at most a small header for sizing embedded illustrations.
+            if text_buf.len() < 344 {
+                let chunk = match &event {
+                    Event::Text(raw) => raw.as_ref(),
+                    Event::CData(raw) => raw.as_ref(),
+                    _ => "",
+                };
+                text_buf.extend(
+                    chunk
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .take(344 - text_buf.len()),
+                );
+                has_text = !text_buf.is_empty();
+            }
+            continue;
         }
         match event {
             Event::Text(raw) => {
@@ -862,11 +932,30 @@ fn parse_reader(input: impl BufRead) -> Result<Document> {
                         if stack.len() >= 128 {
                             return Err(Failure::Limit.into());
                         }
-                        stack.push(Element::from_start(&raw)?);
+                        let node = Element::from_start(&raw)?;
+                        if stack.len() == 1 && node.name == "binary" {
+                            binary_start = start;
+                        }
+                        stack.push(node);
                     }
-                    Event::Empty(raw) => attach(&mut root, &mut stack, Element::from_start(&raw)?)?,
+                    Event::Empty(raw) => {
+                        let node = Element::from_start(&raw)?;
+                        if stack.len() == 1
+                            && node.name == "binary"
+                            && let Some(index) = &mut spans
+                        {
+                            index.push(start..reader.buffer_position());
+                        }
+                        attach(&mut root, &mut stack, node)?;
+                    }
                     Event::End(_) => {
                         let element = stack.pop().ok_or(Failure::Unsupported)?;
+                        if stack.len() == 1
+                            && element.name == "binary"
+                            && let Some(index) = &mut spans
+                        {
+                            index.push(binary_start..reader.buffer_position());
+                        }
                         attach(&mut root, &mut stack, element)?;
                     }
                     Event::CData(text) => {

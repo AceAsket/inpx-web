@@ -146,6 +146,200 @@ fn corrupt_directory_backs_off_until_the_archive_is_replaced() -> Result<()> {
 }
 
 #[test]
+fn illustrated_card_and_bounded_gallery_do_not_prepare_a_download() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = cache_directory(dir.path())?;
+    let covers = Covers::new(dir.path(), &json!({}), 1, std::time::Duration::from_secs(5));
+    let source = Source {
+        kind: None,
+        id: "local".into(),
+        name: "Library".into(),
+        inpx: Default::default(),
+        inpx_file: Default::default(),
+        lib_dir: dir.path().to_owned(),
+        remote: false,
+        enabled: true,
+    };
+    let row = json!({"_uid":"u","folder":"books.zip","file":"823809","ext":"fb2","size":100});
+    let book: Book = serde_json::from_value(row.clone())?;
+    let mut zip = ZipWriter::new(File::create(dir.path().join("books.zip"))?);
+    zip.start_file("823809.fb2", SimpleFileOptions::default())?;
+    write!(
+        zip,
+        r##"<FictionBook xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><book-title>Тест</book-title></title-info></description><body><section><title><p>Глава</p></title><p>Текст</p><image l:href="#missing"/><image l:href="#000"/>"##
+    )?;
+    for i in 0..183 {
+        write!(zip, r##"<image l:href="#{i:03}"/>"##)?;
+    }
+    zip.write_all(b"</section></body></FictionBook>")?;
+    zip.finish()?;
+    let images = dir.path().join("images");
+    std::fs::create_dir(&images)?;
+    let mut zip = ZipWriter::new(File::create(images.join("books.zip"))?);
+    for i in 0..183 {
+        zip.start_file(format!("823809/{i:03}"), SimpleFileOptions::default())?;
+        zip.write_all(b"\x89PNG\r\n\x1a\n")?;
+        zip.write_all(&[i])?;
+    }
+    zip.finish()?;
+    let local = LocalBooks::default();
+    let card = serde_json::to_value(local.fb2_card(&cache, &book, &source, row.clone())?)?;
+    let info = &card["bookInfo"];
+    assert_eq!(info["galleryCount"], 18);
+    assert_eq!(info["annotationMeta"]["stats"]["images"], 183);
+    assert_eq!(info["contents"][0]["title"], "Глава");
+    assert!(!info["fb2"].to_string().contains("binary"));
+    assert!(
+        local
+            .fb2_embedded_cover(&cache, &book, &source, &covers)?
+            .is_none()
+    );
+    let gallery = local.fb2_gallery(&cache, &book, &source, &covers)?;
+    assert_eq!(gallery["images"].as_array().unwrap().len(), 18);
+    assert_eq!(gallery["images"][0]["id"], "000");
+    assert_eq!(gallery["images"][17]["id"], "017");
+    assert_eq!(gallery["limited"], true);
+    let response = serde_json::to_value(local.fb2_reader(
+        &cache,
+        &book,
+        &source,
+        row.clone(),
+        "cover".into(),
+    )?)?;
+    let reader = &response["bookInfo"];
+    assert_eq!(reader["lazyImages"].as_array().unwrap().len(), 183);
+    assert_eq!(reader["cover"], "");
+    assert_eq!(reader["contents"], info["contents"]);
+    assert_eq!(reader["annotationMeta"], info["annotationMeta"]);
+    assert!(!reader["fb2"].to_string().contains("binary"));
+    let version = reader["contentVersion"].as_str().unwrap();
+    let image = |slot| local.fb2_image(&cache, &book, &source, &covers, version, slot);
+    assert_eq!(image(0)?.unwrap().bytes[8], 0);
+    assert!(image(183)?.is_none());
+    local.release_idle();
+    assert_eq!(image(182)?.unwrap().bytes[8], 182);
+    assert_eq!(std::fs::read_dir(&cache)?.count(), 0);
+    let full = local.prepare(&cache, &book, &source, &covers, None)?;
+    let xml = std::fs::read_to_string(full.reader_file(&cache, "fb2")?)?;
+    assert_eq!(xml.matches("<binary ").count(), 183);
+    std::fs::remove_file(images.join("books.zip"))?;
+    assert!(image(0)?.is_none());
+    let changed = serde_json::to_value(local.fb2_card(&cache, &book, &source, row)?)?;
+    assert_eq!(changed["bookInfo"]["galleryCount"], 0);
+    assert_ne!(
+        changed["bookInfo"]["contentVersion"],
+        info["contentVersion"]
+    );
+    Ok(())
+}
+
+#[test]
+fn lazy_plain_reader_reuses_the_extraction_until_source_change_or_idle() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = cache_directory(dir.path())?;
+    let source = Source {
+        kind: None,
+        id: "local".into(),
+        name: "Library".into(),
+        inpx: Default::default(),
+        inpx_file: Default::default(),
+        lib_dir: dir.path().to_owned(),
+        remote: false,
+        enabled: true,
+    };
+    let row = json!({"_uid":"plain","folder":"books.zip","file":"a","ext":"fb2"});
+    let book: Book = serde_json::from_value(row.clone())?;
+    let local = LocalBooks::default();
+    let open = || local.fb2_reader(&cache, &book, &source, row.clone(), String::new());
+    create_archive(dir.path(), "First edition")?;
+    let first = serde_json::to_value(open()?)?;
+    assert_eq!(first["bookInfo"]["lazyImages"], json!([]));
+    let first_file = std::fs::read_dir(&cache)?.next().unwrap()?.path();
+    assert_eq!(serde_json::to_value(open()?)?, first);
+    assert!(first_file.join("book").is_file());
+    assert_eq!(std::fs::read_dir(&cache)?.count(), 1);
+    create_archive(dir.path(), "Second edition with a new annotation")?;
+    let changed = serde_json::to_value(open()?)?;
+    assert_ne!(
+        first["bookInfo"]["contentVersion"],
+        changed["bookInfo"]["contentVersion"]
+    );
+    assert!(
+        changed["bookInfo"]["fb2"]
+            .to_string()
+            .contains("Second edition")
+    );
+    local.release_idle();
+    assert_eq!(std::fs::read_dir(&cache)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn lazy_embedded_fb2_keeps_only_referenced_images_and_reserves_their_size() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir()?;
+    let cache = cache_directory(dir.path())?;
+    let covers = Covers::new(dir.path(), &json!({}), 1, std::time::Duration::from_secs(5));
+    let source = Source {
+        kind: None,
+        id: "local".into(),
+        name: "Library".into(),
+        inpx: Default::default(),
+        inpx_file: Default::default(),
+        lib_dir: dir.path().to_owned(),
+        remote: false,
+        enabled: true,
+    };
+    let row = json!({"_uid":"u","folder":"books.zip","file":"1","ext":"fb2"});
+    let book: Book = serde_json::from_value(row.clone())?;
+    let mut zip = ZipWriter::new(File::create(dir.path().join("books.zip"))?);
+    zip.start_file("1.fb2", SimpleFileOptions::default())?;
+    let png = include_bytes!("../../../client/assets/reader-icon-192.png");
+    let encoded = STANDARD.encode(png);
+    write!(
+        zip,
+        r##"<FictionBook><description/><body><section><image href="#pic"/><image href="#pic"/></section></body>
+        <binary id="empty"/><binary id="unused">Zg==</binary><binary id="pic" content-type="image/png"><![CDATA[{encoded}]]></binary></FictionBook>"##
+    )?;
+    zip.finish()?;
+    let local = LocalBooks::default();
+    let value =
+        serde_json::to_value(local.fb2_reader(&cache, &book, &source, row, String::new())?)?;
+    let info = &value["bookInfo"];
+    assert_eq!(
+        info["lazyImages"],
+        json!([{"id":"pic","width":192,"height":192}])
+    );
+    assert!(!info["fb2"].to_string().contains("binary"));
+    let version = info["contentVersion"].as_str().unwrap();
+    let image = local
+        .fb2_image(&cache, &book, &source, &covers, version, 0)?
+        .unwrap();
+    assert_eq!(image.bytes, png);
+    let staged = std::fs::read_dir(&cache)?.next().unwrap()?.path();
+    assert_eq!(
+        local
+            .fb2_image(&cache, &book, &source, &covers, version, 0)?
+            .unwrap()
+            .bytes,
+        png
+    );
+    assert!(staged.join("book").is_file());
+    local.release_idle();
+    assert!(!staged.exists());
+    assert_eq!(
+        local
+            .fb2_image(&cache, &book, &source, &covers, version, 0)?
+            .unwrap()
+            .bytes,
+        png
+    );
+    local.release_idle();
+    assert_eq!(std::fs::read_dir(&cache)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn missing_fb2_cover_and_empty_preview_share_one_read_in_either_order() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cache = cache_directory(dir.path())?;

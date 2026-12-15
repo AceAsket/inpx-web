@@ -526,6 +526,11 @@ async function testReaderHighlightsDisambiguateRepeatedPhrasesAndPages() {
     const docText = `${page0} ${page1}`;
     const baseOffsets = computePagedHighlightBaseOffsets(docText, [page0, page1]);
     assert.deepEqual(baseOffsets, [0, page0.length + 1]);
+    const streamed = {};
+    computePagedHighlightBaseOffsets(docText, [page0], streamed);
+    computePagedHighlightBaseOffsets(docText, [''], streamed);
+    assert.deepEqual(computePagedHighlightBaseOffsets(docText, [page1], streamed),
+        computePagedHighlightBaseOffsets(docText, [page0, '', page1]));
 
     const localOnPage1 = page1.indexOf('Повторяемая цитата');
     const globalOnPage1 = baseOffsets[1] + localOnPage1;

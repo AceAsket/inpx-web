@@ -882,6 +882,8 @@ class Api {
             await this._configFetchPromise;
         if (options.signal?.aborted)
             throw options.signal.reason || new Error('Запрос отменён');
+        if (options.image && !this.usesReaderBookHttp())
+            throw new Error('Иллюстрация недоступна');
         if (!this.usesReaderBookHttp())
             return await this.request({action: 'get-book-info', bookUid, readerOnly: true}, 300, options);
 
@@ -895,6 +897,21 @@ class Api {
             this.readerBookRequests.delete(controller);
             options.signal?.removeEventListener('abort', abort);
         }
+    }
+
+    waitForReaderImageRetry(delay, signal) {
+        return new Promise((resolve, reject) => {
+            const abort = () => {
+                clearTimeout(timer);
+                reject(signal.reason || new Error('Запрос отменён'));
+            };
+            const timer = setTimeout(() => {
+                signal?.removeEventListener('abort', abort);
+                resolve();
+            }, delay);
+            if (signal?.aborted) abort();
+            else signal?.addEventListener('abort', abort, {once: true});
+        });
     }
 
     async requestReaderBookHttp(bookUid, options) {
@@ -920,7 +937,14 @@ class Api {
                 headers['x-inpx-user-id'] = currentUserId;
 
             const base = String(config.rootPathStatic || '').replace(/\/+$/, '');
-            const response = await fetch(`${base}/reader-book?uid=${encodeURIComponent(String(bookUid ?? ''))}`, {
+            let url = `${base}/reader-book?uid=${encodeURIComponent(String(bookUid ?? ''))}`;
+            if (options.image) {
+                const {version, slot} = options.image;
+                url += `&image=${slot}&version=${encodeURIComponent(version)}`;
+            } else if (options.lazyImages && config.clientApi?.features?.includes('readerLazyImages')) {
+                url += '&images=lazy';
+            }
+            const response = await fetch(url, {
                 method: 'GET',
                 credentials: 'same-origin',
                 cache: 'no-store',
@@ -933,6 +957,17 @@ class Api {
             if (this.profileSigningOut)
                 throw new Error('Выполняется выход из профиля');
 
+            if (options.image) {
+                // Retry a busy image queue silently, never open a dialog for each illustration.
+                if ((response.status === 503 || response.status === 429) && retryCount < 2) {
+                    await response.body?.cancel();
+                    await this.waitForReaderImageRetry(++retryCount * 250, options.signal);
+                    continue;
+                }
+                if (!response.ok || !response.headers.get('content-type')?.startsWith('image/'))
+                    throw new Error('Иллюстрация недоступна');
+                return await response.blob();
+            }
             const result = await response.json().catch(() => null);
             if (options.signal?.aborted)
                 throw options.signal.reason || new Error('Запрос отменён');

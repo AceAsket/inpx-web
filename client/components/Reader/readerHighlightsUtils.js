@@ -147,11 +147,13 @@ export function extractHighlightPlainText(html = '', lineBreaks = null) {
     return collectHighlightTextMap(host, lineBreaks).text;
 }
 
-export function computePagedHighlightBaseOffsets(documentText = '', pageTexts = []) {
+// A streaming layout appends pages. Resume where the last batch ended, including
+// the search cursor for repeated text and pages containing only an image.
+export function computePagedHighlightBaseOffsets(documentText = '', pageTexts = [], state = {}) {
     const doc = String(documentText || '');
-    const starts = [];
-    let searchFrom = 0;
-    let estimatedOffset = 0;
+    const starts = state.offsets || [];
+    let searchFrom = state.searchFrom || 0;
+    let estimatedOffset = state.estimatedOffset || 0;
 
     for (let index = 0; index < pageTexts.length; index += 1) {
         const pageText = String(pageTexts[index] || '');
@@ -193,6 +195,7 @@ export function computePagedHighlightBaseOffsets(documentText = '', pageTexts = 
         estimatedOffset = Math.max(estimatedOffset, foundAt + pageText.length + 1);
     }
 
+    Object.assign(state, {offsets: starts, searchFrom, estimatedOffset});
     return starts;
 }
 
@@ -502,17 +505,15 @@ function hasMarkedCharacter(charMap, matchStart, matchEnd) {
     return false;
 }
 
+export function isReaderHighlight(item) {
+    return !!(item?.id && normalizeHighlightColor(item.color) && String(item.excerpt || '').trim().length >= 2);
+}
+
 export function applyHighlightsToHtml(html = '', bookmarks = [], context = {}) {
     if (!html || !Array.isArray(bookmarks) || !bookmarks.length || typeof document === 'undefined')
         return html;
 
-    const active = bookmarks.filter((item) => {
-        if (!item || !item.id)
-            return false;
-        const color = normalizeHighlightColor(item.color);
-        const excerpt = String(item.excerpt || '').trim();
-        return Boolean(color && excerpt.length >= 2);
-    });
+    const active = bookmarks.filter(isReaderHighlight);
     if (!active.length)
         return html;
 

@@ -44,6 +44,54 @@ async function testProfileLogoutClearsCredentialsAndStopsOldPageWrites() {
     assert.equal(calls.length, 1, 'A cached reader must not save private progress into the guest profile on page unload');
 }
 
+async function testReaderLazyImageNegotiationAndCredentials() {
+    const urls = [];
+    const {value} = api(async(url, options) => {
+        urls.push(url);
+        assert.equal(options.headers['x-inpx-profile-token'], 'admin-session');
+        assert.equal(options.cache, 'no-store');
+        assert.equal(options.redirect, 'error');
+        if (url.includes('&image='))
+            return new Response('png', {headers: {'content-type': 'image/png'}});
+        return Response.json({bookInfo: {}});
+    });
+    const features = ['readerBookHttp'];
+    value.$store.state.config.clientApi = {features};
+    await value.getReaderBook('book', {lazyImages: true});
+    features.push('readerLazyImages');
+    await value.getReaderBook('book', {lazyImages: true});
+    const blob = await value.getReaderBook('book', {image: {version: 'v:1', slot: 0}});
+    assert.equal(await blob.text(), 'png');
+    assert.deepEqual(urls, ['/reader-book?uid=book', '/reader-book?uid=book&images=lazy', '/reader-book?uid=book&image=0&version=v%3A1']);
+    assert.equal(value.readerBookRequests.size, 0);
+}
+
+async function testReaderImageRetriesOnlyWhileBusyAndVisible() {
+    let calls = 0;
+    let status = 503;
+    const {value} = api(async() => {
+        calls++;
+        if (calls === 3 && status === 503)
+            return new Response('png', {headers: {'content-type': 'image/png'}});
+        return new Response('', {status});
+    });
+    value.$store.state.config.clientApi = {features: ['readerBookHttp', 'readerLazyImages']};
+    const image = {version: 'v:1', slot: 1};
+    assert.equal(await (await value.getReaderBook('book', {image})).text(), 'png');
+    assert.equal(calls, 3);
+    status = 403;
+    await assert.rejects(value.getReaderBook('book', {image}), /недоступна/);
+    assert.equal(calls, 4);
+    status = 429;
+    const controller = new AbortController();
+    const aborted = assert.rejects(value.getReaderBook('book', {image, signal: controller.signal}), /AbortError/);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    controller.abort();
+    await aborted;
+    assert.equal(calls, 5);
+    assert.equal(value.readerBookRequests.size, 0);
+}
+
 async function testReaderHttpRequestsAbortOnNavigationAndLogout() {
     const signals = [];
     const {value, calls} = api(async(url, {signal}) => {
@@ -166,4 +214,4 @@ async function testReopeningGuestAccessDismissesActiveRequiredLogin() {
 
 module.exports = [testInitialUiDefaultsWaitForConfigAndPreserveManualSettings, testReopeningGuestAccessDismissesActiveRequiredLogin, testProfileLogoutClearsCredentialsAndStopsOldPageWrites, testFailedLogoutRetainsSessionAndSsoCannotPretendToSignOut,
     testLateConfigCannotRestoreAdminAfterLogout, testLogoutButtonWaitsForRevocationAndReportsFailure,
-    testReaderHttpRequestsAbortOnNavigationAndLogout];
+    testReaderLazyImageNegotiationAndCredentials, testReaderImageRetriesOnlyWhileBusyAndVisible, testReaderHttpRequestsAbortOnNavigationAndLogout];

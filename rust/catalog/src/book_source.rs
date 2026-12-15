@@ -79,6 +79,27 @@ pub(crate) fn sidecar_inputs(
     if folder.is_empty() {
         return Ok((vec![], vec![]));
     }
+    let (root, archive) = asset_location(library, folder, book)?;
+    Ok((
+        asset_inputs(&root, &archive, file, "covers")?,
+        asset_inputs(&root, &archive, file, "images")?,
+    ))
+}
+
+pub(crate) fn image_inputs(
+    library: &Path,
+    folder: &str,
+    file: &str,
+    book: &Input,
+) -> io::Result<Vec<Input>> {
+    if folder.is_empty() {
+        return Ok(vec![]);
+    }
+    let (root, archive) = asset_location(library, folder, book)?;
+    asset_inputs(&root, &archive, file, "images")
+}
+
+fn asset_location(library: &Path, folder: &str, book: &Input) -> io::Result<(PathBuf, PathBuf)> {
     let root = library.canonicalize()?;
     let archive = if book.member.is_some() {
         book.path.clone()
@@ -86,10 +107,7 @@ pub(crate) fn sidecar_inputs(
         let folder = relative(folder)?;
         archive_location(&root, &folder)?.unwrap_or_else(|| root.join(folder))
     };
-    Ok((
-        asset_inputs(&root, &archive, file, "covers")?,
-        asset_inputs(&root, &archive, file, "images")?,
-    ))
+    Ok((root, archive))
 }
 
 fn asset_inputs(root: &Path, archive: &Path, file: &str, kind: &str) -> io::Result<Vec<Input>> {

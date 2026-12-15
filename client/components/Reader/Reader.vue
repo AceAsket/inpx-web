@@ -1459,6 +1459,7 @@
                 <div class="reader-dialog-body" :class="{'reader-dialog-body--annotation': contentsPanelView === 'annotation'}">
                     <div
                         v-if="contentsPanelView === 'annotation'"
+                        :ref="setDialogAnnotation"
                         class="reader-html reader-annotation-html"
                         :style="readerAnnotationStyle"
                         @click="handleReaderAnnotationClick"
@@ -1862,6 +1863,7 @@
 import vueComponent from '../vueComponent.js';
 import Fb2Parser from '../../../server/core/fb2/Fb2Parser';
 import readerContent from '../../../server/core/fb2/ReaderContent';
+import ReaderLazyImages from './readerLazyImages';
 import cloneDeep from 'lodash/cloneDeep';
 import debounce from 'lodash/debounce';
 import isEqual from 'lodash/isEqual';
@@ -1883,6 +1885,7 @@ import * as readerSpeechUtils from './readerSpeechUtils';
 import {
     HIGHLIGHT_COLORS,
     applyHighlightsToHtml,
+    isReaderHighlight,
     computePagedHighlightBaseOffsets,
     extractHighlightPlainText,
     highlightColorMeta,
@@ -2409,6 +2412,7 @@ class Reader {
 
     activated() {
         this.readerActive = true;
+        this.scheduleBindReaderImageListeners();
         this.cacheReaderBackground();
     }
 
@@ -3678,17 +3682,19 @@ class Reader {
     getPagedHighlightState() {
         const pages = this.pagedPages || [];
         const html = this.readerHtml || '';
-        const cache = this._pagedHighlightBaseOffsetsCache;
-        if (cache && cache.pages === pages && cache.html === html && cache.length === pages.length)
-            return cache;
-
-        const lineBreaks = new Set();
-        const docText = extractHighlightPlainText(html, lineBreaks);
-        const pageTexts = pages.map((page) => extractHighlightPlainText(page?.html || ''));
-        const offsets = computePagedHighlightBaseOffsets(docText, pageTexts);
-        const next = {pages, html, length: pages.length, offsets, docText, lineBreaks};
-        this._pagedHighlightBaseOffsetsCache = next;
-        return next;
+        let cache = this._pagedHighlightBaseOffsetsCache;
+        // The layout builder only appends to this array. Reflow replaces it.
+        if (!cache || cache.pages !== pages || cache.html !== html || cache.offsets.length > pages.length) {
+            const lineBreaks = new Set();
+            const docText = cache?.html === html ? cache.docText : extractHighlightPlainText(html, lineBreaks);
+            cache = {pages, html, offsets: [], docText, lineBreaks: cache?.html === html ? cache.lineBreaks : lineBreaks};
+            this._pagedHighlightBaseOffsetsCache = cache;
+        }
+        if (cache.offsets.length < pages.length) {
+            const added = pages.slice(cache.offsets.length).map(page => extractHighlightPlainText(page?.html || ''));
+            computePagedHighlightBaseOffsets(cache.docText, added, cache);
+        }
+        return cache;
     }
 
     getPagedHighlightBaseOffsets() {
@@ -3711,15 +3717,17 @@ class Reader {
         if (!page)
             return '';
 
-        const highlightState = this.getPagedHighlightState();
         let html = page.html || '';
-        html = applyHighlightsToHtml(html, this.bookmarks, {
-            paged: true,
-            baseOffset: Number(highlightState.offsets[pageIndex]) || 0,
-            sectionId: String(page.sectionId || '').trim(),
-            documentText: highlightState.docText || '',
-            documentLineBreaks: highlightState.lineBreaks,
-        });
+        if (this.bookmarks.some(isReaderHighlight)) {
+            const highlightState = this.getPagedHighlightState();
+            html = applyHighlightsToHtml(html, this.bookmarks, {
+                paged: true,
+                baseOffset: Number(highlightState.offsets[pageIndex]) || 0,
+                sectionId: String(page.sectionId || '').trim(),
+                documentText: highlightState.docText || '',
+                documentLineBreaks: highlightState.lineBreaks,
+            });
+        }
         const activeResult = this.searchResults[this.currentSearchResultIndex];
         if (this.searchQuery.trim() && activeResult?.pageIndex === pageIndex)
             html = this.highlightHtmlMatches(html, this.searchQuery);
@@ -4409,6 +4417,9 @@ class Reader {
             return;
 
         this.readerHomeLoading = true;
+        this._pagedHighlightBaseOffsetsCache = null;
+        this._lazyImages?.disconnect();
+        this._lazyImages = null;
         this.error = '';
         this.loading = false;
         this.bookPreparing = false;
@@ -6114,6 +6125,14 @@ class Reader {
         this._handleDelegatedReaderClick = null;
     }
 
+    setDialogAnnotation(element) {
+        // QDialog renders this slot outside the page and can update without
+        // triggering the reader's updated hook.
+        if (this._dialogAnnotation === element) return;
+        this._dialogAnnotation = element;
+        if (this.readerActive) this.scheduleBindReaderImageListeners();
+    }
+
     scheduleBindReaderImageListeners() {
         if (this.bindImageListenersFrame || typeof requestAnimationFrame !== 'function')
             return;
@@ -6127,6 +6146,7 @@ class Reader {
         if (typeof window === 'undefined' || !this.$refs || !this.$refs.page)
             return;
 
+        if (this.readerActive) this._lazyImages?.sync(this.$refs.page, this._dialogAnnotation);
         const images = this.$refs.page.getElementsByTagName('img');
         for (let i = 0; i < images.length; i++) {
             const img = images[i];
@@ -8428,12 +8448,12 @@ class Reader {
     createReaderImageHtml(image) {
         if (!image) return '';
         const {index, src, width, height, pending} = image;
-        const anchor = this.normalizeReaderImageAnchor(src.slice(0, 225));
+        const anchor = image.slot != null ? `fb2-image-${image.slot}` : this.normalizeReaderImageAnchor(src.slice(0, 225));
         // Page layouts store the size and image reference. The visible page supplies the source.
         const dimensions = width && height
             ? ` data-reader-image-sized style="--reader-image-width:${width}px;--reader-image-ratio:${width / height}"`
             : (pending ? ' data-reader-image-pending' : '');
-        return `<img data-reader-image="${index}" data-reader-image-anchor="${this.escapeHtml(anchor)}"${dimensions} class="reader-inline-image" alt="fb2-image">`;
+        return `<img data-reader-image="${index}" data-reader-image-anchor="${this.escapeHtml(anchor)}"${dimensions} class="reader-inline-image" alt="${image.slot != null ? '' : 'fb2-image'}">`;
     }
 
     hydrateReaderImages(html) {
@@ -8441,6 +8461,7 @@ class Reader {
         return html.replace(/<img data-reader-image="(\d+)"/g, (tag, index) => {
             // The image source was validated while reading the FB2 binary.
             const src = this.readerImageSources[index];
+            if (Number.isInteger(src)) return `${tag} data-reader-lazy="${src}"`;
             return src ? `${tag} src="${src}"` : tag;
         });
     }
@@ -8735,6 +8756,8 @@ class Reader {
         book = {},
         fb2 = '',
         cover = '',
+        lazyImages,
+        contentVersion,
         stateResponse = {},
     } = {}) {
         const loadJobId = this.readerLoadJobId;
@@ -8753,7 +8776,19 @@ class Reader {
         const imageMap = this.extractImageMap(parser);
         await Promise.all([this.prepareReaderImages(imageMap, loadJobId), this.isPagedMode ? coverSizePromise : null]);
         if (loadJobId !== this.readerLoadJobId) return;
-        this.readerImageSources = Array.from(imageMap.values(), image => image.src);
+        if (Array.isArray(lazyImages) && lazyImages.length && contentVersion) {
+            const uid = this.bookUid;
+            const api = this.$root.api;
+            this._lazyImages = new ReaderLazyImages((slot, signal) =>
+                api.getReaderBook(uid, {signal, image: {version: contentVersion, slot}}));
+            lazyImages.forEach(({id, width, height}, slot) => {
+                if (!id || imageMap.has(id)) return;
+                const sized = Number.isInteger(width) && width > 0 && width <= 65536
+                    && Number.isInteger(height) && height > 0 && height <= 65536;
+                imageMap.set(id, {index: imageMap.size, slot, width: sized ? width : 640, height: sized ? height : 480});
+            });
+        }
+        this.readerImageSources = Array.from(imageMap.values(), image => image.slot ?? image.src);
         this.readerAnnotationHtml = this.hydrateReaderImages(this.buildReaderAnnotationHtml(
             imageMap,
             (fb2Info.titleInfo && fb2Info.titleInfo.annotation) || []
@@ -8819,6 +8854,7 @@ class Reader {
     }
 
     cancelReaderLoad() {
+        this._lazyImages?.disconnect();
         this.clearPagedOrientation();
         this.readerLoadJobId++;
         this.readerRequestController?.abort();
@@ -8837,6 +8873,9 @@ class Reader {
 
     async loadReader() {
         if (!this.readerSourceKey) return;
+        this._pagedHighlightBaseOffsetsCache = null;
+        this._lazyImages?.disconnect();
+        this._lazyImages = null;
         this.clearPagedOrientation();
         const loadJobId = ++this.readerLoadJobId;
         this.readerRequestController?.abort();
@@ -8966,7 +9005,7 @@ class Reader {
                 let bookResponse, stateResponseRaw;
                 try {
                     [bookResponse, stateResponseRaw] = await Promise.all([
-                        api.getReaderBook(bookUid, {signal}),
+                        api.getReaderBook(bookUid, {signal, lazyImages: typeof IntersectionObserver === 'function'}),
                         api.getReaderState(bookUid, {signal, suppressProfileLogin: true}).catch(() => null),
                     ]);
                 } finally {
@@ -8986,6 +9025,8 @@ class Reader {
                     book: (info.book || {}),
                     fb2: info.fb2 || '',
                     cover: info.cover || '',
+                    lazyImages: info.lazyImages,
+                    contentVersion: info.contentVersion,
                     stateResponse,
                 });
             }
@@ -13072,6 +13113,10 @@ export default vueComponent(Reader);
 .reader-html :deep(img[data-reader-image-sized]) {
     width: min(var(--reader-image-width), 100%, 680px);
     aspect-ratio: var(--reader-image-ratio);
+}
+
+.reader-html :deep(img[data-reader-lazy]) {
+    object-fit: contain;
 }
 
 .reader-body--paged .reader-html :deep(img[data-reader-image-sized]) {

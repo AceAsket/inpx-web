@@ -29,10 +29,16 @@ pub(super) async fn serve(
     request: Request<Incoming>,
     admission: Admission,
 ) -> Response<Body> {
-    let uid = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-        .find(|(key, _)| key == "uid")
-        .map(|(_, value)| value.into_owned())
-        .unwrap_or_default();
+    let query = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes());
+    let param = |name: &str| {
+        query
+            .clone()
+            .find(|(key, _)| key == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    let uid = param("uid").unwrap_or_default();
+    let lazy = param("images").as_deref() == Some("lazy");
+    let image = param("image");
     let gzip = crate::assets::accepts_gzip(request.headers());
     let headers = request.headers().clone();
     let check = state.clone();
@@ -75,13 +81,50 @@ pub(super) async fn serve(
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy");
     };
     let state = state.clone();
+    if let Some(image) = image {
+        let version = param("version").unwrap_or_default();
+        let Ok(slot) = image.parse::<usize>() else {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_image");
+        };
+        if version.is_empty() || version.len() > 128 {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_version");
+        }
+        return match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            state
+                .downloads
+                .reader_image(
+                    &uid,
+                    &state.index.catalogue,
+                    &state.index.sources(),
+                    &version,
+                    slot,
+                )
+                .map_err(|error| book_info_failure(error.as_ref()))
+        })
+        .await
+        {
+            Ok(Ok(Some(image))) => {
+                let mut response = Response::builder()
+                    .header(header::CONTENT_TYPE, image.content_type)
+                    .header(header::CONTENT_LENGTH, image.bytes.len())
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .body(body(Bytes::from(image.bytes)))
+                    .expect("valid reader image");
+                standalone_access::private(response.headers_mut());
+                response
+            }
+            Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, "image_not_found"),
+            Ok(Err((status, message))) => json_error(status, &message),
+            Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "image_unavailable"),
+        };
+    }
     let prepared = tokio::task::spawn_blocking(move || {
         let loaded = state.downloads.book_info_stream(
             &uid,
             &state.index.catalogue,
             &state.index.sources(),
-            false,
-            true,
+            crate::standalone_download::BookRequest::Reader { lazy },
         );
         match loaded {
             Ok(Some(mut value)) => {

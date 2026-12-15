@@ -216,12 +216,14 @@ struct LocalEntry {
 #[derive(Default)]
 pub struct LocalBooks {
     shards: [Mutex<VecDeque<LocalEntry>>; 32],
+    pub(crate) reader_images: crate::reader_document::ReaderImages,
     pub previews: crate::book_preview::AnnotationCache,
 }
 
 impl LocalBooks {
     pub fn release_idle(&self) {
         self.previews.release_idle();
+        self.reader_images.release_idle();
         for shard in &self.shards {
             if let Ok(mut entries) = shard.try_lock() {
                 *entries = VecDeque::new();

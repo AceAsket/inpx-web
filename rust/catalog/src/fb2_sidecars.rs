@@ -14,7 +14,7 @@ use crate::reader_document::Image;
 
 // Keep full-sized illustrations in the downloaded book. The gallery applies
 // its own thumbnail and response limits when it reads the prepared document.
-const ASSET_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const ASSET_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct Layout {
