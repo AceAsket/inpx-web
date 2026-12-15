@@ -133,6 +133,35 @@ async function checkCatalogLanguagePersistence(browser, base) {
     } finally {await context.close();}
 }
 
+async function checkRandomBook(page, base) {
+    await page.goto(base + '/#/books?lang=el&ext=fb2&genre=prose');
+    await page.locator('.library-shell__random-btn').click();
+    const dialog = page.locator('[data-dialog-kind="random-book"]');
+    const title = dialog.locator('.random-book__title');
+    const choose = async(label, value) => {
+        await dialog.locator('.q-select').filter({hasText: label}).click();
+        await page.getByRole('option', {name: value, exact: true}).click();
+    };
+    assert.equal(await title.innerText(), 'Ελληνικό');
+    await choose('Оценка', 'Только 5 ★');
+    await dialog.getByText(/Подходящих книг не найдено/).waitFor();
+    await choose('Оценка', 'От 4 ★');
+    await choose('Поступление', 'За 7 дней');
+    await dialog.getByText(/Добавлена /).waitFor();
+    assert.equal(await title.innerText(), 'Ελληνικό');
+    await dialog.getByRole('button', {name:'Сбросить'}).click();
+    await dialog.locator('.random-book__pool').filter({hasText:/\d{3}/}).waitFor();
+    const previous = await title.innerText();
+    await dialog.getByRole('button', {name:'Другую книгу'}).click();
+    await page.waitForFunction(text => document.querySelector('.random-book__title')?.innerText !== text, previous);
+    await page.setViewportSize({width:320,height:568});
+    for (const selector of ['.dialog-body', '.dialog-footer']) {
+        assert(await dialog.locator(selector).evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    }
+    await dialog.getByRole('button', {name:'Закрыть окно'}).click();
+    assert.equal(new URLSearchParams(page.url().split('?').pop()).get('lang'), 'el');
+}
+
 async function fixture(directory) {
     await fs.ensureDir(directory);
     const entries = [
@@ -646,7 +675,6 @@ async function fixture(directory) {
             await page.setViewportSize({width:1440,height:1000});
             await page.goto(base+'/#/profile');
             await page.getByRole('button',{name:/^Профили и личные настройки/}).click();
-            await page.locator('.profile-card--current').getByRole('button',{name:'Настройки',exact:true}).click();
             const preference=page.getByRole('switch',{name:'Персональные рекомендации',exact:true});
             await preference.waitFor();assert.equal(await preference.getAttribute('aria-checked'),String(!enabled));
             await preference.click();const replies=profilePreferenceReplies.length;
@@ -655,11 +683,11 @@ async function fixture(directory) {
             assert(profilePreferenceReplies.slice(replies).includes(enabled),'The saved profile preference is returned by the server');
             await page.reload();
             await page.getByRole('button',{name:/^Профили и личные настройки/}).click();
-            await page.locator('.profile-card--current').getByRole('button',{name:'Настройки',exact:true}).click();
             await preference.waitFor();assert.equal(await preference.getAttribute('aria-checked'),String(enabled));
             await preference.scrollIntoViewIfNeeded();await screenshot('profile-recommendations-'+enabled+'-1440');
             await page.getByRole('button',{name:'Закрыть',exact:true}).click();
         }
+        await checkRandomBook(page, base);
         assert.deepEqual(errors, []);
         assert.deepEqual(invalidBookRequests, [], 'Deactivated book pages must not reload with an empty UID');
         assert.deepEqual(inactiveReaderRequests, [], 'A cached reader must not prepare documents while another page is active');

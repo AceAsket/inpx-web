@@ -4263,7 +4263,7 @@ async function verifyProfileGenreFilters(binary, root) {
     ];
     const rows = books.map(book => [
         book.author, book.genre, book.title, '', '0', book.id, String(Buffer.byteLength(book.body)),
-        book.id, '0', 'fb2', '2026-10-10', 'ru', '0', '',
+        book.id, '0', 'fb2', '2026-10-10', 'ru', book.id === '1' ? '4' : '5', '',
     ].join('\x04')).join('\n') + '\n';
     await fs.writeFile(join(library, 'genres.inpx'), await zip([
         ['collection.info', 'Жанровый фильтр\n'],
@@ -4511,6 +4511,16 @@ async function verifyProfileGenreFilters(binary, root) {
             ...adminAuth,
         });
         assert(adminRandom.book && adminRandom.totalCandidates >= 3);
+        const combined = {ext: 'epub|fb2', lang: 'ru,en', genre: 'sf,children', librate: 5, date: '2026-10-10,2026-10-10'};
+        const rated = await adminClient.send('catalog-random-book', {options: {filters: combined}, ...adminAuth});
+        assert.equal(rated.book?._uid, byTitle['Книга звёзд']);
+        assert.equal(rated.totalCandidates, 1);
+        const tooOld = await adminClient.send('catalog-random-book', {
+            options: {filters: {...combined, date: '2026-10-11,2026-10-31'}}, ...adminAuth,
+        });
+        assert.equal(tooOld.totalCandidates, 0);
+        const restrictedRating = await kidClient.send('catalog-random-book', {options: {filters: {librate: 5}}, ...kidAuth});
+        assert.equal(restrictedRating.totalCandidates, 0);
         const kidTryPreset = await kidClient.send('save-genre-filter-preset', {
             preset: {name: 'Взлом', mode: 'exclude', genres: ['sf'], child: false},
             ...kidAuth,

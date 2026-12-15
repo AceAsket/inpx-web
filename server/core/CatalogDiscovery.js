@@ -160,7 +160,7 @@ class CatalogDiscovery {
             const scoped = Object.keys(filters).length > 1 || restricted;
             const searcher = this.worker.dbSearcher;
             let selected = null;
-            const selectBooks = async () => {
+            const selectBooks = async() => {
                 if (scoped && selected === null) selected = (await searcher.selectBookIds(scopedFilters)) || [];
                 return selected;
             };
@@ -326,6 +326,20 @@ class CatalogDiscovery {
 
     async randomBook(options = {}, user = null, restriction = null) {
         const filters = model.scope(options.filters);
+        // The random picker accepts a minimum rating and comma-separated formats.
+        // DbSearcher expects individual scores and pipe-separated formats.
+        const minLibrate = Number(options.filters?.librate) || 0;
+        if (minLibrate >= 1) {
+            filters.librate = [1, 2, 3, 4, 5].filter(score => score >= minLibrate).join(',');
+            if (!filters.librate) return {book: null, totalCandidates: 0};
+        }
+        if (filters.ext) filters.ext = filters.ext.replaceAll(',', '|');
+        const date = options.filters?.date;
+        if (typeof date === 'string' && date) {
+            if (date.length > 21 || !/^[\d-]*(?:,[\d-]*)?$/.test(date))
+                throw new Error('Некорректный период поступления');
+            filters.date = date;
+        }
         const restricted = profileGenreFilter.isActive(restriction);
         const scopedFilters = restricted ? {...filters, [DbSearcher.profileGenreFilterKey]: restriction} : filters;
         const db = this.worker.db;
@@ -340,7 +354,6 @@ class CatalogDiscovery {
             return {book: null, totalCandidates: 0};
 
         const unreadOnly = options.unreadOnly === true;
-        const minLibrate = Math.max(0, Number(options.filters && options.filters.librate) || 0);
         const excluded = new Set(
             (Array.isArray(options.excludeUids) ? options.excludeUids : [])
                 .map((uid) => String(uid || '').trim())

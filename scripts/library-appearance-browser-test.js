@@ -599,6 +599,8 @@ if (require.main === module) (async() => {
             const panel = page.locator(`.library-dialog-card[data-dialog-kind="${kind}"]`);
             await panel.waitFor(); await pause(350);
             if (kind === 'profiles') {
+                await panel.locator('.profile-card--current .profile-settings').waitFor();
+                await panel.getByRole('button', {name:'Чтение', exact:true}).click();
                 await panel.getByRole('region', {name:'Книги в чтении'}).getByRole('listitem').first().waitFor();
                 assert.equal(await panel.locator('.profile-card--current').getByRole('button', {name: 'Выбрать', exact: true}).count(), 0, 'Current profile cannot be selected again');
                 assert.equal(await panel.locator('.opds-link').count(), 0, 'Admin profile is not offered as a public OPDS profile');

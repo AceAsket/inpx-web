@@ -4,16 +4,19 @@
             <span>Настройки</span>
         </template>
 
-        <div class="settings-dialog-body">
-            <StorageWarningBanner v-if="canEditExternalDiscovery && config.adminLaunch?.dataStorageWarning"
-                :warning="config.adminLaunch.dataStorageWarning" />
-            <div v-if="canEditExternalDiscovery" class="settings-tabs" role="tablist" aria-label="Разделы настроек"
+        <template v-if="canEditExternalDiscovery" #navigation>
+            <div class="settings-tabs" role="tablist" aria-label="Разделы настроек"
                 @keydown.left.prevent="switchTab(!serverTab)" @keydown.right.prevent="switchTab(!serverTab)">
                 <button id="settings-personal-tab" ref="personalTab" type="button" role="tab" aria-controls="settings-personal"
                     :aria-selected="!serverTab" :tabindex="serverTab ? -1 : 0" @click="switchTab(false)">Личные настройки</button>
                 <button id="settings-server-tab" ref="serverTabButton" type="button" role="tab" aria-controls="settings-server"
                     :aria-selected="serverTab" :tabindex="serverTab ? 0 : -1" @click="switchTab(true)">Управление сервером</button>
             </div>
+        </template>
+
+        <div class="settings-dialog-body">
+            <StorageWarningBanner v-if="canEditExternalDiscovery && config.adminLaunch?.dataStorageWarning"
+                :warning="config.adminLaunch.dataStorageWarning" />
             <div v-show="!serverTab" id="settings-personal" class="settings-page" :role="canEditExternalDiscovery ? 'tabpanel' : undefined"
                 :aria-labelledby="canEditExternalDiscovery ? 'settings-personal-tab' : undefined">
                 <h2 v-if="!canEditExternalDiscovery" class="settings-heading">Личные настройки</h2>
@@ -2350,10 +2353,12 @@ export default vueComponent(SettingsDialog);
 }
 .settings-tabs {
     display: grid;
+    flex-shrink: 0;
     grid-template-columns: 1fr 1fr;
     gap: 4px;
     padding: 4px;
-    margin-bottom: 6px;
+    margin: 8px 20px 6px;
+    font-size: 14px;
     border-radius: 12px;
     background: var(--app-surface-2);
 }
@@ -2414,6 +2419,9 @@ export default vueComponent(SettingsDialog);
 .server-back {display:inline-flex; gap:8px; align-items:center; border-radius:8px; padding:8px; color:var(--app-link); font-weight:600;}
 .server-back .q-icon {font-size:16px;}
 .settings-group > .admin-subsection {margin:0; padding:0 14px 14px;}
+@media (max-width: 599px) {
+    .settings-tabs {margin-inline: 16px;}
+}
 @media (max-width: 520px) {
     .settings-tabs button {font-size:13px; padding:5px 3px;}
     .server-label {font-size:14px;}

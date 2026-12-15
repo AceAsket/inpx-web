@@ -1,5 +1,5 @@
 <template>
-    <DialogSurface v-model="open" variant="settings">
+    <DialogSurface v-model="open" variant="share-links">
         <template #header>
             <span>Общие ссылки</span>
         </template>

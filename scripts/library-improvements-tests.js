@@ -252,7 +252,7 @@ async function testFolderBootAndFailedRefreshKeepsIndex() {
         worker.wState = {set:patch => {state = {...state, ...patch};}, get:() => state};
         worker.logServerStats = () => {};
         worker.inpxHashCreator = new (require('../server/core/InpxHashCreator'))(config);
-        const readBooks = async () => worker.db.booksByIds(await worker.db.catalogueBookIds());
+        const readBooks = async() => worker.db.booksByIds(await worker.db.catalogueBookIds());
         try {
             const boot = new AbortController();
             const setState = worker.wState.set;
@@ -524,7 +524,9 @@ async function testCatalogRandomBookRespectsFiltersUnreadAndExclusions() {
         },
         dbSearcher: {
             selectBookIds: async(query) => rows
-                .filter(row => !row.del && (!query.ext || row.ext === query.ext) && (!query.genre || row.genre === query.genre))
+                .filter(row => !row.del && (!query.ext || query.ext.split('|').includes(row.ext)) && (!query.genre || row.genre === query.genre)
+                    && (!query.librate || query.librate.split(',').includes(String(row.librate)))
+                    && (!query.date || (row.date >= query.date.split(',')[0] && row.date <= query.date.split(',')[1])))
                 .map(row => row.id),
         },
         applyMetadataOverridesToSearchResult: async(res) => res,
@@ -533,6 +535,14 @@ async function testCatalogRandomBookRespectsFiltersUnreadAndExclusions() {
     const epubPick = await discovery.randomBook({filters: {ext: 'epub'}}, null, null);
     assert.strictEqual(epubPick.book._uid, 'u2');
     assert.strictEqual(epubPick.totalCandidates, 1);
+    rows[0].date = '2026-10-10';
+    rows[1].date = '2026-10-11';
+    const rated = await discovery.randomBook({filters: {ext:'fb2,epub', librate:5}}, null, null);
+    assert.strictEqual(rated.totalCandidates, 1);
+    assert.strictEqual(rated.book._uid, 'u1');
+    const recent = await discovery.randomBook({filters: {ext:'fb2|epub', librate:4, date:'2026-10-11,2026-10-11'}}, null, null);
+    assert.strictEqual(recent.totalCandidates, 1);
+    assert.strictEqual(recent.book._uid, 'u2');
 
     const unreadPick = await discovery.randomBook(
         {unreadOnly: true},

@@ -20,7 +20,7 @@
                 <AppConnectionSettings />
             </section>
             <section class="profile-section profile-links" aria-label="Настройки профиля и библиотеки">
-                <button type="button" @click="library.openProfiles()"><q-icon name="la la-users-cog" size="25px" /><span>Профили и личные настройки<small>Вход, синхронизация и получатели книг</small></span><q-icon name="la la-angle-right" /></button>
+                <button type="button" @click="openProfileSettings"><q-icon name="la la-users-cog" size="25px" /><span>Профили и личные настройки<small>Вход, синхронизация и получатели книг</small></span><q-icon name="la la-angle-right" /></button>
                 <button type="button" @click="library.openLists()"><q-icon name="la la-bookmark" size="25px" /><span>Полки и списки чтения<small>Ваши подборки и умные полки</small></span><q-icon name="la la-angle-right" /></button>
                 <button v-if="hasReadingGoals" type="button" aria-haspopup="dialog" @click="goalsOpen = true">
                     <q-icon name="la la-book-open" size="25px" aria-hidden="true" />
@@ -62,6 +62,11 @@ const ProfileTotpPanel = defineAsyncComponent(() => import('./ProfileTotpPanel.v
 const ShareLinksManagerDialog = defineAsyncComponent(() => import('./ShareLinksManagerDialog.vue'));
 const {library, active} = useLibraryPage('Профиль', () => {});
 const {config} = library;
+async function openProfileSettings() {
+    if (!config.value.profileAuthorized) await library.login();
+    if (active.value && config.value.profileAuthorized) library.openProfiles('settings');
+}
+
 const name = computed(() => config.value.currentUserProfile?.name || 'Общий профиль');
 const genreBadge = computed(() => profileGenreFilter.badge(config.value.currentUserProfile?.genreFilter));
 const profileSubtitle = computed(() => {

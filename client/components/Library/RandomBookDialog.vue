@@ -9,43 +9,21 @@
 
         <div class="random-book">
             <div class="random-book__filters">
-                <q-select
-                    v-model="selectedExt"
-                    :options="extOptions"
-                    emit-value
-                    map-options
-                    outlined
-                    dense
-                    options-dense
-                    label="Формат"
-                    class="random-book__select"
-                    @update:model-value="resetAndRoll"
-                />
-                <q-select
-                    v-model="selectedGenre"
-                    :options="genreOptions"
-                    emit-value
-                    map-options
-                    outlined
-                    dense
-                    options-dense
-                    clearable
-                    use-input
-                    input-debounce="0"
-                    label="Жанр"
-                    class="random-book__select random-book__select--genre"
-                    @filter="filterGenres"
-                    @update:model-value="resetAndRoll"
-                />
-                <q-toggle
-                    v-if="config.profileAuthorized"
-                    v-model="unreadOnly"
-                    dense
-                    label="Непрочитанные"
-                    @update:model-value="resetAndRoll"
-                />
+                <q-select v-model="filters.genre" class="random-book__genres" :options="genreOptions" label="Жанры" multiple emit-value clearable
+                    :display-value="genreSelection" outlined dense options-dense use-input input-debounce="0" @filter="filterGenres" />
+                <q-select v-model="filters.ext" :options="extOptions" label="Форматы" multiple emit-value clearable
+                    :display-value="codesLabel(filters.ext)" outlined dense options-dense />
+                <q-select v-model="filters.lang" :options="langOptions" label="Языки" multiple emit-value clearable
+                    :display-value="codesLabel(filters.lang)" outlined dense options-dense />
+                <q-select v-if="sourceOptions.length > 2 || initial.sourceId" v-model="filters.sourceId" class="random-book__source"
+                    :options="sourceOptions" label="Библиотека" emit-value map-options outlined dense options-dense />
+                <q-select v-model="filters.librate" :options="ratingOptions" label="Оценка" emit-value map-options outlined dense options-dense />
+                <q-select v-model="filters.days" :options="periodOptions" label="Поступление" emit-value map-options outlined dense options-dense />
             </div>
-
+            <div class="random-book__tools">
+                <q-toggle v-if="config.profileAuthorized" v-model="unreadOnly" dense label="Непрочитанные" />
+                <q-btn flat dense no-caps icon="la la-undo" label="Сбросить" :disable="!hasFilters" @click="resetFilters" />
+            </div>
             <div v-if="loading && !book" class="random-book__state" role="status">
                 <q-spinner size="26px" color="primary" />
                 <span>Подбираем случайную книгу…</span>
@@ -62,9 +40,9 @@
             </div>
 
             <div v-else class="random-book__card">
-                <div class="random-book__cover" @click="openActions">
+                <button type="button" class="random-book__cover" aria-label="Открыть карточку книги" @click="openActions">
                     <BookCover :book="book" />
-                </div>
+                </button>
                 <div class="random-book__info">
                     <h3 class="random-book__title">{{ book.title || 'Без названия' }}</h3>
                     <div v-if="book.author" class="random-book__author">{{ book.author }}</div>
@@ -75,11 +53,12 @@
                         <span v-if="book.ext">{{ String(book.ext).toUpperCase() }}</span>
                         <span v-if="book.lang">{{ String(book.lang).toUpperCase() }}</span>
                         <span v-if="Number(book.librate) > 0">★ {{ book.librate }}</span>
+                        <span v-if="filters.days && book.date">Добавлена {{ dayjs(book.date).format('DD.MM.YYYY') }}</span>
                         <span v-if="genreLabel">{{ genreLabel }}</span>
                     </div>
                     <p v-if="annotation" class="random-book__annotation">{{ annotation }}</p>
                     <div v-if="totalCandidates > 0" class="random-book__pool">
-                        Выбрано из {{ totalCandidates.toLocaleString('ru-RU') }} книг
+                        По фильтрам каталога · {{ totalCandidates.toLocaleString('ru-RU') }}
                     </div>
                 </div>
             </div>
@@ -89,8 +68,10 @@
             <q-btn
                 outline
                 no-caps
-                icon="la la-dice"
-                label="Другую книгу"
+                :icon="$q.screen.width < 520 ? undefined : 'la la-dice'"
+                :label="$q.screen.width < 390 ? 'Другую' : 'Другую книгу'"
+                aria-label="Другую книгу"
+                class="random-book__action"
                 :loading="loading"
                 @click="roll"
             />
@@ -99,6 +80,7 @@
                 flat
                 no-caps
                 label="Карточка"
+                class="random-book__action"
                 @click="openActions"
             />
             <q-btn
@@ -106,7 +88,8 @@
                 unelevated
                 no-caps
                 color="primary"
-                icon="la la-book-open"
+                :icon="$q.screen.width < 520 ? undefined : 'la la-book-open'"
+                class="random-book__action"
                 label="Читать"
                 @click="openReader"
             />
@@ -115,13 +98,15 @@
 </template>
 
 <script setup>
-import {computed, inject, ref, watch} from 'vue';
+import {computed, inject, onBeforeUnmount, reactive, ref, watch} from 'vue';
+import dayjs from 'dayjs';
 import {useRoute} from 'vue-router';
 import DialogSurface from '../share/DialogSurface.vue';
 import BookCover from './BookCover.vue';
 import {libraryContextKey} from './libraryContext';
 import {bookUid, readable} from './libraryModel';
 import {effectiveCatalogScope} from './catalogSearchModel';
+import {languageOptions} from './catalogLanguages';
 
 const props = defineProps({
     modelValue: Boolean,
@@ -139,19 +124,54 @@ const loading = ref(false);
 const error = ref('');
 const annotation = ref('');
 const unreadOnly = ref(true);
-const selectedExt = ref('');
-const selectedGenre = ref('');
+const initial = {...effectiveCatalogScope(route.query, settings.value, config.value), ...props.initialFilters};
+const filters = reactive({
+    genre: splitCodes(initial.genre),
+    ext: splitCodes(initial.ext),
+    lang: splitCodes(initial.lang),
+    sourceId: initial.sourceId || '',
+    librate: 0,
+    days: 0,
+});
 const genreSearch = ref('');
-const seenUids = ref([]);
+const catalogOptions = ref({extList: [], langList: []});
+const recentUids = [];
+const recentLimit = 50;
 let rollSeq = 0;
+let rollTimer;
 
-const extOptions = [
-    {label: 'Любой формат', value: ''},
-    {label: 'FB2', value: 'fb2'},
-    {label: 'EPUB', value: 'epub'},
-    {label: 'FB2 / EPUB', value: 'fb2,epub'},
+const ratingOptions = [
+    {label: 'Любая', value: 0},
+    {label: 'Только 5 ★', value: 5},
+    ...[4, 3, 2, 1].map(value => ({label: `От ${value} ★`, value})),
 ];
+const periodOptions = [
+    {label: 'За всё время', value: 0},
+    {label: 'За 7 дней', value: 7},
+    {label: 'За 30 дней', value: 30},
+    {label: 'За 90 дней', value: 90},
+    {label: 'За 365 дней', value: 365},
+];
+const sourceOptions = computed(() => [
+    {label: 'Все библиотеки', value: ''},
+    ...(config.value.librarySources || []).map(source => ({label: source.name || source.id, value: source.id})),
+]);
+const langOptions = computed(() => languageOptions([...catalogOptions.value.langList, ...splitCodes(initial.lang)]));
+const extOptions = computed(() => {
+    const formats = catalogOptions.value.extList;
+    const codes = [...(formats.length ? formats : ['fb2', 'epub']), ...splitCodes(initial.ext)];
+    return [...new Set(codes.map(code => code.toLowerCase()))].sort().map(value => ({label: value.toUpperCase(), value}));
+});
 
+function splitCodes(value) {
+    return String(value || '').toLowerCase().split(/[,|]/).map(code => code.trim()).filter(Boolean);
+}
+
+function codesLabel(codes) {
+    return codes?.map(code => code.toUpperCase()).join(', ') || '';
+}
+
+const genreSelection = computed(() => filters.genre?.map(code => library.genreMap.value.get(code) || code).join(', ') || '');
 const allGenreOptions = computed(() => {
     const map = library.genreMap.value;
     if (!(map instanceof Map))
@@ -164,8 +184,8 @@ const allGenreOptions = computed(() => {
 const genreOptions = computed(() => {
     const q = genreSearch.value.trim().toLowerCase();
     if (!q)
-        return allGenreOptions.value.slice(0, 60);
-    return allGenreOptions.value.filter((item) => item.label.toLowerCase().includes(q)).slice(0, 60);
+        return allGenreOptions.value;
+    return allGenreOptions.value.filter(item => item.label.toLowerCase().includes(q));
 });
 
 const canRead = computed(() => Boolean(book.value && readable(book.value, config.value)));
@@ -186,13 +206,26 @@ function filterGenres(value, update) {
 }
 
 function buildFilters() {
-    const scope = effectiveCatalogScope(route.query || {}, settings.value, config.value);
-    const merged = {...scope, ...(props.initialFilters || {})};
-    if (selectedExt.value)
-        merged.ext = selectedExt.value;
-    if (selectedGenre.value)
-        merged.genre = selectedGenre.value;
-    return merged;
+    const result = {};
+    for (const key of ['ext', 'genre', 'lang']) {
+        if (filters[key]?.length) result[key] = filters[key].join(key === 'ext' ? '|' : ',');
+    }
+    if (filters.sourceId) result.sourceId = filters.sourceId;
+    if (filters.librate) result.librate = filters.librate;
+    if (filters.days) {
+        const today = dayjs();
+        const from = today.subtract(filters.days - 1, 'day');
+        result.date = from.format('YYYY-MM-DD') + ',' + today.format('YYYY-MM-DD');
+    }
+    return result;
+}
+
+const hasFilters = computed(() => (config.value.profileAuthorized && unreadOnly.value) || Object.keys(buildFilters()).length > 0);
+
+function resetFilters() {
+    Object.assign(filters, {genre: [], ext: [], lang: [], sourceId: '', librate: 0, days: 0});
+    genreSearch.value = '';
+    unreadOnly.value = false;
 }
 
 async function loadAnnotationFor(targetBook, seq) {
@@ -218,17 +251,16 @@ async function roll() {
     error.value = '';
     annotation.value = '';
     try {
-        const filters = buildFilters();
         const request = {
-            filters,
+            filters: buildFilters(),
             unreadOnly: Boolean(config.value.profileAuthorized && unreadOnly.value),
-            excludeUids: seenUids.value.slice(-50),
+            excludeUids: recentUids.slice(),
         };
         let response = await library.api.catalogRandomBook(request);
         if (seq !== rollSeq)
             return;
-        if (!response.book && seenUids.value.length > 0 && Number(response.totalCandidates) > 0) {
-            seenUids.value = [];
+        if (!response.book && recentUids.length > 0 && Number(response.totalCandidates) > 0) {
+            recentUids.length = 0;
             response = await library.api.catalogRandomBook({...request, excludeUids: []});
             if (seq !== rollSeq)
                 return;
@@ -237,23 +269,37 @@ async function roll() {
         book.value = response.book || null;
         if (book.value) {
             const uid = bookUid(book.value);
-            if (uid && !seenUids.value.includes(uid))
-                seenUids.value.push(uid);
+            if (uid) {
+                recentUids.push(uid);
+                if (recentUids.length > recentLimit) recentUids.shift();
+            }
             loadAnnotationFor(book.value, seq);
         }
     } catch (e) {
-        if (seq === rollSeq)
+        if (seq === rollSeq) {
+            book.value = null;
             error.value = e.message || 'Не удалось подобрать книгу';
+        }
     } finally {
         if (seq === rollSeq)
             loading.value = false;
     }
 }
 
-function resetAndRoll() {
-    seenUids.value = [];
-    roll();
-}
+watch([filters, unreadOnly], () => {
+    // Combine rapid multi-select edits and discard previews from the previous pool.
+    clearTimeout(rollTimer);
+    rollSeq++;
+    book.value = null;
+    recentUids.length = 0;
+    loading.value = true;
+    rollTimer = setTimeout(roll, 200);
+});
+
+onBeforeUnmount(() => {
+    clearTimeout(rollTimer);
+    rollSeq++;
+});
 
 function openActions() {
     if (!book.value)
@@ -273,7 +319,9 @@ function openReader() {
 
 watch(() => props.modelValue, (visible) => {
     if (visible) {
-        library.ensureGenres().catch(() => {});
+        library.ensureGenres().then(options => {
+            if (options) catalogOptions.value = options;
+        }).catch(() => {});
         if (!book.value)
             roll();
     } else {
@@ -295,22 +343,39 @@ watch(() => props.modelValue, (visible) => {
 }
 
 .random-book__filters {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(0, 1fr));
     gap: 10px;
-    margin-bottom: 18px;
 }
-
-.random-book__select {
-    min-width: 145px;
-    flex: 1 1 145px;
+.random-book__genres:nth-last-child(5) {
+    grid-column: span 2;
 }
-
-.random-book__select--genre {
-    flex: 1.4 1 180px;
+.random-book__filters :deep(.q-field__native) {
+    flex-wrap: nowrap;
 }
-
+.random-book__genres :deep(.q-field__input) {
+    min-width: 6px !important;
+}
+.random-book__genres:focus-within :deep(.q-field__input) {
+    min-width: 50px !important;
+}
+.random-book__filters :deep(.q-field__native > span) {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+}
+.random-book__tools {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0 16px;
+}
+.random-book__tools .q-btn {
+    margin-left: auto;
+    color: var(--app-link);
+}
 .random-book__state {
     display: flex;
     flex-direction: column;
@@ -335,10 +400,15 @@ watch(() => props.modelValue, (visible) => {
 
 .random-book__cover {
     cursor: pointer;
+    background: none;
+    border: 0;
+    padding: 0;
+    width: 100%;
 }
 
 .random-book__info {
     min-width: 0;
+    overflow-wrap: anywhere;
 }
 
 .random-book__title {
@@ -388,10 +458,22 @@ watch(() => props.modelValue, (visible) => {
     color: var(--app-muted);
 }
 
-@media (max-width: 520px) {
+@media (max-width: 560px) {
+    .random-book__filters {grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;}
+    .random-book__genres, .random-book__source {grid-column: span 2;}
+    .random-book__filters :deep(.q-field__control) {padding: 0 8px;}
+    .random-book__filters :deep(.q-field__append) {padding-left: 2px;}
+    .random-book__action {padding-inline: 8px;}
+    .random-book__tools {font-size: 13px;}
+    .random-book__tools .q-btn {font-size: 12px;}
     .random-book__card {
         grid-template-columns: 92px minmax(0, 1fr);
         gap: 12px;
     }
+}
+@media (max-width: 389px) {
+    .random-book__action {padding-inline: 5px;}
+    .random-book__filters :deep(.q-field__control) {font-size: 13px;}
+    .random-book__filters :deep(.q-field__append .q-icon) {font-size: 18px;}
 }
 </style>

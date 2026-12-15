@@ -12,6 +12,8 @@
                 </div>
             </div>
 
+            <slot name="navigation"></slot>
+
             <div class="col column q-mx-md dialog-body">
                 <slot></slot>
             </div>
@@ -75,7 +77,15 @@ export default vueComponent(Dialog);
 
 <style scoped>
 .library-dialog-card {width: min(640px, calc(100vw - 40px)); max-width: calc(100vw - 40px) !important; max-height: calc(100vh - 48px); max-height: calc(100dvh - 48px); border-radius: 22px; overflow: hidden; color: var(--app-text);}
-.library-dialog-card[data-dialog-kind="settings"], .library-dialog-card[data-dialog-kind="profiles"], .library-dialog-card[data-dialog-kind="reading-lists"] {width: min(920px, calc(100vw - 40px));}
+.library-dialog-card[data-dialog-kind="settings"], .library-dialog-card[data-dialog-kind="share-links"],
+.library-dialog-card[data-dialog-kind="profiles"], .library-dialog-card[data-dialog-kind="reading-lists"] {width: min(920px, calc(100vw - 40px));}
+.library-dialog-card[data-dialog-kind="settings"] {height: 760px;}
+.library-dialog-card[data-dialog-kind="settings"] .dialog-body {scrollbar-gutter: stable;}
+.library-dialog-card[data-dialog-kind="random-book"] {height: 560px;}
+.library-dialog-card[data-dialog-kind="random-book"] .dialog-body {scrollbar-gutter: stable;}
+@media (max-width: 599px) {
+    .library-dialog-card[data-dialog-kind="random-book"] {height: 700px;}
+}
 .library-dialog-card[data-dialog-kind="book"] {width: min(640px, calc(100vw - 40px));}
 .library-dialog-card[data-dialog-kind="book-info"] {width: min(1040px, calc(100vw - 40px));}
 .library-dialog-card > .header {padding: 12px 12px 12px 20px; min-height: 64px; flex-shrink: 0; align-items: center;}

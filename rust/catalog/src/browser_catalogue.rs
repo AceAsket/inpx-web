@@ -960,21 +960,48 @@ impl Catalogue {
             .get("filters")
             .filter(|value| value.is_object())
             .unwrap_or(&Value::Null);
-        let selected = match self.browse_selection(filters, restriction)? {
-            Some(selection) => selection,
-            None => self.store.opds_books(&[])?.into_owned(),
+        let mut selected = match self.browse_selection(filters, restriction)? {
+            Some(selection) => Cow::Owned(selection),
+            None => self.store.opds_books(&[])?,
         };
+        // Narrow the pool before sampling, including when a rare rating has no matches.
+        let min_librate = filters
+            .get("librate")
+            .map(query_number)
+            .filter(|&n| n >= 1.0)
+            .unwrap_or(0.0);
+        if min_librate >= 1.0 {
+            selected = Cow::Owned(self.store.select_facet(
+                Facet::Librate,
+                Some(&selected),
+                |label| matches!(label, Label::Number(rate) if *rate as f64 >= min_librate),
+            )?);
+        }
+        if let Some(date) = filters
+            .get("date")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let (from, to) = date.split_once(',').unwrap_or((date, ""));
+            let range = Filter::Date {
+                from: from.into(),
+                to: to.into(),
+            };
+            if date.len() > 21 || range.browser_facet().is_none() {
+                return Err("Некорректный период поступления".into());
+            }
+            selected = Cow::Owned(self.store.select_facet(
+                Facet::Date,
+                Some(&selected),
+                |label| range.matches_browser_facet(label),
+            )?);
+        }
         let mut candidates = selected.to_vec();
         let total_candidates = candidates.len();
         if candidates.is_empty() {
             return Ok(json!({"book": Value::Null, "totalCandidates": 0}));
         }
         let unread_only = options["unreadOnly"] == true;
-        let min_librate = filters
-            .get("librate")
-            .map(query_number)
-            .filter(|&n| n >= 1.0)
-            .unwrap_or(0.0);
         let excluded: HashSet<&str> = options["excludeUids"]
             .as_array()
             .into_iter()
@@ -1022,9 +1049,6 @@ impl Catalogue {
             sampled += batch_size;
             for mut book in self.store.catalogue_rows(&self.generation, batch)? {
                 if number(&book, "del") != 0 {
-                    continue;
-                }
-                if min_librate >= 1.0 && (number(&book, "librate") as f64) < min_librate {
                     continue;
                 }
                 let uid = field(&book, "_uid").to_owned();

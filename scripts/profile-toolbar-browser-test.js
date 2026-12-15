@@ -10,6 +10,36 @@ const {createFixture, unusedPort} = require('./binary-smoke-test');
 const {chromium} = require(process.env.INPX_PLAYWRIGHT_MODULE || 'playwright');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+async function checkSettingsLayout(page) {
+    const dialog = page.locator('.library-dialog-card[data-dialog-kind="settings"]');
+    const body = dialog.locator('.dialog-body');
+    const catalog = dialog.locator('summary').filter({hasText: 'Каталог и карточки'});
+    const frame = () => dialog.evaluate(card =>
+        [card, ...card.querySelectorAll('.header, .settings-tabs, .dialog-footer')].map(node => {
+            const {x, y, width, height} = node.getBoundingClientRect();
+            return [x, y, width, height];
+        }));
+    const desktop = page.viewportSize();
+    for (const viewport of [desktop, {width: 390, height: 844}]) {
+        await page.setViewportSize(viewport);
+        await catalog.click({trial: true});
+        const initial = await frame();
+        await catalog.click();
+        assert.deepEqual(await frame(), initial, 'Expanding a group must not move the settings dialog');
+        await catalog.click();
+        await dialog.getByRole('tab', {name: 'Управление сервером'}).click();
+        assert.deepEqual(await frame(), initial, 'Switching settings tabs must keep the same frame');
+        await dialog.getByRole('button', {name: 'Состояние сервера', exact: true}).click();
+        await dialog.locator('.admin-activity-details').waitFor();
+        await body.evaluate(node => {node.scrollTop = node.scrollHeight;});
+        assert(await body.evaluate(node => node.scrollTop > 0 && node.scrollWidth <= node.clientWidth + 1));
+        assert.deepEqual(await frame(), initial, 'Long server sections must scroll inside the dialog');
+        await dialog.getByRole('tab', {name: 'Личные настройки'}).click();
+        assert.equal(await body.evaluate(node => node.scrollTop), 0);
+    }
+    await page.setViewportSize(desktop);
+}
+
 async function waitSafeTotpWindow(stepOffset = 0) {
     const offset = Date.now() % 30000;
     if (stepOffset < 0 && offset > 23000)
@@ -227,9 +257,10 @@ function observeProfileSession(page) {
             await target.getByRole('button', {name: /^Профили и личные настройки/}).click();
         };
         const openSettings = () => page.locator('.library-shell__header').getByRole('button', {name: 'Настройки библиотеки', exact: true}).click();
-        const login = async({autofill = false} = {}) => {
+        const login = async({autofill = false, viaSettings = false} = {}) => {
             await openProfile(page);
-            await profileLogin(page).click();
+            if (viaSettings) await openProfiles(page);
+            else await profileLogin(page).click();
             const dialog = page.getByRole('dialog');
             const username = dialog.getByRole('textbox', {name: 'Логин', exact: true});
             const password = dialog.getByRole('textbox', {name: 'Пароль', exact: true});
@@ -276,6 +307,7 @@ function observeProfileSession(page) {
         await page.getByRole('button', {name: 'Закрыть избранное', exact: true}).click();
         await openSettings();
         const settingsBody = page.locator('.settings-dialog-body');
+        await checkSettingsLayout(page);
         await settingsBody.locator('summary').filter({hasText: 'Оформление и интерфейс'}).click();
         const darkMode = settingsBody.getByRole('button', {name: 'Тёмная', exact: true});
         await darkMode.click();
@@ -445,7 +477,9 @@ function observeProfileSession(page) {
         assert.equal(response.error, 'need_profile_login');
         await page.reload(); await openProfile(page);
         assert.equal(await profileLogout(page).count(), 0, 'Reload cannot restore an admin session');
-        await login();
+        await login({viaSettings:true});
+        await page.locator('.profile-card--current .profile-settings').waitFor();
+        await page.getByRole('button', {name:'Закрыть окно', exact:true}).click();
 
         const reader = {name:'Профиль для восстановления', login:'otp-recovery-reader', password:'recovery-reader-fixture', opdsEnabled:true};
         const created = await profileRequest(page, {action:'create-user-profile', profile:reader});
@@ -513,6 +547,12 @@ function observeProfileSession(page) {
         assert.equal((await profileRequest(page, {action:'update-reader-progress', bookUid, progress:{percent:.29}})).error, undefined);
         await openProfiles(page);
         const current = page.locator('.profile-card--current');
+        await current.locator('.profile-settings').waitFor();
+        assert.equal(await current.locator('.profile-tab-btn.is-active').innerText(), 'Настройки');
+        await page.getByRole('button', {name:'Закрыть окно', exact:true}).click();
+        await current.waitFor({state:'hidden'});
+        await page.getByRole('region', {name:'Текущий профиль'}).getByRole('button', {name:'Сменить', exact:true}).click();
+        assert.equal(await current.locator('.profile-tab-btn.is-active').innerText(), 'Чтение');
         const noOverflow = async locator => assert(await locator.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
         await page.setViewportSize({width:320,height:900});
         const readingRow = current.getByRole('region', {name:'Книги в чтении'}).getByRole('listitem')

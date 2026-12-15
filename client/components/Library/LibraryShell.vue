@@ -58,7 +58,7 @@
 
         <template v-if="enabled">
             <SettingsDialog v-if="settingsVisible" v-model="settingsVisible" @open-library-tasks="libraryTools.openTasks()" />
-            <UserProfilesDialog v-if="profilesVisible" v-model="profilesVisible" />
+            <UserProfilesDialog v-if="profilesVisible" v-model="profilesVisible" :initial-tab="initialProfileTab" />
             <ReadingListsDialog v-if="listsVisible" v-model="listsVisible" :book="listsBook" @shelves-changed="shelvesChanged" />
             <BookInfoDialog v-if="detailsVisible" :model-value="detailsVisible" :back-to-book="returnToActions" :book-info="details" :genre-map="genreMap" @update:model-value="detailsVisibilityChanged" @navigate="navigateFromBook" />
             <BookActionsDialog v-if="actionsVisible || returnToActions" v-model="actionsVisible" :book="actionsBook" :genre-map="genreMap" @navigate="navigateFromBook" @details="book => openDetails(book, true)" @list-event="bookActionEvent" @updated="repository.invalidatePinnedShelves(); repository.loadReading(true)" />
@@ -137,12 +137,13 @@ async function refreshFavoriteCount() {
 }
 const lastCatalog = ref('/books');
 const settingsVisible = ref(false), profilesVisible = ref(false), listsVisible = ref(false), detailsVisible = ref(false);
+const initialProfileTab = ref('reading');
 const details = ref({}), listsBook = ref(null), genreMap = ref(new Map()), libraryTools = ref(null);
 const actionsVisible = ref(false), actionsBook = ref({}), returnToActions = ref(false);
 const commandPaletteVisible = ref(false), randomBookVisible = ref(false), randomBookFilters = ref({});
 let detailRequest = 0;
 let genreRequest = null;
-let genresLoaded = false;
+let catalogOptions = null;
 const profileName = computed(() => config.value.currentUserProfile?.name || (config.value.profileAuthorized ? 'Мой профиль' : 'Общий профиль'));
 const profileBadge = computed(() => profileGenreFilter.badge(config.value.currentUserProfile?.genreFilter));
 const profileSubtitle = computed(() => {
@@ -189,7 +190,8 @@ watch([config, settings], () => {
         details.value = {};
         genreMap.value = new Map();
         genreRequest = null;
-        genresLoaded = false;
+        catalogOptions = null;
+        randomBookVisible.value = false;
         detailRequest++;
     }
 }, {immediate: true});
@@ -336,13 +338,16 @@ async function openDetails(book, fromActions = false) {
     }
 }
 async function ensureGenres() {
-    if (genresLoaded) return;
+    if (catalogOptions) return catalogOptions;
     if (genreRequest) return genreRequest;
     const epoch = repository.epoch;
     genreRequest = (async() => {
         try {
             const result = await root.api.getGenreTree();
-            if (epoch === repository.epoch) {genreMap.value = genreMapFromTree(result.genreTree || []); genresLoaded = true;}
+            if (epoch !== repository.epoch) return;
+            genreMap.value = genreMapFromTree(result.genreTree || []);
+            catalogOptions = {langList: result.langList || [], extList: result.extList || []};
+            return catalogOptions;
         } finally {if (epoch === repository.epoch) genreRequest = null;}
     })();
     return genreRequest;
@@ -380,7 +385,7 @@ async function login() {
 provide(libraryContextKey, {state, repository, config, settings, genreMap, ensureGenres, api: root.api, openBook, openDetails, openActions, openCard, cardLabel, login,
     favoriteCount, setFavoriteCount, refreshFavoriteCount,
     openSettings: () => {settingsVisible.value = true;},
-    openProfiles: () => {profilesVisible.value = true;},
+    openProfiles: (tab = 'reading') => {initialProfileTab.value = tab; profilesVisible.value = true;},
     openLists: book => {listsBook.value = book ? {...book, _uid: bookUid(book)} : null; listsVisible.value = true;},
     openFollows: () => libraryTools.value?.openFollows(),
     openCommandPalette: () => {commandPaletteVisible.value = true;},
