@@ -311,7 +311,7 @@ impl Backups {
         admission: Admission,
         preview: bool,
     ) -> std::result::Result<Response<Body>, StatusCode> {
-        let (parts, input) = request.into_parts();
+        let (parts, mut input) = request.into_parts();
         let request = Arc::new(Request::from_parts(parts, ()));
         let peer = admission.peer;
         let initial = {
@@ -362,10 +362,11 @@ impl Backups {
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let upload = receive_upload(input, file, boundary, limit, total_limit);
-        let (file, options) = tokio::time::timeout(UPLOAD_TIMEOUT, upload)
+        let upload = receive_upload(&mut input, file, boundary, limit, total_limit);
+        let result = tokio::time::timeout(UPLOAD_TIMEOUT, upload)
             .await
-            .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?;
+        let (file, options) = finish_multipart(&mut input, result).await?;
         if !preview && options["fingerprint"].as_str().is_none() {
             return Ok(upload_error(
                 StatusCode::BAD_REQUEST,
@@ -512,7 +513,7 @@ pub(super) fn upload_profile<'a>(
 }
 
 async fn receive_upload(
-    input: Incoming,
+    input: &mut Incoming,
     file: File,
     boundary: String,
     limit: u64,
@@ -567,6 +568,30 @@ async fn receive_upload(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((file.into_std().await, options))
+}
+
+// A field can exceed its limit just before the multipart terminator arrives.
+// Dropping the unread HTTP body can reset the connection before the client
+// sees 413. Discard only a small tail, never write it to the staged file.
+pub(super) async fn finish_multipart<T>(
+    input: &mut Incoming,
+    result: std::result::Result<T, StatusCode>,
+) -> std::result::Result<T, StatusCode> {
+    if matches!(result, Err(StatusCode::PAYLOAD_TOO_LARGE)) {
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            let mut remaining = 64_usize * 1024;
+            while remaining > 0 {
+                let Some(Ok(frame)) = input.frame().await else {
+                    break;
+                };
+                if let Some(data) = frame.data_ref() {
+                    remaining = remaining.saturating_sub(data.len());
+                }
+            }
+        })
+        .await;
+    }
+    result
 }
 
 pub(super) fn multipart_error(error: multer::Error) -> StatusCode {

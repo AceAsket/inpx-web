@@ -15,7 +15,8 @@ use tokio::sync::Semaphore;
 
 use super::State;
 use super::backup::{
-    multipart_error, upload_credentials, upload_error, upload_profile, upload_response,
+    finish_multipart, multipart_error, upload_credentials, upload_error, upload_profile,
+    upload_response,
 };
 use crate::http::Body;
 use crate::request_access::{Admission, Protocol, ServiceRoute};
@@ -66,7 +67,7 @@ impl Uploads {
         request: Request<Incoming>,
         admission: Admission,
     ) -> std::result::Result<Response<Body>, StatusCode> {
-        let (parts, input) = request.into_parts();
+        let (parts, mut input) = request.into_parts();
         let request = Arc::new(Request::from_parts(parts, ()));
         let peer = admission.peer;
         let initial = {
@@ -110,12 +111,13 @@ impl Uploads {
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let (staged, fields) = tokio::time::timeout(
+        let result = tokio::time::timeout(
             UPLOAD_TIMEOUT,
-            receive_multipart(input, staged, boundary, total_limit),
+            receive_multipart(&mut input, staged, boundary, total_limit),
         )
         .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?;
+        let (staged, fields) = finish_multipart(&mut input, result).await?;
 
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
@@ -213,7 +215,7 @@ impl Uploads {
 }
 
 async fn receive_multipart(
-    input: Incoming,
+    input: &mut Incoming,
     file: File,
     boundary: String,
     total_limit: u64,
