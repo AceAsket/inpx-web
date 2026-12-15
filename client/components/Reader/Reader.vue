@@ -994,7 +994,7 @@
             </transition>
 
             <transition name="reader-reflow-fade" :css="isCompactLayout">
-                <div v-if="bookPreparing && !desktopPagesStreaming" class="reader-reflow-indicator reader-reflow-indicator--strong">
+                <div v-if="bookPreparing && !pagesStreaming" class="reader-reflow-indicator reader-reflow-indicator--strong">
                     <div class="reader-reflow-card reader-reflow-card--loading">
                         <q-icon name="la la-spinner" class="icon-rotate" size="24px" />
                         <span>{{ loadingMessage || uiText.loadingBook }}</span>
@@ -1984,9 +1984,9 @@ class Reader {
     loadingMessage = '';
     bookPreparing = false;
     pagedBuildProgressPercent = 0;
-    desktopPagesStreaming = false;
-    desktopPreviewTurned = false;
-    pendingDesktopPage = null;
+    pagesStreaming = false;
+    previewPageTurned = false;
+    pendingStreamPage = null;
     error = '';
     bookInfo = null;
     title = '';
@@ -3250,7 +3250,6 @@ class Reader {
             loadingParse: '\u041f\u043e\u0434\u0433\u043e\u0442\u043e\u0432\u043a\u0430 \u0442\u0435\u043a\u0441\u0442\u0430...',
             loadingPages: '\u0420\u0430\u0437\u0431\u0438\u0432\u043a\u0430 \u043d\u0430 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u044b...',
             loadingPagesCompact: '\u0421\u0447\u0438\u0442\u0430\u044e \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u044b...',
-            loadingPagesCompacting: '\u0423\u0431\u0438\u0440\u0430\u044e \u043f\u0443\u0441\u0442\u044b\u0435 \u043c\u0435\u0441\u0442\u0430...',
             loadingPagesFinalizing: '\u0413\u043e\u0442\u043e\u0432\u043b\u044e \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443...',
             loadingPagedPage: '\u0413\u043e\u0442\u043e\u0432\u043b\u044e \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443',
             restoringPage: '\u0412\u043e\u0441\u0441\u0442\u0430\u043d\u0430\u0432\u043b\u0438\u0432\u0430\u044e \u043c\u0435\u0441\u0442\u043e \u0447\u0442\u0435\u043d\u0438\u044f...',
@@ -3395,7 +3394,7 @@ class Reader {
             !this.isCompactLayout
             && this.showDesktopStatusBar
             && this.isPagedBuildPending
-            && (!this.activePagedPage || this.desktopPagesStreaming)
+            && (!this.activePagedPage || this.pagesStreaming)
         );
     }
 
@@ -6306,7 +6305,7 @@ class Reader {
     }
 
     clearPendingReaderNavigationRestore({clearNoteReturn = false} = {}) {
-        this.pendingDesktopPage = null;
+        this.pendingStreamPage = null;
         this.pendingReflowAnchor = null;
         this.stableReaderReflowAnchor = null;
         this.reflowPageStartOverride = null;
@@ -6985,7 +6984,7 @@ class Reader {
             return;
         if (!this.pagedPages.length)
             return;
-        const partial = this.desktopPagesStreaming && this.pagedBuildInProgress;
+        const partial = this.pagesStreaming && this.pagedBuildInProgress;
         if (!save && (this.restorePending || partial))
             return;
 
@@ -7033,8 +7032,8 @@ class Reader {
         this.pageTurnDirection = (nextIndex < this.currentPageIndex ? -1 : 1);
         this.currentPageIndex = nextIndex;
         if (nextIndex !== previousIndex) {
-            if (save && this.desktopPagesStreaming)
-                this.desktopPreviewTurned = true;
+            if (save && this.pagesStreaming)
+                this.previewPageTurned = true;
             this.bottomClipPageActivityAt = Date.now();
             this.resetBottomClipCalibrationSample();
         }
@@ -7214,6 +7213,31 @@ class Reader {
         return readerPaginationUtils.extractPagedContentUnits(html);
     }
 
+    // Only the following page can contribute content to this one. Once this
+    // pair has been fitted, the first page is safe to show and never moves.
+    compactMobilePair(page, next, measureHost, measureHtml) {
+        while (next.units.length) {
+            const candidateUnits = page.units.concat(next.units[0]);
+            measureHtml.innerHTML = this.wrapPagedMeasureHtml(candidateUnits);
+            if (this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
+                const splitUnits = this.splitUnitToFitCurrentPage({html: next.units[0]}, page.units);
+                if (splitUnits.length > 1) {
+                    const firstSplitUnit = splitUnits[0];
+                    const remainingSplitUnits = splitUnits.slice(1).map((unit) => unit.html).filter(Boolean);
+                    const splitCandidateUnits = page.units.concat(firstSplitUnit.html);
+                    measureHtml.innerHTML = this.wrapPagedMeasureHtml(splitCandidateUnits);
+                    if (firstSplitUnit.html && remainingSplitUnits.length && !this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
+                        page.units.push(firstSplitUnit.html);
+                        next.units.splice(0, 1, ...remainingSplitUnits);
+                    }
+                }
+                break;
+            }
+
+            page.units.push(next.units.shift());
+        }
+    }
+
     compactMobilePagedPages(pages = [], measureHost = null, measureHtml = null) {
         if (!this.isCompactLayout || !this.isPagedMode || !measureHost || !measureHtml || !Array.isArray(pages) || pages.length < 2)
             return pages;
@@ -7222,121 +7246,14 @@ class Reader {
             units: this.extractPagedContentUnits(page.html),
         }));
 
-        for (let index = 0; index < compacted.length - 1; index += 1) {
-            const page = compacted[index];
-            const next = compacted[index + 1];
-            if (!page || !next || !Array.isArray(page.units) || !Array.isArray(next.units))
-                continue;
-
-            while (next.units.length) {
-                const candidateUnits = page.units.concat(next.units[0]);
-                measureHtml.innerHTML = this.wrapPagedMeasureHtml(candidateUnits);
-                if (this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
-                    const splitUnits = this.splitUnitToFitCurrentPage({html: next.units[0]}, page.units);
-                    if (splitUnits.length > 1) {
-                        const firstSplitUnit = splitUnits[0];
-                        const remainingSplitUnits = splitUnits.slice(1).map((unit) => unit.html).filter(Boolean);
-                        const splitCandidateUnits = page.units.concat(firstSplitUnit.html);
-                        measureHtml.innerHTML = this.wrapPagedMeasureHtml(splitCandidateUnits);
-                        if (firstSplitUnit.html && remainingSplitUnits.length && !this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
-                            page.units.push(firstSplitUnit.html);
-                            next.units.splice(0, 1, ...remainingSplitUnits);
-                        }
-                    }
-                    break;
-                }
-
-                page.units.push(next.units.shift());
-            }
-        }
+        for (let index = 0; index < compacted.length - 1; index += 1)
+            this.compactMobilePair(compacted[index], compacted[index + 1], measureHost, measureHtml);
 
         const result = compacted
             .filter((page) => page.units && page.units.length && !this.isBlankPagedPageUnits(page.units))
             .map((page) => this.createPagedPage(page.units, page.sectionId || '', measureHost, measureHtml));
         measureHtml.innerHTML = '';
         return result;
-    }
-
-    async compactMobilePagedPagesChunked(pages = [], measureHost = null, measureHtml = null, jobId = 0) {
-        if (!this.isCompactLayout || !this.isPagedMode || !measureHost || !measureHtml || !Array.isArray(pages) || pages.length < 2)
-            return pages;
-
-        const compacted = pages.map((page) => Object.assign({}, page, {
-            units: this.extractPagedContentUnits(page.html),
-        }));
-        const totalIndexes = Math.max(1, compacted.length - 1);
-        let operationsSinceYield = 0;
-        let compactSliceStartedAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-
-        const finalizeCompactedPages = () => {
-            const result = compacted
-                .filter((page) => page.units && page.units.length && !this.isBlankPagedPageUnits(page.units))
-                .map((page) => this.createPagedPage(page.units, page.sectionId || '', measureHost, measureHtml));
-            measureHtml.innerHTML = '';
-            return result;
-        };
-
-        const maybeYield = async(index = 0, force = false) => {
-            if (this.pagedBuildNeedsRefresh || (jobId && jobId !== this.pagedBuildJobId))
-                return 'cancelled';
-
-            operationsSinceYield += 1;
-            const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-            const sliceElapsedMs = Math.max(0, now - compactSliceStartedAt);
-            if (!force && operationsSinceYield < 48 && sliceElapsedMs < 12)
-                return '';
-
-            operationsSinceYield = 0;
-            const indexRatio = Math.max(0, index) / totalIndexes;
-            const compactProgress = Math.min(98, Math.max(93, Math.round(93 + indexRatio * 5)));
-            this.pagedBuildStage = 'compacting';
-            this.pagedBuildProgressPercent = compactProgress;
-            this.loadingMessage = `${this.uiText.loadingPagesCompacting.replace('...', '')} ${compactProgress}%`;
-            await this.waitForAnimationFrames(1);
-            compactSliceStartedAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-            return (this.pagedBuildNeedsRefresh || (jobId && jobId !== this.pagedBuildJobId)) ? 'cancelled' : '';
-        };
-
-        if (await maybeYield(0, true) === 'cancelled')
-            return null;
-        for (let index = 0; index < compacted.length - 1; index += 1) {
-            const yieldResult = await maybeYield(index);
-            if (yieldResult === 'cancelled')
-                return null;
-
-            const page = compacted[index];
-            const next = compacted[index + 1];
-            if (!page || !next || !Array.isArray(page.units) || !Array.isArray(next.units))
-                continue;
-
-            while (next.units.length) {
-                const candidateUnits = page.units.concat(next.units[0]);
-                measureHtml.innerHTML = this.wrapPagedMeasureHtml(candidateUnits);
-                if (this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
-                    const splitUnits = this.splitUnitToFitCurrentPage({html: next.units[0]}, page.units);
-                    if (splitUnits.length > 1) {
-                        const firstSplitUnit = splitUnits[0];
-                        const remainingSplitUnits = splitUnits.slice(1).map((unit) => unit.html).filter(Boolean);
-                        const splitCandidateUnits = page.units.concat(firstSplitUnit.html);
-                        measureHtml.innerHTML = this.wrapPagedMeasureHtml(splitCandidateUnits);
-                        if (firstSplitUnit.html && remainingSplitUnits.length && !this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
-                            page.units.push(firstSplitUnit.html);
-                            next.units.splice(0, 1, ...remainingSplitUnits);
-                        }
-                    }
-                    break;
-                }
-
-                page.units.push(next.units.shift());
-                const innerYieldResult = await maybeYield(index);
-                if (innerYieldResult === 'cancelled')
-                    return null;
-            }
-        }
-
-        if (await maybeYield(totalIndexes, true) === 'cancelled')
-            return null;
-        return finalizeCompactedPages();
     }
 
     collectPagedAnchorIdsFromUnits(units = [], sectionId = '') {
@@ -7986,18 +7903,19 @@ class Reader {
         let buildProgressPercent = Math.max(1, (checkpoint && checkpoint.buildProgressPercent) || 1);
         const startIndex = Math.max(0, Math.min(queue.length, (checkpoint && checkpoint.nextIndex) || 0));
         const buildStartedAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-        const streamDesktop = this.bookPreparing && !this.isCompactLayout;
+        const streamPages = this.bookPreparing;
+        const compact = this.isCompactLayout;
         const saved = this.progress || {};
-        const hasSavedPlace = streamDesktop && (this.hasReaderProgressPlace(saved) || !!saved.textSnippet || saved.textOffset > 0);
+        const hasSavedPlace = streamPages && (this.hasReaderProgressPlace(saved) || !!saved.textSnippet || saved.textOffset > 0);
         const preferred = Math.max(0, Number(saved.pageIndex) || 0);
         const needle = hasSavedPlace && this.normalizeReaderSearchText(saved.textSnippet ||
             (saved.textOffset >= 0 ? this.readerSearchText.slice(saved.textOffset, saved.textOffset + 80) : '')).toLowerCase().slice(0, 180);
         let checkedPages = 0;
         let targetPage = hasSavedPlace ? -1 : 0;
-        const publishDesktopPages = () => {
-            if (!streamDesktop || this.isCompactLayout || !pages.length)
+        const publishReadyPages = () => {
+            if (!streamPages || this.isCompactLayout !== compact || !pages.length)
                 return false;
-            if (!this.desktopPagesStreaming) {
+            if (!this.pagesStreaming) {
                 // With a percentage alone the destination depends on the final count.
                 // Exact text matches can be published as soon as no later page can be closer.
                 if (hasSavedPlace && needle && needle.length >= 12) {
@@ -8027,14 +7945,14 @@ class Reader {
                 this.pagedPages = pages.slice();
                 this.committedPagedContentSize = buildContentSize;
                 this.currentPageIndex = targetPage;
-                this.desktopPagesStreaming = true;
+                this.pagesStreaming = true;
                 if (hasSavedPlace) this.setCurrentPagedRestorePage(targetPage, saved);
                 return true;
             }
             if (pages.length > this.pagedPages.length)
                 this.pagedPages.push(...pages.slice(this.pagedPages.length));
-            if (this.pendingDesktopPage !== null && pages.length >= this.pendingDesktopPage + this.pagedStep)
-                this.setCurrentPagedPage(this.pendingDesktopPage, true);
+            if (this.pendingStreamPage !== null && pages.length >= this.pendingStreamPage + this.pagedStep)
+                this.setCurrentPagedPage(this.pendingStreamPage, true);
             return false;
         };
         const fallbackRoots = new Map((checkpoint && checkpoint.fallbackRoots) || []);
@@ -8072,11 +7990,29 @@ class Reader {
             const label = this.describePagedUnitRoot(this.getPagedUnitRoot(unit));
             fallbackRoots.set(label, (fallbackRoots.get(label) || 0) + 1);
         };
+        // Keep only the unfinished tail instead of rebuilding a second copy
+        // of the entire book after the last page has been measured.
+        let mobileTail = checkpoint?.mobileTail || null;
+        const flushMobileTail = () => {
+            if (mobileTail && !this.isBlankPagedPageUnits(mobileTail.units))
+                pages.push(this.createPagedPage(mobileTail.units, mobileTail.sectionId, measureHost, measureHtml));
+            mobileTail = null;
+        };
         const finalizePage = () => {
             if (!currentUnits.length)
                 return;
             if (!this.isBlankPagedPageUnits(currentUnits)) {
-                pages.push(this.createPagedPage(currentUnits, currentPageSectionId || activeSectionId || '', measureHost, measureHtml));
+                const sectionId = currentPageSectionId || activeSectionId || '';
+                if (compact) {
+                    const next = {sectionId, units: this.extractPagedContentUnits(this.wrapPagedContentHtml(currentUnits))};
+                    if (mobileTail) {
+                        this.compactMobilePair(mobileTail, next, measureHost, measureHtml);
+                        flushMobileTail();
+                    }
+                    mobileTail = next;
+                } else {
+                    pages.push(this.createPagedPage(currentUnits, sectionId, measureHost, measureHtml));
+                }
             }
             stats.pages = pages.length;
             currentUnits = [];
@@ -8087,7 +8023,7 @@ class Reader {
         let sliceHeight;
         let blockedBatchPage = -1;
         const overflows = () => {
-            if (!streamDesktop) return this.doesPagedMeasureOverflow(measureHost, measureHtml);
+            if (!streamPages) return this.doesPagedMeasureOverflow(measureHost, measureHtml);
             sliceHeight ??= this.getPagedMeasureAvailableHeight(measureHost);
             return this.doesPagedMeasureOverflow(measureHost, measureHtml, false, sliceHeight);
         };
@@ -8095,16 +8031,16 @@ class Reader {
         const maybeYield = async(index) => {
             if (jobId && jobId !== this.pagedBuildJobId)
                 return;
-            const firstPage = pages.length !== publishedCount && publishDesktopPages();
+            const firstPage = pages.length !== publishedCount && publishReadyPages();
             publishedCount = pages.length;
-            if (streamDesktop ? !firstPage && performance.now() - sliceStarted < 10 : index <= 0 || index % 18 !== 0)
+            if (streamPages ? !firstPage && performance.now() - sliceStarted < 10 : index <= 0 || index % 18 !== 0)
                 return;
             const dynamicTotalUnits = Math.max(totalUnits, queue.length || 1, index + 1);
             const percent = Math.min(92, Math.max(1, Math.round((index / dynamicTotalUnits) * 92)));
             buildProgressPercent = Math.max(buildProgressPercent, percent);
             this.pagedBuildProgressPercent = buildProgressPercent;
             this.loadingMessage = `${this.uiText.loadingPages} ${buildProgressPercent}%`;
-            if (!streamDesktop || firstPage || !window.scheduler?.yield) await this.waitForAnimationFrames(1);
+            if (!streamPages || firstPage || !window.scheduler?.yield) await this.waitForAnimationFrames(1);
             else await window.scheduler.yield();
             sliceHeight = undefined;
             sliceStarted = performance.now();
@@ -8119,6 +8055,7 @@ class Reader {
                 totalUnits,
                 pages,
                 currentUnits,
+                mobileTail,
                 activeSectionId,
                 currentPageSectionId,
                 buildProgressPercent,
@@ -8163,7 +8100,7 @@ class Reader {
                 // Plain consecutive paragraphs can share a single layout read.
                 // Leave the exact page boundary and complex markup to the existing splitter.
                 let end = index;
-                while (streamDesktop && blockedBatchPage !== pages.length && end < Math.min(queue.length, index + 6)) {
+                while (streamPages && blockedBatchPage !== pages.length && end < Math.min(queue.length, index + 6)) {
                     const next = queue[end];
                     if (next.breakBefore || next.sectionId || !/^<p class="reader-paragraph">[^<]*<\/p>$/.test(next.html)) break;
                     end++;
@@ -8244,18 +8181,14 @@ class Reader {
                 return false;
             }
             finalizePage();
-            let finalPages = (pages.length ? pages : [{
+            flushMobileTail();
+            stats.pages = pages.length;
+            const finalPages = (pages.length ? pages : [{
                 html: this.readerHtml || '',
                 sectionId: '',
                 anchorIds: this.collectPagedAnchorIdsFromUnits([this.readerHtml || ''], ''),
             }]);
-            if (this.isCompactLayout) {
-                finalPages = await this.compactMobilePagedPagesChunked(finalPages, measureHost, measureHtml, jobId);
-                if (!finalPages) {
-                    storePartialLayout(queue.length);
-                    return false;
-                }
-            } else {
+            if (!compact) {
                 this.pagedBuildStage = 'finalizing';
                 this.pagedBuildProgressPercent = 98;
                 this.loadingMessage = `${this.uiText.loadingPagesFinalizing.replace('...', '')} 98%`;
@@ -8319,7 +8252,6 @@ class Reader {
                 this.pagedBuildStage = 'idle';
                 if (
                     String(this.loadingMessage || '').startsWith(this.uiText.loadingPages.replace('...', ''))
-                    || String(this.loadingMessage || '').startsWith(this.uiText.loadingPagesCompacting.replace('...', ''))
                     || String(this.loadingMessage || '').startsWith(this.uiText.loadingPagesFinalizing.replace('...', ''))
                 )
                     this.loadingMessage = '';
@@ -8893,9 +8825,9 @@ class Reader {
         this.pagedLayoutSignature = '';
         this.committedPagedContentSize = null;
         this.pagedLayoutCache.clear();
-        this.desktopPagesStreaming = false;
-        this.desktopPreviewTurned = false;
-        this.pendingDesktopPage = null;
+        this.pagesStreaming = false;
+        this.previewPageTurned = false;
+        this.pendingStreamPage = null;
         this.$refs?.browserAudio?.close();
         this.$refs?.audioPlayer?.close();
         this.progressPersistPendingAfterPagedBuild = false;
@@ -9068,10 +9000,10 @@ class Reader {
                     )
                         return;
                     if (!initialBuildCommitted) {
-                        if (this.desktopPagesStreaming) {
-                            this.desktopPagesStreaming = false;
-                            this.desktopPreviewTurned = false;
-                            this.pendingDesktopPage = null;
+                        if (this.pagesStreaming) {
+                            this.pagesStreaming = false;
+                            this.previewPageTurned = false;
+                            this.pendingStreamPage = null;
                             this.pagedPages = [];
                         }
                         await this.waitForAnimationFrames(2);
@@ -9079,13 +9011,13 @@ class Reader {
                 }
                 if (!initialBuildCommitted)
                     throw new Error('Геометрия страницы не стабилизировалась.');
-                if (this.pendingDesktopPage !== null && this.pendingDesktopPage < this.pagedPages.length)
-                    this.setCurrentPagedPage(this.pendingDesktopPage, true);
-                if (this.desktopPreviewTurned) this.restorePending = false;
+                if (this.pendingStreamPage !== null && this.pendingStreamPage < this.pagedPages.length)
+                    this.setCurrentPagedPage(this.pendingStreamPage, true);
+                if (this.previewPageTurned) this.restorePending = false;
                 else if (this.hasReaderProgressPlace(this.progress)) this.restorePending = true;
                 this.restoreFromSavedProgress = this.restorePending;
                 if (!this.restorePending)
-                    this.syncPagedProgress(this.desktopPreviewTurned);
+                    this.syncPagedProgress(this.previewPageTurned);
                 if (this.bottomClipCalibrationPending)
                     this.scheduleBottomClipCalibration();
             } else {
@@ -9108,9 +9040,9 @@ class Reader {
             if (loadJobId === this.readerLoadJobId) {
                 this.loading = false;
                 this.bookPreparing = false;
-                this.desktopPagesStreaming = false;
-                this.desktopPreviewTurned = false;
-                this.pendingDesktopPage = null;
+                this.pagesStreaming = false;
+                this.previewPageTurned = false;
+                this.pendingStreamPage = null;
                 this.loadingMessage = '';
                 this.captureStableReaderStatus(true);
                 if (this.isPagedMode && this.bottomClipCalibrationPending)
@@ -10054,8 +9986,8 @@ class Reader {
         const scroller = this.$refs.scroller;
         if (this.isPagedMode) {
             const nextIndex = this.currentPagedPageIndex + (delta * this.pagedStep);
-            if (this.desktopPagesStreaming && this.pagedBuildInProgress && delta > 0 && nextIndex + this.pagedStep > this.pagedPages.length) {
-                this.pendingDesktopPage = nextIndex;
+            if (this.pagesStreaming && this.pagedBuildInProgress && delta > 0 && nextIndex + this.pagedStep > this.pagedPages.length) {
+                this.pendingStreamPage = nextIndex;
                 return;
             }
             this.setCurrentPagedPage(nextIndex, true);

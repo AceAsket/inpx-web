@@ -125,7 +125,7 @@ async function checkPagedIllustrations(browser, url, theme, viewport, slowImage 
         const images = [];
         for (let index = 0; index < total; index++) {
             await page.waitForFunction(target => document.querySelector('.reader-page-sheet--live')?.dataset.pageIndex === String(target), index);
-            images.push(...await sheet.evaluate(async (element, index) => {
+            images.push(...await sheet.evaluate(async(element, index) => {
                 const clip = element.querySelector('.reader-html').getBoundingClientRect();
                 const scroll = element.closest('.reader-scroll').getBoundingClientRect();
                 const figures = Array.from(element.querySelectorAll('.reader-image-block img'));
@@ -169,8 +169,11 @@ async function checkPagedIllustrations(browser, url, theme, viewport, slowImage 
     } finally {await context.close();}
 }
 
-async function checkDesktopOpening(browser, url, progress) {
-    const context = await browser.newContext({viewport: {width: 1440, height: 900}, serviceWorkers: 'block'});
+async function checkPagedOpening(browser, url, progress, compact) {
+    const context = await browser.newContext({
+        viewport: compact ? {width: 390, height: 844} : {width: 1440, height: 900},
+        isMobile: compact, hasTouch: compact, serviceWorkers: 'block',
+    });
     try {
         const page = await context.newPage();
         await stubReaderState(page, {readMode: 'paged'}, progress);
@@ -194,7 +197,7 @@ async function checkDesktopOpening(browser, url, progress) {
             && !document.querySelector('.reader-reflow-indicator--strong')
             && document.querySelectorAll('.reader-page-sheet--live').length === 1);
         const opening = await page.evaluate(() => window.__opening);
-        assert(opening, 'The book must be readable while subsequent desktop pages are still building');
+        assert(opening, 'The book must be readable while subsequent pages are still building');
         const index = Number(await page.locator('.reader-page-sheet--live').getAttribute('data-page-index'));
         if (progress.textSnippet) {
             assert(opening.text.includes(progress.textSnippet), 'Restore the saved text before revealing the book');
@@ -618,9 +621,11 @@ async function checkScrollOpening(browser, url) {
         await viewport.detach();
         assert.deepEqual(errors, []);
         const readerUrl = base + '/#/reader?bookUid=' + encoded + '&debugReader=1';
-        await checkDesktopOpening(browser, readerUrl, {});
-        await checkDesktopOpening(browser, readerUrl, {pageIndex: 4, percent: .1, textOffset: -1,
-            textSnippet: 'Абзац 2.3. Читатель открывает книгу', updatedAt: new Date().toISOString()});
+        for (const compact of [false, true]) {
+            await checkPagedOpening(browser, readerUrl, {}, compact);
+            await checkPagedOpening(browser, readerUrl, {pageIndex: 4, percent: .1, textOffset: -1,
+                textSnippet: 'Абзац 2.3. Читатель открывает книгу', updatedAt: new Date().toISOString()}, compact);
+        }
         await checkOpeningWithClippedViewport(browser, readerUrl);
         await checkMobileViewportTransitions(browser, readerUrl);
         await checkOpeningWithWideningViewport(browser, readerUrl);
