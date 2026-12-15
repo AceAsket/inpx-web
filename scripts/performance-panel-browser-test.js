@@ -200,6 +200,13 @@ const MiB=1024**2;
             overflow:[...node.querySelectorAll('*')].filter(child=>{const r=child.getBoundingClientRect();return r.width && (r.right>bounds.right+1 || r.left<bounds.left-1);})
                 .slice(0,12).map(child=>({tag:child.tagName,class:child.className,text:(child.textContent||'').slice(0,70)}))};});
         assert(geometry.scroll<=geometry.width+1 && geometry.cards.every(card=>card.left>=0 && card.right<=geometry.view),JSON.stringify(geometry));
+        const headingFits = await panel.locator('.performance-check > summary').evaluate(heading => {
+            heading.style.fontSize = '18px';
+            const fits = heading.scrollWidth <= heading.clientWidth + 1;
+            heading.style.removeProperty('font-size');
+            return fits;
+        });
+        assert(headingFits, 'The performance heading and arrow must fit at 320px with larger text');
         await page.screenshot({path:path.join(directory,'performance-result-320.png')});
         await details.locator('summary').click();
         const readings=details.locator('.performance-readings').first();

@@ -864,6 +864,9 @@ th,td {text-align:start; padding:6px 10px; border-bottom:1px solid var(--app-bor
 .performance-comparison .performance-choice th,.performance-comparison .performance-choice td:first-of-type,.performance-comparison .performance-choice td[data-label="После прогрева"] {color:var(--app-link); font-weight:700;}
 .performance-comparison tr:last-child td,.performance-comparison tr:last-child th[scope="row"] {border:0;}
 @media (max-width:600px) {.performance-check-body {padding:0 8px 10px;} .performance-form {grid-template-columns:1fr;}}
+@container (max-width:300px) {
+    .performance-check > summary {padding-inline:8px; gap:6px; overflow-wrap:anywhere; font-size:13px;}
+}
 .performance-inline-memory {display:none;}
 @container (max-width:680px) {
     .performance-editor-fields {grid-template-columns:repeat(2,minmax(0,1fr));}
