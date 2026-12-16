@@ -182,7 +182,7 @@ impl Stage {
         // A failed cache write must never truncate the HTTP response.
         struct Tee<'a, W> {
             out: &'a mut W,
-            cache: Option<tempfile::NamedTempFile>,
+            cache: Option<io::BufWriter<tempfile::NamedTempFile>>,
             left: u64,
         }
         impl<W: Write> Write for Tee<'_, W> {
@@ -205,7 +205,9 @@ impl Stage {
         }
         let mut tee = Tee {
             out: output,
-            cache: tempfile::NamedTempFile::new_in(self.path()).ok(),
+            cache: tempfile::NamedTempFile::new_in(self.path())
+                .ok()
+                .map(|file| io::BufWriter::with_capacity(128 * 1024, file)),
             left: size,
         };
         if let Some(temp) = tee.cache.as_mut()
@@ -214,7 +216,10 @@ impl Stage {
             tee.cache = None;
         }
         build(&mut tee)?;
-        if let Some(temp) = tee.cache {
+        // A late disk error must not publish a partial response or fail HTTP.
+        if let Some(cache) = tee.cache
+            && let Ok(temp) = cache.into_inner()
+        {
             let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
             let limit = reader.policy.limit();
             // The old response, if present, is replaced atomically.
@@ -412,6 +417,43 @@ mod tests {
             .unwrap();
         fs::write(path.join("response"), [0u8; 128]).unwrap();
         path
+    }
+
+    #[test]
+    fn response_cache_publishes_only_complete_buffered_writes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let books = LocalBooks::default();
+        let path = entry(dir.path(), 'a', 1);
+        if !disk_ok(&path, MIN_SIZE) {
+            return Ok(());
+        }
+        File::options()
+            .write(true)
+            .open(path.join("book"))?
+            .set_len(MIN_SIZE)?;
+        books
+            .reader_images
+            .policy
+            .limit
+            .store(64 * MIB, Ordering::Release);
+        let stage = Stage::open(&books.reader_images, &path).unwrap();
+        let mut first = Vec::new();
+        stage.gzip(&[1; 32], &mut first, |out| {
+            for _ in 0..2049 {
+                out.write_all(&[7; 64])?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(first, vec![7; 2049 * 64]);
+        let failed = stage.gzip(&[2; 32], &mut io::sink(), |out| {
+            out.write_all(b"partial")?;
+            Err(io::ErrorKind::BrokenPipe.into())
+        });
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        let mut second = Vec::new();
+        stage.gzip(&[1; 32], &mut second, |_| panic!("lost cached response"))?;
+        assert_eq!(first, second);
+        Ok(())
     }
 
     #[test]

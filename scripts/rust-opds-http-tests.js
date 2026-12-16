@@ -179,8 +179,18 @@ const standaloneBooks = [
 async function checkStandaloneBookCards(port, listAnnotations) {
     for (const [index, book] of standaloneBooks.entries()) {
         const title = 'Sample Book Title Number ' + index + ' For Gzip Verification';
+        if (listAnnotations && [0, 2, 3].includes(index)) {
+            // Before requesting details the first list can already establish
+            // absence, even for an FB2 with no annotation or publication year.
+            const first = await rawRequest(port, '/opds/search?' + new URLSearchParams({type:'title',term:title}));
+            assert.equal(first.status, 200);
+            assert.equal(validateXml(first.body.toString()).some(node => node.attributes.rel === 'http://opds-spec.org/image'), index === 3);
+        }
         const listing = await rawRequest(port, '/opds/v2/title?' + new URLSearchParams({title:'=' + title}));
         const [item] = JSON.parse(listing.body).publications;
+        if (listAnnotations && [0, 2, 3].includes(index)) {
+            assert.equal(!!item.images?.length, index === 3);
+        }
         assert.equal(item.metadata.description, undefined);
         const href = item.links.find(link => link.rel === 'self').href;
         const json = await rawRequest(port, href);

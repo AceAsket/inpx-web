@@ -14,7 +14,7 @@ use crate::library_sources::Source;
 use crate::{book_source, fb2_prepare};
 
 mod cache;
-pub use cache::{AnnotationCache, OpdsPreview, PagePreviewLimits};
+pub use cache::{AnnotationCache, MissingCover, OpdsPreview, PagePreviewLimits};
 
 pub(crate) const EPUB_BYTES: u64 = 32 * 1024 * 1024;
 const ANNOTATION_CHARS: usize = 6000;

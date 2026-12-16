@@ -1088,15 +1088,25 @@ impl Socket {
                     Ok(permit) => permit,
                     Err(error) => return fault(&error.to_string()),
                 };
+                let generation = state.index.generation();
                 match crate::standalone_download::load_book(&state.index.catalogue, uid) {
                     Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
                         fault(RESTRICTED_BOOK_ERROR)
                     }
-                    Ok(book) => state.downloads.local_books.previews.read_web(
-                        uid,
-                        book.as_ref(),
-                        &state.index.sources(),
-                    ),
+                    Ok(book) => {
+                        let sources = state.index.sources();
+                        let preview = state.downloads.local_books.previews.read_web(
+                            uid,
+                            book.as_ref(),
+                            &sources,
+                        );
+                        if let Some(book) = book {
+                            state
+                                .downloads
+                                .check_preview_cover(generation, &book, &sources);
+                        }
+                        preview
+                    }
                     Err(failure) => fault(&failure.to_string()),
                 }
             }

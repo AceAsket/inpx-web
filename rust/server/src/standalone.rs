@@ -1334,13 +1334,15 @@ impl State {
                             )?;
                             state
                                 .downloads
-                                .check_detail_cover(generation, &book, &sources);
+                                .check_preview_cover(generation, &book, &sources);
                             Ok(result)
                         },
                     },
                 ) {
                     Ok(Reply::Ready(response)) => Break(response),
-                    Ok(Reply::List { rows, finish }) => Continue((rows, finish, sources)),
+                    Ok(Reply::List { rows, finish }) => {
+                        Continue((rows, finish, sources, generation))
+                    }
                     Err(_) => {
                         log::error!(target: "inpx::opds", "Не удалось сформировать выдачу OPDS");
                         Break(error(StatusCode::INTERNAL_SERVER_ERROR))
@@ -1348,7 +1350,7 @@ impl State {
                 }
             })
             .await;
-            let (rows, finish, sources) = match prepared {
+            let (rows, finish, sources, generation) = match prepared {
                 Ok(Break(response)) => return Ok(response),
                 Ok(Continue(page)) => page,
                 Err(_) => return Ok(error(StatusCode::INTERNAL_SERVER_ERROR)),
@@ -1388,12 +1390,28 @@ impl State {
                         },
                         emit,
                     );
+                    // Yield to queued previews before borrowing the last
+                    // archive slot. Cover hints share the list deadline.
+                    if !limits.stopped()
+                        && let Some(_slot) = state.socket.previews.try_take()
+                        && let Some(_permit) = state.resources.try_archive()
+                    {
+                        for book in &books {
+                            if limits.stopped() {
+                                break;
+                            }
+                            state
+                                .downloads
+                                .check_preview_cover(generation, book, &sources);
+                        }
+                    }
                 },
             )
             .await;
-            return Ok(
-                finish(previews).unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR))
-            );
+            return Ok(finish(previews, &|uid| {
+                self.downloads.cached_missing_cover(generation, uid)
+            })
+            .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR)));
         }
         if self.kosync.matches(request.uri().path()) {
             return Ok(self.kosync.serve(self, request, admission.client).await);

@@ -191,9 +191,12 @@ impl BookInfoResponse {
             return Ok(());
         }
         let build = |target: &mut dyn Write| -> std::io::Result<()> {
-            let mut encoder = flate2::write::GzEncoder::new(target, flate2::Compression::fast());
-            serde_json::to_writer(&mut encoder, self)?;
-            encoder.finish()?;
+            // JSON emits individual delimiters, tags and attributes. Feed the
+            // compressor in blocks without flushing the deflate stream per block.
+            let encoder = flate2::write::GzEncoder::new(target, flate2::Compression::fast());
+            let mut json = std::io::BufWriter::with_capacity(64 * 1024, encoder);
+            serde_json::to_writer(&mut json, self)?;
+            json.into_inner().map_err(|e| e.into_error())?.finish()?;
             Ok(())
         };
         if let Some(stream) = &self.streamed {

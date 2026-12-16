@@ -81,6 +81,7 @@ struct Feed {
 }
 
 type Previews = HashMap<String, OpdsPreview>;
+type FinishList = Box<dyn FnOnce(Previews, &dyn Fn(&str) -> bool) -> Result<Response<Body>> + Send>;
 
 pub(crate) struct BookExtras<'a> {
     pub detail: &'a dyn Fn(Value) -> Result<Previews>,
@@ -93,7 +94,7 @@ pub(crate) enum Reply {
     Ready(Response<Body>),
     List {
         rows: Vec<Value>,
-        finish: Box<dyn FnOnce(Previews) -> Result<Response<Body>> + Send>,
+        finish: FinishList,
     },
 }
 
@@ -500,8 +501,13 @@ impl Opds {
                 let (private, head, headers) = (page.private, page.head, page.headers.clone());
                 return Ok(Some(Reply::List {
                     rows,
-                    finish: Box::new(move |previews| {
+                    finish: Box::new(move |previews, missing| {
                         feed.annotate(previews);
+                        for item in &mut feed.entries {
+                            if let Some(book) = &mut item.book {
+                                book.missing_cover = missing(&item.uid);
+                            }
+                        }
                         let Some(bytes) =
                             render_atom(feed, context, updated, tolino, single_entry)?
                         else {

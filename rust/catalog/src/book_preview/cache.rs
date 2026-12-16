@@ -22,6 +22,39 @@ struct Key {
     format: &'static str,
 }
 
+/// A checked FB2 description and the complete set of cover archives at that
+/// point in time. Keep only file identities, never open files or XML.
+pub struct MissingCover {
+    library: PathBuf,
+    folder: String,
+    file: String,
+    name: String,
+    book: (PathBuf, FileStamp),
+    covers: Vec<(PathBuf, FileStamp)>,
+}
+
+impl MissingCover {
+    pub fn is_current(&self) -> bool {
+        let Ok(input) = crate::book_source::resolve(&self.library, &self.folder, &self.name) else {
+            return false;
+        };
+        if input.path != self.book.0 || stamp(&input.file).ok().as_ref() != Some(&self.book.1) {
+            return false;
+        }
+        crate::book_source::cover_inputs(&self.library, &self.folder, &self.file).is_ok_and(
+            |inputs| {
+                inputs.len() == self.covers.len()
+                    && inputs
+                        .iter()
+                        .zip(&self.covers)
+                        .all(|(input, (path, version))| {
+                            input.path == *path && stamp(&input.file).ok().as_ref() == Some(version)
+                        })
+            },
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpdsPreview {
     pub annotation: String,
@@ -45,7 +78,7 @@ impl PagePreviewLimits<'_> {
         }
     }
 
-    fn stopped(&self) -> bool {
+    pub fn stopped(&self) -> bool {
         self.cancelled
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|until| Instant::now() >= until)
@@ -218,35 +251,72 @@ impl AnnotationCache {
         })
     }
 
-    // Only the detail route checks sidecar directories. A missing annotation
-    // or an incomplete FB2 prefix is never evidence of a missing cover.
     pub fn confirmed_missing_cover(&self, book: &Book, sources: &[Source]) -> bool {
-        let Some(source) = book.source(sources).filter(|s| !s.remote) else {
-            return false;
-        };
+        self.missing_cover_evidence(book, sources).is_some()
+    }
+
+    // A missing annotation or an incomplete prefix says nothing about covers.
+    pub fn missing_cover_evidence(&self, book: &Book, sources: &[Source]) -> Option<MissingCover> {
+        let source = book.source(sources).filter(|s| !s.remote)?;
         if !book.ext.eq_ignore_ascii_case("fb2") {
-            return false;
+            return None;
         }
-        let Ok(input) = open(book, sources) else {
-            return false;
-        };
-        let entry = self.input_entry(&input, "fb2");
+        // A page can include many archives we never reached within its time
+        // budget. Skip those without any filesystem work. Names are only a
+        // hint; the exact file identity is checked below.
+        let name = member_name(&format!("{}.{}", book.file, book.ext)).ok()?;
+        if !self
+            .entries
+            .lock()
+            .expect("annotation cache")
+            .iter()
+            .any(|(key, entry)| {
+                key.format == "fb2"
+                    && key
+                        .member
+                        .as_ref()
+                        .map_or_else(|| key.path.ends_with(&name), |m| m == &name)
+                    && entry.try_lock().is_ok_and(
+                        |cached| matches!(&*cached, Cached::Ready(preview) if preview.no_cover),
+                    )
+            })
+        {
+            return None;
+        }
+        let input = open(book, sources).ok()?;
+        let version = stamp(&input.file).ok()?;
+        let entry = self.entry(Key {
+            path: input.path.clone(),
+            member: input.member,
+            version: version.clone(),
+            format: "fb2",
+        });
         if !entry
             .try_lock()
             .is_ok_and(|cached| matches!(&*cached, Cached::Ready(preview) if preview.no_cover))
         {
-            return false;
+            return None;
         }
-        let Ok(covers) =
-            crate::book_source::cover_inputs(&source.lib_dir, &book.folder, &book.file)
-        else {
-            return false;
-        };
-        covers.into_iter().all(|input| {
-            input.member.is_some_and(|name| {
-                crate::book_archive::input_directory(&input.path, input.file)
-                    .is_ok_and(|mut dir| !dir.has_image(&name))
-            })
+        let mut covers = Vec::new();
+        for sidecar in
+            crate::book_source::cover_inputs(&source.lib_dir, &book.folder, &book.file).ok()?
+        {
+            let stamp = stamp(&sidecar.file).ok()?;
+            if crate::book_archive::input_directory(&sidecar.path, sidecar.file)
+                .ok()?
+                .has_image(&sidecar.member?)
+            {
+                return None;
+            }
+            covers.push((sidecar.path, stamp));
+        }
+        Some(MissingCover {
+            library: source.lib_dir.clone(),
+            folder: book.folder.clone(),
+            file: book.file.clone(),
+            name,
+            book: (input.path, version),
+            covers,
         })
     }
 

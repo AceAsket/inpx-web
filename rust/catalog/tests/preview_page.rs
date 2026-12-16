@@ -512,14 +512,18 @@ fn missing_fb2_cover_and_empty_preview_share_one_read_in_either_order() -> Resul
     }
     assert!(std::fs::read_dir(&cache)?.next().is_none());
     // An external image takes precedence over a cached FB2 with no coverpage.
+    let before_sidecar = preview.missing_cover_evidence(&books[1], &sources).unwrap();
+    assert!(before_sidecar.is_current());
     let external = dir.path().join("covers");
     std::fs::create_dir(&external)?;
     let mut sidecar = ZipWriter::new(File::create(external.join("books.zip"))?);
     sidecar.start_file("second", SimpleFileOptions::default())?;
     sidecar.write_all(b"external cover")?;
     sidecar.finish()?;
+    assert!(!before_sidecar.is_current());
     assert!(!preview.confirmed_missing_cover(&books[1], &sources));
-    assert!(preview.confirmed_missing_cover(&books[0], &sources));
+    let before_book = preview.missing_cover_evidence(&books[0], &sources).unwrap();
+    assert!(before_book.is_current());
     // Missing covers must never suppress a download or a replacement archive.
     let book = &books[0];
     assert!(
@@ -536,6 +540,7 @@ fn missing_fb2_cover_and_empty_preview_share_one_read_in_either_order() -> Resul
     );
     zip.write_all(xml.as_bytes())?;
     zip.finish()?;
+    assert!(!before_book.is_current());
     let restored = local
         .prepare_for_cover(&cache, book, &sources[0], &covers)?
         .unwrap();

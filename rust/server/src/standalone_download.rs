@@ -795,13 +795,19 @@ impl Downloads {
     }
 
     pub(super) fn missing_cover(&self, generation: u64, uid: &str) -> bool {
+        CoverCache::revalidate(&self.recent_covers, generation, uid);
+        self.cached_missing_cover(generation, uid)
+    }
+
+    pub(super) fn cached_missing_cover(&self, generation: u64, uid: &str) -> bool {
         self.recent_covers
             .lock()
             .expect("cover cache")
             .missing(generation, uid)
     }
 
-    pub(super) fn check_detail_cover(&self, generation: u64, book: &Book, sources: &[Source]) {
+    pub(super) fn check_preview_cover(&self, generation: u64, book: &Book, sources: &[Source]) {
+        CoverCache::revalidate(&self.recent_covers, generation, &book.uid);
         let epoch = {
             let mut cache = self.recent_covers.lock().expect("cover cache");
             if cache.get(generation, &book.uid).is_some() {
@@ -809,14 +815,14 @@ impl Downloads {
             }
             cache.epoch
         };
-        if self
+        if let Some(evidence) = self
             .local_books
             .previews
-            .confirmed_missing_cover(book, sources)
+            .missing_cover_evidence(book, sources)
         {
             let mut cache = self.recent_covers.lock().expect("cover cache");
             if cache.get(generation, &book.uid).is_none() {
-                cache.put(epoch, generation, &book.uid, None);
+                cache.store(epoch, generation, &book.uid, None, Some(evidence));
             }
         }
     }
@@ -839,6 +845,7 @@ impl Downloads {
             }
             loaded_book = Some(book);
         }
+        CoverCache::revalidate(&self.recent_covers, generation, uid);
         let (epoch, hit) = {
             let mut cache = self.recent_covers.lock().expect("cover cache");
             (cache.epoch, cache.get(generation, uid))
@@ -859,11 +866,19 @@ impl Downloads {
                     .map(|image| CoverFile::stage(image, &self.cache))
                     .transpose()
                     .map_err(failure)?;
-                self.recent_covers.lock().expect("cover cache").put(
+                let evidence = if file.is_none() {
+                    self.local_books
+                        .previews
+                        .missing_cover_evidence(&book, sources)
+                } else {
+                    None
+                };
+                self.recent_covers.lock().expect("cover cache").store(
                     epoch,
                     generation,
                     uid,
                     file.clone(),
+                    evidence,
                 );
                 file.ok_or(StatusCode::NOT_FOUND)?
             }
