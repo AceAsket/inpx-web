@@ -264,6 +264,7 @@ mod tests {
             inpx: Default::default(),
             inpx_file: Default::default(),
             lib_dir: dir.path().to_owned(),
+            index_dir: None,
             remote: false,
             enabled: true,
         }];

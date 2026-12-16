@@ -72,9 +72,20 @@ enum ReadConfig {
 }
 
 pub fn load(options: Load, runtime: &str) -> Result<Loaded> {
+    load_inner(options, runtime, false)
+}
+
+/// Recovery, snapshots and secrets must follow the portable data, even if
+/// the saved configuration still names another drive.
+pub fn load_portable(options: Load, runtime: &str) -> Result<Loaded> {
+    load_inner(options, runtime, true)
+}
+
+fn load_inner(options: Load, runtime: &str, portable: bool) -> Result<Loaded> {
     let initial = read(&options.file)?;
     let recovery_dir = match &initial {
         ReadConfig::Missing => &options.default_data_dir,
+        ReadConfig::Json(_) if portable => &options.default_data_dir,
         ReadConfig::Json(config) => {
             match data_dir(config.get("dataDir"), &options.default_data_dir) {
                 Some(directory) => directory,
@@ -92,11 +103,13 @@ pub fn load(options: Load, runtime: &str) -> Result<Loaded> {
         ReadConfig::Legacy => return Ok(Loaded::Legacy),
     };
     let mut needs_save = false;
-    if let Some(config) = &mut raw {
+    if !portable && let Some(config) = &mut raw {
         needs_save = relocate(&options, config)?;
     }
     let Some(directory) = data_dir(
-        raw.as_ref().and_then(|config| config.get("dataDir")),
+        raw.as_ref()
+            .filter(|_| !portable)
+            .and_then(|config| config.get("dataDir")),
         &options.default_data_dir,
     ) else {
         return Ok(Loaded::Legacy);
@@ -111,7 +124,9 @@ pub fn load(options: Load, runtime: &str) -> Result<Loaded> {
         return Ok(Loaded::Legacy);
     }
     if let Some(config) = &mut raw {
-        config.insert("dataDir".into(), serde_json::to_value(&directory)?);
+        if !portable {
+            config.insert("dataDir".into(), serde_json::to_value(&directory)?);
+        }
         needs_save |= secrets(config, &directory, false)?;
         needs_save |= release_links(config);
     }

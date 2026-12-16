@@ -111,13 +111,13 @@ pub(crate) fn book_source<'a>(
 ) -> Option<&'a Source> {
     if !id.is_empty() {
         return sources.iter().find(|source| {
-            source.id == id && (directory.is_empty() || source.lib_dir == Path::new(directory))
+            source.id == id && (directory.is_empty() || source.index_dir() == Path::new(directory))
         });
     }
     if !directory.is_empty() {
         return sources
             .iter()
-            .find(|source| source.lib_dir == Path::new(directory));
+            .find(|source| source.index_dir() == Path::new(directory));
     }
     match sources {
         [source] => Some(source),
@@ -375,7 +375,7 @@ fn publish(directory: &Path, book: &Book, source: &Source, raw: &Path) -> Result
         lib_folder: book.folder.clone(),
         lib_file: format!("{}.{extension}", book.file),
         source_lib_dir: source
-            .lib_dir
+            .index_dir()
             .to_str()
             .ok_or("Invalid library directory")?
             .into(),
@@ -456,7 +456,7 @@ impl Cached {
         self.descriptor.asset_version == asset_version(&book.ext)
             && self.uid() == book.uid
             && self.descriptor.lib_folder == book.folder
-            && Path::new(&self.descriptor.source_lib_dir) == source.lib_dir
+            && Path::new(&self.descriptor.source_lib_dir) == source.index_dir()
             && book
                 .extension()
                 .is_some_and(|ext| self.descriptor.lib_file == format!("{}.{ext}", book.file))

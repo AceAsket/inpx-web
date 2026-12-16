@@ -126,9 +126,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let standalone_args = standalone_args.map(standalone::prepare).transpose()?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
-    if let Some(options) = standalone_args
+    if let Some(options) = &standalone_args
         && standalone::startup_low_memory(options)
     {
         // Admission limits change live. Allow the queued cover requests to run

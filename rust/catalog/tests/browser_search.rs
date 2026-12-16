@@ -26,6 +26,7 @@ fn source(root: &Path, id: &str, lines: &str) -> Result<Source> {
         inpx_file: path.clone(),
         inpx: path,
         lib_dir: dir,
+        index_dir: None,
         remote: false,
         enabled: true,
     })

@@ -59,6 +59,7 @@ fn archive_page_shares_permit_preserves_order_and_rechecks_replaced_files() -> R
         inpx: Default::default(),
         inpx_file: Default::default(),
         lib_dir: dir.path().to_owned(),
+        index_dir: None,
         remote: false,
         enabled: true,
     }];
@@ -118,6 +119,7 @@ fn list_emits_warm_archive_before_other_folders_and_checks_the_file_stamp() -> R
         inpx: Default::default(),
         inpx_file: Default::default(),
         lib_dir: dir.path().to_owned(),
+        index_dir: None,
         remote: false,
         enabled: true,
     }];
@@ -169,6 +171,7 @@ fn corrupt_directory_backs_off_until_the_archive_is_replaced() -> Result<()> {
         inpx: Default::default(),
         inpx_file: Default::default(),
         lib_dir: dir.path().to_owned(),
+        index_dir: None,
         remote: false,
         enabled: true,
     }];
@@ -208,6 +211,7 @@ fn illustrated_card_and_bounded_gallery_do_not_prepare_a_download() -> Result<()
         inpx: Default::default(),
         inpx_file: Default::default(),
         lib_dir: dir.path().to_owned(),
+        index_dir: None,
         remote: false,
         enabled: true,
     };
@@ -295,6 +299,7 @@ fn lazy_plain_reader_reuses_the_extraction_until_source_change_or_idle() -> Resu
         inpx: Default::default(),
         inpx_file: Default::default(),
         lib_dir: dir.path().to_owned(),
+        index_dir: None,
         remote: false,
         enabled: true,
     };
@@ -337,6 +342,7 @@ fn disk_reader_cache_respects_current_metadata_and_source_version() -> Result<()
         inpx: Default::default(),
         inpx_file: Default::default(),
         lib_dir: dir.path().to_owned(),
+        index_dir: None,
         remote: false,
         enabled: true,
     };
@@ -397,6 +403,7 @@ fn lazy_embedded_fb2_keeps_only_referenced_images_and_reserves_their_size() -> R
         inpx: Default::default(),
         inpx_file: Default::default(),
         lib_dir: dir.path().to_owned(),
+        index_dir: None,
         remote: false,
         enabled: true,
     };
@@ -461,6 +468,7 @@ fn missing_fb2_cover_and_empty_preview_share_one_read_in_either_order() -> Resul
         inpx: Default::default(),
         inpx_file: Default::default(),
         lib_dir: dir.path().to_owned(),
+        index_dir: None,
         remote: false,
         enabled: true,
     }];

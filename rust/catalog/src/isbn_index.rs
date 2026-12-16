@@ -708,6 +708,7 @@ mod tests {
             inpx_file: PathBuf::new(),
             lib_dir: lib.clone(),
             enabled: true,
+            index_dir: None,
             remote: false,
         }];
         let index = IsbnIndex::new(dir.path().join("isbn-index.json"), 1024 * 1024);

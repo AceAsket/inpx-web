@@ -67,6 +67,8 @@ pub(crate) mod metrics;
 pub(crate) mod net;
 #[path = "standalone_notifications.rs"]
 mod notifications;
+#[path = "standalone_portable.rs"]
+mod portable;
 #[path = "standalone_profile_http.rs"]
 mod profile_http;
 #[path = "standalone_reader_http.rs"]
@@ -136,12 +138,13 @@ struct State {
 }
 
 #[derive(Default)]
-struct Args {
+pub(crate) struct Args {
     help: bool,
     version: bool,
     reset: bool,
     reset_admin_network: bool,
     recreate: bool,
+    portable: bool,
     values: HashMap<String, String>,
 }
 
@@ -160,6 +163,7 @@ impl Args {
                 "--reset-admin-password" if value.is_none() => parsed.reset = true,
                 "--reset-admin-network" if value.is_none() => parsed.reset_admin_network = true,
                 "--recreate" if value.is_none() => parsed.recreate = true,
+                "--portable" if value.is_none() => parsed.portable = true,
                 // Accepted for CLI compatibility; Rust evaluates JS record predicates in a sandboxed QuickJS runtime without host access.
                 "--unsafe-filter" if value.is_none() => {}
                 "--host" | "--port" | "--config" | "--data-dir" | "--app-dir" | "--lib-dir"
@@ -189,15 +193,32 @@ impl Args {
     }
 }
 
+// Establish the base for all relative paths before starting any Tokio threads.
+pub(crate) fn prepare(args: &[OsString]) -> Result<Args> {
+    let mut args = Args::parse(args)?;
+    if !args.help && !args.version {
+        let exe = std::env::current_exe()?;
+        let dir = exe.parent().ok_or("Missing executable directory")?;
+        if !args.portable
+            && ["--config", "--data-dir", "--app-dir"]
+                .iter()
+                .all(|flag| args.nonempty(flag).is_none())
+        {
+            args.portable = portable::installed(dir);
+        }
+        if args.portable {
+            std::env::set_current_dir(dir)?;
+        }
+    }
+    Ok(args)
+}
+
 /// Best-effort pre-runtime check of whether standalone startup will run in low-memory mode.
 /// Used only to size the Tokio thread pool before the runtime starts; normal mode keeps defaults.
-pub(crate) fn startup_low_memory(args: &[OsString]) -> bool {
+pub(crate) fn startup_low_memory(parsed: &Args) -> bool {
     if let Some(explicit) = env_bool("INPX_LOW_MEMORY_MODE") {
         return explicit;
     }
-    let Ok(parsed) = Args::parse(args) else {
-        return false;
-    };
     if parsed.help || parsed.version {
         return false;
     }
@@ -226,8 +247,7 @@ pub(crate) fn startup_low_memory(args: &[OsString]) -> bool {
         .is_ok_and(|policy| settings::low_memory(&config, policy.selected.id))
 }
 
-pub(crate) async fn run(args: &[OsString]) -> Result<()> {
-    let args = Args::parse(args)?;
+pub(crate) async fn run(args: Args) -> Result<()> {
     if args.version {
         println!("{NAME} v{VERSION}");
         return Ok(());
@@ -237,7 +257,8 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
             "{NAME} v{VERSION}\nUsage: inpx-web [--host=<ip>] [--port=<port>] [--data-dir=<dir>]\n\
             [--config=<file>] [--lib-dir=<dir>] [--inpx=<file>] [--library-sources=<sources>] [--web-bundle=<file>]\n\
             [--admin-login=<login>] [--admin-password=<password>] [--reset-admin-password] [--reset-admin-network] [--recreate]\n\
-            [--log-level=<error|warn|info|debug>]"
+            [--log-level=<error|warn|info|debug>] [--portable]\n\
+            --portable  Resolve paths from the executable directory and reuse a moved library index."
         );
         return Ok(());
     }
@@ -248,13 +269,23 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         .nonempty("--data-dir")
         .or_else(|| args.nonempty("--app-dir"))
         .map_or_else(|| exec_dir.join(".inpx-web"), PathBuf::from);
+    let default_data = if args.portable {
+        std::path::absolute(default_data)?
+    } else {
+        default_data
+    };
     let file = args
         .nonempty("--config")
         .map_or_else(|| default_data.join("config.json"), PathBuf::from);
+    let load = if args.portable {
+        configuration::load_portable
+    } else {
+        configuration::load
+    };
     let configuration::Loaded::Ready {
         config: saved,
-        needs_save,
-    } = configuration::load(
+        mut needs_save,
+    } = load(
         configuration::Load {
             file: file.clone(),
             default_data_dir: default_data.clone(),
@@ -282,12 +313,19 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
             .expect("application defaults")
             .extend(saved);
     }
+    if args.portable {
+        needs_save |= portable::configure(&mut config, exec_dir, &default_data, &args)?;
+    }
+    let data = if args.portable {
+        default_data
+    } else {
+        text(&config["dataDir"]).map_or(default_data, PathBuf::from)
+    };
     if args.reset_admin_network {
         let fields = config.as_object_mut().expect("application defaults");
         let allowed = fields.remove("adminAllowedCidrs");
         let direct = fields.remove("adminDirectOnly");
         if allowed.is_some() || direct.is_some() {
-            let data = text(&config["dataDir"]).map_or(default_data, PathBuf::from);
             configuration::save(&file, &data, &config)?;
         }
         println!("Ограничения входа администратора по сети в файле настроек сброшены.");
@@ -308,7 +346,6 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         None => u16::try_from(config["server"]["port"].as_u64().unwrap_or(12380))?,
     };
     let prefix = text(&config["server"]["root"]).unwrap_or_default();
-    let data = text(&config["dataDir"]).map_or(default_data, PathBuf::from);
     logging::init(args.get("--log-level"), &config, &data)?;
     let storage_warning = storage::Warning::detect(&data);
     if let Some(warning) = &storage_warning {
@@ -340,6 +377,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
             "inpx":args.nonempty("--inpx").map(str::to_owned).or_else(||env("INPX")),
             "inpxSource":if args.nonempty("--inpx").is_some() { "--inpx" } else { "INPX" },
             "execDir":exec_dir,
+            "portable":args.portable,
         }),
     );
     let metadata = metadata::Routes::new(prefix);
@@ -375,7 +413,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         policy.login_limit(&config),
         Some(on_lease_lost.clone()),
     )?;
-    if fresh || needs_save {
+    if !args.portable && (fresh || needs_save) {
         configuration::save(&file, &data, &config)?;
     }
     if let Some(remote) = remote.clone() {
@@ -393,6 +431,9 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     }
 
     let sources = settings.sources(&config)?;
+    if args.portable && (fresh || needs_save) {
+        configuration::save(&file, &data, &config)?;
+    }
     let index_files = settings.index_files(&config, policy.selected.id);
     let compact = index_files.low_memory;
     resources::configure_memory_pages(compact || policy.selected.id == "balanced");
@@ -509,7 +550,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         latest_release: Default::default(),
         launch: json!({
             "host":host, "address":listener.local_addr()?.to_string(), "prefix":prefix,
-            "dataDir":data, "configFile":file, "dataStorageWarning":storage_warning
+            "dataDir":data, "configFile":file, "dataStorageWarning":storage_warning, "portable":args.portable
         }),
         lease_lost: lease_lost_tx,
     });

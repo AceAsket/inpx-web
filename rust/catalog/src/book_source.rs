@@ -27,6 +27,12 @@ pub(crate) struct Folder {
 }
 
 impl Folder {
+    pub(crate) fn relative_path(&self) -> &Path {
+        self.path
+            .strip_prefix(&self.root)
+            .expect("resolved within library")
+    }
+
     pub(crate) fn resolve(library: &Path, folder: &str) -> io::Result<Self> {
         let folder = relative(folder)?;
         let root = library.canonicalize()?;

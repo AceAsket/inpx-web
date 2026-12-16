@@ -1653,6 +1653,7 @@ mod tests {
             inpx: PathBuf::new(),
             inpx_file: PathBuf::new(),
             lib_dir: dir.path().into(),
+            index_dir: None,
             remote: false,
             enabled: true,
         }];

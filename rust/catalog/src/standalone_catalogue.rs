@@ -954,7 +954,10 @@ fn collect(
         if index != 0 {
             hash.update(b"|");
         }
-        let lib_dir = source.lib_dir.to_str().ok_or("Invalid library directory")?;
+        let lib_dir = source
+            .index_dir()
+            .to_str()
+            .ok_or("Invalid library directory")?;
         hash.update(format!("{}:{}:{lib_dir}:", source.id, source.name));
         let (source_hash, folder) = if source.kind == Some(Kind::Folder) {
             let mut rows = Vec::new();
@@ -969,6 +972,7 @@ fn collect(
                     let file = directory.join(format!("{index}.json"));
                     fs::write(&file, &inventory)?;
                     Ok(FolderInput {
+                        root: source.index_dir.as_ref().map(|_| source.lib_dir.clone()),
                         inventory: file,
                         cache: data
                             .join("folder-index")

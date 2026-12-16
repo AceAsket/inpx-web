@@ -99,6 +99,8 @@ pub(crate) struct Source {
 
 #[derive(Deserialize)]
 pub(crate) struct FolderInput {
+    #[serde(skip)]
+    pub(crate) root: Option<PathBuf>,
     pub(crate) inventory: PathBuf,
     pub(crate) cache: PathBuf,
 }
@@ -117,7 +119,7 @@ impl PreparedFolder {
             folder.cache.clone(),
         )?;
         for entry in &entries {
-            if !cache.prepare(entry)? {
+            if !cache.prepare(entry, folder.root.as_deref())? {
                 return Err(format!(
                     "folder book requires a compatibility decoder: {}",
                     entry.relative

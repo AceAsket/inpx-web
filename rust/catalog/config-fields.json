@@ -106,6 +106,7 @@
         "uiDefaults"
     ],
     "rustProperties": [
+        "portableIndexBase",
         "appConnectionUrl",
         "readerCacheMiB",
         "logLevel",

@@ -39,9 +39,18 @@ pub struct Source {
     pub inpx: PathBuf,
     pub inpx_file: PathBuf,
     pub lib_dir: PathBuf,
+    /// Stable source label for portable catalogues. Never use it to open files.
+    #[serde(skip)]
+    pub index_dir: Option<PathBuf>,
     pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remote: bool,
+}
+
+impl Source {
+    pub(crate) fn index_dir(&self) -> &Path {
+        self.index_dir.as_deref().unwrap_or(&self.lib_dir)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -66,6 +75,7 @@ pub fn resolve(options: Options) -> Result<Vec<Source>> {
             inpx_file: remote.inpx.clone(),
             inpx: remote.inpx,
             lib_dir: remote.lib_dir,
+            index_dir: None,
             enabled: true,
             remote: true,
         }]);
@@ -201,6 +211,7 @@ fn normalize(row: &Value, index: usize) -> Result<Source> {
         inpx_file: resolved.clone(),
         inpx: resolved,
         lib_dir: directory,
+        index_dir: None,
         enabled: true,
         remote: false,
     })

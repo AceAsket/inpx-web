@@ -97,7 +97,7 @@ impl FolderCache {
         Ok(())
     }
 
-    pub(crate) fn prepare(&mut self, file: &Entry) -> Result<bool> {
+    pub(crate) fn prepare(&mut self, file: &Entry, read_root: Option<&Path>) -> Result<bool> {
         let path = BookPath::new(&file.relative)?;
         if let Some(cached) = self.rows.get_mut(&file.relative)
             && cached.size == file.size
@@ -107,7 +107,10 @@ impl FolderCache {
             cached.seen = true;
             return Ok(true);
         }
-        match folder_record::read(Path::new(&self.config.root), file, &path) {
+        // The configured root is part of the book UID. A portable copy
+        // keeps that label even when rereading an uncached book elsewhere.
+        let root = read_root.unwrap_or_else(|| Path::new(&self.config.root));
+        match folder_record::read(root, file, &path) {
             Ok(metadata) => {
                 self.store(file, &path, &metadata)?;
                 Ok(true)
@@ -134,7 +137,7 @@ impl FolderCache {
             return Err("invalid folder index batch".into());
         }
         for (index, file) in files.iter().enumerate() {
-            if !self.prepare(file)? {
+            if !self.prepare(file, None)? {
                 self.pending.insert(
                     index,
                     Entry {

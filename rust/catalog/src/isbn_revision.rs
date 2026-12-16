@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -88,39 +88,51 @@ impl IsbnInputs {
         let mut hash = Sha256::new();
         hash.update(b"inpx-isbn-inputs-v2\0");
         hash.update(self.books.as_bytes());
-        let mut loose = BTreeSet::<PathBuf>::new();
+        let mut loose = BTreeMap::new();
         for (id, directory, name) in &self.locations {
-            let folder = book_source(sources, id, directory)
-                .and_then(|source| Folder::resolve(&source.lib_dir, name).ok());
+            let folder = book_source(sources, id, directory).and_then(|source| {
+                let folder = Folder::resolve(&source.lib_dir, name).ok()?;
+                Some((source, folder))
+            });
             match folder {
-                Some(folder) => {
-                    hash_bytes(&mut hash, folder.path.as_os_str().as_encoded_bytes());
+                Some((source, folder)) => {
+                    let label = source
+                        .index_dir
+                        .as_ref()
+                        .map(|base| base.join(folder.relative_path()));
+                    let path = label.as_ref().unwrap_or(&folder.path);
+                    hash_bytes(&mut hash, path.as_os_str().as_encoded_bytes());
                     if folder.archived {
                         if let Ok(stamp) = crate::file_stamp::path_stamp(&folder.path) {
                             hash.update([1]);
-                            hash.update(stamp.inode.to_le_bytes());
+                            // Copying to another drive assigns a new inode. Portable
+                            // archives are identified by their relative path, size
+                            // and modification time at copy-tool precision.
+                            let (inode, time) = if label.is_some() {
+                                (0, stamp.modified_ns.div_euclid(1_000_000))
+                            } else {
+                                (stamp.inode, stamp.modified_ns)
+                            };
+                            hash.update(inode.to_le_bytes());
                             hash.update(stamp.len.to_le_bytes());
-                            hash.update(stamp.modified_ns.to_le_bytes());
+                            hash.update(time.to_le_bytes());
                         } else {
                             hash.update([2]);
                         }
                     } else {
                         hash.update([3]);
-                        loose.insert(folder.path);
+                        loose.insert(path.clone(), folder.path);
                     }
                 }
                 None => hash.update([4]),
             }
         }
         let mut parent = None::<PathBuf>;
-        for directory in loose {
-            if parent
-                .as_ref()
-                .is_some_and(|path| directory.starts_with(path))
-            {
+        for (label, directory) in loose {
+            if parent.as_ref().is_some_and(|path| label.starts_with(path)) {
                 continue;
             }
-            hash_bytes(&mut hash, directory.as_os_str().as_encoded_bytes());
+            hash_bytes(&mut hash, label.as_os_str().as_encoded_bytes());
             let result = folder_inventory::visit_inventory(&directory, |file| {
                 hash_bytes(&mut hash, file.relative.as_bytes());
                 hash.update(file.size.to_le_bytes());
@@ -128,7 +140,7 @@ impl IsbnInputs {
                 Ok(())
             });
             hash.update([u8::from(result.is_ok())]);
-            parent = Some(directory);
+            parent = Some(label);
         }
         hex(&hash.finalize())
     }

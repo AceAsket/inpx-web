@@ -215,9 +215,18 @@ impl Settings {
                 options[field] = config[field].as_str().unwrap_or_default().into();
             }
         }
-        Ok(Arc::new(library_sources::resolve(serde_json::from_value(
-            options,
-        )?)?))
+        let mut sources = library_sources::resolve(serde_json::from_value(options)?)?;
+        if let Some(exe) = self.portable_root() {
+            super::portable::label_sources(&mut sources, exe, config);
+        }
+        Ok(Arc::new(sources))
+    }
+
+    fn portable_root(&self) -> Option<&Path> {
+        self.source_options["execDir"]
+            .as_str()
+            .map(Path::new)
+            .filter(|_| self.source_options["portable"] == true)
     }
 
     fn source_override(&self, config: &Value) -> Option<&str> {
@@ -461,6 +470,9 @@ impl Settings {
                         .unwrap_or_default();
                     merged.extend(defaults.clone());
                     patch["uiDefaults"] = Value::Object(merged);
+                }
+                if let Some(exe) = self.portable_root() {
+                    super::portable::paths(&mut patch, exe);
                 }
                 let mut next = current.clone();
                 let fields = patch.as_object().expect("settings patch");

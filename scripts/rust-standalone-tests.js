@@ -4950,6 +4950,7 @@ async function verifyUploadAndShareLinks(binary, root) {
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        await require('./rust-portable-tests').verifyPortable(binary,await fs.realpath(root),{start,bundle});
         await verifyUploadAndShareLinks(binary,join(root,'upload-share'));
         await verifyProfileGenreFilters(binary,join(root,'genre-filters'));
         await verifyAdminBackupHttpUpload(binary,join(root,'backup-upload'));
