@@ -9,7 +9,7 @@ const env = {
     INPX_BOOK_CACHE_SIZE: String(3 * mib), INPX_BOOK_CACHE_SIZE_MB: '9',
     INPX_COVER_CACHE_SIZE: '', INPX_COVER_CACHE_SIZE_MB: '2',
     INPX_CACHE_CLEAN_TARGET_RATIO: '0.5', INPX_CACHE_CLEAN_INTERVAL_MINUTES: '33',
-    INPX_METRICS_ENABLED: 'true',
+    INPX_METRICS_ENABLED: 'true', INPX_READER_CACHE_MIB: 'invalid',
 };
 
 async function verify(base, data) {
@@ -17,7 +17,8 @@ async function verify(base, data) {
     try {
         const identity = await signIn(client, 'admin', password);
         const send = (action, fields) => client.send(action, {...identity, ...fields});
-        const config = (await send('get-config')).adminCache;
+        const {adminCache: config, adminRuntime} = await send('get-config');
+        assert.equal(adminRuntime.locked.readerCacheMiB, undefined);
         assert.equal(config.bookCacheSize, 3 * mib);
         assert.equal(config.coverCacheSize, 2 * mib);
         assert.equal(config.cacheCleanTargetRatio, 0.5);
@@ -30,6 +31,9 @@ async function verify(base, data) {
             const metrics = await response.text();
             for (const [kind, size] of [['book', book], ['cover', cover]])
                 assert(metrics.split('\n').includes(`inpx_web_${kind}_cache_limit_bytes ${size}`));
+            const size = metrics.match(/^inpx_web_book_cache_size_bytes (\d+)$/m);
+            assert(size);
+            return Number(size[1]);
         }
         await checkMetrics(3 * mib, 2 * mib);
         const cache = join(data, 'public-files', 'source-verified-v1', 'book');
@@ -58,7 +62,9 @@ async function verify(base, data) {
         const reader = async () => (await send('get-admin-dashboard')).readerCache;
         const initial = await reader();
         assert.equal(initial.limitMiB, 512);
+        assert.equal(initial.locked, false);
         assert.equal(initial.hits, 0);
+        const downloads = await checkMetrics(5 * mib, 4 * mib);
         const stage = join(cache, 'reader-fb2-v1', 'c'.repeat(64));
         await fs.mkdir(stage, {recursive:true});
         await fs.writeFile(join(stage, 'book'), contents);
@@ -66,6 +72,7 @@ async function verify(base, data) {
         const stats = await reader();
         assert.equal(stats.books, 1);
         assert.equal(stats.bytes, 2 * mib);
+        assert.equal(await checkMetrics(5 * mib, 4 * mib), downloads);
         for (const readerCacheMiB of [-1, 1.5, '1', 65537])
             assert((await send('update-admin-cache', {cache:{readerCacheMiB}})).error);
         assert.equal((await reader()).limitMiB, 512);
@@ -77,6 +84,15 @@ async function verify(base, data) {
             assert.equal(current.limitMiB, readerCacheMiB);
             assert.equal(current.books, readerCacheMiB === 1 ? 0 : 1);
         }
+        await fs.mkdir(stage, {recursive:true});
+        await fs.writeFile(join(stage, 'book'), contents);
+        await send('admin-clean-cache', {kind:'book'});
+        assert.equal((await reader()).books, 1);
+        const all = await send('admin-clean-cache', {kind:'all'});
+        const row = all.cleaned.find(item => item.id === 'reader');
+        assert.equal(row.removed, 1);
+        assert.equal(row.after, 0);
+        assert.equal((await reader()).books, 0);
         await fs.mkdir(stage, {recursive:true});
         await fs.writeFile(join(stage, 'book'), contents);
         const cleared = await send('admin-clean-cache', {kind:'reader'});

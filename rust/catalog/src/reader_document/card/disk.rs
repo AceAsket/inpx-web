@@ -34,6 +34,10 @@ impl Policy {
 }
 
 impl LocalBooks {
+    pub fn reader_cache_env_mib() -> Option<u64> {
+        parse_limit(&std::env::var("INPX_READER_CACHE_MIB").ok()?)
+    }
+
     pub fn configure_reader_cache(&self, cache: &Path, mib: Option<u64>) {
         let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         let limit = capacity(mib);
@@ -52,23 +56,36 @@ impl LocalBooks {
         let entries = inventory(&cache.join(DIRECTORY));
         let available = entries.is_ok();
         let entries = entries.unwrap_or_default();
-        let bytes = entries
-            .iter()
-            .fold(0u64, |sum, entry| sum.saturating_add(entry.2));
+        let bytes = total_bytes(&entries);
         json!({"limitMiB": policy.limit()/MIB, "bytes":bytes, "books":entries.len(),
             "hits":policy.hits.load(Ordering::Relaxed),
-            "locked":std::env::var("INPX_READER_CACHE_MIB").is_ok(),
+            "locked":Self::reader_cache_env_mib().is_some(),
             "available":available && disk_ok(cache, 0), "readable":available})
     }
 
     pub fn clear_reader_cache(&self, cache: &Path) -> Result<Value> {
+        self.clean_reader_cache(cache, true)
+    }
+
+    pub fn clean_reader_cache(&self, cache: &Path, force: bool) -> Result<Value> {
         let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         let root = cache.join(DIRECTORY);
-        let before = inventory(&root)?;
-        self.reader_images.unpin_disk();
-        room(&self.reader_images, &root, 0, 0);
-        let remaining = inventory(&root)?.len();
-        Ok(json!({"removed":before.len().saturating_sub(remaining),"remaining":remaining}))
+        let mut entries = inventory(&root)?;
+        let before = entries.len();
+        let mut bytes = total_bytes(&entries);
+        let reader = &self.reader_images;
+        let limit = reader.policy.limit();
+        // A disabled cache keeps its files until an explicit cleanup.
+        if (force && before > 0) || (limit > 0 && bytes > limit) {
+            evict(reader, entries, bytes, if force { 0 } else { limit });
+            entries = inventory(&root)?;
+            bytes = total_bytes(&entries);
+        }
+        Ok(json!({
+            "removed": before.saturating_sub(entries.len()),
+            "remaining": entries.len(),
+            "after": bytes
+        }))
     }
 }
 
@@ -107,7 +124,11 @@ impl Stage {
         if !book.symlink_metadata().ok()?.is_file() {
             return None;
         }
-        let pin = File::open(&book).ok()?;
+        // Refresh needs FILE_WRITE_ATTRIBUTES on Windows. A read-only
+        // mount can still serve the cached book without updating its age.
+        let pin = crate::book_cache::regular_file(&book, true)
+            .or_else(|_| crate::book_cache::regular_file(&book, false))
+            .ok()??;
         pin.try_lock_shared().ok()?;
         let size = pin.metadata().ok()?.len();
         if size == 0 || size > MAX_BYTES || !book.exists() {
@@ -213,10 +234,12 @@ impl Stage {
     }
 }
 
+fn parse_limit(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok().filter(|n| *n <= 65536)
+}
+
 fn capacity(config: Option<u64>) -> u64 {
-    std::env::var("INPX_READER_CACHE_MIB")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
+    LocalBooks::reader_cache_env_mib()
         .or(config)
         .unwrap_or(512)
         .saturating_mul(1 << 20)
@@ -279,18 +302,26 @@ fn inventory(root: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-// Caller holds WRITES. Drop only the idle manifest references before trying
-// exclusive locks. An in-flight response or illustration keeps its own pin.
+fn total_bytes(entries: &[Entry]) -> u64 {
+    entries
+        .iter()
+        .fold(0, |sum, entry| sum.saturating_add(entry.2))
+}
+
 fn room(reader: &ReaderImages, root: &Path, incoming: u64, max: u64) -> bool {
     if incoming > max {
         return false;
     }
-    let Ok(mut entries) = inventory(root) else {
+    let Ok(entries) = inventory(root) else {
         return false;
     };
-    let mut total = entries
-        .iter()
-        .fold(incoming, |sum, item| sum.saturating_add(item.2));
+    let total = incoming.saturating_add(total_bytes(&entries));
+    evict(reader, entries, total, max)
+}
+
+// Caller holds WRITES. Drop only the idle manifest references before trying
+// exclusive locks. An in-flight response or illustration keeps its own pin.
+fn evict(reader: &ReaderImages, mut entries: Vec<Entry>, mut total: u64, max: u64) -> bool {
     if total <= max {
         return true;
     }
@@ -384,6 +415,42 @@ mod tests {
     }
 
     #[test]
+    fn only_valid_limits_lock_the_reader_cache() {
+        for invalid in ["", "  ", "-1", "512MiB", "65537"] {
+            assert_eq!(parse_limit(invalid), None);
+        }
+        assert_eq!(parse_limit("0"), Some(0));
+        assert_eq!(parse_limit(" 65536 "), Some(65536));
+    }
+
+    #[test]
+    fn a_hit_refreshes_the_eviction_order_after_the_pin_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let books = LocalBooks::default();
+        let a = entry(cache, 'a', 90);
+        let b = entry(cache, 'b', 60);
+        let active = Stage::open(&books.reader_images, &a).unwrap();
+        active.hit();
+        drop(active);
+        let policy = &books.reader_images.policy;
+        for limit in [0, 2304] {
+            policy.limit.store(limit, Ordering::Release);
+            assert_eq!(
+                books.clean_reader_cache(cache, false).unwrap()["remaining"],
+                2
+            );
+        }
+        policy.limit.store(1152, Ordering::Release);
+        assert_eq!(
+            books.clean_reader_cache(cache, false).unwrap()["after"],
+            1152
+        );
+        assert!(a.exists());
+        assert!(!b.exists());
+    }
+
+    #[test]
     fn evicts_oldest_book_with_its_response_and_respects_pins() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
@@ -399,11 +466,17 @@ mod tests {
         let stats = books.reader_cache_stats(cache);
         assert_eq!(stats["bytes"], 2304);
         assert_eq!(stats["hits"], 1);
-        assert_eq!(books.clear_reader_cache(cache).unwrap()["remaining"], 1);
+        assert_eq!(
+            books.clean_reader_cache(cache, true).unwrap()["remaining"],
+            1
+        );
         assert!(a.join("book").is_file());
         assert!(a.join("response").is_file());
         drop(active);
-        assert_eq!(books.clear_reader_cache(cache).unwrap()["remaining"], 0);
+        assert_eq!(
+            books.clean_reader_cache(cache, true).unwrap()["remaining"],
+            0
+        );
     }
 
     #[test]
@@ -413,7 +486,7 @@ mod tests {
         let books = LocalBooks::default();
         let other = entry(cache, 'x', 30);
         fs::write(cache.join("download"), b"keep").unwrap();
-        assert_eq!(books.clear_reader_cache(cache).unwrap()["removed"], 0);
+        assert_eq!(books.clean_reader_cache(cache, true).unwrap()["removed"], 0);
         assert!(other.join("book").exists());
         assert!(cache.join("download").exists());
         assert!(!room(&books.reader_images, &cache.join(DIRECTORY), 100, 99));
@@ -429,7 +502,7 @@ mod tests {
             .unwrap();
         assert!(
             LocalBooks::default()
-                .clear_reader_cache(dir.path())
+                .clean_reader_cache(dir.path(), true)
                 .is_err()
         );
         assert!(book.join("book").exists());

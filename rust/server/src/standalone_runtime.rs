@@ -1,4 +1,4 @@
-use inpx_catalog::Result;
+use inpx_catalog::{Result, book_delivery::LocalBooks};
 use serde_json::{Map, Value, json};
 
 use super::State;
@@ -61,6 +61,13 @@ pub(super) const TRANSPORT_KEYS: &[&str] = &[
     "backupExpandedLimitMb",
 ];
 const SECRET_KEYS: &[&str] = &["ttsApiKey", "absToken", "metricsToken"];
+
+fn env_override(name: &str) -> Option<String> {
+    if name == "INPX_READER_CACHE_MIB" {
+        return LocalBooks::reader_cache_env_mib().map(|limit| limit.to_string());
+    }
+    std::env::var(name).ok()
+}
 
 const FIELDS: &[(&str, &[&str])] = &[
     ("logLevel", &[]),
@@ -188,7 +195,10 @@ pub(super) fn patch(value: &Value) -> Result<Value> {
         let Some((_, vars)) = FIELDS.iter().find(|(field, _)| *field == key) else {
             return Err(format!("Неизвестная настройка {key}").into());
         };
-        if let Some(variable) = vars.iter().find(|variable| std::env::var(variable).is_ok()) {
+        if let Some(variable) = vars
+            .iter()
+            .find(|variable| env_override(variable).is_some())
+        {
             return Err(format!("Параметр задан через {variable}").into());
         }
         if key == "logLevel"
@@ -367,7 +377,7 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
         }
         if let Some((name, value)) = vars
             .iter()
-            .find_map(|name| std::env::var(name).ok().map(|value| (*name, value)))
+            .find_map(|name| env_override(name).map(|value| (*name, value)))
         {
             locked.insert((*key).into(), name.into());
             settings[*key] = match *key {
@@ -385,9 +395,14 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
                         .map(|item| item.trim().to_ascii_lowercase())
                         .collect::<Vec<_>>()
                 ),
-                _ if settings[*key].is_number() || resource_key(key) => value
-                    .parse::<u64>()
-                    .map_or_else(|_| settings[*key].clone(), Value::from),
+                _ if *key == "readerCacheMiB"
+                    || settings[*key].is_number()
+                    || resource_key(key) =>
+                {
+                    value
+                        .parse::<u64>()
+                        .map_or_else(|_| settings[*key].clone(), Value::from)
+                }
                 _ => value.into(),
             };
         }

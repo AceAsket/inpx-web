@@ -115,6 +115,18 @@ async function scan (exe, archive, files, dest) {
   }
 }
 
+function publish (packed, output) {
+  try {
+    // On filesystems with hard links the entire archive appears atomically.
+    fs.linkSync(packed, output)
+  } catch (error) {
+    if (!['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK', 'EINVAL'].includes(error.code)) throw error
+    // A rename after existsSync could overwrite a concurrent writer. An
+    // exclusive copy also works on FAT and shares that disallow hard links.
+    fs.copyFileSync(packed, output, fs.constants.COPYFILE_EXCL)
+  }
+}
+
 async function repack (exe, input, outputDir) {
   const archive = path.resolve(input)
   if (path.extname(archive).toLowerCase() !== '.7z') throw Error('Expected .7z input')
@@ -146,9 +158,10 @@ async function repack (exe, input, outputDir) {
     for (const [name, digest] of hashes) {
       if (verified.get(name) !== digest) throw Error('SHA-256 mismatch ' + name)
     }
-    // A hard link publishes a complete file exclusively, even if a concurrent
-    // process created the same destination during verification.
-    fs.linkSync(packed, output)
+    // Reclaim the unpacked files before a possible second archive copy.
+    if (fs.realpathSync(temp) !== temp) throw Error('Unexpected temporary directory')
+    fs.rmSync(dir, { recursive: true })
+    publish(packed, output)
     console.log('SHA-256 verified for', hashes.size, 'files.', output, fs.statSync(output).size, 'bytes')
   } finally {
     if (path.dirname(temp) !== parent || fs.realpathSync(temp) !== temp ||
@@ -167,4 +180,4 @@ async function main () {
 }
 
 if (require.main === module) main().catch(err => { console.error(err.message); process.exitCode = 1 })
-module.exports = { candidate, entries, repack }
+module.exports = { candidate, entries, publish, repack }

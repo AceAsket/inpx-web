@@ -32,6 +32,10 @@
 
 Скриншоты сделаны в Rust 2.0.0 на демонстрационной библиотеке. Тексты и иллюстрации взяты из [Standard Ebooks](https://standardebooks.org/ebooks).
 
+### Читалка INPX Reader для Android
+
+Подключается к библиотеке по адресу сервера или QR-коду. Книги и готовую озвучку можно скачать для чтения и прослушивания без сети. [Скачать INPX Reader](https://github.com/AceAsket/inpx-reader-releases/releases/latest)
+
 ## Переход на Rust
 
 Разработка Rust 2.x ведётся в ветке `develop`. Стабильный Rust доступен в `main` и в Docker под тегом `latest`. Чтобы продолжить использовать классический Node.js с JembaDB, закрепите тег `1.8.3`. [Ветка поддержки nodejs_depr](https://github.com/AceAsket/inpx-web/tree/nodejs_depr)
@@ -239,13 +243,7 @@ books.example.org {
 
 В разделе **Размер запросов и резервных копий** можно задать пределы WebSocket, импорта и бэкапов. Снижение действует со следующего запроса. Чтобы запросы большего размера стали доступны, переподключите вкладку к серверу.
 
-## Android
-
-### Читалка INPX Reader для Android
-
-Подключается к библиотеке по адресу сервера или QR-коду. Книги и готовую озвучку можно скачать для чтения и прослушивания без сети. [Скачать INPX Reader](https://github.com/AceAsket/inpx-reader-releases/releases/latest)
-
-### Сервер на Android
+## Сервер на Android
 
 INPX Server запускает библиотеку с локальной папки или по SMB на телефоне, планшете или ТВ-приставке с Android 9+. Выбирайте APK по разрядности Android. [Предрелиз и контрольные суммы](https://github.com/AceAsket/inpx-web/releases/tag/android-v0.7.3) · [Инструкция](https://github.com/AceAsket/inpx-web/blob/android/android/README.md)
 

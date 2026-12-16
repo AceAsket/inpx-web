@@ -39,10 +39,9 @@ pub(super) fn normalize(source: &Path, limit: u64) -> Result<Option<Prepared>> {
         compressed,
     )?;
     if result.is_none() && encoding == UTF_8 {
-        let head = head
-            .strip_prefix(&[0xef, 0xbb, 0xbf])
-            .unwrap_or(head)
-            .trim_ascii_start();
+        let plain = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(head);
+        let offset = head.len() - plain.len();
+        let head = plain.trim_ascii_start();
         let declared = head
             .windows(2)
             .position(|w| w == b"?>")
@@ -60,7 +59,7 @@ pub(super) fn normalize(source: &Path, limit: u64) -> Result<Option<Prepared>> {
             _ => None,
         };
         let Some(enc) = enc else { return Ok(None) };
-        input.rewind()?;
+        input.seek(std::io::SeekFrom::Start(offset as u64))?;
         output.as_file_mut().set_len(0)?;
         output.as_file_mut().rewind()?;
         result = convert(&mut input, output.as_file_mut(), enc, limit, true)?;
@@ -160,6 +159,7 @@ mod tests {
             "Книга ".repeat(60000)
         );
         let cp = WINDOWS_1251.encode(&text).0.into_owned();
+        let with_bom = [b"\xef\xbb\xbf".as_slice(), &cp].concat();
         let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
         gz.write_all(&cp)?;
         let compressed = gz.finish()?;
@@ -168,7 +168,7 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         let expected = text.replace("encoding='windows-1251'", "encoding=\"utf-8\"");
-        for input in [&cp, &compressed, &utf16] {
+        for input in [&cp, &with_bom, &compressed, &utf16] {
             fs::write(&path, input)?;
             assert!(normalize(&path, 10000).is_err());
             assert_eq!(&fs::read(&path)?, input);

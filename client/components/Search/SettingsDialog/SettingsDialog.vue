@@ -433,7 +433,7 @@
                             </div>
                             <div class="admin-toolbar">
                                 <q-btn outline color="primary" dense no-caps icon="la la-broom" :loading="adminCleanLoading" @click="cleanAdminCache('all')">
-                                    Очистить кэш книг и обложек
+                                    {{ adminDashboard.readerCache ? 'Очистить кэш книг, обложек и читалки' : 'Очистить кэш книг и обложек' }}
                                 </q-btn>
                             </div>
                         </div>
@@ -2076,6 +2076,8 @@ class SettingsDialog {
 
         return rows.map(row => {
             const title = row.title || row.id || 'Кэш';
+            if (row.error)
+                return `${title} — ${row.error}`;
             const removed = Number(row.removed || 0);
             return `${title}: удалено ${removed}, сейчас ${this.formatBytes(row.after || row.size || 0)}`;
         }).join(' · ');

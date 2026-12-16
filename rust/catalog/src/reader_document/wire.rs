@@ -14,7 +14,7 @@ enum Token {
     End,
 }
 struct Tokens {
-    reader: Reader<BufReader<File>>,
+    reader: Reader<binary::Input<BufReader<File>>>,
     buf: Vec<u8>,
     pending: Option<Token>,
     depth: usize,
@@ -44,10 +44,7 @@ impl Tokens {
                     let element = Element::from_start(&s)?;
                     if self.depth == 1 && element.name == "binary" {
                         if !empty {
-                            let name = s.name().as_ref().to_owned();
-                            self.buf.clear();
-                            self.reader
-                                .read_to_end_into(quick_xml::name::QName(&name), &mut self.buf)?;
+                            binary::visit(&mut self.reader, &mut self.buf, |_| {})?;
                         }
                         None
                     } else if empty {
@@ -117,7 +114,10 @@ impl Serialize for Stream {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let file = File::open(self.0.path().join("book")).map_err(S::Error::custom)?;
         let mut tokens = Tokens {
-            reader: Reader::from_reader(BufReader::with_capacity(64 * 1024, file)),
+            reader: Reader::from_reader(binary::Input::new(BufReader::with_capacity(
+                64 * 1024,
+                file,
+            ))),
             buf: Vec::new(),
             pending: None,
             depth: 0,

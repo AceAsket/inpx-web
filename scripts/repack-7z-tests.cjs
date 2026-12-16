@@ -6,7 +6,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
-const { candidate, entries, repack } = require('./repack-7z.cjs')
+const { candidate, entries, publish, repack } = require('./repack-7z.cjs')
 
 test('select only PPMd, large dictionaries and heavy solid blocks', () => {
   const block = { method: 'LZMA2:22', block: '0', size: 40 << 20 }
@@ -17,6 +17,33 @@ test('select only PPMd, large dictionaries and heavy solid blocks', () => {
     assert.equal(candidate([{ method }]), true)
   }
   assert.equal(candidate([{ method: 'LZMA:16m' }]), false)
+})
+
+test('publish without hard links never overwrites a concurrent output', function (t) {
+  const parent = fs.realpathSync(os.tmpdir())
+  const dir = fs.mkdtempSync(path.join(parent, 'repack-publish-'))
+  t.after(() => {
+    assert.equal(path.dirname(fs.realpathSync(dir)), parent)
+    fs.rmSync(dir, { recursive: true })
+  })
+  const packed = path.join(dir, 'packed.7z')
+  fs.writeFileSync(packed, 'verified')
+  for (const code of ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EEXIST', 'EIO']) {
+    const output = path.join(dir, code + '.7z')
+    const link = t.mock.method(fs, 'linkSync', () => { throw Object.assign(Error(code), { code }) })
+    if (code === 'EEXIST' || code === 'EIO') {
+      assert.throws(() => publish(packed, output), { code })
+      assert.equal(fs.existsSync(output), false)
+    } else {
+      publish(packed, output)
+      assert.equal(fs.readFileSync(output, 'utf8'), 'verified')
+      fs.writeFileSync(output, 'existing')
+      assert.throws(() => publish(packed, output), { code: 'EEXIST' })
+      assert.equal(fs.readFileSync(output, 'utf8'), 'existing')
+    }
+    link.mock.restore()
+  }
+  assert.equal(fs.readFileSync(packed, 'utf8'), 'verified')
 })
 
 const exe = process.env.INPX_TEST_7Z

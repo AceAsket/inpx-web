@@ -322,7 +322,9 @@ impl Monitor {
         let cover = |name: &OsStr| name.to_string_lossy().ends_with(".reader-cover");
         let db = measure(&self.data.join("db"));
         let books =
-            directory_diagnostics::measure(state.downloads.cache(), MAX_FILES, |name| !cover(name));
+            directory_diagnostics::measure_downloads(state.downloads.cache(), MAX_FILES, |name| {
+                !cover(name)
+            });
         let covers = directory_diagnostics::measure(state.downloads.cache(), MAX_FILES, cover);
         let mut output = String::new();
         family(

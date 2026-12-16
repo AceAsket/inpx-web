@@ -15,6 +15,7 @@ use crate::book_archive::Failure;
 use crate::fb2_prepare::js_space;
 use crate::{Result, book_cache};
 
+mod binary;
 mod card;
 mod wire;
 pub(crate) use card::ReaderImages;
@@ -627,7 +628,7 @@ fn scan_cover_bytes(input: impl BufRead) -> Result<CoverScan> {
 }
 
 fn scan_binary(input: impl BufRead, id: Option<&str>, limit: usize) -> Result<CoverScan> {
-    let mut reader = Reader::from_reader(input);
+    let mut reader = Reader::from_reader(binary::Input::new(input));
     let mut buf = Vec::with_capacity(4096);
     let mut depth = 0usize;
     let mut root_seen = false;
@@ -727,9 +728,6 @@ fn scan_binary(input: impl BufRead, id: Option<&str>, limit: usize) -> Result<Co
                 } else if name.eq_ignore_ascii_case("binary") {
                     if desc_state < 2 {
                         early_binary = true;
-                        if !empty {
-                            depth = 2;
-                        }
                     } else if let Some(target) = cover_id.as_deref() {
                         let elem = Element::from_start(&raw)?;
                         if elem.attr("id") == target {
@@ -738,11 +736,11 @@ fn scan_binary(input: impl BufRead, id: Option<&str>, limit: usize) -> Result<Co
                             }
                             capturing_binary = true;
                             depth = 2;
-                        } else if !empty {
-                            depth = 2;
+                            continue;
                         }
-                    } else if !empty {
-                        depth = 2;
+                    }
+                    if !empty {
+                        binary::visit(&mut reader, &mut buf, |_| {})?;
                     }
                 } else if !empty {
                     depth = 2;
@@ -892,8 +890,7 @@ fn parse_document(
     mut spans: Option<&mut Vec<std::ops::Range<u64>>>,
     mut summary: Option<&mut card::Summary>,
 ) -> Result<Document> {
-    let mut reader = Reader::from_reader(input);
-    let mut binary_start = 0;
+    let mut reader = Reader::from_reader(binary::Input::new(input));
     let mut buf = Vec::with_capacity(4096);
     let mut stack = Vec::<Element>::new();
     let mut root = None;
@@ -907,31 +904,6 @@ fn parse_document(
             .map_err(|_| Failure::Unsupported)?;
         if reader.buffer_position() > MAX_BYTES {
             return Err(Failure::Limit.into());
-        }
-        if metadata_only
-            && stack.len() == 2
-            && stack[1].name == "binary"
-            && matches!(
-                event,
-                Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)
-            )
-        {
-            // Retain at most a small header for sizing embedded illustrations.
-            if text_buf.len() < 344 {
-                let chunk = match &event {
-                    Event::Text(raw) => raw.as_ref(),
-                    Event::CData(raw) => raw.as_ref(),
-                    _ => "",
-                };
-                text_buf.extend(
-                    chunk
-                        .chars()
-                        .filter(|c| !c.is_ascii_whitespace())
-                        .take(344 - text_buf.len()),
-                );
-                has_text = !text_buf.is_empty();
-            }
-            continue;
         }
         match event {
             Event::Text(raw) => {
@@ -962,11 +934,34 @@ fn parse_document(
                         if stack.len() >= 128 {
                             return Err(Failure::Limit.into());
                         }
-                        let node = Element::from_start(&raw)?;
-                        if stack.len() == 1 && node.name == "binary" {
-                            binary_start = start;
+                        let mut node = Element::from_start(&raw)?;
+                        if metadata_only && stack.len() == 1 && node.name == "binary" {
+                            // Only the first 258 decoded bytes are needed to size an image.
+                            let mut header = Vec::new();
+                            binary::visit(&mut reader, &mut buf, |chunk| {
+                                if header.len() < 344 {
+                                    header.extend(
+                                        chunk
+                                            .iter()
+                                            .copied()
+                                            .filter(|b| !b.is_ascii_whitespace())
+                                            .take(344 - header.len()),
+                                    );
+                                }
+                            })?;
+                            if !header.is_empty() {
+                                node.children.push(Node::Text(
+                                    2,
+                                    String::from_utf8_lossy(&header).into_owned(),
+                                ));
+                            }
+                            if let Some(index) = &mut spans {
+                                index.push(start..reader.buffer_position());
+                            }
+                            attach(&mut root, &mut stack, node)?;
+                        } else {
+                            stack.push(node);
                         }
-                        stack.push(node);
                     }
                     Event::Empty(raw) => {
                         let node = Element::from_start(&raw)?;
@@ -982,12 +977,6 @@ fn parse_document(
                     }
                     Event::End(_) => {
                         let element = stack.pop().ok_or(Failure::Unsupported)?;
-                        if stack.len() == 1
-                            && element.name == "binary"
-                            && let Some(index) = &mut spans
-                        {
-                            index.push(binary_start..reader.buffer_position());
-                        }
                         if card::keep_node(&stack, &element, summary.as_deref_mut()) {
                             attach(&mut root, &mut stack, element)?;
                         }

@@ -2541,7 +2541,7 @@ async function verifyCacheSettings(binary, root) {
     const server = await start(binary,args,test.env);
     try { await test.verify(server.url, data); }
     finally { await server.stop(); }
-    const restarted = await start(binary,args,test.env);
+    const restarted = await start(binary,args,{...test.env, INPX_READER_CACHE_MIB:''});
     try {
         const {connect, signIn} = require('./rust-events-tests');
         const client = await connect(restarted.url);
@@ -2549,9 +2549,25 @@ async function verifyCacheSettings(binary, root) {
             const identity = await signIn(client, 'admin', test.password);
             const view = await client.send('get-admin-dashboard',identity);
             assert.equal(view.readerCache.limitMiB, 1, 'reader cache limit must survive restart');
+            assert.equal(view.readerCache.locked, false);
             assert.equal(view.readerCache.hits, 0);
         } finally { client.close(); }
     } finally { await restarted.stop(); }
+    const disabled = await start(binary,args,{...test.env, INPX_READER_CACHE_MIB:'0'});
+    try {
+        const {connect, signIn} = require('./rust-events-tests');
+        const client = await connect(disabled.url);
+        try {
+            const identity = await signIn(client, 'admin', test.password);
+            const view = await client.send('get-admin-dashboard',identity);
+            assert.equal(view.readerCache.limitMiB, 0);
+            assert.equal(view.readerCache.locked, true);
+            const {adminRuntime} = await client.send('get-config',identity);
+            assert.equal(adminRuntime.locked.readerCacheMiB, 'INPX_READER_CACHE_MIB');
+            assert.equal(adminRuntime.settings.readerCacheMiB, 0);
+            assert((await client.send('update-admin-cache',{...identity,cache:{readerCacheMiB:128}})).error);
+        } finally { client.close(); }
+    } finally { await disabled.stop(); }
     console.log('ok cache environment defaults, file rotation and live Prometheus limits');
 }
 
