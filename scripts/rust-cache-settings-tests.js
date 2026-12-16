@@ -54,6 +54,34 @@ async function verify(base, data) {
         assert(changed.cache.cacheCleanNextRunAt);
         const disabled = await send('update-admin-cache', {cache:{cacheCleanSchedule:''}});
         assert.equal(disabled.cache.cacheCleanNextRunAt, '');
+
+        const reader = async () => (await send('get-admin-dashboard')).readerCache;
+        const initial = await reader();
+        assert.equal(initial.limitMiB, 512);
+        assert.equal(initial.hits, 0);
+        const stage = join(cache, 'reader-fb2-v1', 'c'.repeat(64));
+        await fs.mkdir(stage, {recursive:true});
+        await fs.writeFile(join(stage, 'book'), contents);
+        await fs.writeFile(join(stage, 'response'), contents);
+        const stats = await reader();
+        assert.equal(stats.books, 1);
+        assert.equal(stats.bytes, 2 * mib);
+        for (const readerCacheMiB of [-1, 1.5, '1', 65537])
+            assert((await send('update-admin-cache', {cache:{readerCacheMiB}})).error);
+        assert.equal((await reader()).limitMiB, 512);
+        for (const readerCacheMiB of [0, 128, 1]) {
+            const result = await send('update-admin-cache', {cache:{readerCacheMiB}});
+            assert(!result.error, result.error);
+            assert.equal(result.cache.bookCacheSize, 5 * mib);
+            const current = await reader();
+            assert.equal(current.limitMiB, readerCacheMiB);
+            assert.equal(current.books, readerCacheMiB === 1 ? 0 : 1);
+        }
+        await fs.mkdir(stage, {recursive:true});
+        await fs.writeFile(join(stage, 'book'), contents);
+        const cleared = await send('admin-clean-cache', {kind:'reader'});
+        assert.equal(cleared.removed, 1);
+        assert.equal((await reader()).books, 0);
     } finally { client.close(); }
 }
 

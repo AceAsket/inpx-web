@@ -326,6 +326,65 @@ fn lazy_plain_reader_reuses_the_extraction_until_source_change_or_idle() -> Resu
 }
 
 #[test]
+fn disk_reader_cache_respects_current_metadata_and_source_version() -> Result<()> {
+    use std::io::Read;
+    let dir = tempfile::tempdir()?;
+    let cache = cache_directory(dir.path())?;
+    let source = Source {
+        kind: None,
+        id: "local".into(),
+        name: "Library".into(),
+        inpx: Default::default(),
+        inpx_file: Default::default(),
+        lib_dir: dir.path().to_owned(),
+        remote: false,
+        enabled: true,
+    };
+    let row = json!({"_uid":"large","folder":"","file":"b","ext":"fb2","title":"A","size":10});
+    let book: Book = serde_json::from_value(row.clone())?;
+    let filename = dir.path().join("b.fb2");
+    let mut file = File::create(&filename)?;
+    write!(
+        file,
+        "<FictionBook><body><section><title>Chapter</title><p>"
+    )?;
+    for _ in 0..2048 {
+        file.write_all(&[b'x'; 4096])?;
+    }
+    write!(file, "</p></section></body></FictionBook>")?;
+    drop(file);
+    let local = LocalBooks::default();
+    let open = |title: &str| -> Result<Vec<u8>> {
+        let mut info = local.fb2_reader(&cache, &book, &source, row.clone(), String::new())?;
+        info.book_object_mut()
+            .unwrap()
+            .insert("title".into(), title.into());
+        let mut data = Vec::new();
+        info.write_reader(&mut data, true)?;
+        Ok(data)
+    };
+    let first = open("First")?;
+    let second = open("First")?;
+    assert_eq!(first, second);
+    local.release_idle();
+    let third = open("Changed")?;
+    let mut json = Vec::new();
+    flate2::read::GzDecoder::new(third.as_slice()).read_to_end(&mut json)?;
+    let value: serde_json::Value = serde_json::from_slice(&json)?;
+    assert_eq!(value["bookInfo"]["book"]["title"], "Changed");
+    assert_eq!(value["bookInfo"]["book"]["inpxSize"], 10);
+    assert_eq!(value["bookInfo"]["contents"][0]["title"], "Chapter");
+    std::fs::write(
+        &filename,
+        "<FictionBook><body><p>new edition</p></body></FictionBook>",
+    )?;
+    let mut changed = String::new();
+    flate2::read::GzDecoder::new(open("Changed")?.as_slice()).read_to_string(&mut changed)?;
+    assert!(changed.contains("new edition"));
+    Ok(())
+}
+
+#[test]
 fn lazy_embedded_fb2_keeps_only_referenced_images_and_reserves_their_size() -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let dir = tempfile::tempdir()?;

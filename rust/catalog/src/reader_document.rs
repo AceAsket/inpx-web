@@ -16,6 +16,7 @@ use crate::fb2_prepare::js_space;
 use crate::{Result, book_cache};
 
 mod card;
+mod wire;
 pub(crate) use card::ReaderImages;
 
 #[path = "reader_speech.rs"]
@@ -156,6 +157,7 @@ pub struct BookInfoResponse {
     book: Value,
     cover: String,
     document: Option<Document>,
+    streamed: Option<wire::Stream>,
     contents: Vec<Value>,
     annotation_meta: Option<Value>,
     content_version: Option<String>,
@@ -170,12 +172,43 @@ impl BookInfoResponse {
             book,
             cover: String::new(),
             document: None,
+            streamed: None,
             contents: Vec::new(),
             annotation_meta: None,
             content_version: None,
             gallery_count: None,
             lazy_images: None,
             card,
+        }
+    }
+
+    /// Called only after authorization and metadata overrides. Cache the
+    /// exact wire variant under a digest of every dynamic response field.
+    pub fn write_reader(&self, out: &mut impl Write, gzip: bool) -> std::io::Result<()> {
+        if !gzip {
+            serde_json::to_writer(out, self)?;
+            return Ok(());
+        }
+        let build = |target: &mut dyn Write| -> std::io::Result<()> {
+            let mut encoder = flate2::write::GzEncoder::new(target, flate2::Compression::fast());
+            serde_json::to_writer(&mut encoder, self)?;
+            encoder.finish()?;
+            Ok(())
+        };
+        if let Some(stream) = &self.streamed {
+            let key = Sha256::digest(serde_json::to_vec(&(
+                "reader-gzip-v1",
+                &self.content_version,
+                &self.book,
+                &self.cover,
+                &self.annotation_meta,
+                &self.contents,
+                &self.gallery_count,
+                &self.lazy_images,
+            ))?);
+            stream.0.gzip(&key, out, build)
+        } else {
+            build(out)
         }
     }
 
@@ -189,21 +222,7 @@ struct BookInfoBody<'a>(&'a BookInfoResponse);
 impl Serialize for BookInfoBody<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let inner = self.0;
-        if let Some(document) = &inner.document {
-            let selected = inner.card.then(|| {
-                document
-                    .root
-                    .children
-                    .iter()
-                    .filter(|node| {
-                        !matches!(
-                            node,
-                            Node::Element(element)
-                                if matches!(element.name.as_str(), "body" | "binary")
-                        )
-                    })
-                    .collect()
-            });
+        if inner.document.is_some() || inner.streamed.is_some() {
             let mut map =
                 serializer.serialize_map(Some(10 + usize::from(inner.lazy_images.is_some())))?;
             if let Some(images) = &inner.lazy_images {
@@ -214,7 +233,14 @@ impl Serialize for BookInfoBody<'_> {
             map.serialize_entry("contentVersion", &inner.content_version)?;
             map.serialize_entry("contents", &inner.contents)?;
             map.serialize_entry("cover", &inner.cover)?;
-            map.serialize_entry("fb2", &[document.root.wire(selected)])?;
+            if let Some(stream) = &inner.streamed {
+                map.serialize_entry("fb2", stream)?;
+            } else if let Some(document) = &inner.document {
+                let selected=inner.card.then(||document.root.children.iter().filter(|node|
+                    !matches!(node,Node::Element(element) if matches!(element.name.as_str(),"body"|"binary"))
+                ).collect());
+                map.serialize_entry("fb2", &[document.root.wire(selected)])?;
+            }
             map.serialize_entry("galleryCount", &inner.gallery_count)?;
             map.serialize_entry("libraryRating", &Option::<()>::None)?;
             map.serialize_entry("reviews", &[(); 0][..])?;
@@ -240,6 +266,13 @@ impl Serialize for BookInfoResponse {
         root.serialize_entry("bookInfo", &BookInfoBody(self))?;
         root.end()
     }
+}
+
+fn set_book_size(book: &mut Value, size: u64) {
+    if book["inpxSize"].is_null() && !book["size"].is_null() && book["size"] != size {
+        book["inpxSize"] = book["size"].clone();
+    }
+    book["size"] = size.into();
 }
 
 impl Document {
@@ -278,10 +311,7 @@ impl Document {
         cover: String,
         card: bool,
     ) -> BookInfoResponse {
-        if book["inpxSize"].is_null() && !book["size"].is_null() && book["size"] != size {
-            book["inpxSize"] = book["size"].clone();
-        }
-        book["size"] = size.into();
+        set_book_size(&mut book, size);
         let contents = self.contents();
         let annotation_meta = Some(self.annotation());
         let gallery_count = Some(self.images().count().min(GALLERY_LIMIT));
@@ -289,6 +319,7 @@ impl Document {
             book,
             cover,
             document: Some(self),
+            streamed: None,
             contents,
             annotation_meta,
             content_version: Some(version),
@@ -310,10 +341,7 @@ impl Document {
             !matches!(node, Node::Element(element) if matches!(element.name.as_str(), "body" | "binary")))
             .collect());
         let fb2 = serde_json::to_value([self.root.wire(selected)])?;
-        if book["inpxSize"].is_null() && !book["size"].is_null() && book["size"] != size {
-            book["inpxSize"] = book["size"].clone();
-        }
-        book["size"] = size.into();
+        set_book_size(&mut book, size);
         let mut response = json!({"bookInfo":{
             "book":book,"cover":cover,"contents":self.contents(),
             "annotationMeta":self.annotation(),"contentVersion":version,
@@ -855,13 +883,14 @@ fn parse(xml: &str) -> Result<Document> {
 }
 
 fn parse_reader(input: impl BufRead) -> Result<Document> {
-    parse_document(input, false, None)
+    parse_document(input, false, None, None)
 }
 
 fn parse_document(
     input: impl BufRead,
     metadata_only: bool,
     mut spans: Option<&mut Vec<std::ops::Range<u64>>>,
+    mut summary: Option<&mut card::Summary>,
 ) -> Result<Document> {
     let mut reader = Reader::from_reader(input);
     let mut binary_start = 0;
@@ -919,8 +948,9 @@ fn parse_document(
             }
             other => {
                 if has_text {
-                    if let Some(element) = stack.last_mut()
-                        && !text_buf.trim_matches(js_space).is_empty()
+                    if !text_buf.trim_matches(js_space).is_empty()
+                        && card::keep_text(&stack, summary.as_deref_mut(), &text_buf)
+                        && let Some(element) = stack.last_mut()
                     {
                         element.children.push(Node::Text(2, text_buf.clone()));
                     }
@@ -946,7 +976,9 @@ fn parse_document(
                         {
                             index.push(start..reader.buffer_position());
                         }
-                        attach(&mut root, &mut stack, node)?;
+                        if card::keep_node(&stack, &node, summary.as_deref_mut()) {
+                            attach(&mut root, &mut stack, node)?;
+                        }
                     }
                     Event::End(_) => {
                         let element = stack.pop().ok_or(Failure::Unsupported)?;
@@ -956,15 +988,21 @@ fn parse_document(
                         {
                             index.push(binary_start..reader.buffer_position());
                         }
-                        attach(&mut root, &mut stack, element)?;
+                        if card::keep_node(&stack, &element, summary.as_deref_mut()) {
+                            attach(&mut root, &mut stack, element)?;
+                        }
                     }
                     Event::CData(text) => {
-                        if let Some(parent) = stack.last_mut() {
+                        if card::keep_text(&stack, summary.as_deref_mut(), text.as_ref())
+                            && let Some(parent) = stack.last_mut()
+                        {
                             parent.children.push(Node::Text(3, text.as_ref().into()));
                         }
                     }
                     Event::Comment(text) => {
-                        if let Some(parent) = stack.last_mut() {
+                        if (summary.is_none() || !card::in_body(&stack))
+                            && let Some(parent) = stack.last_mut()
+                        {
                             parent.children.push(Node::Text(4, text.as_ref().into()));
                         }
                     }
@@ -1032,6 +1070,38 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&from_reader.root)?,
             serde_json::to_value(&from_str.root)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn two_pass_wire_and_card_match_original() -> Result<()> {
+        let xml = r##"<?xml version="1.0"?><!-- preface --><FictionBook xmlns:l="l">
+        <description><title-info><book-title>A &amp; B</book-title></title-info></description>
+        <body><epigraph><p>First <emphasis>words</emphasis></p><text-author>Writer</text-author></epigraph>
+        <section><title><p>Chapter 1</p></title><p>One &amp; two<!-- comment -->👍<![CDATA[three]]></p>
+        <section><title>Sub</title><p></p><empty-line/><image l:href="#pic"/></section></section></body>
+        <body name="notes"><section><title>Note</title><p>Note text</p></section></body>
+        <binary id="pic" content-type="image/png">iVBORw0KGgo=</binary><binary id="skip"/>
+        </FictionBook>"##;
+        let temp = tempfile::tempdir()?;
+        std::fs::write(temp.path().join("book"), xml)?;
+        let stage = std::sync::Arc::new(card::Stage::Temporary(temp));
+        let mut original = parse_reader(xml.as_bytes())?;
+        let expected = original.book_info(json!({}), 42, "v", "", true)?;
+        let mut summary = card::Summary::default();
+        let result = parse_document(xml.as_bytes(), true, None, Some(&mut summary))?;
+        let mut card = result.into_book_info(json!({}), 42, "v".to_string(), String::new(), true);
+        summary.apply(&mut card);
+        assert_eq!(serde_json::to_value(card)?, expected);
+        original
+            .root
+            .children
+            .retain(|n| !matches!(n,Node::Element(e) if e.name=="binary"));
+        let stream = wire::Stream(stage);
+        assert_eq!(
+            serde_json::to_vec(&stream)?,
+            serde_json::to_vec(&[original.root.wire(None)])?
         );
         Ok(())
     }

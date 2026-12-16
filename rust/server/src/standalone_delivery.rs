@@ -347,6 +347,7 @@ pub(super) fn book_error(error: Box<dyn std::error::Error>) -> Box<dyn std::erro
         DownloadError::Limit => "Файл книги слишком большой".into(),
         DownloadError::Unsupported => "Неподдерживаемый формат книги".into(),
         DownloadError::DecoderMemory => error,
+        DownloadError::StorageFull => book_delivery::STORAGE_FULL.into(),
         DownloadError::Internal => {
             if error
                 .to_string()

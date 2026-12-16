@@ -70,6 +70,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("uiDefaults", &[]),
     ("inpxFilterFile", &[]),
     ("lowMemoryMode", &["INPX_LOW_MEMORY_MODE"]),
+    ("readerCacheMiB", &["INPX_READER_CACHE_MIB"]),
     ("wsMessageLimitMb", &["INPX_WS_MESSAGE_LIMIT_MB"]),
     ("importLimitMb", &["INPX_IMPORT_LIMIT_MB"]),
     ("backupUploadLimitMb", &["INPX_BACKUP_UPLOAD_LIMIT_MB"]),
@@ -207,6 +208,7 @@ pub(super) fn patch(value: &Value) -> Result<Value> {
                 .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
         };
         let checked = match key.as_str() {
+            "readerCacheMiB" => number(0, 65536),
             "lowMemoryMode" if value.is_null() => Some(Value::Null),
             "conversionEnabled"
             | "logToFile"

@@ -1291,6 +1291,7 @@ fn failure(error: Box<dyn std::error::Error>) -> StatusCode {
         DownloadError::Limit => StatusCode::PAYLOAD_TOO_LARGE,
         DownloadError::Unsupported => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         DownloadError::DecoderMemory => StatusCode::UNPROCESSABLE_ENTITY,
+        DownloadError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
         DownloadError::Internal => {
             log::error!(target: "inpx::download", "Не удалось подготовить скачивание");
             StatusCode::INTERNAL_SERVER_ERROR

@@ -48,7 +48,7 @@
 
 Откройте `http://localhost:12380` на сервере или подставьте его адрес. Список параметров выводит `./inpx-web --help`. Готовые Linux ZIP выпускаются для x86-64 и ARM64. После самостоятельной сборки Cargo используйте `inpx-server --standalone`. [Как запустить сборку из исходников и что лежит в `bin`](./REFERENCE.md#запуск-rust-из-исходников)
 
-[Запуск на Keenetic с ARM64 и Entware](./docs/keenetic.md) — первый запуск с экономией памяти (`INPX_LOW_MEMORY_MODE=true`), размещение базы на USB-диске и настройка OPDS для AlReaderX.
+[Запуск на Keenetic с ARM64 и Entware](./docs/keenetic.md) — Low Memory, подкачка, база и кэш читалки на USB-диске, OPDS для AlReaderX. Для тяжёлых 7z на роутерах с 256 МиБ доступна [подготовка копии архива на ПК](./docs/repack-7z.md).
 
 ## Запуск Rust в Docker
 

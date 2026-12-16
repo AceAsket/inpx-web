@@ -135,6 +135,20 @@ fn size(directory: &Directory) -> Size {
 }
 
 pub fn measure(root: &Path, max_files: usize, include: impl Fn(&OsStr) -> bool) -> Size {
+    measure_filtered(root, max_files, include, false)
+}
+
+// Downloads and the separately managed FB2 reader share a parent directory.
+pub fn measure_downloads(root: &Path, max_files: usize, include: impl Fn(&OsStr) -> bool) -> Size {
+    measure_filtered(root, max_files, include, true)
+}
+
+fn measure_filtered(
+    root: &Path,
+    max_files: usize,
+    include: impl Fn(&OsStr) -> bool,
+    downloads: bool,
+) -> Size {
     let mut result = Size {
         exists: root.exists(),
         ..Size::default()
@@ -145,6 +159,9 @@ pub fn measure(root: &Path, max_files: usize, include: impl Fn(&OsStr) -> bool) 
     let mut directories = vec![root.to_path_buf()];
     while let Some(dir) = directories.pop() {
         let stop = visit_dir(&dir, |name, entry| {
+            if downloads && dir == root && name == "reader-fb2-v1" {
+                return ControlFlow::Continue(());
+            }
             // Node builds file paths from names decoded as UTF-8. Preserve that
             // lookup for old Unix directories with non-UTF-8 names.
             let lossy_name = name.to_str().is_none();

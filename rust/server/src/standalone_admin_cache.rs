@@ -60,6 +60,10 @@ impl Cache {
                 }
             }
         }
+        if let Some(mib) = patch.get("readerCacheMiB") {
+            result["readerCacheMiB"] =
+                super::runtime::patch(&json!({"readerCacheMiB":mib}))?["readerCacheMiB"].clone();
+        }
         if let Some(value) = numeric(&patch["cacheCleanIntervalMinutes"]) {
             result["cacheCleanInterval"] = value.round().max(0.0).into();
         }
@@ -81,6 +85,10 @@ impl Cache {
         kind: &str,
         force: bool,
     ) -> Result<Value> {
+        if kind == "reader" && force {
+            checked_directory(downloads.cache())?;
+            return downloads.local_books.clear_reader_cache(downloads.cache());
+        }
         if !matches!(kind, "all" | "book" | "cover") {
             return Err("Неизвестный кэш для очистки".into());
         }

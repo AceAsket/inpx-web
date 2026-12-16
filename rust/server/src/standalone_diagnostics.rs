@@ -460,7 +460,7 @@ impl Diagnostics {
                 });
                 let inherited = directory_diagnostics::measure(&legacy, 20000, |_| true);
                 let sizes = json!({"db":directory_diagnostics::measure(&db,20000,|_| true),
-                    "bookCache":directory_diagnostics::measure(book,20000,|name| !admin_cache::cover(&name.to_string_lossy())),
+                    "bookCache":directory_diagnostics::measure_downloads(book,20000,|name| !admin_cache::cover(&name.to_string_lossy())),
                     "coverCache":{"exists":native.exists || inherited.exists,"size":native.size.saturating_add(inherited.size),
                         "files":native.files+inherited.files,"truncated":native.truncated || inherited.truncated},
                     "tempDir":directory_diagnostics::measure(&temp,5000,|_| true)});
@@ -487,6 +487,7 @@ impl Diagnostics {
             "index":index,"stats":index["stats"],"paths":{"dataDir":self.data,"db":db,"bookCache":book,"coverCache":book,"tempDir":temp},
             "sizes":sizes,"limits":limits});
         if full {
+            view["readerCache"] = state.downloads.local_books.reader_cache_stats(book);
             let mut sources = Vec::new();
             for source in super::settings::display_sources(&config, state)
                 .as_array()

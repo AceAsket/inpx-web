@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Seek, Write};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
@@ -26,13 +26,15 @@ struct Layout {
     end: usize,
 }
 
-fn layout(xml: &str) -> Option<Layout> {
-    let mut reader = Reader::from_str(xml);
+fn layout(input: &File) -> Option<Layout> {
+    let mut reader = Reader::from_reader(BufReader::new(input));
+    let mut buf = Vec::new();
     let mut result = Layout::default();
     let mut stack = Vec::new();
     loop {
         let start = reader.buffer_position() as usize;
-        let event = reader.read_event().ok()?;
+        buf.clear();
+        let event = reader.read_event_into(&mut buf).ok()?;
         let empty = matches!(event, Event::Empty(_));
         match event {
             Event::Start(tag) | Event::Empty(tag) => {
@@ -105,12 +107,12 @@ pub(crate) fn restore(
     images: Vec<Input>,
     limit: u64,
 ) -> Result<()> {
-    let xml = fs::read_to_string(raw)?;
+    let mut xml = File::open(raw)?;
     let Some(mut layout) = layout(&xml) else {
         return Ok(());
     };
     let mut binaries = BufWriter::new(tempfile::tempfile_in(cache)?);
-    let mut size = xml.len() as u64;
+    let mut size = xml.metadata()?.len();
     let mut append = |id: &str, image: Image| -> Result<()> {
         let tag = format!(
             "<binary id=\"{}\" content-type=\"{}\">",
@@ -244,16 +246,25 @@ pub(crate) fn restore(
     }
     binaries.rewind()?;
     // raw is private staging. Preserve the original markup outside the two insertions.
-    let mut output = BufWriter::new(File::create(raw)?);
+    xml.rewind()?;
+    let mut staged = tempfile::NamedTempFile::new_in(raw.parent().unwrap_or(cache))?;
+    let mut output = BufWriter::new(staged.as_file_mut());
     let mut start = 0;
     if let Some((a, b, tag)) = link {
-        output.write_all(&xml.as_bytes()[..a])?;
+        io::copy(&mut (&mut xml).take(a as u64), &mut output)?;
+        xml.seek(io::SeekFrom::Start(b as u64))?;
         output.write_all(tag.as_bytes())?;
         start = b;
     }
-    output.write_all(&xml.as_bytes()[start..layout.end])?;
+    io::copy(
+        &mut (&mut xml).take((layout.end - start) as u64),
+        &mut output,
+    )?;
     io::copy(&mut binaries, &mut output)?;
-    output.write_all(&xml.as_bytes()[layout.end..])?;
+    io::copy(&mut xml, &mut output)?;
     output.flush()?;
+    drop(output);
+    drop(xml);
+    staged.persist(raw)?;
     Ok(())
 }

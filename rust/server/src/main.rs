@@ -85,6 +85,17 @@ impl Config {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let [flag, member, limit] = args.as_slice()
+        && flag == inpx_catalog::book_archive::DECODER_WORKER
+    {
+        std::process::exit(inpx_catalog::book_archive::decoder_worker(
+            member.to_str().ok_or("invalid archive member")?,
+            limit.to_str().ok_or("invalid output limit")?.parse()?,
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    inpx_catalog::book_archive::enable_decoder_worker();
     if let [flag, directory, count, limit] = args.as_slice()
         && flag == inpx_catalog::legacy_library_files::NATIVE_JXL_BATCH
     {

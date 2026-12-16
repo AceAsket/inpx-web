@@ -398,6 +398,10 @@
                     <details class="settings-group" @toggle="openCacheSettings">
                         <summary><q-icon name="la la-archive" />Управление кэшем</summary>
                         <div class="settings-group-body">
+                            <ReaderCachePanel
+                                v-if="adminDashboard.readerCache" :key="config.currentUserProfile.id"
+                                :stats="adminDashboard.readerCache" :refresh="refreshAdminDashboard"
+                            />
                             <div class="admin-subsection">
                                 <div class="admin-subsection-head">
                                     <div>
@@ -429,7 +433,7 @@
                             </div>
                             <div class="admin-toolbar">
                                 <q-btn outline color="primary" dense no-caps icon="la la-broom" :loading="adminCleanLoading" @click="cleanAdminCache('all')">
-                                        Очистить оба кэша
+                                    Очистить кэш книг и обложек
                                 </q-btn>
                             </div>
                         </div>
@@ -690,6 +694,7 @@ import AppConnectionSettings from '../../Library/AppConnectionSettings.vue';
 import StorageWarningBanner from '../../share/StorageWarningBanner.vue';
 import DiscoverySourceDialog from '../DiscoverySourceDialog/DiscoverySourceDialog.vue';
 import PerformancePanel from './PerformancePanel.vue';
+import ReaderCachePanel from './ReaderCachePanel.vue';
 import ServerSettingsPanel from './ServerSettingsPanel.vue';
 import BackupPanel from './BackupPanel.vue';
 import UploadBooksPanel from './UploadBooksPanel.vue';
@@ -707,6 +712,7 @@ const componentOptions = {
         StorageWarningBanner,
         DiscoverySourceDialog,
         PerformancePanel,
+        ReaderCachePanel,
         ServerSettingsPanel,
         BackupPanel,
         UploadBooksPanel,
@@ -1807,7 +1813,7 @@ class SettingsDialog {
     }
 
     openCacheSettings(event) {
-        if (event.target.open && !this.savedCacheForm && !this.adminLoading) this.loadAdminPanel();
+        if (event.target.open && !this.adminLoading) this.loadAdminPanel();
     }
 
     toggleEventLog(event) {

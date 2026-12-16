@@ -454,6 +454,9 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
             policy.timeout,
         ),
     )?;
+    downloads
+        .local_books
+        .configure_reader_cache(downloads.cache(), config["readerCacheMiB"].as_u64());
     let listener = TcpListener::bind((host, port)).await.map_err(|error| {
         format!("Не удалось открыть TCP-слушатель на {host} (порт {port}). {error}")
     })?;

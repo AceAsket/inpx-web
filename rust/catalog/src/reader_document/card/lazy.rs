@@ -1,5 +1,5 @@
 //! The client can select only a slot in the current book, never an archive path.
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use super::super::{BookInfoResponse, CoverScan, GALLERY_LIMIT, Image, gallery_id, scan_binary};
 use super::{
-    Book, Covers, Failure, Inputs, LocalBooks, Node, Original, Result, Source, book_source,
-    input_directory, references, visit_image_entries,
+    Book, Covers, Failure, Inputs, LocalBooks, Original, Result, Source, Stage, book_source,
+    input_directory, visit_image_entries,
 };
 use crate::fb2_sidecars::ASSET_LIMIT;
 
@@ -40,20 +40,31 @@ const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 struct Manifest {
     version: String,
     images: Vec<Illustration>,
-    staged: Option<Arc<tempfile::TempDir>>,
+    staged: Option<Arc<Stage>>,
     disk_bytes: u64,
+    // Encoded so a long contents list cannot retain an unbounded JSON tree.
+    // Never cache catalogue rows, user preferences or the current cover URL.
+    summary: std::sync::OnceLock<Vec<u8>>,
 }
 
 #[derive(Default)]
 pub(crate) struct ReaderImages {
     entries: Mutex<VecDeque<Arc<Manifest>>>,
     builds: [Mutex<()>; 8],
+    pub(super) policy: super::disk::Policy,
 }
 
 impl ReaderImages {
     pub(crate) fn release_idle(&self) {
         let entries = std::mem::take(&mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()));
         drop(entries);
+    }
+
+    pub(super) fn unpin_disk(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| !m.staged.as_ref().is_some_and(|s| s.persistent()));
     }
 
     fn lookup(&self, version: &str) -> Option<Arc<Manifest>> {
@@ -65,8 +76,12 @@ impl ReaderImages {
             .cloned()
     }
 
+    pub(super) fn staged(&self, version: &str) -> Option<Arc<Stage>> {
+        self.lookup(version).and_then(|m| m.staged.clone())
+    }
+
     fn build(
-        &self,
+        self: &Arc<Self>,
         cache: &Path,
         inputs: Inputs,
         version: &str,
@@ -75,7 +90,7 @@ impl ReaderImages {
         let existing = self.lookup(version);
         let staged = existing.as_ref().and_then(|m| m.staged.clone());
         let mut original = inputs
-            .read_staged(cache, false, staged, Some(Vec::new()))?
+            .read_staged(self, cache, false, staged, Some(Vec::new()))?
             .ok_or(Failure::Missing)?;
         let images = original.illustrations(headers);
         let embedded = images
@@ -83,12 +98,15 @@ impl ReaderImages {
             .any(|i| matches!(i.location, Location::Embedded(_)));
         // Avoid unpacking a text-only book on every reopen. No payload is
         // retained in memory, and sidecar-only books need no backing file.
-        let keep_file = embedded || (images.is_empty() && original.size <= PLAIN_BOOK_LIMIT);
+        let keep_file = original.staged.persistent()
+            || embedded
+            || (images.is_empty() && original.size <= PLAIN_BOOK_LIMIT);
         let manifest = Arc::new(Manifest {
             version: version.to_owned(),
             images,
             staged: keep_file.then(|| original.staged.clone()),
             disk_bytes: if keep_file { original.size } else { 0 },
+            summary: std::sync::OnceLock::new(),
         });
         if (keep_file || !manifest.images.is_empty())
             && manifest
@@ -111,7 +129,7 @@ impl ReaderImages {
         Ok((original, manifest))
     }
 
-    fn lock_build(&self, version: &str) -> std::sync::MutexGuard<'_, ()> {
+    pub(super) fn lock_build(&self, version: &str) -> std::sync::MutexGuard<'_, ()> {
         self.builds[version.as_bytes()[0] as usize % self.builds.len()]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -120,8 +138,7 @@ impl ReaderImages {
 
 impl Original {
     fn illustrations(&mut self, headers: bool) -> Vec<Illustration> {
-        let mut ids = BTreeSet::new();
-        references(&self.doc.root, &mut ids);
+        let mut ids = std::mem::take(&mut self.summary.ids);
         let mut images = Vec::new();
         for (node, span) in self.doc.root.children("binary").zip(self.spans.drain(..)) {
             let Some(id) = ids.take(node.attr("id")) else {
@@ -189,12 +206,46 @@ impl LocalBooks {
     ) -> Result<BookInfoResponse> {
         let inputs = Inputs::open(book, source)?;
         let version = format!("{}:fb2-lazy-v1", inputs.version);
-        let (mut original, manifest) = {
+        let (mut info, manifest, cover_id) = {
             let _guard = self.reader_images.lock_build(&version);
-            self.reader_images.build(cache, inputs, &version, true)?
+            if let Some(found) = self.reader_images.lookup(&version)
+                && let Some(data) = found.summary.get()
+                && let Some(stage) = &found.staged
+                && stage.path().join("book").is_file()
+            {
+                stage.hit();
+                let (contents, annotation_meta, id): (Vec<Value>, Option<Value>, String) =
+                    serde_json::from_slice(data)?;
+                let mut book = row;
+                super::super::set_book_size(&mut book, found.disk_bytes);
+                let mut result = BookInfoResponse::unsupported(book, false);
+                result.streamed = Some(super::super::wire::Stream(stage.clone()));
+                result.contents = contents;
+                result.annotation_meta = annotation_meta;
+                result.content_version = Some(version);
+                (result, found, id)
+            } else {
+                let (original, manifest) =
+                    self.reader_images.build(cache, inputs, &version, true)?;
+                let id = original.doc.cover_id().to_owned();
+                let mut result =
+                    original
+                        .doc
+                        .into_book_info(row, original.size, version, String::new(), false);
+                original.summary.apply(&mut result);
+                result.document = None;
+                result.streamed = Some(super::super::wire::Stream(original.staged));
+                if manifest.staged.is_some() {
+                    let data =
+                        serde_json::to_vec(&(&result.contents, &result.annotation_meta, &id))?;
+                    if data.len() <= 128 * 1024 {
+                        let _ = manifest.summary.set(data);
+                    }
+                }
+                (result, manifest, id)
+            }
         };
         let images = &manifest.images;
-        let cover_id = original.doc.cover_id();
         if !images.iter().any(|i| i.id == cover_id)
             && !book_source::cover_inputs(&source.lib_dir, &book.folder, &book.file)?
                 .into_iter()
@@ -211,17 +262,11 @@ impl LocalBooks {
             .iter()
             .filter(|i| i.id != cover_id && gallery_id(&i.id))
             .count();
-        original
-            .doc
-            .root
-            .children
-            .retain(|n| !matches!(n,Node::Element(e) if e.name=="binary"));
-        let mut info = original
-            .doc
-            .into_book_info(row, original.size, version, cover, false);
+        info.cover = cover;
         if let Some(meta) = &mut info.annotation_meta {
             meta["stats"]["images"] = images.len().into();
         }
+
         info.gallery_count = Some(gallery.min(GALLERY_LIMIT));
         info.lazy_images = Some(images.clone());
         Ok(info)

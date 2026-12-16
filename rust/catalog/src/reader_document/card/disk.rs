@@ -1,0 +1,437 @@
+//! Persistent, versioned staging for expensive FB2s only. Files are immutable
+//! while in use. A shared lock pins a book during serialization and image reads.
+use super::*;
+use std::fs;
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::sync::{
+    Mutex, Weak,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::SystemTime;
+
+static WRITES: Mutex<()> = Mutex::new(());
+const MIN_SIZE: u64 = 8 << 20;
+
+const DIRECTORY: &str = "reader-fb2-v1";
+const MIB: u64 = 1 << 20;
+pub(super) struct Policy {
+    limit: AtomicU64,
+    hits: AtomicU64,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            limit: AtomicU64::new(capacity(None)),
+            hits: AtomicU64::new(0),
+        }
+    }
+}
+impl Policy {
+    fn limit(&self) -> u64 {
+        self.limit.load(Ordering::Acquire)
+    }
+}
+
+impl LocalBooks {
+    pub fn configure_reader_cache(&self, cache: &Path, mib: Option<u64>) {
+        let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = capacity(mib);
+        let reader = &self.reader_images;
+        reader.policy.limit.store(limit, Ordering::Release);
+        // Disabling leaves previously prepared books available for explicit clearing.
+        if limit == 0 {
+            reader.unpin_disk();
+        } else {
+            room(reader, &cache.join(DIRECTORY), 0, limit);
+        }
+    }
+
+    pub fn reader_cache_stats(&self, cache: &Path) -> Value {
+        let policy = &self.reader_images.policy;
+        let entries = inventory(&cache.join(DIRECTORY));
+        let available = entries.is_ok();
+        let entries = entries.unwrap_or_default();
+        let bytes = entries
+            .iter()
+            .fold(0u64, |sum, entry| sum.saturating_add(entry.2));
+        json!({"limitMiB": policy.limit()/MIB, "bytes":bytes, "books":entries.len(),
+            "hits":policy.hits.load(Ordering::Relaxed),
+            "locked":std::env::var("INPX_READER_CACHE_MIB").is_ok(),
+            "available":available && disk_ok(cache, 0), "readable":available})
+    }
+
+    pub fn clear_reader_cache(&self, cache: &Path) -> Result<Value> {
+        let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let root = cache.join(DIRECTORY);
+        let before = inventory(&root)?;
+        self.reader_images.unpin_disk();
+        room(&self.reader_images, &root, 0, 0);
+        let remaining = inventory(&root)?.len();
+        Ok(json!({"removed":before.len().saturating_sub(remaining),"remaining":remaining}))
+    }
+}
+
+pub(in crate::reader_document) enum Stage {
+    Temporary(tempfile::TempDir),
+    Disk {
+        path: PathBuf,
+        pin: File,
+        owner: Weak<ReaderImages>,
+        writing: Mutex<()>,
+    },
+}
+impl Stage {
+    pub(in crate::reader_document) fn path(&self) -> &Path {
+        match self {
+            Self::Temporary(t) => t.path(),
+            Self::Disk { path, .. } => path,
+        }
+    }
+    pub(super) fn persistent(&self) -> bool {
+        matches!(self, Self::Disk { .. })
+    }
+    pub(super) fn hit(&self) {
+        if let Self::Disk { pin, owner, .. } = self
+            && let Some(reader) = owner.upgrade()
+        {
+            reader.policy.hits.fetch_add(1, Ordering::Relaxed);
+            let _ = pin.set_modified(SystemTime::now());
+        }
+    }
+    fn open(reader: &Arc<ReaderImages>, path: &Path) -> Option<Self> {
+        if !path.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        let book = path.join("book");
+        if !book.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let pin = File::open(&book).ok()?;
+        pin.try_lock_shared().ok()?;
+        let size = pin.metadata().ok()?.len();
+        if size == 0 || size > MAX_BYTES || !book.exists() {
+            return None;
+        }
+        let _ = pin.set_modified(SystemTime::now());
+        Some(Self::Disk {
+            path: path.to_owned(),
+            pin,
+            owner: Arc::downgrade(reader),
+            writing: Mutex::new(()),
+        })
+    }
+
+    pub(in crate::reader_document) fn gzip(
+        &self,
+        key: &[u8],
+        output: &mut impl Write,
+        build: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Self::Disk { writing, owner, .. } = self else {
+            return build(output);
+        };
+        let Some(reader) = owner.upgrade() else {
+            return build(output);
+        };
+        let limit = reader.policy.limit();
+        if limit == 0 {
+            return build(output);
+        }
+        let target = self.path().join("response");
+        if target.symlink_metadata().is_ok_and(|m| m.is_file())
+            && let Ok(mut file) = File::open(&target)
+        {
+            let mut prefix = [0; 32];
+            if file.read_exact(&mut prefix).is_ok() && prefix == key {
+                io::copy(&mut file, output)?;
+                return Ok(());
+            }
+        }
+        // A second client must neither wait on the first client's socket
+        // nor write another full copy of the same payload.
+        let Ok(_writer) = writing.try_lock() else {
+            return build(output);
+        };
+        let root = self.path().parent().unwrap();
+        let size = fs::metadata(self.path().join("book"))?.len();
+        if size < MIN_SIZE || size.saturating_mul(2) > limit || !disk_ok(root, size) {
+            return build(output);
+        }
+        // A failed cache write must never truncate the HTTP response.
+        struct Tee<'a, W> {
+            out: &'a mut W,
+            cache: Option<tempfile::NamedTempFile>,
+            left: u64,
+        }
+        impl<W: Write> Write for Tee<'_, W> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.out.write_all(bytes)?;
+                if bytes.len() as u64 > self.left
+                    || self
+                        .cache
+                        .as_mut()
+                        .is_some_and(|f| f.write_all(bytes).is_err())
+                {
+                    self.cache = None;
+                }
+                self.left = self.left.saturating_sub(bytes.len() as u64);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.out.flush()
+            }
+        }
+        let mut tee = Tee {
+            out: output,
+            cache: tempfile::NamedTempFile::new_in(self.path()).ok(),
+            left: size,
+        };
+        if let Some(temp) = tee.cache.as_mut()
+            && temp.write_all(key).is_err()
+        {
+            tee.cache = None;
+        }
+        build(&mut tee)?;
+        if let Some(temp) = tee.cache {
+            let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            let limit = reader.policy.limit();
+            // The old response, if present, is replaced atomically.
+            let old = target.symlink_metadata().map_or(0, |m| m.len());
+            if limit > 0
+                && room(
+                    &reader,
+                    root,
+                    (size - tee.left + 32).saturating_sub(old),
+                    limit,
+                )
+            {
+                let _ = temp.persist(target);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn capacity(config: Option<u64>) -> u64 {
+    std::env::var("INPX_READER_CACHE_MIB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or(config)
+        .unwrap_or(512)
+        .saturating_mul(1 << 20)
+}
+
+#[cfg(target_os = "linux")]
+fn disk_ok(dir: &Path, bytes: u64) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated, statfs initializes stat on success.
+    let stat = unsafe {
+        if libc::statfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return false;
+        }
+        stat.assume_init()
+    };
+    !matches!(stat.f_type as u32, 0x01021994 | 0x858458f6)
+        && (stat.f_bavail as u64).saturating_mul(stat.f_bsize as u64)
+            > bytes.saturating_add(64 << 20)
+}
+#[cfg(not(target_os = "linux"))]
+fn disk_ok(_dir: &Path, _bytes: u64) -> bool {
+    true
+}
+
+type Entry = (Option<SystemTime>, PathBuf, u64);
+fn inventory(root: &Path) -> io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    match root.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(entries),
+        Err(err) => return Err(err),
+        Ok(m) if !m.is_dir() => return Err(io::Error::other("Недоступен каталог кэша читалки")),
+        _ => {}
+    }
+    for d in fs::read_dir(root)? {
+        let d = d?;
+        let id = d.file_name();
+        let id = id.to_string_lossy();
+        if id.len() != 64
+            || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || !d.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let p = d.path();
+        let Ok(m) = p.join("book").symlink_metadata() else {
+            continue;
+        };
+        if !m.is_file() {
+            continue;
+        }
+        let n = m
+            .len()
+            .saturating_add(p.join("response").symlink_metadata().map_or(0, |m| m.len()));
+        entries.push((m.modified().ok(), p, n));
+    }
+    Ok(entries)
+}
+
+// Caller holds WRITES. Drop only the idle manifest references before trying
+// exclusive locks. An in-flight response or illustration keeps its own pin.
+fn room(reader: &ReaderImages, root: &Path, incoming: u64, max: u64) -> bool {
+    if incoming > max {
+        return false;
+    }
+    let Ok(mut entries) = inventory(root) else {
+        return false;
+    };
+    let mut total = entries
+        .iter()
+        .fold(incoming, |sum, item| sum.saturating_add(item.2));
+    if total <= max {
+        return true;
+    }
+    reader.unpin_disk();
+    entries.sort_unstable();
+    for (_, dir, size) in entries {
+        if total <= max {
+            break;
+        }
+        let path = dir.join("book");
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        let reply = dir.join("response");
+        if reply.exists() && fs::remove_file(reply).is_err() {
+            continue;
+        }
+        if fs::remove_file(path).is_ok() {
+            drop(file);
+            let _ = fs::remove_dir(dir);
+            total = total.saturating_sub(size);
+        }
+    }
+    total <= max
+}
+
+pub(super) fn prepare(
+    reader: &Arc<ReaderImages>,
+    cache: &Path,
+    input: Input,
+    version: &str,
+) -> Result<Arc<Stage>> {
+    let root = cache.join(DIRECTORY);
+    let path = root.join(version);
+    let enabled = reader.policy.limit() > 0;
+    let valid_root = || root.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if enabled
+        && valid_root()
+        && disk_ok(cache, 0)
+        && let Some(stage) = Stage::open(reader, &path)
+    {
+        stage.hit();
+        return Ok(Arc::new(stage));
+    }
+    crate::book_archive::take_large_use();
+    let temp = extract(cache, input, None)?.ok_or(Failure::Missing)?;
+    let large = crate::book_archive::take_large_use();
+    let size = temp.path().join("book").metadata()?.len();
+    if enabled && (large || size >= MIN_SIZE) && size > 0 && disk_ok(cache, 0) {
+        let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        if !valid_root() && fs::create_dir(&root).is_err() {
+            return Ok(Arc::new(Stage::Temporary(temp)));
+        }
+        if let Some(stage) = Stage::open(reader, &path) {
+            return Ok(Arc::new(stage));
+        }
+        // File locking may be unavailable on network filesystems. In that
+        // case keep the temporary stage and never publish an unpinnable one.
+        let can_pin = File::open(temp.path().join("book"))?
+            .try_lock_shared()
+            .is_ok();
+        if can_pin
+            && room(reader, &root, size, reader.policy.limit())
+            && fs::rename(temp.path(), &path).is_ok()
+        {
+            let _ = temp.keep();
+            if let Some(stage) = Stage::open(reader, &path) {
+                return Ok(Arc::new(stage));
+            }
+            return Err(io::Error::other("cannot pin cached FB2").into());
+        }
+    }
+    Ok(Arc::new(Stage::Temporary(temp)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn entry(cache: &Path, id: char, age: u64) -> PathBuf {
+        let path = cache.join(DIRECTORY).join(id.to_string().repeat(64));
+        fs::create_dir_all(&path).unwrap();
+        let f = File::create(path.join("book")).unwrap();
+        f.set_len(1024).unwrap();
+        f.set_modified(SystemTime::now() - std::time::Duration::from_secs(age))
+            .unwrap();
+        fs::write(path.join("response"), [0u8; 128]).unwrap();
+        path
+    }
+
+    #[test]
+    fn evicts_oldest_book_with_its_response_and_respects_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let books = LocalBooks::default();
+        let a = entry(cache, 'a', 90);
+        let b = entry(cache, 'b', 60);
+        let c = entry(cache, 'c', 30);
+        let active = Stage::open(&books.reader_images, &a).unwrap();
+        active.hit();
+        assert!(room(&books.reader_images, &cache.join(DIRECTORY), 0, 2304));
+        assert!(!b.exists());
+        assert!(c.join("response").is_file());
+        let stats = books.reader_cache_stats(cache);
+        assert_eq!(stats["bytes"], 2304);
+        assert_eq!(stats["hits"], 1);
+        assert_eq!(books.clear_reader_cache(cache).unwrap()["remaining"], 1);
+        assert!(a.join("book").is_file());
+        assert!(a.join("response").is_file());
+        drop(active);
+        assert_eq!(books.clear_reader_cache(cache).unwrap()["remaining"], 0);
+    }
+
+    #[test]
+    fn clear_never_removes_downloads_or_other_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let books = LocalBooks::default();
+        let other = entry(cache, 'x', 30);
+        fs::write(cache.join("download"), b"keep").unwrap();
+        assert_eq!(books.clear_reader_cache(cache).unwrap()["removed"], 0);
+        assert!(other.join("book").exists());
+        assert!(cache.join("download").exists());
+        assert!(!room(&books.reader_images, &cache.join(DIRECTORY), 100, 99));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuse_to_clean_redirected_reader_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let book = entry(outside.path(), 'c', 60);
+        std::os::unix::fs::symlink(outside.path().join(DIRECTORY), dir.path().join(DIRECTORY))
+            .unwrap();
+        assert!(
+            LocalBooks::default()
+                .clear_reader_cache(dir.path())
+                .is_err()
+        );
+        assert!(book.join("book").exists());
+    }
+}

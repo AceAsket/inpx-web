@@ -21,7 +21,9 @@ use crate::library_sources::Source;
 use crate::{Result, book_preview::AnnotationCache, fb2_prepare, file_stamp};
 
 const GALLERY_SOURCE_LIMIT: u64 = 32 * 1024 * 1024;
+mod disk;
 mod lazy;
+pub(super) use disk::Stage;
 pub(crate) use lazy::{Illustration, ReaderImages};
 
 fn references(node: &Element, ids: &mut BTreeSet<String>) {
@@ -46,12 +48,69 @@ fn references(node: &Element, ids: &mut BTreeSet<String>) {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Summary {
+    ids: BTreeSet<String>,
+    words: u64,
+    letters: u64,
+}
+
+impl Summary {
+    pub(super) fn apply(&self, info: &mut BookInfoResponse) {
+        if let Some(meta) = &mut info.annotation_meta {
+            let stats = &mut meta["stats"];
+            stats["words"] = self.words.into();
+            stats["letters"] = self.letters.into();
+            stats["pages"] = if self.words == 0 {
+                0.0
+            } else {
+                ((self.words as f64 / 25.).round() / 10.).max(1.)
+            }
+            .into();
+        }
+    }
+}
+
+pub(super) fn in_body(stack: &[Element]) -> bool {
+    stack.get(1).is_some_and(|e| e.name == "body")
+}
+
+fn descriptive(stack: &[Element]) -> bool {
+    stack.get(2).is_some_and(|e| e.name == "epigraph")
+        || stack.iter().skip(2).any(|e| e.name == "title")
+}
+
+pub(super) fn keep_text(stack: &[Element], summary: Option<&mut Summary>, text: &str) -> bool {
+    let Some(s) = summary else { return true };
+    if !in_body(stack) {
+        return true;
+    }
+    for word in text.split(super::js_space).filter(|word| !word.is_empty()) {
+        s.words += 1;
+        s.letters += word.encode_utf16().count() as u64;
+    }
+    descriptive(stack)
+}
+
+pub(super) fn keep_node(stack: &[Element], node: &Element, summary: Option<&mut Summary>) -> bool {
+    let Some(s) = summary else { return true };
+    if node.name == "image" {
+        references(node, &mut s.ids);
+    }
+    !in_body(stack)
+        || descriptive(stack)
+        || node.name == "title"
+        || node.name == "epigraph"
+        || (node.name == "section" && !node.children.is_empty())
+}
+
 struct Original {
+    summary: Summary,
     doc: Document,
     size: u64,
     images: Vec<Input>,
     version: String,
-    staged: Arc<tempfile::TempDir>,
+    staged: Arc<Stage>,
     spans: Vec<std::ops::Range<u64>>,
 }
 
@@ -111,15 +170,19 @@ impl Inputs {
         })
     }
 
-    fn read(self, cache: &Path, gallery: bool) -> Result<Option<Original>> {
-        self.read_staged(cache, gallery, None, None)
+    fn read(self, books: &LocalBooks, cache: &Path, gallery: bool) -> Result<Option<Original>> {
+        let version = format!("{}:fb2-lazy-v1", self.version);
+        let _lock = books.reader_images.lock_build(&version);
+        let staged = books.reader_images.staged(&version);
+        self.read_staged(&books.reader_images, cache, gallery, staged, None)
     }
 
     fn read_staged(
         self,
+        reader: &Arc<ReaderImages>,
         cache: &Path,
         gallery: bool,
-        staged: Option<Arc<tempfile::TempDir>>,
+        staged: Option<Arc<Stage>>,
         mut spans: Option<Vec<std::ops::Range<u64>>>,
     ) -> Result<Option<Original>> {
         let Self {
@@ -128,20 +191,26 @@ impl Inputs {
             version,
         } = self;
         let temp = match staged {
-            Some(existing) => existing,
-            None => Arc::new(extract(cache, input, None)?.ok_or(Failure::Missing)?),
+            Some(existing) => {
+                existing.hit();
+                existing
+            }
+            None => disk::prepare(reader, cache, input, &version)?,
         };
         let file = File::open(temp.path().join("book"))?;
         let size = file.metadata()?.len();
         if gallery && size > GALLERY_SOURCE_LIMIT {
             return Ok(None);
         }
+        let mut summary = Summary::default();
         let doc = parse_document(
             BufReader::with_capacity(64 * 1024, file),
             !gallery,
             spans.as_mut(),
+            Some(&mut summary),
         )?;
         Ok(Some(Original {
+            summary,
             doc,
             staged: temp,
             spans: spans.unwrap_or_default(),
@@ -156,7 +225,7 @@ impl Original {
     fn missing(&self) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         if !self.images.is_empty() {
-            references(&self.doc.root, &mut ids);
+            ids.clone_from(&self.summary.ids);
             ids.remove(self.doc.cover_id());
             for binary in self.doc.root.children("binary") {
                 ids.remove(binary.attr("id"));
@@ -188,7 +257,7 @@ impl LocalBooks {
         row: Value,
     ) -> Result<BookInfoResponse> {
         let original = Inputs::open(book, source)?
-            .read(cache, false)?
+            .read(self, cache, false)?
             .ok_or(Failure::Missing)?;
         let mut missing = original.missing();
         let mut count = 0;
@@ -217,6 +286,7 @@ impl LocalBooks {
             String::new(),
             true,
         );
+        original.summary.apply(&mut card);
         if let Some(meta) = &mut card.annotation_meta {
             let n = meta["stats"]["images"].as_u64().unwrap_or_default();
             meta["stats"]["images"] = (n + count).into();
@@ -233,7 +303,7 @@ impl LocalBooks {
         source: &Source,
         decoder: &Covers,
     ) -> Result<Value> {
-        let Some(original) = Inputs::open(book, source)?.read(cache, true)? else {
+        let Some(original) = Inputs::open(book, source)?.read(self, cache, true)? else {
             return Ok(json!({"images":[],"limited":true,"omitted":1}));
         };
         let mut gallery = original.doc.embedded_gallery();

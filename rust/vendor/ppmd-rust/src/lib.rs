@@ -42,7 +42,7 @@ mod encoder_7;
 mod encoder_7a;
 mod encoder_8;
 
-pub use decoder_7::Ppmd7Decoder;
+pub use decoder_7::{with_ppmd7_budget, Ppmd7Decoder};
 pub use decoder_7a::Ppmd7aDecoder;
 pub use decoder_8::Ppmd8Decoder;
 pub use encoder_7::Ppmd7Encoder;

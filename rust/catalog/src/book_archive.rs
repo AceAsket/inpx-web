@@ -8,6 +8,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod solid_isbn;
+thread_local! { static LARGE_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub(crate) fn take_large_use() -> bool {
+    LARGE_USED.replace(false)
+}
+mod budget;
+#[cfg(target_os = "linux")]
+mod worker;
+#[cfg(target_os = "linux")]
+pub use worker::{DECODER_WORKER, decoder_worker, enable_decoder_worker};
 
 use serde::Deserialize;
 use sevenz_rust2::{Archive, BlockDecoder, Password};
@@ -96,7 +105,7 @@ impl Failure {
             Self::DecoderMemory { needed, limit } => (
                 "INPX_ARCHIVE_UNSUPPORTED",
                 format!(
-                    "Декодеру архива нужно {} МиБ памяти, лимит — {} МиБ",
+                    "Серверу не хватило памяти для распаковки книги. Попробуйте позже или попросите администратора проверить подкачку (swap) и при необходимости перепаковать архив в LZMA2. Модель архива — {} МиБ, доступный лимит — {} МиБ.",
                     needed.div_ceil(1024),
                     limit / 1024
                 ),
@@ -121,6 +130,12 @@ impl Failure {
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::OutOfMemory {
+            return Self::DecoderMemory {
+                needed: LARGE_DECODER_KIB,
+                limit: budget::available_kib(),
+            };
+        }
         Self::Other(error.into())
     }
 }
@@ -141,6 +156,9 @@ impl From<sevenz_rust2::Error> for Failure {
     fn from(error: sevenz_rust2::Error) -> Self {
         use sevenz_rust2::Error::*;
         match error {
+            Io(e, _) | MaybeBadPassword(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                Self::from(e)
+            }
             ExternalUnsupported
             | Unsupported(_)
             | UnsupportedVersion { .. }
@@ -163,6 +181,10 @@ pub(crate) fn extract_input(
     output: &mut impl Write,
     limit: u64,
 ) -> Extraction<()> {
+    #[cfg(target_os = "linux")]
+    if worker::enabled(&input) {
+        return worker::extract(input, output, limit);
+    }
     extract_if(input, output, limit, |_| true).map(|_| ())
 }
 
@@ -243,7 +265,17 @@ pub fn is_low_memory_mode() -> bool {
 pub(crate) fn with_large_decoder<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
     let result = {
         let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
-        read()
+        let cap = budget::available_kib();
+        let (result, exhausted) = ppmd_rust::with_ppmd7_budget(cap as u64 * 1024, read);
+        if exhausted {
+            Err(Failure::DecoderMemory {
+                needed: LARGE_DECODER_KIB,
+                limit: cap,
+            }
+            .into())
+        } else {
+            result
+        }
     };
     // Collect on the thread that owned the large model. The idle task runs
     // on a different worker and cannot purge this worker's mimalloc heap.
@@ -1296,7 +1328,7 @@ impl SevenZip {
                 let result = {
                     let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
                     reader.rewind()?;
-                    Archive::read_with_memory_limit(reader, &password, LARGE_DECODER_KIB)
+                    Archive::read_with_memory_limit(reader, &password, budget::available_kib())
                 };
                 crate::standalone_catalogue::collect_unused_memory();
                 result?
@@ -1368,7 +1400,7 @@ impl SevenZip {
             bool,
         ) -> std::result::Result<bool, sevenz_rust2::Error>,
     ) -> Extraction<()> {
-        let mut decode = |limit| {
+        let mut decode = |limit, large| {
             let decoder = BlockDecoder::new_with_memory_limit(
                 1,
                 limit,
@@ -1385,11 +1417,11 @@ impl SevenZip {
                 let index = positions
                     .find(|&i| std::ptr::eq(entry, &self.archive.files[i]))
                     .ok_or_else(|| sevenz_rust2::Error::Other("unexpected 7z entry".into()))?;
-                visit(index, entry, reader, limit == LARGE_DECODER_KIB)
+                visit(index, entry, reader, large)
             })
         };
         let limit = initial_seven_zip_memory_kib();
-        match decode(limit) {
+        match decode(limit, false) {
             // A listing must not allocate a 256 MiB PPMd dictionary for a
             // speculative annotation. Leave the slot pending. Explicit book
             // requests can still use the serialized large decoder below.
@@ -1397,7 +1429,28 @@ impl SevenZip {
             Err(sevenz_rust2::Error::MaxMemLimited { .. }) => {
                 let result = {
                     let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
-                    decode(LARGE_DECODER_KIB)
+                    LARGE_USED.set(true);
+                    let cap = budget::available_kib();
+                    let coders = &self.archive.blocks[block].coders;
+                    // PPMd7 reserves virtual address space. A single model can
+                    // use the header's full range subject to the live budget.
+                    let ppmd = coders.len() == 1 && coders[0].encoder_method_id() == [3, 4, 1];
+                    let header_limit = if ppmd { LARGE_DECODER_KIB } else { cap };
+                    let bytes = if cap == LARGE_DECODER_KIB {
+                        u64::MAX
+                    } else {
+                        cap as u64 * 1024
+                    };
+                    let (result, exhausted) =
+                        ppmd_rust::with_ppmd7_budget(bytes, || decode(header_limit, true));
+                    if exhausted {
+                        Err(Failure::DecoderMemory {
+                            needed: LARGE_DECODER_KIB,
+                            limit: cap,
+                        })
+                    } else {
+                        result.map_err(Failure::from)
+                    }
                 };
                 crate::standalone_catalogue::collect_unused_memory();
                 result?;
@@ -1471,6 +1524,34 @@ mod tests {
             "0eYAFwaBKwEJVgAHCwEAASMDAQEFXQAQAAAMcgoBXLv88QAA",
         );
         STANDARD.decode(encoded).unwrap()
+    }
+
+    #[test]
+    fn ppmd_budget_aborts_without_short_success_and_resets() {
+        use ppmd_rust::{Ppmd7Decoder, Ppmd7Encoder, with_ppmd7_budget};
+        let input: Vec<u8> = (0u32..40_000)
+            .flat_map(|i| i.wrapping_mul(123456789).to_le_bytes())
+            .collect();
+        let mut writer = Ppmd7Encoder::new(Vec::new(), 8, 1 << 20).unwrap();
+        writer.write_all(&input).unwrap();
+        let data = writer.finish(true).unwrap();
+        let decode = || {
+            let mut reader = Ppmd7Decoder::new(data.as_slice(), 8, 1 << 20).unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).map(|_| bytes)
+        };
+        let (failure, hit) = with_ppmd7_budget(16 * 1024, decode);
+        assert!(hit);
+        let err = failure.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert!(matches!(
+            Failure::from(sevenz_rust2::Error::Io(err, "".into())),
+            Failure::DecoderMemory { .. }
+        ));
+        assert_eq!(decode().unwrap(), input);
+        let (created, hit) =
+            with_ppmd7_budget(0, || Ppmd7Decoder::new(data.as_slice(), 8, 1 << 20));
+        assert!(created.is_err() && hit);
     }
 
     #[test]

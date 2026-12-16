@@ -151,6 +151,8 @@ pub(crate) struct PPMd7<RC> {
     size: u32,
     glue_count: u32,
     align_offset: u32,
+    budget: u64,
+    pub(crate) budget_exceeded: bool,
     lo_unit: u32,
     hi_unit: u32,
     text: u32,
@@ -223,6 +225,8 @@ impl<RC> PPMd7<RC> {
             size: mem_size,
             glue_count: 0,
             align_offset,
+            budget: u64::MAX,
+            budget_exceeded: false,
             lo_unit: 0,
             hi_unit: 0,
             text: 0,
@@ -389,6 +393,7 @@ impl<RC> PPMd7<RC> {
                 self.glue_count -= 1;
                 return if us - self.text > num_bytes {
                     self.units_start = us - num_bytes;
+                    self.charge_growth(us, self.units_start);
                     Some(UnitRef::at(self.units_start))
                 } else {
                     None
@@ -412,14 +417,41 @@ impl<RC> PPMd7<RC> {
         let lo = self.lo_unit;
         if self.hi_unit - lo >= num_bytes {
             self.lo_unit = lo + num_bytes;
+            self.charge_growth(lo, self.lo_unit);
             return Some(UnitRef::at(lo));
         }
 
         self.alloc_units_rare(index)
     }
 
+    pub(crate) fn set_budget(&mut self, budget: u64) {
+        if budget < u64::from(self.size) {
+            self.budget = budget;
+        }
+    }
+
+    // Three contiguous regions: text, units (growing on both sides of
+    // units_start), and high contexts. Reusing the free list does not grow
+    // these regions. Check only when a frontier crosses a 4 KiB interval.
+    // The host reserves slack for rounding, the last symbol and OS pages.
+    #[inline]
+    fn charge_growth(&mut self, old: u32, new: u32) {
+        if self.budget != u64::MAX && old >> 12 != new >> 12 {
+            let end = self.align_offset + self.size;
+            let used = u64::from(self.text)
+                + u64::from(self.lo_unit - self.units_start)
+                + u64::from(end - self.hi_unit);
+            self.budget_exceeded |= used >= self.budget;
+        }
+    }
+
     #[inline(never)]
     fn restart_model(&mut self) {
+        // A restart reuses the same pages. With a budget smaller than the
+        // exhausted model, abort at the symbol boundary, never emit a prefix.
+        if self.lo_unit != 0 && self.budget != u64::MAX {
+            self.budget_exceeded = true;
+        }
         self.free_list = [UnitRef::NULL; 38];
 
         self.text = self.align_offset;
@@ -574,6 +606,7 @@ impl<RC> PPMd7<RC> {
         loop {
             let c1 = if self.hi_unit != self.lo_unit {
                 self.hi_unit -= UNIT_SIZE;
+                self.charge_growth(self.hi_unit + UNIT_SIZE, self.hi_unit);
                 UnitRef::at(self.hi_unit)
             } else if !self.free_list[0].is_null() {
                 self.remove_node(0)
@@ -660,6 +693,7 @@ impl<RC> PPMd7<RC> {
         // NON MAX ORDER context
         self.mem.set_text(self.text, found_symbol);
         self.text += 1;
+        self.charge_growth(self.text - 1, self.text);
         if self.text >= self.units_start {
             self.restart_model();
             return;

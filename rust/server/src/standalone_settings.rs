@@ -26,7 +26,7 @@ const EXPORT: &str = "libDir inpx librarySources inpxFilterFile extendedSearch b
     metricsEnabled metricsPath metricsExemptAuth dbCacheSize dbCacheBudgetMb queryCacheMemMb queryCacheDiskMb
     maxFilesDirSize bookCacheSize coverCacheSize queryCacheEnabled queryCacheMemSize queryCacheDiskSize
     cacheCleanInterval cacheCleanSchedule cacheCleanTargetRatio adminEventLogEnabled adminEventLogSize inpxCheckInterval
-    lowMemoryMode fullOptimization fb2cngArgs fb2cngConfigPath bookTitleTemplate mobiEnabled
+    lowMemoryMode readerCacheMiB fullOptimization fb2cngArgs fb2cngConfigPath bookTitleTemplate mobiEnabled
     server opds telegramShareEnabled telegramBotEnabled telegramApiMode telegramApiUrl
     telegramIpFamily telegramProxyMode telegramProxyProtocol telegramProxyHost telegramProxyPort telegramProxyUsername
     telegramChatId telegramCaptionTemplate emailShareEnabled smtpHost smtpPort smtpSecure smtpUser emailFrom emailTo
@@ -750,6 +750,12 @@ impl Settings {
                 if let Some(channels) = channels {
                     Delivery::configure(state, channels, telegram_changed);
                 }
+                if fields.contains_key("readerCacheMiB") {
+                    state.downloads.local_books.configure_reader_cache(
+                        state.downloads.cache(),
+                        current["readerCacheMiB"].as_u64(),
+                    );
+                }
                 if fields.keys().any(|key| cache_key(key)) {
                     state.admin_cache.changed.notify_one();
                 }
@@ -853,7 +859,10 @@ fn resolve_opds_feeds_in_data(data: &Path, raw: &str) -> Result<PathBuf> {
 }
 fn cache_key(key: &str) -> bool {
     key.starts_with("cacheClean")
-        || matches!(key, "bookCacheSize" | "coverCacheSize" | "maxFilesDirSize")
+        || matches!(
+            key,
+            "bookCacheSize" | "coverCacheSize" | "maxFilesDirSize" | "readerCacheMiB"
+        )
 }
 fn live_access_patch(value: &Value) -> Result<Value> {
     let fields = value.as_object().ok_or("Укажите настройки доступа")?;

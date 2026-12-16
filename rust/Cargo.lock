@@ -965,6 +965,7 @@ dependencies = [
  "mimalloc",
  "once_cell",
  "percent-encoding",
+ "ppmd-rust",
  "quick-xml",
  "redb",
  "regex",

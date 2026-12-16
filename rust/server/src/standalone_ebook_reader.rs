@@ -385,6 +385,10 @@ fn read_error(error: Box<dyn std::error::Error>) -> Failure {
             "Текст книги не найден. Скачайте оригинал.",
         ),
         DownloadError::Internal => error.into(),
+        DownloadError::StorageFull => Failure::new(
+            StatusCode::INSUFFICIENT_STORAGE,
+            inpx_catalog::book_delivery::STORAGE_FULL,
+        ),
         DownloadError::DecoderMemory => {
             Failure::new(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
         }

@@ -105,7 +105,7 @@ impl Cursor {
                 // process-wide memory permit while waiting for another page.
                 let decoder = BlockDecoder::new_with_memory_limit(
                     1,
-                    SEVEN_ZIP_MEMORY_KIB,
+                    initial_seven_zip_memory_kib(),
                     block,
                     &directory.archive,
                     &directory.password,

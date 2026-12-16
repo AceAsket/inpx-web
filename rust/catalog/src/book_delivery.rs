@@ -216,7 +216,7 @@ struct LocalEntry {
 #[derive(Default)]
 pub struct LocalBooks {
     shards: [Mutex<VecDeque<LocalEntry>>; 32],
-    pub(crate) reader_images: crate::reader_document::ReaderImages,
+    pub(crate) reader_images: std::sync::Arc<crate::reader_document::ReaderImages>,
     pub previews: crate::book_preview::AnnotationCache,
 }
 
@@ -490,10 +490,19 @@ pub enum DownloadError {
     Limit,
     Unsupported,
     DecoderMemory,
+    StorageFull,
     Internal,
 }
 
+pub const STORAGE_FULL: &str = "На диске сервера не хватает места для подготовки книги. Попросите администратора освободить место в каталоге данных или временных файлов.";
+
 pub fn classify(error: &(dyn std::error::Error + 'static)) -> DownloadError {
+    if error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded))
+    {
+        return DownloadError::StorageFull;
+    }
     if error.is::<crate::epub_prepare::OutputLimit>() {
         return DownloadError::Limit;
     }

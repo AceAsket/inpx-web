@@ -1162,7 +1162,12 @@ impl Socket {
                         match classify(failure.as_ref()) {
                             DownloadError::Missing => fault("404 Файл не найден"),
                             DownloadError::Unsupported => fault("Неподдерживаемый формат книги"),
-                            DownloadError::DecoderMemory => fault(&failure.to_string()),
+                            DownloadError::DecoderMemory => {
+                                json!({"error":failure.to_string(),"errorCode":"INPX_DECODER_MEMORY"})
+                            }
+                            DownloadError::StorageFull => {
+                                json!({"error":inpx_catalog::book_delivery::STORAGE_FULL,"errorCode":"INPX_STORAGE_FULL"})
+                            }
                             DownloadError::Limit => fault("Файл книги слишком большой"),
                             DownloadError::Internal => {
                                 log::error!(target: "inpx::download", "Не удалось подготовить ссылку на книгу");
