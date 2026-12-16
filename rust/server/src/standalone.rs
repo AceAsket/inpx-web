@@ -31,6 +31,8 @@ use crate::standalone_download::{self, Downloads};
 
 #[path = "standalone_admin_cache.rs"]
 mod admin_cache;
+#[path = "standalone_app_connection.rs"]
+mod app_connection;
 #[path = "standalone_backup.rs"]
 mod backup;
 #[path = "standalone_batch.rs"]

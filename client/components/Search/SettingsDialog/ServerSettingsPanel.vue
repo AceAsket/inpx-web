@@ -160,6 +160,10 @@ const groups = [
     {id: 'kosync', section: 'integrations', title: 'Синхронизация KOReader', icon: 'la la-sync', fields: [
         toggle('kosyncEnabled', 'Разрешить синхронизацию для всей библиотеки'),
     ]},
+    {id: 'appConnection', section: 'access', title: 'Подключение по QR-коду', icon: 'la la-qrcode', fields: [
+        {key: 'appConnectionUrl', label: 'Адрес библиотеки для телефона', type: 'url',
+            hint: 'Например, https://books.example/library/. Оставьте пустым для автоматического выбора. Адрес прослушивания не изменится.'},
+    ]},
     {id: 'loginRate', section: 'access', title: 'Ограничение попыток входа', icon: 'la la-user-lock', fields: [
         toggle('loginRateLimitEnabled', 'Ограничивать попытки входа'),
         number('loginRateLimitMaxAttempts', 'Попыток за период', 1, 1000),

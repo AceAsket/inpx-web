@@ -20,7 +20,7 @@ use crate::opds::standalone::Opds;
 use crate::request_access::{BrowserConnection, LIVE_FIELDS, split_proxy_cidrs};
 use crate::standalone_access::LiveOpds;
 
-const EXPORT: &str = "libDir inpx librarySources inpxFilterFile extendedSearch bookReadLink isbnThreads
+const EXPORT: &str = "libDir inpx librarySources inpxFilterFile extendedSearch bookReadLink appConnectionUrl isbnThreads
     loggingEnabled logServerStats logQueries logLevel logToFile loginRateLimitEnabled loginRateLimitWindowMs loginRateLimitMaxAttempts
     requireAuth allowAnonymousAccess proxyBindProfile authMode trustProxy proxyAuthHeader trustedProxyCidrs adminDirectOnly adminAllowedCidrs authExemptHealth
     metricsEnabled metricsPath metricsExemptAuth dbCacheSize dbCacheBudgetMb queryCacheMemMb queryCacheDiskMb

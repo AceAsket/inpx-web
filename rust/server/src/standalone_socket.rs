@@ -450,6 +450,7 @@ impl Socket {
         let response = match action.as_str() {
             "test" => json!({"message":format!("{NAME} project is awesome")}),
             "get-config" => self.config(state, &access, requested, connection_access, &request),
+            "get-app-connection" => super::app_connection::options(state, connection_access),
             "get-worker-state" => worker_state(state, &access, text(&request, "workerId")),
             "get-user-profiles" => profiles(&access, requested),
             "subscribe-client-events" => {
@@ -1298,6 +1299,7 @@ impl Socket {
                     "adminProfileTotpReset",
                     "adminProfileBlock",
                     "profileGenreFilter",
+                    "appConnection",
                 ]
                 .map(Value::from),
             );

@@ -41,7 +41,7 @@
 | Производительность · `performance` | Режим и пять лимитов, экономия памяти, тест, дисковый кэш, ожидание ресурсов и параметры теста | `get-admin-performance`, `adminCache`, `adminRuntime` |
 | Чтение и конвертация · `reading` | Онлайн-читалка, ссылка на внешнюю читалку, форматы и очередь конвертации, fb2cng, обложки, их диагностика и кэш в памяти | `adminRuntime`, `get-admin-dashboard.covers` |
 | Интеграции · `integrations` | Общий OPDS, Telegram и почта, KOReader, Audiobookshelf, озвучка | `adminOpds`, `adminIntegrations`, `adminRuntime` |
-| Доступ и безопасность · `access` | Гостевой доступ, прокси и разрешённые сети, вход и SSO, ограничение попыток входа | `adminAccess`, `adminRuntime` |
+| Доступ и безопасность · `access` | Гостевой доступ, прокси и разрешённые сети, вход и SSO, [адрес для QR-кода](./native-client-protocol.md#адрес-для-qr-кода) (`appConnectionUrl`), ограничение попыток входа | `adminAccess`, `adminRuntime` |
 | Обслуживание · `service` | Резервные копии, перенос настроек, журнал событий, журнал сервера, Prometheus, размеры запросов, параметры запуска | `admin-backup-vault`, `get-admin-events`, `adminRuntime`, `adminLaunch` |
 
 Названия полей без команды в последней колонке относятся к `config`. Вкладку «Управление сервером» показывать только после входа администратора. Внутри неё скрывать недоступные действия и пустые группы.

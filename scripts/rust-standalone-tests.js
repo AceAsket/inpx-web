@@ -72,7 +72,7 @@ async function bundle(file) {
 function environment() {
     const env = {...process.env};
     for (const name of Object.keys(env))
-        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|READER_CACHE_MIB|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*|TTS_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
+        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|APP_CONNECTION_URL|READER_CACHE_MIB|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*|TTS_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
             delete env[name];
     return {...env,PATH:'',INPX_BOOK_FILENAME_TEMPLATE:'[${TITLE}] Тест.${EXT}'};
 }
@@ -2866,6 +2866,13 @@ async function verifyRuntimeSettings(binary, root) {
             const search = () => guest.send('search', {from:'title', query:{title:'', del:'0'}});
             assert.equal(guest.config.adminAccess, undefined);
             assert.equal(guest.config.adminRuntime, undefined);
+            assert(guest.config.clientApi.features.includes('appConnection'));
+            const hints = await guest.send('get-app-connection');
+            assert.deepEqual(hints.addresses, []);
+            assert.equal(hints.loopbackOnly, true);
+            assert.equal(hints.url, null);
+            assert.equal(hints.opdsRoot, '/opds');
+            assert((await guest.send('update-admin-runtime', {settings:{appConnectionUrl:'https://books.example/'}})).error);
             assert((await search()).totalFound > 0);
             assert.match((await guest.send('update-admin-access', {access:{allowAnonymousAccess:false}})).error, /need_profile_login|администратора/);
             assert.match((await update({trustedProxyCidrs:['192.0.2.1/64']})).error, /IPv4\/IPv6/);
@@ -2878,11 +2885,20 @@ async function verifyRuntimeSettings(binary, root) {
             await waitFor(()=>guest.events, events=>events.some(event=>event.kind==='access-policy'), 'Open WebSocket did not receive the policy change');
             assert.equal((await search()).error, 'need_profile_login');
             assert.equal((await guest.send('get-config')).profileLoginRequired, true);
+            assert.equal((await guest.send('get-app-connection')).error, 'need_profile_login');
             assert.equal((await update({allowAnonymousAccess:true})).access.allowAnonymousAccess, true);
             assert((await search()).totalFound > 0);
             const invalid = await admin.send('update-admin-runtime', {...identity, settings:{jxlDecoder:'djxl'}});
             assert.match(invalid.error, /INPX_JXL_DECODER/);
             const save = settings => admin.send('update-admin-runtime', {...identity, settings});
+            for (const appConnectionUrl of ['http://127.0.0.1','http://u:p@books.example','https://books.example/?token=x'])
+                assert((await save({appConnectionUrl})).error);
+            const appConnectionUrl = 'https://books.example:8443/library/';
+            assert.equal((await save({appConnectionUrl})).runtime.settings.appConnectionUrl, appConnectionUrl);
+            assert.equal((await guest.send('get-app-connection')).url, appConnectionUrl);
+            assert.equal((await readJson(join(data,'config.json'))).appConnectionUrl, appConnectionUrl);
+            assert.equal((await save({appConnectionUrl:''})).runtime.settings.appConnectionUrl, '');
+            assert.equal((await guest.send('get-app-connection')).url, null);
             assert.equal((await save({lowMemoryMode:true})).runtime.settings.coverMemoryMb, 8);
             assert.equal((await save({lowMemoryMode:false})).runtime.settings.coverMemoryMb, 64);
             assert.equal((await save({lowMemoryMode:null})).runtime.settings.coverMemoryMb, 64);
@@ -3017,9 +3033,10 @@ async function verifyRuntimeSettings(binary, root) {
                 'The new index options did not become active');
             assert.deepEqual(await memory(), {active:true,byProfile:false,selected:true,next:true,locked:false});
             assert.equal((await search()).totalFound, 0);
+            assert.equal((await save({appConnectionUrl})).runtime.settings.appConnectionUrl, appConnectionUrl);
         } finally { guest.close(); admin.close(); }
     } finally { await server.stop(); }
-    const lockedLog = await start(binary, [...args,'--log-level=error'], {INPX_LOG_LEVEL:'warn',INPX_WS_MESSAGE_LIMIT_MB:'3',INPX_LOW_MEMORY_MODE:'false'});
+    const lockedLog = await start(binary, [...args,'--log-level=error'], {INPX_LOG_LEVEL:'warn',INPX_WS_MESSAGE_LIMIT_MB:'3',INPX_LOW_MEMORY_MODE:'false',INPX_APP_CONNECTION_URL:'https://proxy.example/inpx/'});
     try {
         const admin = await connect(lockedLog.url);
         try {
@@ -3028,6 +3045,9 @@ async function verifyRuntimeSettings(binary, root) {
             assert.equal(config.adminRuntime.logging.effectiveLevel,'error');
             assert.equal(config.adminRuntime.locked.logLevel,'--log-level');
             assert.equal(config.adminRuntime.settings.wsMessageLimitMb,3);
+            assert.equal(config.adminRuntime.locked.appConnectionUrl,'INPX_APP_CONNECTION_URL');
+            assert.equal((await admin.send('get-app-connection',identity)).url,'https://proxy.example/inpx/');
+            assert.match((await admin.send('update-admin-runtime',{...identity, settings:{appConnectionUrl:''}})).error,/INPX_APP_CONNECTION_URL/);
             const memory = (await admin.send('get-admin-performance',identity)).indexMemory;
             assert.deepEqual(memory, {active:false,byProfile:false,selected:true,next:false,locked:true});
             assert.match((await admin.send('update-admin-runtime',{...identity,settings:{lowMemoryMode:true}})).error,/INPX_LOW_MEMORY_MODE/);
@@ -3046,6 +3066,7 @@ async function verifyRuntimeSettings(binary, root) {
             assert.equal(adminRuntime.settings.logToFile,true);
             assert.equal(adminRuntime.logging.fileActive,false);
             assert.equal(adminRuntime.logging.effectiveLevel,'info');
+            assert.equal((await admin.send('get-app-connection',identity)).url,'https://books.example:8443/library/');
         } finally {admin.close();}
     } finally {await consoleOnly.stop();}
     console.log('ok live guest access on the same WebSocket, environment overrides and runtime settings persistence');

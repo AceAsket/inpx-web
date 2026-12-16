@@ -63,6 +63,9 @@ pub(super) const TRANSPORT_KEYS: &[&str] = &[
 const SECRET_KEYS: &[&str] = &["ttsApiKey", "absToken", "metricsToken"];
 
 fn env_override(name: &str) -> Option<String> {
+    if name == "INPX_APP_CONNECTION_URL" {
+        return super::app_connection::env_url();
+    }
     if name == "INPX_READER_CACHE_MIB" {
         return LocalBooks::reader_cache_env_mib().map(|limit| limit.to_string());
     }
@@ -74,6 +77,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("logToFile", &[]),
     ("extendedSearch", &[]),
     ("bookReadLink", &[]),
+    ("appConnectionUrl", &["INPX_APP_CONNECTION_URL"]),
     ("uiDefaults", &[]),
     ("inpxFilterFile", &[]),
     ("lowMemoryMode", &["INPX_LOW_MEMORY_MODE"]),
@@ -324,6 +328,10 @@ pub(super) fn patch(value: &Value) -> Result<Value> {
                     })
                     .map(|_| value.clone())
             }),
+            "appConnectionUrl" => string()
+                .map(str::trim)
+                .filter(|s| s.is_empty() || super::app_connection::valid_url(s))
+                .map(Value::from),
             "ttsUrl" | "absPublicUrl" => string()
                 .filter(|address| {
                     address.is_empty()
@@ -369,6 +377,7 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
     settings["logToFile"] = false.into();
     settings["extendedSearch"] = true.into();
     settings["bookReadLink"] = "".into();
+    settings["appConnectionUrl"] = "".into();
     settings["uiDefaults"] = json!({});
     let mut locked = Map::new();
     for (key, vars) in FIELDS {
