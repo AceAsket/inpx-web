@@ -213,13 +213,23 @@ if (require.main === module) (async() => {
         let favoritesFixture = null, readingReplies = null;
         const overviewPreviews = [], pinWrites = [], deliveries = [];
         let testDelivery = false;
+        // The Node fixture listens only on loopback. Simulate the Rust server's
+        // connection hints without exposing the test library to the local network.
+        const lanHost = '192.168.10.2', lanUrl = `http://${lanHost}:${port}/`;
+        let loopbackOnly = false;
         await page.routeWebSocket('**/ws', socket => {
-            const configRequests = new Set();
+            const configRequests = new Map();
             const server = socket.connectToServer(), bookRequests = new Set(), authorRequests = new Set(), pinRequests = new Set(), heldReplies = new Map();
             socket.onMessage(message => {
                 try {
                     const request = JSON.parse(String(message));
-                    if (testDelivery && request.action === 'get-config') configRequests.add(request.requestId);
+                    if (request.action === 'get-config') configRequests.set(request.requestId, testDelivery);
+                    if (request.action === 'get-app-connection') {
+                        socket.send(JSON.stringify({requestId:request.requestId,_rok:1}));
+                        socket.send(JSON.stringify({requestId:request.requestId,url:null,opdsRoot:'/opds',
+                            addresses:loopbackOnly ? [] : [lanHost],loopbackOnly}));
+                        return;
+                    }
                     if (['send-book-email','send-book-telegram'].includes(request.action)) {
                         deliveries.push({action:request.action,bookUid:request.bookUid,format:request.format});
                         socket.send(JSON.stringify({requestId:request.requestId,_rok:1}));
@@ -273,8 +283,11 @@ if (require.main === module) (async() => {
             server.onMessage(message => {
                 try {
                     const response = JSON.parse(String(message));
-                    if (!response._rok && configRequests.delete(response.requestId)) {
-                        socket.send(JSON.stringify({...response,telegramShareEnabled:true,emailShareEnabled:true})); return;
+                    if (!response._rok && configRequests.has(response.requestId)) {
+                        if (configRequests.get(response.requestId)) Object.assign(response,{telegramShareEnabled:true,emailShareEnabled:true});
+                        configRequests.delete(response.requestId);
+                        if (response.clientApi) response.clientApi.features.push('appConnection');
+                        message = JSON.stringify(response);
                     }
                     if (!response._rok && heldReplies.has(response.requestId)) {
                         heldReplies.get(response.requestId).resolve(() => socket.send(message));
@@ -397,8 +410,18 @@ if (require.main === module) (async() => {
         await appDialog.getByRole('button',{name:'Подключить к серверу',exact:true}).click();
         const serverQr=appDialog.getByRole('img',{name:'QR-код адреса сервера INPX',exact:true});await serverQr.waitFor();
         assert((await serverQr.getAttribute('src')).startsWith('data:image/png'));
-        assert.equal(await appDialog.locator('.app-connect-address').innerText(),base+'/');
+        const connectionAddress=appDialog.locator('.app-connect-address');
+        assert.equal(await connectionAddress.innerText(),lanUrl);
         await screenshot('app-connect-light-1440');
+        const readerCode=await serverQr.getAttribute('src');
+        await appDialog.getByRole('button',{name:'OPDS',exact:true}).click();
+        await serverQr.waitFor();
+        assert.equal(await connectionAddress.innerText(),lanUrl+'opds');
+        assert.notEqual(await serverQr.getAttribute('src'),readerCode);
+        await appDialog.getByRole('button',{name:'Браузер',exact:true}).click();
+        await serverQr.waitFor();
+        assert.equal(await connectionAddress.innerText(),lanUrl);
+        assert.notEqual(await serverQr.getAttribute('src'),readerCode);
         await downloadChoice.click();await downloadQr.waitFor();
         assert.equal(await appDialog.locator('.app-connect-address').count(),0,'Download mode does not retain the server address');
         await appDialog.getByRole('button',{name:'Закрыть подключение',exact:true}).click();await appDialog.waitFor({state:'hidden'});
@@ -411,8 +434,14 @@ if (require.main === module) (async() => {
         await appearanceSettings.locator('summary').filter({hasText:'Приложение и загрузки'}).click();
         const appSwitch=appearanceSettings.getByRole('checkbox',{name:'QR-код приложения в боковом меню',exact:true});
         assert.equal(await appSwitch.getAttribute('aria-checked'),'false');
+        loopbackOnly=true;
         await appearanceSettings.getByRole('button',{name:'Открыть QR',exact:true}).click();await appDialog.waitFor();
         await downloadChoice.waitFor();await appDialog.getByRole('button',{name:'Подключить к серверу',exact:true}).waitFor();
+        await appDialog.getByRole('alert').waitFor();
+        assert.match(await appDialog.getByRole('alert').innerText(),/только с этого компьютера/);
+        assert.equal(await serverQr.count(),0);
+        assert.equal(await connectionAddress.count(),0);
+        loopbackOnly=false;
         await appDialog.getByRole('button',{name:'Закрыть подключение',exact:true}).click();await appDialog.waitFor({state:'hidden'});
         assert.equal(await appSwitch.getAttribute('aria-checked'),'false','Opening the QR from settings does not restore the pinned block');
         await appSwitch.click();
