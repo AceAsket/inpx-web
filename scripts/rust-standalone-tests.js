@@ -72,7 +72,7 @@ async function bundle(file) {
 function environment() {
     const env = {...process.env};
     for (const name of Object.keys(env))
-        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*|TTS_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
+        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|READER_CACHE_MIB|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*|TTS_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
             delete env[name];
     return {...env,PATH:'',INPX_BOOK_FILENAME_TEMPLATE:'[${TITLE}] Тест.${EXT}'};
 }
@@ -2536,10 +2536,22 @@ async function verifyCacheSettings(binary, root) {
     const library = join(root,'library'), data = join(root,'data'), web = join(root,'web.json');
     await createFixture(library);
     await bundle(web);
-    const server = await start(binary,['--standalone','--host=127.0.0.1','--data-dir='+data,
-        '--lib-dir='+library,'--web-bundle='+web,'--admin-password='+test.password], test.env);
+    const args = ['--standalone','--host=127.0.0.1','--data-dir='+data,
+        '--config='+join(root,'config.json'),'--lib-dir='+library,'--web-bundle='+web,'--admin-password='+test.password];
+    const server = await start(binary,args,test.env);
     try { await test.verify(server.url, data); }
     finally { await server.stop(); }
+    const restarted = await start(binary,args,test.env);
+    try {
+        const {connect, signIn} = require('./rust-events-tests');
+        const client = await connect(restarted.url);
+        try {
+            const identity = await signIn(client, 'admin', test.password);
+            const view = await client.send('get-admin-dashboard',identity);
+            assert.equal(view.readerCache.limitMiB, 1, 'reader cache limit must survive restart');
+            assert.equal(view.readerCache.hits, 0);
+        } finally { client.close(); }
+    } finally { await restarted.stop(); }
     console.log('ok cache environment defaults, file rotation and live Prometheus limits');
 }
 
