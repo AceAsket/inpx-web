@@ -22,13 +22,20 @@ function createUiSync(store, send, storage) {
         try { (storage || globalThis.localStorage).setItem(prefix + key, JSON.stringify(value)); }
         catch { /* Private browsing may disable persistence. */ }
     }
+    // Capture the original owner before login changes Vuex, but wait for the
+    // first config to distinguish user choices from uninitialized defaults.
     const previous = read('vuex')?.settings;
-    const legacy = snapshot(previous);
-    if (!read(prefix + 'guest')) {
-        // Capture the original owner before automatic guest selection or login changes Vuex.
-        const owner = previous?.currentUserId;
+    const owner = previous?.currentUserId;
+    const firstVisit = previous?.defaultsSet === false;
+    let legacy = read(prefix + 'guest') ? null : snapshot(previous);
+    function importLegacy(serverDefaults) {
+        if (!legacy) return;
+        if (firstVisit) {
+            for (const key of Object.keys(serverDefaults)) delete legacy[key];
+        }
         if (has(legacy)) save('legacy', {owner, ui:legacy});
         save('guest', owner && owner !== 'default' ? {} : legacy);
+        legacy = null;
     }
     let active, applying = false, guest = false, revision = 0, last = snapshot(store.state.settings);
     let defaults = snapshot(store.initialSettings);
@@ -114,9 +121,11 @@ function createUiSync(store, send, storage) {
         const supported = config.clientApi?.features?.includes('uiPreferences');
         const id = supported && config.profileAuthorized && !profile?.anonymousProfile && profile?.id;
         guest = supported && !config.profileAuthorized;
-        defaults = {...snapshot(store.initialSettings), ...snapshot(config.uiDefaults)};
+        const serverDefaults = snapshot(config.uiDefaults);
+        defaults = {...snapshot(store.initialSettings), ...serverDefaults};
         if (active && active.id !== id) leave();
         if (!supported) return;
+        importLegacy(serverDefaults);
         if (!id) {
             apply(normalize(read(prefix + 'guest')));
             return;

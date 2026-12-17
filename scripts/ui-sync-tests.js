@@ -18,8 +18,8 @@ function fixture(send, legacy, items = new Map()) {
         return {profileAuthorized:!!id,clientApi:{features:['uiPreferences']},currentUserId:id,
             currentUserProfile:{id,uiPreferences}};
     }
-    function login(id,ui) {
-        const data = config(id,ui);
+    function login(id,ui,uiDefaults) {
+        const data = {...config(id,ui),uiDefaults};
         store.commit('setConfig',data);
         store.commit('setSettings',{currentUserId:id});
         sync.connect(data,sync.snapshot());
@@ -54,6 +54,29 @@ async function testUiPreferencesWhitelistAndMigration() {
     f.login('alice',{uiTheme:'graphite'});
     assert.equal(f.store.state.settings.uiTheme,'graphite');
     f.sync.dispose();
+}
+
+async function testUiPreferencesFirstVisitUsesServerDefaults() {
+    const defaults = {langDefault:'ru',limit:40,darkTheme:true};
+    for (const defaultsSet of [false,true]) {
+        const writes = [];
+        const f = fixture(async(id,patch)=>{
+            writes.push(patch);
+            return {uiPreferences:patch};
+        },{defaultsSet,langDefault:'en',limit:20,darkTheme:false,bookClickAction:'reader'});
+        const expected = defaultsSet ? {langDefault:'en',limit:20,themeMode:'light'} :
+            {langDefault:'ru',limit:40,themeMode:'dark'};
+        for (const id of ['', 'alice']) {
+            f.login(id,{},defaults);
+            await f.sync.flush();
+            assert.equal(f.store.state.settings.langDefault,expected.langDefault);
+            assert.equal(f.store.state.settings.limit,expected.limit);
+            assert.equal(f.store.state.settings.darkTheme,expected.themeMode === 'dark');
+            assert.equal(f.store.state.settings.bookClickAction,'reader');
+        }
+        assert.deepEqual(writes,[{...(defaultsSet ? expected : {}),bookClickAction:'reader'}]);
+        f.sync.dispose();
+    }
 }
 
 async function testUiPreferencesDeviceIsolationAndRetries() {
@@ -185,7 +208,8 @@ async function testUiPreferencesDelayedReplyCannotChangeNewProfile() {
     f.sync.dispose();
 }
 
-module.exports = [testUiPreferencesWhitelistAndMigration,testUiPreferencesDeviceIsolationAndRetries,
+module.exports = [testUiPreferencesWhitelistAndMigration,testUiPreferencesFirstVisitUsesServerDefaults,
+    testUiPreferencesDeviceIsolationAndRetries,
     testUiPreferencesRejoinDiscardsOfflineEdits,testUiPreferencesRejoinIgnoresDelayedWriter,
     testUiPreferencesRejoinClearsOldDeviceQueue,
     testUiPreferencesDelayedReplyCannotChangeNewProfile];

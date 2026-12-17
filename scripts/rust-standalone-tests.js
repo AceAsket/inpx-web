@@ -739,7 +739,11 @@ async function assertCatalogue(url, root) {
     const author = authorNames.navigation.find(link=>link.title==='Tester Smoke');
     assert(author,'exact author navigation');
     const byAuthor = await read(author.href);
-    const authorSeries = byAuthor.navigation.find(link=>link.title==='Серия: Маршрут');
+    assert(!byAuthor.publications?.length,'The author menu must not mix books and series');
+    const seriesLink = byAuthor.navigation.find(link=>link.title==='Книги по сериям (2)');
+    assert(seriesLink,'author series navigation');
+    const seriesList = await read(seriesLink.href);
+    const authorSeries = seriesList.navigation.find(link=>link.title==='Серия: Маршрут');
     assert(authorSeries);
     const bySeries = await read(authorSeries.href);
     assert.equal(bySeries.metadata.numberOfItems,105);
