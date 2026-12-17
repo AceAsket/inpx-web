@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
+use crate::portable_stamps::Stamps;
 use crate::{book_delivery::book_source, book_source::Folder, crypto_support::hex};
 use crate::{folder_inventory, isbn, library_sources::Source};
 
@@ -84,8 +85,10 @@ impl IsbnInputBuilder {
 }
 
 impl IsbnInputs {
-    pub(crate) fn signature(&self, sources: &[Source]) -> String {
+    // None reproduces the pre-portable signature on the original volume.
+    pub(crate) fn signature(&self, sources: &[Source], data: Option<&Path>) -> String {
         let mut hash = Sha256::new();
+        let mut archives = None;
         hash.update(b"inpx-isbn-inputs-v2\0");
         hash.update(self.books.as_bytes());
         let mut loose = BTreeMap::new();
@@ -99,17 +102,19 @@ impl IsbnInputs {
                     let label = source
                         .index_dir
                         .as_ref()
+                        .filter(|_| data.is_some())
                         .map(|base| base.join(folder.relative_path()));
                     let path = label.as_ref().unwrap_or(&folder.path);
                     hash_bytes(&mut hash, path.as_os_str().as_encoded_bytes());
                     if folder.archived {
                         if let Ok(stamp) = crate::file_stamp::path_stamp(&folder.path) {
                             hash.update([1]);
-                            // Copying to another drive assigns a new inode. Portable
-                            // archives are identified by their relative path, size
-                            // and modification time at copy-tool precision.
-                            let (inode, time) = if label.is_some() {
-                                (0, stamp.modified_ns.div_euclid(1_000_000))
+                            // Preserve RC23's millisecond label when the archive
+                            // directory confirms a timestamp-only change.
+                            let (inode, time) = if let (Some(label), Some(data)) = (&label, data) {
+                                let stamps =
+                                    archives.get_or_insert_with(|| Stamps::load(data, None));
+                                (0, stamps.archive(label, &folder.path, &stamp))
                             } else {
                                 (stamp.inode, stamp.modified_ns)
                             };
@@ -121,24 +126,38 @@ impl IsbnInputs {
                         }
                     } else {
                         hash.update([3]);
-                        loose.insert(path.clone(), folder.path);
+                        loose.insert(path.clone(), (folder.path, label.is_some()));
                     }
                 }
                 None => hash.update([4]),
             }
         }
+        if let Some(archives) = archives {
+            archives.save();
+        }
         let mut parent = None::<PathBuf>;
-        for (label, directory) in loose {
+        for (label, (directory, portable)) in loose {
             if parent.as_ref().is_some_and(|path| label.starts_with(path)) {
                 continue;
             }
             hash_bytes(&mut hash, label.as_os_str().as_encoded_bytes());
-            let result = folder_inventory::visit_inventory(&directory, |file| {
+            let mut stamps = data
+                .filter(|_| portable)
+                .map(|d| Stamps::load(d, Some(&label)));
+            let result = folder_inventory::visit_inventory(&directory, |mut file| {
+                if let Some(stamps) = &mut stamps {
+                    stamps.loose(&directory, &mut file);
+                }
                 hash_bytes(&mut hash, file.relative.as_bytes());
                 hash.update(file.size.to_le_bytes());
                 hash.update(file.modified.to_le_bytes());
                 Ok(())
             });
+            if let Some(stamps) = stamps
+                && result.is_ok()
+            {
+                stamps.save();
+            }
             hash.update([u8::from(result.is_ok())]);
             parent = Some(label);
         }

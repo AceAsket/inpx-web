@@ -199,12 +199,13 @@ pub(crate) fn prepare(args: &[OsString]) -> Result<Args> {
     if !args.help && !args.version {
         let exe = std::env::current_exe()?;
         let dir = exe.parent().ok_or("Missing executable directory")?;
-        if !args.portable
-            && ["--config", "--data-dir", "--app-dir"]
-                .iter()
-                .all(|flag| args.nonempty(flag).is_none())
-        {
-            args.portable = portable::installed(dir);
+        if !args.portable && portable::installed(dir, &args) {
+            // These options selected the default installation relative to the
+            // caller. Do not reinterpret them after changing the working directory.
+            for flag in ["--config", "--data-dir", "--app-dir"] {
+                args.values.remove(flag);
+            }
+            args.portable = true;
         }
         if args.portable {
             std::env::set_current_dir(dir)?;

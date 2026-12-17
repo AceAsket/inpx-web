@@ -77,6 +77,7 @@ pub mod opds_access;
 pub mod opds_catalogue;
 mod opds_password;
 pub mod opds_shelves;
+mod portable_stamps;
 pub mod profile_bootstrap;
 mod profile_decode;
 pub mod profile_login;

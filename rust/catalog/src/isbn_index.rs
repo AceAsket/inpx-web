@@ -561,7 +561,37 @@ impl Catalogue {
             .lock()
             .expect("ISBN revision check");
         if let Some(inputs) = self.isbn_inputs.as_ref() {
-            let signature = inputs.signature(sources);
+            let data = self
+                .isbn_index
+                .as_ref()
+                .and_then(|index| index.file.parent());
+            let signature = inputs.signature(sources, data);
+            // Only the original volume can prove the RC22 path + inode + ns
+            // signature. Upgrade once, before copying, never on a mere size match.
+            if let Some(index) = &self.isbn_index
+                && sources
+                    .iter()
+                    .any(|source| source.index_dir.as_ref() == Some(&source.lib_dir))
+                && self.isbn_revision.lock().expect("ISBN revision").is_none()
+                && index.has_saved()
+            {
+                let limit = index.book_limit.load(Ordering::Relaxed);
+                let next = index_signature(&signature, limit);
+                let saved = index.store.lock().expect("ISBN store").load(&index.file);
+                if let Ok(Some(saved)) = saved
+                    && saved.signature != next
+                    && saved.signature == index_signature(&inputs.signature(sources, None), limit)
+                {
+                    let shared = index.shared.lock().expect("ISBN job");
+                    if shared.build.is_none() {
+                        index.store.lock().expect("ISBN store").migrate_signature(
+                            &index.file,
+                            &saved,
+                            &next,
+                        )?;
+                    }
+                }
+            }
             *self.isbn_revision.lock().expect("ISBN revision") = Some(signature.clone());
             return Ok(signature);
         }

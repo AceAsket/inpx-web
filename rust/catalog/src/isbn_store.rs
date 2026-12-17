@@ -253,6 +253,30 @@ impl Store {
         Ok(Some(checkpoint.progress))
     }
 
+    // Keep matches, per-file checkpoints and the revision intact. Recheck
+    // the saved state in the same transaction that changes the signature.
+    fn migrate_signature(&mut self, file: &Path, expected: &Progress, next: &str) -> Result<()> {
+        let Some(db) = self.database(&file.with_extension("redb"), false)? else {
+            return Ok(());
+        };
+        let tx = db.begin_write()?;
+        {
+            let mut state = tx.open_table(STATE)?;
+            let Some(saved) = state.get(0)? else {
+                return Ok(());
+            };
+            let mut current: Progress = serde_json::from_slice(saved.value())?;
+            drop(saved);
+            if current.signature != expected.signature || current.revision != expected.revision {
+                return Ok(());
+            }
+            current.signature = next.into();
+            state.insert(0, serde_json::to_vec(&current)?.as_slice())?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn save(
         &mut self,
         file: &Path,

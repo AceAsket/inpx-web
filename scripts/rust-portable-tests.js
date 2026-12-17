@@ -18,7 +18,9 @@ async function verifyPortable(binary, root, {start,bundle}, destination = root) 
     const password = randomBytes(20).toString('hex');
     const secret = randomBytes(20).toString('hex');
     const program = process.platform==='win32'?'inpx-web.exe':'inpx-web';
-    for (const legacy of [false,true]) {
+    for (const scenario of ['new','legacy','upgrade']) {
+        const legacy = scenario!=='new';
+        const upgrade = scenario==='upgrade';
         const original = await fs.mkdtemp(join(root,'disk A '));
         const copy = await fs.mkdtemp(join(destination,'диск Б '));
         const app = dir=>join(dir,'inpx-web');
@@ -31,19 +33,26 @@ async function verifyPortable(binary, root, {start,bundle}, destination = root) 
         }
         const config = dir=>join(data(dir),'config.json');
         const loose = dir=>join(dir,'Отдельные книги');
+        const archive = dir=>join(books(dir),'events.zip');
+        const looseFile = dir=>join(loose(dir),'book.fb2');
+        const fractional = 1700000001.123456;
         await fs.mkdir(join(app(original),'bin'),{recursive:true});
         await fs.copyFile(binary,join(app(original),program));
         await bundle(join(app(original),'bin','public.json'));
         await library(original,1);
+        await fs.utimes(archive(original),fractional,fractional);
         if (legacy) {
             await fs.mkdir(data(original));
             await fs.mkdir(loose(original));
             const file = join(loose(original),'book.fb2');
             await fs.writeFile(file,'<FictionBook><description><title-info><book-title>Лесные истории</book-title>'+
                 '<lang>ru</lang></title-info></description><body><section><p>Текст из папки.</p></section></body></FictionBook>');
-            // fs.cp preserves timestamps only to millisecond precision.
-            await fs.utimes(file,1700000000,1700000000);
+            // A direct legacy copy has no stored checksums yet. The upgrade
+            // scenario prepares them on the original volume before copying.
+            const stamp = upgrade ? fractional : 1700000000;
+            await fs.utimes(file,stamp,stamp);
             await fs.writeFile(config(original),JSON.stringify({dataDir:data(original),
+                converterPaths:{mutool:[join(app(original),'bin','mutool')],fbc:join(app(original),'bin','fbc')},
                 librarySources:[{id:'one',name:'Перенос',libDir:books(original),inpx:inpx(original)},
                     {id:'two',name:'Папка',type:'folder',libDir:loose(original)}]}));
         }
@@ -53,7 +62,8 @@ async function verifyPortable(binary, root, {start,bundle}, destination = root) 
             const first = phase==='initial';
             const args = ['--host=127.0.0.1'];
             if (first) args.push('--admin-password='+password);
-            if (phase!=='restart' && (!legacy || !first)) args.push('--portable');
+            if (phase==='explicit') args.push('--config='+config(dir));
+            else if (phase!=='restart' && (!legacy || !first)) args.push('--portable');
             if (!legacy && first) {
                 args.push('--lib-dir='+relative(app(dir),books(dir)),'--inpx='+relative(app(dir),inpx(dir)));
             }
@@ -67,10 +77,23 @@ async function verifyPortable(binary, root, {start,bundle}, destination = root) 
                 const cfg = await client.send('get-config',admin);
                 assert.equal(resolve(cfg.adminLaunch.dataDir),resolve(data(dir)));
                 if (!legacy || !first) assert.equal(cfg.adminLaunch.portable,true);
-                if (!legacy && phase!=='changed') {
+                if (scenario!=='legacy' && phase!=='changed') {
                     if (first) await client.send('start-isbn-index',admin);
                     await waitFor(async()=>(await client.send('get-background-tasks',admin)).isbnIndex,
                         status=>status?.state==='ready' && status.found>0,'portable ISBN');
+                }
+                if (phase==='restore') {
+                    const backup = await client.send('create-admin-backup',admin);
+                    assert(backup.link,backup.error);
+                    const response = await fetch(server.url+backup.link,{headers:{cookie:client.cookie}});
+                    assert.equal(response.status,200);
+                    const input = {contentBase64:Buffer.from(await response.arrayBuffer()).toString('base64')};
+                    const preview = await client.send('preview-admin-backup',{...admin,data:input});
+                    assert(preview.fingerprint,preview.error);
+                    const restored = await client.send('import-admin-backup',{...admin,
+                        data:{...input,fingerprint:preview.fingerprint}});
+                    assert(restored.success,restored.error);
+                    assert.equal(JSON.parse(await fs.readFile(config(dir),'utf8')).dataDir,'.inpx-web');
                 }
                 if (first) {
                     const created = await client.send('create-user-profile',{...admin,
@@ -129,6 +152,8 @@ async function verifyPortable(binary, root, {start,bundle}, destination = root) 
                 const reading = await call('get-reader-state',book);
                 assert.equal(reading.progress?.percent,0.35);
                 if (first) progress = reading.progress;
+                // Import advances the sync generation to reject pre-restore writes.
+                if (phase==='restore') progress = {...progress,generation:progress.generation+1};
                 assert.deepEqual(reading.progress,progress);
                 assert.deepEqual(reading.bookmarks,[bookmark]);
                 assert.equal((await call('get-reading-list',{listId})).books[0]._uid,uid);
@@ -139,20 +164,34 @@ async function verifyPortable(binary, root, {start,bundle}, destination = root) 
                 if (!first && phase!=='changed') {
                     assert.doesNotMatch(server.output(),/phase=start|Индекс \[ready/);
                 }
-                console.log('ok portable',legacy?'upgrade, INPX + folder':'new, INPX + ISBN',phase,
+                console.log('ok portable',scenario,phase,
                     'user, login, UID, card, reader HTTP, progress 35%, bookmark, shelf');
             } finally {client?.close();await server.stop();}
         }
         await run(original,'initial');
         const before = await fingerprint(original);
+        if (upgrade) await run(original,'prepare');
         await fs.cp(original,copy,{recursive:true,preserveTimestamps:true});
         const parked = original+'-offline';
         assert.equal(dirname(parked),dirname(original));
         await fs.rename(original,parked);
+        if (upgrade) {
+            await fs.utimes(archive(copy),1700000001.12,1700000001.12);
+            await fs.utimes(looseFile(copy),1700000001.12,1700000001.12);
+        }
         await run(copy,'moved');
+        if (upgrade) {
+            await fs.utimes(archive(copy),1700000000,1700000000);
+            await fs.utimes(looseFile(copy),1700000000,1700000000);
+            await run(copy,'explicit');
+            await run(copy,'restore');
+        }
         await run(copy,'restart');
         const saved = JSON.parse(await fs.readFile(config(copy),'utf8'));
         assert.equal(saved.dataDir,'.inpx-web');
+        if (legacy) {
+            assert.deepEqual(saved.converterPaths,{mutool:[join('bin','mutool')],fbc:join('bin','fbc')});
+        }
         const source = legacy ? saved.librarySources[0] : saved;
         assert.equal(source.libDir,relative(app(copy),books(copy)));
         assert.equal(source.inpx,relative(app(copy),inpx(copy)));

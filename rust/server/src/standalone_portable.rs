@@ -7,16 +7,41 @@ use serde_json::Value;
 
 // A double click on the original executable must not switch a portable
 // installation back to the caller's working directory or a different index.
-pub(super) fn installed(exe: &Path) -> bool {
-    let path = exe.join(".inpx-web/config.json");
-    std::fs::read(path)
+pub(super) fn installed(exe: &Path, args: &super::Args) -> bool {
+    let data = exe.join(".inpx-web");
+    let path = data.join("config.json");
+    let same = |value: &str, expected: &Path| {
+        let value = Path::new(value);
+        value == expected
+            || matches!(
+                (value.canonicalize(), expected.canonicalize()),
+                (Ok(actual), Ok(default)) if actual == default
+            )
+    };
+    if args.nonempty("--config").is_some_and(|p| !same(p, &path))
+        || args
+            .nonempty("--data-dir")
+            .or_else(|| args.nonempty("--app-dir"))
+            .is_some_and(|p| !same(p, &data))
+    {
+        return false;
+    }
+    std::fs::read(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|cfg| cfg["portableIndexBase"].is_string() && cfg["dataDir"] == ".inpx-web")
+        .and_then(|bytes| {
+            serde_json::from_slice::<Value>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+                .ok()
+        })
+        .is_some_and(|cfg| {
+            cfg["portableIndexBase"].is_string()
+                && cfg["dataDir"].as_str().is_some_and(|dir| {
+                    Path::new(dir) == Path::new(".inpx-web")
+                        || (Path::new(dir).is_absolute() && same(dir, &data))
+                })
+        })
 }
 
-// The executable can be next to the library or one directory below it.
-// Leave paths outside this layout (e.g. another drive or a NAS) alone.
+// Runtime tools, logs and other installation settings stay local.
 fn relative(path: &Path, base: &Path) -> Option<PathBuf> {
     if let Ok(tail) = path.strip_prefix(base) {
         return Some(if tail.as_os_str().is_empty() {
@@ -29,10 +54,47 @@ fn relative(path: &Path, base: &Path) -> Option<PathBuf> {
     Some(Path::new("..").join(tail))
 }
 
-fn portable_path(value: &mut Value, base: &Path) -> bool {
+// A library can be several levels away. Keep unrelated volumes and UNC
+// shares external. On Unix compare the device with the common ancestor
+// as well, so two sibling mount points don't become one portable library.
+fn library_relative(path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Some(local) = relative(path, base) {
+        return Some(local);
+    }
+    #[cfg(windows)]
+    if !matches!(base.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return None;
+    }
+    let mut up = PathBuf::new();
+    for ancestor in base.ancestors().skip(1) {
+        up.push("..");
+        #[cfg(unix)]
+        if ancestor.parent().is_none() {
+            break;
+        }
+        if let Ok(tail) = path.strip_prefix(ancestor) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let device = base.metadata().ok()?.dev();
+                if ancestor.metadata().ok()?.dev() != device
+                    || path.metadata().ok()?.dev() != device
+                {
+                    return None;
+                }
+            }
+            return Some(up.join(tail));
+        }
+    }
+    None
+}
+
+fn portable_path(value: &mut Value, base: &Path, library: bool) -> bool {
+    let resolve = if library { library_relative } else { relative };
     if let Some(path) = value.as_str().map(Path::new)
         && path.is_absolute()
-        && let Some(local) = relative(path, base)
+        && let Some(local) = resolve(path, base)
         && let Some(name) = local.to_str()
     {
         *value = name.into();
@@ -53,7 +115,29 @@ pub(super) fn paths(config: &mut Value, base: &Path) -> bool {
         "kindlingPath",
     ] {
         if let Some(path) = config.get_mut(key) {
-            changed |= portable_path(path, base);
+            changed |= portable_path(path, base, matches!(key, "libDir" | "inpx"));
+        }
+    }
+    if let Some(tools) = config
+        .get_mut("converterPaths")
+        .and_then(Value::as_object_mut)
+    {
+        for value in tools.values_mut() {
+            let paths = match value {
+                Value::Array(paths) => paths.as_mut_slice(),
+                path => std::slice::from_mut(path),
+            };
+            for path in paths {
+                if portable_path(path, base, false) {
+                    // A plain file name means "search PATH" to Tool::find.
+                    if let Some(name) = path.as_str()
+                        && Path::new(name).components().count() == 1
+                    {
+                        *path = Path::new(".").join(name).to_string_lossy().as_ref().into();
+                    }
+                    changed = true;
+                }
+            }
         }
     }
     if let Some(rows) = config
@@ -63,7 +147,7 @@ pub(super) fn paths(config: &mut Value, base: &Path) -> bool {
         for row in rows {
             for key in ["libDir", "libraryDir", "inpx", "inpxFile"] {
                 if let Some(path) = row.get_mut(key) {
-                    changed |= portable_path(path, base);
+                    changed |= portable_path(path, base, true);
                 }
             }
         }
@@ -129,7 +213,7 @@ pub(super) fn label_sources(sources: &mut [Source], exe: &Path, config: &Value) 
         .map(Path::new)
         .filter(|p| p.is_absolute());
     for source in sources {
-        if let Some(local) = relative(&source.lib_dir, exe) {
+        if let Some(local) = library_relative(&source.lib_dir, exe) {
             source.index_dir = Some(if let Some(old) = legacy {
                 let mut label = old.to_owned();
                 for part in local.components() {
@@ -146,5 +230,67 @@ pub(super) fn label_sources(sources: &mut [Source], exe: &Path, config: &Value) 
                 local
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn autodetect_only_the_local_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join(".inpx-web");
+        fs::create_dir(&data).unwrap();
+        let config = data.join("config.json");
+        let mut args = super::super::Args::default();
+        fs::write(&config, br#"{"dataDir":".inpx-web"}"#).unwrap();
+        assert!(!installed(root.path(), &args));
+        fs::write(
+            &config,
+            json!({"portableIndexBase":".","dataDir":data}).to_string(),
+        )
+        .unwrap();
+        for flag in ["--data-dir", "--app-dir", "--config"] {
+            let target = if flag == "--config" { &config } else { &data };
+            args.values.clear();
+            args.values
+                .insert(flag.into(), target.display().to_string());
+            assert!(installed(root.path(), &args));
+            args.values.insert(
+                flag.into(),
+                root.path().join("external").display().to_string(),
+            );
+            assert!(!installed(root.path(), &args));
+        }
+    }
+
+    #[test]
+    fn nested_libraries_and_converter_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("Apps").join("Web");
+        let books = root.path().join("Books");
+        fs::create_dir_all(&exe).unwrap();
+        fs::create_dir(&books).unwrap();
+        let mut cfg = json!({"librarySources":[{"libDir":books}],
+            "converterPaths":{"fbc":exe.join("fbc"),"mutool":[exe.join("bin").join("mutool"),"custom"]},
+            "opdsFeedsFile":"feeds.json"});
+        assert!(paths(&mut cfg, &exe));
+        assert_eq!(
+            cfg["librarySources"][0]["libDir"],
+            json!(Path::new("..").join("..").join("Books"))
+        );
+        assert_eq!(
+            cfg["converterPaths"]["fbc"],
+            json!(Path::new(".").join("fbc"))
+        );
+        assert_eq!(
+            cfg["converterPaths"]["mutool"],
+            json!([Path::new("bin").join("mutool"), "custom"])
+        );
+        assert_eq!(cfg["opdsFeedsFile"], "feeds.json");
+        assert!(!paths(&mut cfg, &exe));
     }
 }

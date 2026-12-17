@@ -184,8 +184,16 @@ pub(crate) fn stage_backup(
     let fields = config
         .as_object_mut()
         .ok_or("Неверный формат config.json")?;
-    fields.insert("dataDir".into(), serde_json::to_value(data)?);
+    // The local installation owns the data root and the labels embedded
+    // in the catalogue. A backup may have come from a different drive.
+    let local_data = if current["portableIndexBase"].is_string() && current["dataDir"].is_string() {
+        current["dataDir"].clone()
+    } else {
+        serde_json::to_value(data)?
+    };
+    fields.insert("dataDir".into(), local_data);
     for name in [
+        "portableIndexBase",
         "tempDir",
         "logDir",
         "converterPaths",

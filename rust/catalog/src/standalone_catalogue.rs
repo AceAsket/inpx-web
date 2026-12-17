@@ -287,7 +287,7 @@ impl CatalogueFiles {
     }
 
     pub fn source_hash(&self, sources: &[Source]) -> Result<String> {
-        Ok(collect(sources, &self.filter, None)?.1)
+        Ok(collect(sources, &self.filter, &self.data, None)?.1)
     }
 
     pub fn prepare(
@@ -494,8 +494,10 @@ impl PreparedCatalogue {
         Ok(())
     }
 
-    pub fn isbn_revision(&self, sources: &[Source]) -> Option<String> {
-        self.1.as_ref().map(|inputs| inputs.signature(sources))
+    pub fn isbn_revision(&self, sources: &[Source], data: &Path) -> Option<String> {
+        self.1
+            .as_ref()
+            .map(|inputs| inputs.signature(sources, Some(data)))
     }
 }
 
@@ -719,7 +721,7 @@ impl CatalogueFiles {
         fs::create_dir(&input_directory)?;
         report(startup_step("sources", "Проверка источников каталога"))?;
         let (inputs, source_hash, filter) =
-            collect(sources, &self.filter, Some((&input_directory, &self.data)))?;
+            collect(sources, &self.filter, &self.data, Some(&input_directory))?;
         let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let time = OffsetDateTime::from_unix_timestamp_nanos(elapsed.as_nanos().try_into()?)?;
         let date = format!(
@@ -933,7 +935,8 @@ fn catalogue_info(
 fn collect(
     sources: &[Source],
     filter: &Path,
-    staging: Option<(&Path, &Path)>,
+    data: &Path,
+    staging: Option<&Path>,
 ) -> Result<(Vec<UpdateSource>, String, Filter)> {
     let file = match fs::read(filter) {
         Ok(bytes) => Some(bytes),
@@ -961,14 +964,24 @@ fn collect(
         hash.update(format!("{}:{}:{lib_dir}:", source.id, source.name));
         let (source_hash, folder) = if source.kind == Some(Kind::Folder) {
             let mut rows = Vec::new();
-            folder_inventory::visit_inventory(&source.lib_dir, |row| {
+            let mut stamps = source
+                .index_dir
+                .as_deref()
+                .map(|label| crate::portable_stamps::Stamps::load(data, Some(label)));
+            folder_inventory::visit_inventory(&source.lib_dir, |mut row| {
+                if let Some(stamps) = &mut stamps {
+                    stamps.loose(&source.lib_dir, &mut row);
+                }
                 rows.push(row);
                 Ok(())
             })?;
+            if let Some(stamps) = stamps {
+                stamps.save();
+            }
             rows.sort_by(|a, b| a.relative.encode_utf16().cmp(b.relative.encode_utf16()));
             let inventory = serde_json::to_vec(&rows)?;
             let folder = staging
-                .map(|(directory, data)| -> io::Result<_> {
+                .map(|directory| -> io::Result<_> {
                     let file = directory.join(format!("{index}.json"));
                     fs::write(&file, &inventory)?;
                     Ok(FolderInput {
@@ -998,8 +1011,11 @@ fn collect(
     Ok((inputs, crypto_support::hex(&hash.finalize()), filter))
 }
 
-fn hash_file(path: &Path) -> Result<String> {
-    let mut input = File::open(path)?;
+pub(crate) fn hash_file(path: &Path) -> Result<String> {
+    hash_reader(File::open(path)?)
+}
+
+pub(crate) fn hash_reader(mut input: impl Read) -> Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {

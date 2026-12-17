@@ -419,7 +419,7 @@ impl Index {
         let isbn_revision = self
             .isbn
             .has_saved()
-            .then(|| stage.isbn_revision(&sources))
+            .then(|| stage.isbn_revision(&sources, &files.data))
             .flatten();
         drop(store);
         self.progress(json!({"job":"publish","jobStep":3,"progress":0,"jobMessage":"Переключение поискового индекса"}));
