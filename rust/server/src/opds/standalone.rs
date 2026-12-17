@@ -11,7 +11,7 @@ use inpx_catalog::Result;
 use inpx_catalog::book_preview::{OpdsPreview, publication_year};
 use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::opds_access::{Grant, Scope};
-use inpx_catalog::opds_catalogue::{EntityRequest, Field, NameQuery};
+use inpx_catalog::opds_catalogue::{EntityRequest, EntityView, Field, NameQuery};
 use inpx_catalog::reader_state::PublishedReading;
 use inpx_catalog::standalone_catalogue::Catalogue;
 use serde_json::{Value, json};
@@ -76,6 +76,8 @@ const ENTITIES: [Entity; 3] = [AUTHOR, SERIES, TITLE];
 struct Feed {
     id: String,
     title: String,
+    description: Option<String>,
+    publication_page: Option<(usize, usize)>,
     links: Vec<Link>,
     navigation: Vec<Link>,
     entries: Vec<Entry>,
@@ -85,6 +87,7 @@ type Previews = HashMap<String, OpdsPreview>;
 type FinishList = Box<dyn FnOnce(Previews, &dyn Fn(&str) -> bool) -> Result<Response<Body>> + Send>;
 
 pub(crate) struct BookExtras<'a> {
+    pub biography: &'a dyn Fn(&str) -> Result<String>,
     pub detail: &'a dyn Fn(Value) -> Result<Previews>,
     pub missing_cover: &'a dyn Fn(&str) -> bool,
 }
@@ -124,6 +127,8 @@ impl Feed {
         Self {
             id: id.into(),
             title: title.into(),
+            description: None,
+            publication_page: None,
             links: Vec::new(),
             navigation: Vec::new(),
             entries: Vec::new(),
@@ -453,6 +458,15 @@ impl Opds {
         };
         drop(guard);
         // Archive reads must happen after releasing the catalogue lock.
+        if feed.id == "author-about" && !feed.navigation.is_empty() {
+            let name = page.text("author").strip_prefix('=').unwrap_or_default();
+            let text = (extras.biography)(name)?;
+            feed.description = Some(if text.trim().is_empty() {
+                "Сведения об авторе отсутствуют".into()
+            } else {
+                text.chars().take(128_000).collect()
+            });
+        }
         if let Some(book) = detail {
             feed.annotate((extras.detail)(book)?);
         }
@@ -524,19 +538,26 @@ impl Opds {
                 .map(|bytes| page.finish(bytes, media))
                 .transpose();
         }
-        let total = feed.entries.len();
-        let current = page.number("v2page").min(total.div_ceil(PAGE_SIZE).max(1));
+        let (total, current, skip) = match feed.publication_page {
+            Some((total, current)) => (total, current, 0),
+            None => {
+                let total = feed.entries.len();
+                let current = page.number("v2page").min(total.div_ceil(PAGE_SIZE).max(1));
+                (total, current, (current - 1) * PAGE_SIZE)
+            }
+        };
         let model = Model {
             context,
             is_book,
             title: feed.title,
+            description: feed.description,
             modified: updated,
             links: feed.links,
             navigation: feed.navigation,
             publications: feed
                 .entries
                 .into_iter()
-                .skip((current - 1) * PAGE_SIZE)
+                .skip(skip)
                 .take(PAGE_SIZE)
                 .map(|mut entry| {
                     if let Some(book) = &mut entry.book {
@@ -650,6 +671,107 @@ fn search(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
     Ok(feed)
 }
 
+fn author(catalogue: &Catalogue, page: &Page<'_>, name: &str) -> Result<Feed> {
+    let raw = page.text("author");
+    let genre = page.text("genre");
+    let key = if page.json { "v2page" } else { "page" };
+    let size = page.page_size(PAGE_SIZE);
+    let (view, title) = match page.text("view") {
+        "series" => (EntityView::Series, "Книги по сериям"),
+        "books" => (EntityView::Books, "Книги по алфавиту"),
+        "standalone" => (EntityView::Standalone, "Книги вне серий"),
+        "recent" => (EntityView::Recent, "По дате поступления"),
+        "about" => (EntityView::Menu, "Об авторе"),
+        // Old bookmarks with an explicit page referred to ungrouped books.
+        "" if page.query.contains_key(key) => (EntityView::Standalone, "Книги вне серий"),
+        _ => (EntityView::Menu, ""),
+    };
+    let mut feed = Feed::new(
+        "author",
+        if title.is_empty() {
+            name.into()
+        } else {
+            format!("{name} — {title}")
+        },
+    );
+    let load = |number: usize| {
+        let start = (number - 1).saturating_mul(size);
+        catalogue.opds_entity_page(
+            EntityRequest {
+                field: Field::Author,
+                name,
+                genre,
+                author: None,
+                restriction: page.restriction,
+            },
+            view,
+            start..start.saturating_add(size),
+        )
+    };
+    let mut current = page.number(key);
+    let mut listing = load(current)?;
+    if listing.total == 0 {
+        return Ok(feed);
+    }
+    if view == EntityView::Menu {
+        let link = |title: &str, view: &str| {
+            page.nav(
+                title,
+                "/author",
+                &[("author", raw), ("genre", genre), ("view", view)],
+            )
+        };
+        if page.text("view") == "about" {
+            feed.id = "author-about".into();
+            feed.navigation.push(link("К книгам автора", ""));
+            return Ok(feed);
+        }
+        for (title, view, count) in [
+            ("Книги по сериям", "series", listing.series_count),
+            ("Книги по алфавиту", "books", listing.total),
+            ("Книги вне серий", "standalone", listing.standalone_count),
+            ("По дате поступления", "recent", listing.total),
+        ] {
+            if count > 0 {
+                feed.navigation
+                    .push(link(&format!("{title} ({count})"), view));
+            }
+        }
+        feed.navigation.push(link("Об авторе", "about"));
+        return Ok(feed);
+    }
+    if page.json && current > listing.total.div_ceil(size) {
+        current = listing.total.div_ceil(size);
+        listing = load(current)?;
+    }
+    if view == EntityView::Series {
+        for collection in listing.series {
+            feed.navigation.push(page.nav(
+                format!("Серия: {collection}"),
+                "/author",
+                &[("author", raw), ("series", &collection), ("genre", genre)],
+            ));
+        }
+    } else {
+        feed.entries = listing
+            .books
+            .into_iter()
+            .map(|row| entry(&Value::Object(row), false))
+            .collect();
+    }
+    if page.json && view != EntityView::Series {
+        feed.publication_page = Some((listing.total, current));
+    } else {
+        page.pages(
+            &mut feed,
+            key,
+            current,
+            current.saturating_mul(size) < listing.total,
+        );
+    }
+    Ok(feed)
+}
+
 fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> {
     let mut feed = Feed::new(kind.key, kind.title);
     let raw = page.text(kind.key);
@@ -661,6 +783,12 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
         ""
     };
     let all = !page.text("all").is_empty();
+    if kind.key == "author"
+        && series.is_empty()
+        && let Some(name) = raw.strip_prefix('=')
+    {
+        return author(catalogue, page, name);
+    }
     if !series.is_empty() || raw.starts_with('=') {
         let current = page.number("page");
         let range = if !page.json {
@@ -681,7 +809,7 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
                 .then(|| raw.trim_start_matches('=')),
             restriction: page.restriction,
         };
-        let listing = catalogue.opds_entity_page(request, range.clone())?;
+        let listing = catalogue.opds_entity_page(request, EntityView::Books, range.clone())?;
         if listing.filtered_series {
             let mut args = vec![(kind.key, raw), ("all", "1")];
             if !series.is_empty() {
@@ -690,18 +818,8 @@ fn entity(catalogue: &Catalogue, page: &Page<'_>, kind: Entity) -> Result<Feed> 
             feed.navigation
                 .push(page.nav("[Все книги серии]", route, &args));
         }
-        for collection in listing.series {
-            feed.navigation.push(page.nav(
-                format!("Серия: {collection}"),
-                route,
-                &[("author", raw), ("series", &collection), ("genre", genre)],
-            ));
-        }
         for book in listing.books {
-            feed.entries.push(entry(
-                &Value::Object(book),
-                kind.key != "author" || !series.is_empty(),
-            ));
+            feed.entries.push(entry(&Value::Object(book), true));
         }
         if !page.json && listing.total > 0 {
             page.pages(&mut feed, "page", current, range.end < listing.total);
@@ -972,6 +1090,11 @@ fn render_atom(
         json!({"id":xml_text(&link.href),"title":xml_text(link.title.as_deref().unwrap_or_default()),
             "updated":updated,"link":xml_link(link)})
     }).collect();
+    if let Some(text) = &feed.description
+        && let Some(item) = entries.first_mut()
+    {
+        item["content"] = json!({"*ATTRS":{"type":"text"}, "*TEXT":xml_text(text)});
+    }
     for book in feed.entries {
         let mut content: Vec<_> = book
             .description

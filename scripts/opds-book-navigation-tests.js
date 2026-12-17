@@ -113,7 +113,9 @@ async function testOpdsBookNavigationPreservesProfileAcrossFeeds() {
         const {links} = await value.detail({user:'reader-one'});
         const authorFeed = await read(links[0].href);
         assert.deepStrictEqual(value.calls.authors, ['Стругацкий Аркадий']);
-        const seriesFromAuthor = authorFeed.$$array('feed/entry').map(entry => entry.attrs('/link')).find(link => link.rel === 'subsection');
+        const bySeries = authorFeed.$$array('feed/entry').find(entry => entry.text('/title').startsWith('Книги по сериям'));
+        const seriesList = await read(he.decode(bySeries.attrs('/link').href));
+        const seriesFromAuthor = seriesList.$$array('feed/entry').map(entry => entry.attrs('/link')).find(link => link.rel === 'subsection');
         assert.ok(seriesFromAuthor);
         const authorSeriesFeed = await read(he.decode(seriesFromAuthor.href));
         const bookLinks = authorSeriesFeed.$$array('feed/entry').map(entry => entry.attrs('/link'));
@@ -195,6 +197,55 @@ async function testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues() {
     assert.strictEqual(sparseResult.links.length, 0);
     assert.strictEqual(sparseResult.entry.$$array('author').length, 0);
     assert.ok(!sparseResult.html.includes('undefined'));
+}
+
+async function testAuthorViewsAreIndependentAndLazy() {
+    const value = fixture();
+    const page = value.pages.get('author');
+    let previews = 0, biographies = 0;
+    page.webWorker.getBookPreview = async () => {
+        previews++;
+        return {bookPreview:{annotation:'Описание книги'}};
+    };
+    page.webWorker.getAuthorInfo = async () => {
+        biographies++;
+        return {authorInfo:{text:'Текст & биография'}};
+    };
+    for (let i = 0; i < 102; i++) value.books.push({...value.book, series:'Название ' + i, _uid:'id' + i});
+    value.books.push({...value.book, title:'Язык', series:'', _uid:'single', date:'2026-12-01'});
+    value.books.push({...value.book, genre:'det', series:'Скрытая', _uid:'hidden'});
+    const args = {author:'=Стругацкий Аркадий', genre:'sf', user:'reader-one'};
+    const read = async extra => page.body(value.request('author', {...args, ...extra}));
+    const menu = readXml(await read({}));
+    assert.deepEqual(menu.$$array('feed/entry').map(e => e.text('/title')), [
+        'Книги по сериям (103)', 'Книги по алфавиту (105)', 'Книги вне серий (1)', 'По дате поступления (105)', 'Об авторе',
+    ]);
+    const one = readXml(await read({view:'series'}));
+    const next = one.$$array('feed/link').find(link => link.attrs().rel === 'next');
+    const params = Object.fromEntries(new URL(he.decode(next.attrs().href), 'http://localhost').searchParams);
+    assert.deepEqual(params, {...args, view:'series', page:'2'});
+    const two = readXml(await read(params));
+    const collections = [one,two].flatMap(doc => doc.$$array('feed/entry').map(e => e.text('/title')).filter(t => t.startsWith('Серия:')));
+    assert.equal(new Set(collections).size, 40);
+    assert.equal(previews, 0);
+    assert.equal(biographies, 0);
+    const books = readXml(await read({view:'books'}));
+    assert.equal(previews, 20);
+    assert(!books.$$array('feed/entry').some(e => e.text('/title').startsWith('Серия:')));
+    const single = readXml(await read({view:'standalone'}));
+    assert.equal(single.text('feed/entry/id'), 'single');
+    assert.equal(single.text('feed/entry/content'), 'Описание книги');
+    assert.equal(readXml(await read({view:'recent'})).text('feed/entry/id'), 'single');
+    const bio = readXml(await read({view:'about'}));
+    assert.equal(he.decode(bio.text('feed/entry/content')), 'Текст & биография');
+    assert.equal(biographies, 1);
+    page.config.opdsVersion = 2;
+    const series = await read({view:'series'});
+    assert.equal(series.navigation.length, 100);
+    assert(series.links.some(link => link.rel === 'next' && link.href.includes('v2page=2')));
+    assert.equal((await read({view:'series', v2page:'2'})).navigation.length, 3);
+    assert.equal((await read({view:'books', v2page:'2'})).publications.length, 5);
+    assert.equal((await read({view:'about'})).metadata.description, 'Текст & биография');
 }
 
 async function testAlReaderXInlinePreview() {
@@ -300,7 +351,7 @@ async function testSearchEscapingAndNavigationScope() {
     }
 }
 
-module.exports = [testSearchEscapingAndNavigationScope, testAlReaderXInlinePreview, testOpdsConfigurableListTimeout, testOpdsDisconnectStopsListWithoutCancellingSharedPreview,
+module.exports = [testAuthorViewsAreIndependentAndLazy, testSearchEscapingAndNavigationScope, testAlReaderXInlinePreview, testOpdsConfigurableListTimeout, testOpdsDisconnectStopsListWithoutCancellingSharedPreview,
     testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,
     testOpdsFb2AuthorsAndMultipleSeriesAreClickable, testOpdsFb2YearWithoutPublicationInfo,
     testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues];

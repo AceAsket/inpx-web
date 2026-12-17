@@ -344,6 +344,19 @@ impl LibraryMedia {
 }
 
 pub fn author_info(author: &str, sources: &[Source]) -> Result<Value> {
+    read_author_info(author, sources, true)
+}
+
+/// OPDS exposes text only. Do not scan picture archives or encode a photo.
+pub fn author_biography(author: &str, sources: &[Source]) -> Result<String> {
+    let mut info = read_author_info(author, sources, false)?;
+    Ok(match info.get_mut("text").map(Value::take) {
+        Some(Value::String(text)) => text,
+        _ => String::new(),
+    })
+}
+
+fn read_author_info(author: &str, sources: &[Source], with_photo: bool) -> Result<Value> {
     let normalized = author
         .split(inpx_reader::js_whitespace)
         .filter(|word| !word.is_empty())
@@ -376,7 +389,11 @@ pub fn author_info(author: &str, sources: &[Source]) -> Result<Value> {
         };
         let body = decode(&bytes);
         let (html, text) = safe_biography(&body);
-        let photo = author_photo(&key, archive, sources)?;
+        let photo = if with_photo {
+            author_photo(&key, archive, sources)?
+        } else {
+            String::new()
+        };
         return Ok(json!({"key":key,"html":html,"text":text,"photo":photo}));
     }
     Ok(Value::Null)

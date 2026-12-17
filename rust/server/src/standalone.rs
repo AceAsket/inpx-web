@@ -1352,6 +1352,14 @@ impl State {
                     reading.as_ref(),
                     &default_restriction,
                     BookExtras {
+                        biography: &|name| {
+                            let _permit = state.resources.acquire(resources::Kind::Archives)?;
+                            if let Some(remote) = state.downloads.remote() {
+                                let info = remote.author(name)?;
+                                return Ok(info["text"].as_str().unwrap_or_default().into());
+                            }
+                            inpx_catalog::library_media::author_biography(name, &sources)
+                        },
                         missing_cover: &|uid| state.downloads.missing_cover(generation, uid),
                         detail: &|row| {
                             let Ok(book) = serde_json::from_value(row) else {

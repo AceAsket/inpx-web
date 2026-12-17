@@ -29,7 +29,18 @@ pub struct EntityPage {
     pub books: Vec<Record>,
     pub series: Vec<String>,
     pub total: usize,
+    pub series_count: usize,
+    pub standalone_count: usize,
     pub filtered_series: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EntityView {
+    Menu,
+    Series,
+    Books,
+    Standalone,
+    Recent,
 }
 
 // Keep only the last listing per catalogue. Adjacent pages share its ranking.
@@ -40,12 +51,13 @@ pub(crate) struct CachedEntity {
 
 struct EntityOrder {
     ids: Vec<u32>,
+    standalone: Vec<u32>,
     series: Vec<String>,
     filtered_series: bool,
 }
 
 struct EntityRank {
-    volume: f64,
+    primary: f64,
     title: Box<str>,
     ext: Box<str>,
     position: usize,
@@ -64,6 +76,8 @@ struct EntityRow<'a> {
     author: Cow<'a, str>,
     #[serde(borrow)]
     series: Cow<'a, str>,
+    #[serde(borrow)]
+    date: Option<Cow<'a, str>>,
     serno: Option<f64>,
 }
 
@@ -271,11 +285,15 @@ impl Catalogue {
     pub fn opds_entity_page(
         &self,
         request: EntityRequest<'_>,
+        view: EntityView,
         range: Range<usize>,
     ) -> Result<EntityPage> {
         self.check_lease()?;
+        // The menu, series and both alphabetical lists share the same scan.
+        let recent = view == EntityView::Recent;
         let key = serde_json::to_string(&(
             request.field.name(),
+            recent,
             request.name,
             request.genre,
             request.author,
@@ -294,19 +312,41 @@ impl Catalogue {
             }
             last.as_ref().unwrap().order.clone()
         };
-        let order = cell.get_or_try_init(|| self.rank_entity(&request))?;
-        let total = order.ids.len();
-        let ids = order
-            .ids
-            .get(range.start..range.end.min(total))
-            .unwrap_or_default();
+        let order = cell.get_or_try_init(|| self.rank_entity(&request, recent))?;
+        let standalone = if order.series.is_empty() {
+            &order.ids
+        } else {
+            &order.standalone
+        };
+        let ids = if view == EntityView::Standalone {
+            standalone
+        } else {
+            &order.ids
+        };
+        let total = if view == EntityView::Series {
+            order.series.len()
+        } else {
+            ids.len()
+        };
+        let slice = range.start..range.end.min(total);
         let page = EntityPage {
-            books: self.store.catalogue_rows(&self.generation, ids.to_vec())?,
+            books: if matches!(view, EntityView::Menu | EntityView::Series) || slice.is_empty() {
+                Vec::new()
+            } else {
+                self.store
+                    .catalogue_rows(&self.generation, ids[slice.clone()].to_vec())?
+            },
             total,
-            series: order.series.clone(),
+            series: if view == EntityView::Series {
+                order.series.get(slice).unwrap_or_default().to_vec()
+            } else {
+                Vec::new()
+            },
+            series_count: order.series.len(),
+            standalone_count: standalone.len(),
             filtered_series: order.filtered_series,
         };
-        let bytes = order.ids.capacity() * size_of::<u32>()
+        let bytes = (order.ids.capacity() + order.standalone.capacity()) * size_of::<u32>()
             + order.series.capacity() * size_of::<String>()
             + order.series.iter().map(String::capacity).sum::<usize>();
         if bytes > self.store.budget.opds {
@@ -324,7 +364,7 @@ impl Catalogue {
         Ok(page)
     }
 
-    fn rank_entity(&self, request: &EntityRequest<'_>) -> Result<EntityOrder> {
+    fn rank_entity(&self, request: &EntityRequest<'_>, recent: bool) -> Result<EntityOrder> {
         let EntityRequest {
             field,
             name,
@@ -352,15 +392,21 @@ impl Catalogue {
                     filtered_series = true;
                     return Ok(());
                 }
-                let volume = if field == Field::Series {
+                let primary = if field == Field::Series {
                     row.serno.filter(|n| *n > 0.0).unwrap_or(f64::MAX)
+                } else if recent {
+                    // Reuse the numeric sort key. Undated books follow dated ones.
+                    row.date
+                        .as_deref()
+                        .and_then(crate::catalog_personal_overview::date_ms)
+                        .map_or(f64::MAX, |ms| -(ms as f64))
                 } else {
                     0.0
                 };
-                let collection = (field == Field::Author && !row.series.is_empty())
+                let collection = (field == Field::Author && !row.series.trim().is_empty())
                     .then(|| row.series.into_owned().into_boxed_str());
                 ranked.push(EntityRank {
-                    volume,
+                    primary,
                     title: row.title.to_lowercase().into_boxed_str(),
                     ext: row.ext.into_owned().into_boxed_str(),
                     position: ranked.len(),
@@ -374,25 +420,31 @@ impl Catalogue {
                 self.opds_entity_count_restricted(field, &query, restriction)? > ranked.len();
         }
         ranked.sort_unstable_by(|a, b| {
-            a.volume
-                .total_cmp(&b.volume)
+            a.primary
+                .total_cmp(&b.primary)
                 .then_with(|| a.title.cmp(&b.title))
                 .then_with(|| a.ext.cmp(&b.ext))
                 .then_with(|| a.position.cmp(&b.position))
         });
         ids.clear();
-        let mut series = indexmap::IndexSet::new();
+        let mut series = BTreeMap::new();
+        let mut standalone = Vec::new();
+        let has_series = ranked.iter().any(|book| book.collection.is_some());
         for book in ranked {
+            ids.push(book.id);
             if let Some(name) = book.collection {
-                series.insert(name.into_string());
-            } else {
-                ids.push(book.id);
+                series
+                    .entry(name.to_lowercase())
+                    .or_insert_with(|| name.into_string());
+            } else if has_series {
+                standalone.push(book.id);
             }
         }
         ids.shrink_to_fit();
         Ok(EntityOrder {
             ids,
-            series: series.into_iter().collect(),
+            series: series.into_values().collect(),
+            standalone,
             filtered_series,
         })
     }

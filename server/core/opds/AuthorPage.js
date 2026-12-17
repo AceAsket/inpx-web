@@ -9,43 +9,77 @@ class AuthorPage extends BasePage {
         this.title = 'Авторы';
     }
 
-    sortBooks(bookList) {
-        //схлопывание серий
-        const books = [];
-        const seriesMap = new Map();
-        for (const book of bookList) {
-            if (book.series) {
-                let seriesIndex = seriesMap.get(book.series);
-                if (seriesIndex === undefined) {
-                    seriesIndex = books.length;
-                    books.push({
-                        type: 'series',
-                        book,
-                        bookCount: 0,
-                    });
-
-                    seriesMap.set(book.series, seriesIndex);
-                }
-
-                books[seriesIndex].bookCount++;
-            } else {
-                books.push({
-                    type: 'book',
-                    book
-                });
-            }
+    async authorView(req, query, books) {
+        const name = query.author.slice(1);
+        const json = this.config.opdsVersion === 2;
+        const key = json ? 'v2page' : 'page';
+        const view = req.query.view || (Object.hasOwn(req.query, key) ? 'standalone' : '');
+        const result = {title:this.escape(name), entry:[]};
+        if (!books.length) return result;
+        const nav = (title, args, content) => {
+            const link = this.navLink({req, href:'/author', query:{author:query.author, genre:query.genre, ...args}});
+            return this.makeEntry({id:link['*ATTRS'].href, title, link, ...(content ? {content} : {})});
+        };
+        if (view === 'about') {
+            const {authorInfo} = await this.webWorker.getAuthorInfo('', name);
+            const text = this.escape(String(authorInfo?.text || '').trim().slice(0, 128000) || 'Сведения об авторе отсутствуют');
+            result.title = this.escape(name + ' — Об авторе');
+            result.subtitle = text;
+            result.entry.push(nav('К книгам автора', {}, {'*ATTRS':{type:'text'}, '*TEXT':text}));
+            return result;
         }
-
-        //сортировка
-        books.sort((a, b) => {
-            if (a.type == 'series') {
-                return (b.type == 'series' ? a.book.series.localeCompare(b.book.series) : -1);
-            } else {
-                return (b.type == 'book' ? a.book.title.localeCompare(b.book.title) : 1);
+        const byTitle = (a, b) => (a.title || '').localeCompare(b.title || '', 'ru') || (a.ext || '').localeCompare(b.ext || '');
+        const standalone = book => !book.series?.trim();
+        if (['recent', 'books', 'standalone'].includes(view)) {
+            const label = {recent:'По дате поступления', books:'Книги по алфавиту', standalone:'Книги вне серий'};
+            result.title = this.escape(name + ' — ' + label[view]);
+            if (view === 'standalone') books = books.filter(standalone);
+            books.sort(view === 'recent'
+                ? (a, b) => String(b.date || '').localeCompare(a.date || '') || byTitle(a, b)
+                : byTitle);
+            result.entry = books.map(book => this.makeBookEntry(book, {
+                id:book._uid, title:`${book.title || 'Без названия'} (${book.ext})`,
+                link:this.acqLink({req, href:'/book', query:{uid:book._uid}}),
+                content:{'*ATTRS':{type:'text'}, '*TEXT':this.escape(this.bookAuthor(book.author))},
+            }));
+            return result;
+        }
+        const series = new Map();
+        let singles = 0;
+        for (const book of books) {
+            if (standalone(book)) singles++;
+            else series.set(book.series.toLowerCase(), book.series);
+        }
+        if (view !== 'series') {
+            for (const [title, next, count] of [
+                ['Книги по сериям', 'series', series.size],
+                ['Книги по алфавиту', 'books', books.length],
+                ['Книги вне серий', 'standalone', singles],
+                ['По дате поступления', 'recent', books.length],
+            ]) {
+                if (count) result.entry.push(nav(`${title} (${count})`, {view:next}));
             }
-        });
-
-        return books;
+            result.entry.push(nav('Об авторе', {view:'about'}));
+            return result;
+        }
+        result.title = this.escape(name + ' — Книги по сериям');
+        const size = this.pageSize(req, 100);
+        const requested = Math.max(1, Number.parseInt(req.query[key], 10) || 1);
+        const current = json ? Math.min(requested, Math.max(1, Math.ceil(series.size / size))) : requested;
+        const sorted = [...series.values()].sort((a, b) => a.localeCompare(b, 'ru'));
+        for (const title of sorted.slice((current - 1) * size, current * size))
+            result.entry.push(nav('Серия: ' + title, {series:title}));
+        result.link = this.baseLinks(req);
+        for (const [enabled, number, rel, title] of [
+            [current > 1, current - 1, 'previous', '[Предыдущая страница]'],
+            [current * size < sorted.length, current + 1, 'next', '[Следующая страница]'],
+        ]) {
+            if (!enabled) continue;
+            const href = this.scopedHref(req.originalUrl, req, {[key]:number});
+            result.link.push(this.navLink({href, hrefAsIs:true, rel}));
+            if (!json) result.entry.push(this.makeEntry({id:rel, title, link:this.navLink({href, hrefAsIs:true})}));
+        }
+        return result;
     }
 
     sortSeriesBooks(seriesBooks) {
@@ -121,45 +155,8 @@ class AuthorPage extends BasePage {
                 }
             }
         } else if (query.author && query.author[0] == '=') {
-            //книги по автору
-            const bookList = await this.webWorker.getAuthorBookList(0, query.author.substring(1), {}, restriction);
-
-            if (bookList.books) {
-                let books = bookList.books;
-                books = this.sortBooks(this.filterBooks(books, query));
-
-                for (const b of books) {
-                    if (b.type == 'series') {
-                        entry.push(
-                            this.makeEntry({
-                                id: b.book._uid,
-                                title: `Серия: ${b.book.series}`,
-                                link: this.navLink({
-                                    req,
-                                    href: `/${this.id}?author=${encodeURIComponent(query.author)}` +
-                                        `&series=${encodeURIComponent(b.book.series)}&genre=${encodeURIComponent(query.genre)}`}),
-                                content: {
-                                    '*ATTRS': {type: 'text'},
-                                    '*TEXT': `${b.bookCount} книг${utils.wordEnding(b.bookCount, 8)} по автору${(query.genre ? ' (в выбранном жанре)' : '')}`,
-                                },
-                            })
-                        );
-                    } else {
-                        const title = `${b.book.title || 'Без названия'} (${b.book.ext})`;
-                        entry.push(
-                            this.makeBookEntry(b.book, {
-                                id: b.book._uid,
-                                title,
-                                link: this.acqLink({req, href: `/book?uid=${encodeURIComponent(b.book._uid)}`}),
-                                content: {
-                                    '*ATTRS': {type: 'text'},
-                                    '*TEXT': this.bookAuthor(b.book.author),
-                                },
-                            })
-                        );
-                    }
-                }
-            }
+            const {books = []} = await this.webWorker.getAuthorBookList(0, query.author.slice(1), {}, restriction);
+            return this.makeBody(await this.authorView(req, query, this.filterBooks(books, query)), req);
         } else {
             if (query.depth == 1 && !query.genre && !query.others) {
                 entry.push(

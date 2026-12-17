@@ -6,7 +6,7 @@ use std::path::Path;
 use inpx_catalog::Result;
 use inpx_catalog::genre_filter::GenreFilter;
 use inpx_catalog::library_sources::{Kind, Source};
-use inpx_catalog::opds_catalogue::{EntityRequest, Field};
+use inpx_catalog::opds_catalogue::{EntityRequest, EntityView, Field};
 use inpx_catalog::standalone_catalogue::{Catalogue, CatalogueFiles, IdlePolicy};
 use serde_json::{Value, json};
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -433,7 +433,7 @@ fn opds_pages_filter_before_sorting_and_isolate_profile_and_author() -> Result<(
         root.path(),
         "books",
         concat!(
-            "Лев:|sf:|Том без номера|Мир|0|1|100|11|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Том без номера|Мир|0|1|100|11|0|fb2|2025-01-01|ru|4|\n",
             "Анна:|det:|Том второй|Мир|2|2|100|12|0|fb2|2024-01-01|ru|4|\n",
             "Лев:Анна:|sf:|Том первый|Мир|1|3|100|13|0|fb2|2024-01-01|ru|4|\n",
             "Лев:|sf:|Том первый|Мир|1|4|100|14|0|epub|2024-01-01|ru|4|\n",
@@ -453,6 +453,7 @@ fn opds_pages_filter_before_sorting_and_isolate_profile_and_author() -> Result<(
                 genre,
                 restriction,
             },
+            EntityView::Books,
             range,
         )
     };
@@ -476,19 +477,47 @@ fn opds_pages_filter_before_sorting_and_isolate_profile_and_author() -> Result<(
     assert_eq!(author.total, 1);
     assert!(author.filtered_series);
     assert_eq!(page(None, "", &all, 0..20)?.total, 4);
-    let grouped = catalog.opds_entity_page(
-        EntityRequest {
-            field: Field::Author,
-            name: "Лев",
-            author: None,
-            genre: "",
-            restriction: &all,
-        },
-        0..1,
-    )?;
+    let author_page = |view, range| {
+        catalog.opds_entity_page(
+            EntityRequest {
+                field: Field::Author,
+                name: "Лев",
+                author: None,
+                genre: "",
+                restriction: &all,
+            },
+            view,
+            range,
+        )
+    };
+    let menu = author_page(EntityView::Menu, 0..20)?;
+    assert_eq!(
+        (menu.total, menu.series_count, menu.standalone_count),
+        (4, 1, 1)
+    );
+    assert!(menu.books.is_empty() && menu.series.is_empty());
+    let grouped = author_page(EntityView::Series, 0..1)?;
     assert_eq!(grouped.series, ["Мир"]);
     assert_eq!(grouped.total, 1);
-    assert_eq!(grouped.books[0]["title"], "Отдельная");
+    assert!(grouped.books.is_empty());
+    assert!(author_page(EntityView::Series, 1..2)?.series.is_empty());
+    let single = author_page(EntityView::Standalone, 0..1)?;
+    assert_eq!(single.books[0]["title"], "Отдельная");
+    assert_eq!(single.total, 1);
+    let first = author_page(EntityView::Books, 0..2)?;
+    let second = author_page(EntityView::Books, 2..4)?;
+    assert!(first.series.is_empty() && second.series.is_empty());
+    assert_eq!(first.books[0]["title"], "Отдельная");
+    assert_eq!(first.books.len() + second.books.len(), 4);
+    assert_ne!(first.books[1]["_uid"], second.books[0]["_uid"]);
+    assert_eq!(
+        author_page(EntityView::Recent, 0..1)?.books[0]["title"],
+        "Том без номера"
+    );
+    assert_eq!(
+        author_page(EntityView::Books, 0..1)?.books,
+        first.books[..1]
+    );
     Ok(())
 }
 

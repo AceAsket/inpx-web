@@ -25,6 +25,7 @@ pub(crate) struct Model {
     context: Context,
     is_book: bool,
     title: String,
+    description: Option<String>,
     modified: Option<String>,
     links: Vec<Link>,
     navigation: Vec<Link>,
@@ -134,6 +135,8 @@ struct Feed {
 #[serde(rename_all = "camelCase")]
 struct FeedMetadata {
     title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     modified: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -267,6 +270,7 @@ pub(crate) fn render(model: Model) -> Option<Vec<u8>> {
         mut context,
         is_book,
         title,
+        description,
         modified,
         links,
         navigation,
@@ -344,6 +348,7 @@ pub(crate) fn render(model: Model) -> Option<Vec<u8>> {
     serde_json::to_vec(&Feed {
         metadata: FeedMetadata {
             title,
+            description,
             modified,
             number_of_items: (paginated || empty).then_some(total),
             items_per_page: paginated.then_some(PAGE_SIZE),

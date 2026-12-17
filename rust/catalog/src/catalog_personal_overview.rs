@@ -36,7 +36,7 @@ fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn date_ms(value: &str) -> Option<i64> {
+pub(crate) fn date_ms(value: &str) -> Option<i64> {
     OffsetDateTime::parse(value, &Rfc3339)
         .ok()
         .map(|date| (date.unix_timestamp_nanos() / 1_000_000) as i64)

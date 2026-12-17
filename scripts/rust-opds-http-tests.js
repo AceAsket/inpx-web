@@ -265,6 +265,46 @@ async function checkStandaloneBookCards(port, listAnnotations) {
     };
     const bookIds = xml => xml.$$array('feed/entry').filter(entry => entry.$$array('/link')
         .some(link => link.attrs().rel === 'http://opds-spec.org/acquisition')).map(entry => entry.text('/id'));
+    const authorPath = '/opds/author?' + new URLSearchParams({author:'=Кларк Артур Чарльз', genre:'sf'});
+    const menu = await fetchListing(authorPath);
+    const views = new Map(menu.$$array('feed/entry').map(item => {
+        const href = he.decode(item.attrs('/link').href);
+        const params = new URL(href, 'http://localhost').searchParams;
+        assert.equal(params.get('genre'), 'sf');
+        return [params.get('view'), href];
+    }));
+    assert.deepEqual([...views.keys()], ['series','books','standalone','recent','about']);
+    assert.deepEqual(bookIds(menu), []);
+    const seriesNames = [];
+    for (const number of [1,2]) {
+        const page = await fetchListing(views.get('series') + '&page=' + number);
+        assert.deepEqual(bookIds(page), []);
+        const names = page.$$array('feed/entry').map(e => e.text('/title')).filter(t => t.startsWith('Серия:'));
+        assert.equal(names.length, number === 1 ? 20 : 2);
+        seriesNames.push(...names);
+    }
+    assert.equal(new Set(seriesNames).size, 22);
+    const singles = await fetchListing(views.get('standalone'));
+    assert.equal(bookIds(singles).length, 1);
+    assert.equal(he.decode(singles.text('feed/entry/content') || ''), listAnnotations ? 'Аннотация Кларка' : '');
+    const byName = await fetchListing(views.get('books'));
+    assert.equal(bookIds(byName).length, 20);
+    assert(!byName.$$array('feed/entry').some(e => e.text('/title').startsWith('Серия:')));
+    const more = byName.$$array('feed/link').find(link => link.attrs().rel === 'next');
+    const last = await fetchListing(he.decode(more.attrs().href));
+    assert.equal(new Set([...bookIds(byName), ...bookIds(last)]).size, 23);
+    const recent = await fetchListing(views.get('recent'));
+    assert.equal(bookIds(recent)[0], bookIds(singles)[0]);
+    assert.notEqual(bookIds(byName)[0], bookIds(singles)[0]);
+    const bio = await fetchListing(views.get('about'));
+    assert.equal(he.decode(bio.text('feed/entry/content')), 'Биография & пример');
+    const v2 = async view => JSON.parse((await rawRequest(port, views.get(view).replace('/opds/', '/opds/v2/'))).body);
+    assert.equal((await v2('about')).metadata.description, 'Биография & пример');
+    assert.equal((await v2('series')).navigation.length, 22);
+    assert.equal((await v2('books')).publications.length, 23);
+    assert.deepEqual(bookIds(await fetchListing(authorPath + '&page=1')), bookIds(singles));
+    const otherGenre = await fetchListing(views.get('about').replace('genre=sf', 'genre=det'));
+    assert.equal(otherGenre.$$array('feed/entry').length, 0);
     const seriesPath = '/opds/series?' + new URLSearchParams({series:'=Тома'});
     const first = await fetchListing('/opds/search?type=title&term=Sample');
     assert(first.$$array('feed/entry').some(item => item.text('/title') === '[Следующая страница]'));
@@ -345,7 +385,13 @@ async function checkStandaloneGzip(binary, listAnnotations = true) {
         const riverBooks = Array.from({length:121}, (_, i) => 'На берегу великой реки ' + i);
         const deletedTitle = 'На берегу великой реки (удалена)';
         const volumes = Array.from({length:42}, (_, i) => 'Volume ' + (41-i));
-        const lines = [...sampleBooks, ...parallelBooks, ...riverBooks, deletedTitle, ...volumes].map((title, i) => {
+        const authorBooks = Array.from({length:23}, (_, i) => 'Clarke ' + String(i).padStart(2, '0'));
+        const lines = [...sampleBooks, ...parallelBooks, ...riverBooks, deletedTitle, ...volumes, ...authorBooks].map((title, i) => {
+            if (title.startsWith('Clarke ')) {
+                const single = title === 'Clarke 22';
+                return ['Кларк,Артур,Чарльз:', 'sf', title, single ? '' : title, 0, 'clarke-' + title.slice(-2),
+                    12345, 1000+i, 0, 'fb2', single ? '2026-03-01' : '2026-01-01', 'ru', ''].join('\x04');
+            }
             const book = standaloneBooks[i] || {ext:'fb2'};
             if (title.startsWith('Volume ')) {
                 const volume = Number(title.slice(7));
@@ -362,7 +408,11 @@ async function checkStandaloneGzip(binary, listAnnotations = true) {
             ['content.opf','<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:date>2013-04-07</dc:date><dc:description>Аннотация EPUB</dc:description></metadata></package>'],
         ]);
         await writeFile(inpxPath, await zipBuffer([['version.info','1\n'],['books.inp',lines]]));
+        await mkdir(join(libDir,'authors'));
+        const bioKey = require('node:crypto').createHash('md5').update('кларк артур чарльз').digest('hex');
+        await writeFile(join(libDir,'authors','1.zip'), await zipBuffer([[bioKey + '.html','<p>Биография &amp; пример</p>']]));
         await writeFile(join(libDir,'books.zip'), await zipBuffer([
+            ...authorBooks.map(title => ['clarke-' + title.slice(-2) + '.fb2',fb2('<annotation>Аннотация Кларка</annotation>')]),
             ['book-0.fb2',fb2('<date value="1989-12-01"/><annotation><p>Первая &amp; вторая.</p><p>Абзац.</p></annotation>')
                 .replace('</description>', '<publish-info><year>2018</year></publish-info></description>')],
             ['book-1.epub',epub], ['book-2.fb2',fb2('')],
