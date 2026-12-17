@@ -90,6 +90,10 @@ async function testLazyImageRecentCacheAndAnnotationDialog() {
     images.sync(root);
     assert(!nodes[6].src);
     assert(!images.recent.has(6));
+    images.sync(root, null, annotation);
+    await show(6);
+    images.sync(root, null, null);
+    assert(!nodes[6].src);
     images.disconnect();
     assert.equal(images.recent.size, 0);
     assert.equal(images.recentBytes, 0);

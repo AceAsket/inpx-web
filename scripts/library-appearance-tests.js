@@ -524,6 +524,7 @@ async function testReaderHighlightsDisambiguateRepeatedPhrasesAndPages() {
     const page0 = 'Первая страница текста. Повторяемая цитата здесь.';
     const page1 = 'Вторая страница текста. Повторяемая цитата здесь.';
     const docText = `${page0} ${page1}`;
+    assert.deepEqual(computePagedHighlightBaseOffsets('Chapter 1 Body Chapter 1', ['', 'Chapter 1', 'Body Chapter 1']), [0, 0, 10]);
     const baseOffsets = computePagedHighlightBaseOffsets(docText, [page0, page1]);
     assert.deepEqual(baseOffsets, [0, page0.length + 1]);
     const streamed = {};

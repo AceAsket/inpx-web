@@ -1019,6 +1019,7 @@ impl Catalogue {
                 |label| matches!(label, Label::Number(rate) if *rate as f64 >= min_librate),
             )?);
         }
+        let mut check_date = None;
         if let Some(date) = filters
             .get("date")
             .and_then(Value::as_str)
@@ -1035,8 +1036,14 @@ impl Catalogue {
             selected = Cow::Owned(self.store.select_facet(
                 Facet::Date,
                 Some(&selected),
-                |label| range.matches_browser_facet(label),
+                |label| {
+                    !matches!(label, Label::Text(value) if value == "?")
+                        && range.matches_browser_facet(label)
+                },
             )?);
+            if matches!(range.browser_facet(), Some((_, false))) {
+                check_date = Some(range);
+            }
         }
         let mut candidates = selected.to_vec();
         let total_candidates = candidates.len();
@@ -1090,7 +1097,11 @@ impl Catalogue {
             }
             sampled += batch_size;
             for mut book in self.store.catalogue_rows(&self.generation, batch)? {
-                if number(&book, "del") != 0 {
+                if number(&book, "del") != 0
+                    || check_date
+                        .as_ref()
+                        .is_some_and(|range| !range.matches(&book))
+                {
                     continue;
                 }
                 let uid = field(&book, "_uid").to_owned();
@@ -1238,7 +1249,7 @@ impl Catalogue {
             ("genre", Facet::Genre, &[','][..]),
             ("sourceId", Facet::Source, &[][..]),
         ] {
-            let Some(value) = filters.get(field) else {
+            let Some(value) = filters.get(field).filter(|v| !v.is_null()) else {
                 continue;
             };
             let value = value
@@ -1260,7 +1271,6 @@ impl Catalogue {
                         return false;
                     };
                     match facet {
-                        Facet::Source => label == value.trim_matches(js_whitespace),
                         Facet::Genre => values
                             .iter()
                             .any(|value| value == label.trim_matches(js_whitespace)),
@@ -1552,4 +1562,72 @@ fn name_table(field: &str) -> Result<Table> {
         "title" => Ok(Table::Title),
         _ => Err(format!("Unknown value for param 'from': {field}").into()),
     }
+}
+
+#[test]
+fn random_dates_and_filtered_manual_shelves() -> Result<()> {
+    use crate::library_sources::{Kind, Source};
+    use crate::reader_state::ReaderState;
+    use crate::standalone_catalogue::CatalogueFiles;
+    use std::{fs, io::Write};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let inpx = root.join("books.inpx");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&inpx)?);
+    zip.start_file("books.inp", zip::write::SimpleFileOptions::default())?;
+    let lines = "Name:|sf:|Dated|||1|100|11|0|fb2|2026-01-03|ru|4|\nName:|det:|Undated|||2|100|12|0|fb2||ru|4|\n";
+    zip.write_all(lines.replace('|', "\x04").as_bytes())?;
+    zip.finish()?;
+    let source = Source {
+        kind: Some(Kind::Inpx),
+        id: "main".into(),
+        name: "Main".into(),
+        inpx_file: inpx.clone(),
+        inpx,
+        lib_dir: root.to_owned(),
+        index_dir: None,
+        remote: false,
+        enabled: true,
+    };
+    let catalogue = CatalogueFiles {
+        data: root.join("data"),
+        filter: root.join("absent.json"),
+        low_memory: true,
+    }
+    .open_or_create(&[source], |_| Ok(()))?;
+    let reading = CatalogueReading {
+        progress: None,
+        overrides: Value::Null,
+    };
+    let pick = |filters: Value| {
+        catalogue.browser_random_book_restricted(
+            &json!({"filters":filters}),
+            &reading,
+            &GenreFilter::none(),
+        )
+    };
+    let row = pick(json!({"sourceId":"MAIN","lang":null,"date":"2026-01-01"}))?;
+    assert_eq!(row["totalCandidates"], 1);
+    assert_eq!(row["book"]["title"], "Dated");
+    let allowed = &row["book"]["_uid"];
+    let other = pick(json!({"genre":"det"}))?;
+    let denied = &other["book"]["_uid"];
+    assert!(denied.is_string());
+    let file = root.join("reading-lists.json");
+    fs::write(
+        &file,
+        json!({"users":[{"id":"alice","genreFilter":{"mode":"allow","genres":["sf"]}}],
+        "lists":[{"name":"Shelf","id":"a","userId":"alice","books":[denied,allowed]}]})
+        .to_string(),
+    )?;
+    let state = ReaderState::new(root);
+    let stamp = crate::atomic_file::current_stamp(&file)?.unwrap();
+    assert_eq!(
+        state.batch_shelf("alice", &stamp, "a", &catalogue)?,
+        json!([allowed])
+    );
+    let page = state.telegram_shelf_page("alice", &stamp, "a", 0, 1, &catalogue)?;
+    assert_eq!(page["rows"][0]["_uid"], *allowed);
+    assert_eq!(page["more"], false);
+    Ok(())
 }

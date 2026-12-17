@@ -285,12 +285,20 @@ impl AnnotationCache {
         }
         let input = open(book, sources).ok()?;
         let version = stamp(&input.file).ok()?;
-        let entry = self.entry(Key {
+        let key = Key {
             path: input.path.clone(),
             member: input.member,
             version: version.clone(),
             format: "fb2",
-        });
+        };
+        let entry = self
+            .entries
+            .lock()
+            .expect("annotation cache")
+            .iter()
+            .find(|(candidate, _)| candidate == &key)?
+            .1
+            .clone();
         if !entry
             .try_lock()
             .is_ok_and(|cached| matches!(&*cached, Cached::Ready(preview) if preview.no_cover))

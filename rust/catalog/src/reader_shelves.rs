@@ -595,7 +595,7 @@ pub(super) fn listing(
         let filters = &row["filters"];
         // Keep existing shelves listed while their specialised index is unavailable.
         let books = if !string(&filters["isbn"]).is_empty() && !catalogue.isbn_filter_ready() {
-            entries(row)
+            manual_entries(row, catalogue, &restriction)?
         } else {
             computed_entries(row, &read, catalogue, &restriction)?
         };
@@ -723,7 +723,12 @@ pub(super) fn detail_for(
     catalogue: &Catalogue,
 ) -> Result<Value> {
     let restriction = user_restriction(user);
-    let entries = computed_entries(row, &read_uids(data, user, owner), catalogue, &restriction)?;
+    // The detail loop below already checks each resolved book.
+    let entries = if row["filters"].is_object() {
+        computed_entries(row, &read_uids(data, user, owner), catalogue, &restriction)?
+    } else {
+        entries(row)
+    };
     let mut books = Vec::new();
     let mut visible_entries = Vec::with_capacity(entries.len());
     for batch in entries.chunks(500) {
@@ -1042,6 +1047,26 @@ fn user_restriction(user: &Value) -> GenreFilter {
     GenreFilter::from_stored(&user["genreFilter"], super::profiles::is_admin(user))
 }
 
+fn manual_entries(
+    row: &Value,
+    catalogue: &Catalogue,
+    restriction: &GenreFilter,
+) -> Result<Vec<Entry>> {
+    let mut books = entries(row);
+    if restriction.is_active() {
+        let mut allowed = HashSet::new();
+        for batch in books.chunks(500) {
+            for book in catalogue.browser_books_by_uid(batch.iter().map(|e| e.book_uid.as_str()))? {
+                if restriction.allows_book_value(&book) {
+                    allowed.insert(string(&book["_uid"]).to_owned());
+                }
+            }
+        }
+        books.retain(|entry| allowed.contains(&entry.book_uid));
+    }
+    Ok(books)
+}
+
 fn computed_entries(
     row: &Value,
     read: &HashSet<String>,
@@ -1049,7 +1074,7 @@ fn computed_entries(
     restriction: &GenreFilter,
 ) -> Result<Vec<Entry>> {
     let Some(filters) = smart_query(row) else {
-        return Ok(entries(row));
+        return manual_entries(row, catalogue, restriction);
     };
     let unread = filters.get("unreadOnly") == Some(&Value::Bool(true));
     Ok(catalogue

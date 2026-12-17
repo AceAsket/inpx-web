@@ -111,7 +111,6 @@ impl Shares {
                 .as_deref()
                 .is_some_and(|saved| Some(saved) == response_etag);
             if version_matches {
-                grant.expires = now + RESUME_GRANT_TTL;
                 return true;
             }
         }
@@ -546,6 +545,14 @@ impl Shares {
                 .map(str::to_owned);
             let authorized_resume = range_continuation
                 && status == StatusCode::PARTIAL_CONTENT
+                && response
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("bytes "))
+                    .and_then(|range| range.split_once('-'))
+                    .and_then(|(start, _)| start.parse::<u64>().ok())
+                    .is_some_and(|start| start > 0)
                 && state
                     .share
                     .authorize_resume_grant(&grant_key, response_etag.as_deref());
@@ -626,10 +633,26 @@ fn is_range_continuation(headers: &HeaderMap) -> bool {
             let (unit, spec) = range.split_once('=')?;
             unit.eq_ignore_ascii_case("bytes").then_some(spec.trim())
         })
-        .and_then(|spec| spec.split(',').next())
+        .filter(|spec| !spec.contains(',') && headers.get_all(header::RANGE).iter().count() == 1)
         .and_then(|first| first.trim().split_once('-'))
         .and_then(|(start, _)| start.trim().parse::<u64>().ok())
         .is_some_and(|start| start > 0)
+}
+
+#[test]
+fn only_single_positive_ranges_can_resume() {
+    let mut headers = HeaderMap::new();
+    for (range, expected) in [
+        ("bytes=12-", true),
+        ("bytes=0-", false),
+        ("bytes=-12", false),
+        ("bytes=12-20,30-40", false),
+    ] {
+        headers.insert(header::RANGE, range.parse().unwrap());
+        assert_eq!(is_range_continuation(&headers), expected);
+    }
+    headers.append(header::RANGE, "bytes=42-".parse().unwrap());
+    assert!(!is_range_continuation(&headers));
 }
 
 fn serialize_link(link: &ShareLink, prefix: &str) -> Value {

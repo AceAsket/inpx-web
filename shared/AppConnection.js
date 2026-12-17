@@ -27,6 +27,15 @@ function connectionUrls(origin,rootPath,options={}) {
         return candidate;
     }).filter(candidate=>usableHost(candidate.hostname)).map(candidate=>candidate.href);
 }
+function opdsUrl(address, rootPath, opdsRoot) {
+    const url = new URL(address);
+    const root = new URL(serverUrl(url.origin, rootPath)).pathname.slice(0, -1);
+    const path = url.pathname.replace(/\/+$/, '');
+    // The web UI and OPDS are sibling mounts. Preserve an external proxy prefix.
+    const prefix = root && path.endsWith(root) ? path.slice(0, -root.length) : path;
+    url.pathname = prefix + '/' + opdsRoot.replace(/^\/+/, '');
+    return url.href;
+}
 function qrPayload(url) {
     const parsed=new URL(url);
     if(!['http:','https:'].includes(parsed.protocol)||!usableHost(parsed.hostname)||parsed.username||parsed.password||parsed.search||parsed.hash)
@@ -34,4 +43,4 @@ function qrPayload(url) {
     return `inpx-reader://connect?v=1&server=${encodeURIComponent(parsed.href)}`;
 }
 const downloadUrl='https://github.com/AceAsket/inpx-reader-releases/releases/latest';
-module.exports={serverUrl,connectionUrls,qrPayload,downloadUrl};
+module.exports={serverUrl,connectionUrls,opdsUrl,qrPayload,downloadUrl};

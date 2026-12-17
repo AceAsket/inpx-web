@@ -21,14 +21,14 @@ export default class ReaderLazyImages {
         }, {rootMargin: '240px 0px'});
     }
 
-    sync(root, annotation) {
+    sync(...containers) {
         for (const img of this.observed) {
-            if (root.contains(img) || annotation?.contains(img)) continue;
+            if (containers.some(container => container?.contains(img))) continue;
             this.observer.unobserve(img);
             this.observed.delete(img);
             this.hide(img);
         }
-        for (const container of [root, annotation]) {
+        for (const container of containers) {
             if (!container) continue;
             for (const img of container.querySelectorAll('img[data-reader-lazy]')) {
                 if (this.observed.has(img)) continue;

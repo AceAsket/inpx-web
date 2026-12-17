@@ -622,12 +622,12 @@ impl Socket {
             "get-background-tasks" => {
                 let owner = match state
                     .access
-                    .with_personal_profile(profile_request, |_, owner, _| Ok(owner.into()))
+                    .with_personal_profile(profile_request, |_, owner, _| Ok(owner.to_owned()))
                 {
                     Ok(owner) => owner,
                     Err(error) => return fault(&error.to_string()),
                 };
-                super::tasks::snapshot(state, owner.as_str().unwrap_or_default(), admin)
+                super::tasks::snapshot(state, &owner, admin)
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
             "get-discovery-shelves" => self
@@ -1046,12 +1046,27 @@ impl Socket {
                 } else {
                     Vec::new()
                 };
-                state
-                    .access
-                    .with_personal_profile(profile_request, |store, owner, stamp| {
-                        store.notifications(owner, stamp, admin, &request, signals)
-                    })
-                    .unwrap_or_else(|failure| fault(&failure.to_string()))
+                if request["action"] == "get-notifications" || request["operation"] == "list" {
+                    state
+                        .access
+                        .with_personal_profile(profile_request, |store, owner, stamp| {
+                            store.notification_list(
+                                owner,
+                                stamp,
+                                admin,
+                                request["summary"] == true,
+                                signals,
+                            )
+                        })
+                        .and_then(|render| render())
+                } else {
+                    state
+                        .access
+                        .with_personal_profile(profile_request, |store, owner, stamp| {
+                            store.notifications(owner, stamp, admin, &request, signals)
+                        })
+                }
+                .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
             "get-library-follows" | "change-library-follow" => state
                 .access

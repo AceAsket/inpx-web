@@ -637,7 +637,7 @@ fn search(catalogue: &Catalogue, page: &Page<'_>) -> Result<Feed> {
                     page.restriction,
                 )?;
                 page.pages(&mut feed, "page", current, rows.len() > end);
-                for name in rows.into_iter().skip(start).take(PAGE_SIZE) {
+                for name in rows.into_iter().skip(start).take(size) {
                     feed.navigation.push(page.nav(
                         entity_label(kind, name.label, false),
                         &format!("/{}", kind.key),

@@ -46,6 +46,9 @@ impl ReaderState {
         for field in [None, Some("einkProfile")] {
             let settings = field.map_or_else(|| &*value, |field| &value[field]);
             let image = string(&settings["backgroundImage"]);
+            if !image.is_empty() && !image.contains(',') && reference(image, owner).is_none() {
+                return Err("Недопустимый путь к фону читалки".into());
+            }
             let name = if let Some(name) = reference(image, owner) {
                 name.to_owned()
             } else {
@@ -208,6 +211,38 @@ fn reference<'a>(value: &'a str, owner: &str) -> Option<&'a str> {
     }
 }
 
+fn safe_background(value: &str) -> &str {
+    if let Some((head, data)) = value.split_once(',')
+        && matches!(
+            head.to_ascii_lowercase().as_str(),
+            "data:image/png;base64"
+                | "data:image/jpeg;base64"
+                | "data:image/jpg;base64"
+                | "data:image/webp;base64"
+                | "data:image/gif;base64"
+        )
+        && data
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+    {
+        return value;
+    }
+    if !value.starts_with("//")
+        && (value.starts_with('/') || value.starts_with("reader-background/"))
+        && !value.contains([':', '\\', '"', '\'', '(', ')', '?', '#'])
+        && !value.chars().any(char::is_control)
+        && let Some((prefix, file)) = value.rsplit_once('/')
+        && prefix.rsplit_once('/').is_some_and(|(path, owner)| {
+            !owner.is_empty()
+                && (path == "reader-background" || path.ends_with("/reader-background"))
+        })
+        && image_type(file).is_some()
+    {
+        return value;
+    }
+    ""
+}
+
 pub(super) fn normalize(value: &Value) -> Value {
     let legacy = integer(&value["readerPreferencesVersion"]) < VERSION;
     let mut main = runtime(value, false, legacy);
@@ -363,7 +398,7 @@ fn runtime(value: &Value, eink: bool, legacy: bool) -> Map<String, Value> {
     }
     result.insert(
         "backgroundImage".into(),
-        text(&value["backgroundImage"]).trim().into(),
+        safe_background(text(&value["backgroundImage"]).trim()).into(),
     );
     result.insert(
         "backgroundImageName".into(),
@@ -519,5 +554,25 @@ mod tests {
         assert_eq!(clamped["letterSpacing"], json!(-0.04));
         assert_eq!(clamped["paragraphIndent"], json!(3.0));
         assert_eq!(clamped["paragraphSpacing"], json!(2.0));
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    #[test]
+    fn accepts_only_local_backgrounds_and_raster_data() {
+        let file = format!("/library/reader-background/alice/{}.png", "a".repeat(64));
+        assert_eq!(safe_background(&file), file);
+        let png = "data:image/png;base64,AAAA";
+        assert_eq!(safe_background(png), png);
+        for bad in [
+            "https://example.org/bg.png",
+            "//example.org/bg.png",
+            "data:image/svg+xml;base64,AAAA",
+            "data:image/jpeg;base64,AA')",
+        ] {
+            assert_eq!(safe_background(bad), "");
+        }
     }
 }

@@ -616,16 +616,6 @@ enum CoverScan {
     Fallback,
 }
 
-fn push_base64_chunk(encoded: &mut String, text: &str, maximum: usize) {
-    if encoded.len() <= maximum {
-        encoded.extend(
-            text.chars()
-                .filter(|ch| !js_space(*ch))
-                .take(maximum + 1 - encoded.len()),
-        );
-    }
-}
-
 fn scan_cover_bytes(input: impl BufRead) -> Result<CoverScan> {
     scan_binary(input, None, COVER_LIMIT)
 }
@@ -641,8 +631,6 @@ fn scan_binary(input: impl BufRead, id: Option<&str>, limit: usize) -> Result<Co
     let mut img_seen = false;
     let mut cover_id = id.map(str::to_owned);
     let mut early_binary = false;
-    let mut capturing_binary = false;
-    let mut encoded = String::new();
     let maximum = limit.div_ceil(3) * 4;
 
     loop {
@@ -660,17 +648,6 @@ fn scan_binary(input: impl BufRead, id: Option<&str>, limit: usize) -> Result<Co
                 if depth == 0 {
                     return Err(Failure::Unsupported.into());
                 }
-                if capturing_binary && depth == 2 {
-                    let decoded = if encoded.len() > maximum {
-                        None
-                    } else {
-                        STANDARD
-                            .decode(&encoded)
-                            .ok()
-                            .filter(|bytes| bytes.len() <= limit)
-                    };
-                    return Ok(CoverScan::Found(decoded));
-                }
                 if cp_state == 1 && depth == 4 {
                     cp_state = 2;
                 } else if ti_state == 1 && depth == 3 {
@@ -686,20 +663,6 @@ fn scan_binary(input: impl BufRead, id: Option<&str>, limit: usize) -> Result<Co
                     }
                 }
                 depth -= 1;
-                continue;
-            }
-            Event::Text(raw) if capturing_binary => {
-                push_base64_chunk(&mut encoded, raw.as_ref(), maximum);
-                continue;
-            }
-            Event::CData(raw) if capturing_binary => {
-                push_base64_chunk(&mut encoded, raw.as_ref(), maximum);
-                continue;
-            }
-            Event::GeneralRef(raw) if capturing_binary => {
-                push_base64_chunk(&mut encoded, "&", maximum);
-                push_base64_chunk(&mut encoded, raw.as_ref(), maximum);
-                push_base64_chunk(&mut encoded, ";", maximum);
                 continue;
             }
             Event::Eof => break,
@@ -737,9 +700,24 @@ fn scan_binary(input: impl BufRead, id: Option<&str>, limit: usize) -> Result<Co
                             if empty {
                                 return Ok(CoverScan::Found(Some(Vec::new())));
                             }
-                            capturing_binary = true;
-                            depth = 2;
-                            continue;
+                            let mut encoded = Vec::new();
+                            binary::visit(&mut reader, &mut buf, |chunk| {
+                                let left = (maximum + 1).saturating_sub(encoded.len());
+                                if left > 0 {
+                                    encoded.extend(
+                                        chunk
+                                            .iter()
+                                            .copied()
+                                            .filter(|b| !b.is_ascii_whitespace())
+                                            .take(left),
+                                    );
+                                }
+                            })?;
+                            let decoded = (encoded.len() <= maximum)
+                                .then(|| STANDARD.decode(encoded).ok())
+                                .flatten()
+                                .filter(|bytes| bytes.len() <= limit);
+                            return Ok(CoverScan::Found(decoded));
                         }
                     }
                     if !empty {
@@ -1095,6 +1073,23 @@ mod tests {
             serde_json::to_vec(&stream)?,
             serde_json::to_vec(&[original.root.wire(None)])?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn targeted_binary_is_bounded_even_across_cdata_chunks() -> Result<()> {
+        let input = br#"<FictionBook><binary id="a">YW<![CDATA[Jj]]></binary></FictionBook>"#;
+        for size in 1..16 {
+            let read = |limit| {
+                scan_binary(
+                    std::io::BufReader::with_capacity(size, input.as_slice()),
+                    Some("a"),
+                    limit,
+                )
+            };
+            assert!(matches!(read(3)?, CoverScan::Found(Some(bytes)) if bytes == b"abc"));
+            assert!(matches!(read(2)?, CoverScan::Found(None)));
+        }
         Ok(())
     }
 

@@ -24,16 +24,17 @@ function entries (exe, archive) {
     const name = fields.Path || ''
     const id = name.normalize().toLowerCase()
     const size = Number(fields.Size)
-    // Only regular entries. Preserve subpaths and reject ambiguous Windows aliases.
+    const directory = /^D/.test(fields.Attributes || '') || fields.Folder === '+'
+    // Keep explicit directories but never extract links or special files.
     if (!name || names.has(id) || /[<>:"|?*\x00-\x1f]/.test(name) ||
         name.split(/[\\/]/).some(s => !s || /[ .]$/.test(s) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s)) ||
         (process.platform !== 'win32' && name.includes('\\')) ||
         !Number.isSafeInteger(size) || size < 0 || fields.Encrypted !== '-' ||
-        /^(D|L)|\s[lbdps]/.test(fields.Attributes || '') || fields['Symbolic Link'] || fields['Hard Link']) {
+        (directory && size !== 0) || /^L|\s[lbdps]/.test(fields.Attributes || '') || fields['Symbolic Link'] || fields['Hard Link']) {
       throw Error('Unsupported or duplicate entry ' + name)
     }
     names.add(id)
-    return { name, size, crc: fields.CRC, block: fields.Block, method: fields.Method || '' }
+    return { name, directory, size, crc: fields.CRC, block: fields.Block, method: fields.Method || '' }
   })
 }
 
@@ -76,7 +77,8 @@ async function scan (exe, archive, files, dest) {
         left = file.size
         hash = createHash('sha256')
         crc = 0
-        if (dest) {
+        if (dest && file.directory) fs.mkdirSync(path.join(dest, file.name), { recursive: true })
+        if (dest && !file.directory) {
           const output = path.join(dest, file.name)
           fs.mkdirSync(path.dirname(output), { recursive: true })
           fd = fs.openSync(output, 'wx', 0o600)
@@ -123,7 +125,27 @@ function publish (packed, output) {
     if (!['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK', 'EINVAL'].includes(error.code)) throw error
     // A rename after existsSync could overwrite a concurrent writer. An
     // exclusive copy also works on FAT and shares that disallow hard links.
-    fs.copyFileSync(packed, output, fs.constants.COPYFILE_EXCL)
+    const source = fs.openSync(packed, 'r')
+    try {
+      const fd = fs.openSync(output, 'wx', 0o600)
+      const created = fs.fstatSync(fd, { bigint: true })
+      try {
+        try {
+          const buffer = Buffer.allocUnsafe(1024 * 1024)
+          let count
+          while ((count = fs.readSync(source, buffer)) > 0) fs.writeFileSync(fd, buffer.subarray(0, count))
+          fs.fsyncSync(fd)
+        } finally {
+          fs.closeSync(fd)
+        }
+      } catch (failure) {
+        const current = fs.lstatSync(output, { bigint: true, throwIfNoEntry: false })
+        if (current && current.dev === created.dev && current.ino === created.ino) fs.unlinkSync(output)
+        throw failure
+      }
+    } finally {
+      fs.closeSync(source)
+    }
   }
 }
 
@@ -151,8 +173,9 @@ async function repack (exe, input, outputDir) {
     execFileSync(exe, ['a', '-t7z', '-m0=LZMA2:d=4m', '-ms=off', '-mmt=2', '-scsUTF-8', '-spd', '-bsp0', packed, '@' + list],
       { cwd: dir, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] })
     const after = entries(exe, packed)
-    if (after.length !== files.length || after.some((f, i) => f.name !== files[i].name || f.size !== files[i].size)) {
-      throw Error('Entry order, names or sizes changed')
+    const expected = new Map(files.map(file => [file.name, file]))
+    if (after.length !== files.length || after.some(f => expected.get(f.name)?.size !== f.size || expected.get(f.name)?.directory !== f.directory)) {
+      throw Error('Entry names, types or sizes changed')
     }
     const verified = await scan(exe, packed, after)
     for (const [name, digest] of hashes) {

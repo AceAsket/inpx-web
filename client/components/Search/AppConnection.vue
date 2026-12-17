@@ -59,7 +59,7 @@
 </template>
 
 <script>
-const {connectionUrls,qrPayload,downloadUrl}=require('../../../shared/AppConnection');
+const {connectionUrls,opdsUrl,qrPayload,downloadUrl}=require('../../../shared/AppConnection');
 export default {
     name:'AppConnection',
     emits:['hide-promo'],
@@ -74,9 +74,7 @@ export default {
         },
         displayUrl(){
             if(!this.address || this.kind!=='opds')return this.address;
-            const url=new URL(this.address);
-            url.pathname+=this.opdsRoot.replace(/^\/+/,'');
-            return url.href;
+            return opdsUrl(this.address,this.rootPath,this.opdsRoot);
         },
     },
     beforeUnmount(){this.generation++;},

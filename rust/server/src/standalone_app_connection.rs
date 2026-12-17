@@ -63,7 +63,10 @@ fn candidates(
 ) -> Vec<IpAddr> {
     let mut ranked = Vec::new();
     for (ip, name, tunnel) in interfaces {
-        if !listener.is_unspecified() && ip != listener || listener.is_ipv4() && ip.is_ipv6() {
+        if !listener.is_unspecified() && ip != listener
+            || listener.is_ipv4() && ip.is_ipv6()
+            || cfg!(windows) && listener.is_ipv6() && ip.is_ipv4()
+        {
             continue;
         }
         let rank = match ip {
@@ -238,5 +241,7 @@ mod tests {
         assert_eq!(json!(list("10.0.0.4")), json!(["10.0.0.4"]));
         assert!(list("127.0.0.1").is_empty());
         assert_eq!(json!(list("fd00::1")), json!(["fd00::1"]));
+        #[cfg(windows)]
+        assert_eq!(json!(list("::")), json!(["fd00::1"]));
     }
 }

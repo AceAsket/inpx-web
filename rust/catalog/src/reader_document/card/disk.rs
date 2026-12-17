@@ -71,6 +71,24 @@ impl LocalBooks {
         let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         let root = cache.join(DIRECTORY);
         let mut entries = inventory(&root)?;
+        if force && root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            for dir in fs::read_dir(&root)?.flatten() {
+                let name = dir.file_name();
+                let id = name.to_string_lossy();
+                if id.len() == 64
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && dir.file_type().is_ok_and(|t| t.is_dir())
+                    && dir
+                        .path()
+                        .join("book")
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    remove_stale_temps(&dir.path());
+                    let _ = fs::remove_dir(dir.path());
+                }
+            }
+        }
         let before = entries.len();
         let mut bytes = total_bytes(&entries);
         let reader = &self.reader_images;
@@ -130,8 +148,9 @@ impl Stage {
             .or_else(|_| crate::book_cache::regular_file(&book, false))
             .ok()??;
         pin.try_lock_shared().ok()?;
-        let size = pin.metadata().ok()?.len();
-        if size == 0 || size > MAX_BYTES || !book.exists() {
+        let metadata = pin.metadata().ok()?;
+        let size = metadata.len();
+        if size == 0 || size > MAX_BYTES || !same_book(&metadata, &book) {
             return None;
         }
         let _ = pin.set_modified(SystemTime::now());
@@ -274,6 +293,41 @@ fn disk_ok(_dir: &Path, _bytes: u64) -> bool {
 }
 
 type Entry = (Option<SystemTime>, PathBuf, u64);
+fn same_book(pinned: &fs::Metadata, path: &Path) -> bool {
+    let Ok(current) = path.symlink_metadata() else {
+        return false;
+    };
+    if !current.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        current.dev() == pinned.dev() && current.ino() == pinned.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pinned;
+        true
+    }
+}
+
+// A crashed gzip writer may leave a NamedTempFile behind. Call only while
+// holding the exclusive book lock, or when there is no book left to pin.
+fn remove_stale_temps(dir: &Path) {
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(files) = fs::read_dir(dir) else { return };
+    for file in files.flatten() {
+        if file.file_name().to_string_lossy().starts_with(".tmp")
+            && file.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
 fn inventory(root: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     match root.symlink_metadata() {
@@ -340,9 +394,10 @@ fn evict(reader: &ReaderImages, mut entries: Vec<Entry>, mut total: u64, max: u6
         let Ok(file) = File::open(&path) else {
             continue;
         };
-        if file.try_lock().is_err() {
+        if file.try_lock().is_err() || !file.metadata().is_ok_and(|m| same_book(&m, &path)) {
             continue;
         }
+        remove_stale_temps(&dir);
         let reply = dir.join("response");
         if reply.exists() && fs::remove_file(reply).is_err() {
             continue;
@@ -385,6 +440,14 @@ pub(super) fn prepare(
         }
         if let Some(stage) = Stage::open(reader, &path) {
             return Ok(Arc::new(stage));
+        }
+        if path
+            .join("book")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            remove_stale_temps(&path);
+            let _ = fs::remove_dir(&path);
         }
         // File locking may be unavailable on network filesystems. In that
         // case keep the temporary stage and never publish an unpinnable one.
@@ -499,6 +562,7 @@ mod tests {
         let books = LocalBooks::default();
         let a = entry(cache, 'a', 90);
         let b = entry(cache, 'b', 60);
+        fs::write(b.join(".tmpAbc123"), b"partial").unwrap();
         let c = entry(cache, 'c', 30);
         let active = Stage::open(&books.reader_images, &a).unwrap();
         active.hit();

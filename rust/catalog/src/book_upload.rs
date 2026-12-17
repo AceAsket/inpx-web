@@ -26,10 +26,17 @@ pub struct UploadedBook {
 }
 
 fn is_reserved_windows_stem(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
+    let upper = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
     matches!(
         upper.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
             | "PRN"
             | "AUX"
             | "NUL"
@@ -285,7 +292,7 @@ mod dir_pin {
                     format!("{stem} ({}).{ext}", attempt + 1)
                 };
                 let target_c = to_cstring(candidate.as_bytes())?;
-                let linked = unsafe {
+                let published = unsafe {
                     libc::linkat(
                         self.fd.as_raw_fd(),
                         tmp_c.as_ptr(),
@@ -294,7 +301,28 @@ mod dir_pin {
                         0,
                     )
                 };
-                if linked == 0 {
+                // Some USB and network filesystems cannot create hardlinks.
+                // Keep both the pinned directory and atomic no-overwrite semantics.
+                #[cfg(target_os = "linux")]
+                let published = if published != 0
+                    && matches!(
+                        io::Error::last_os_error().raw_os_error(),
+                        Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS)
+                    ) {
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_renameat2,
+                            self.fd.as_raw_fd(),
+                            tmp_c.as_ptr(),
+                            self.fd.as_raw_fd(),
+                            target_c.as_ptr(),
+                            libc::RENAME_NOREPLACE,
+                        ) as i32
+                    }
+                } else {
+                    published
+                };
+                if published == 0 {
                     drop(cleanup);
                     unsafe {
                         libc::fsync(self.fd.as_raw_fd());
@@ -741,6 +769,15 @@ mod tests {
     fn sanitizes_names_and_rejects_traversal() {
         assert!(sanitize_filename("book.pdf").is_err());
         assert!(sanitize_filename("CON.fb2").is_err());
+        for name in [
+            "CON.part1.fb2",
+            "conin$.fb2",
+            "CONOUT$.part2.epub",
+            "LPT1 .a.epub",
+        ] {
+            assert!(sanitize_filename(name).is_err(), "{name}");
+        }
+        assert!(sanitize_subfolder("valid/CON.books").is_err());
         assert!(sanitize_subfolder("../etc").is_err());
         assert!(sanitize_subfolder("/abs").is_err());
         assert_eq!(

@@ -55,9 +55,6 @@ impl Access {
             .map_err(|_| BLOCKED_PROFILE)?;
         let required = action == "profile-totp-enrollment";
         let (owner, token): (String, String) = if required {
-            if !self.login_permitted(&profiles, admission, text(&request["payload"], "login")) {
-                return Err(INVALID_CREDENTIALS.into());
-            }
             (String::new(), String::new())
         } else if let Some(profile) = bound {
             if !transport.permits(profile.is_admin) {
@@ -161,6 +158,11 @@ impl Access {
                         stamp,
                         query.browser,
                         request,
+                        self.login_permitted(
+                            &profiles,
+                            admission,
+                            text(&request["payload"], "login"),
+                        ),
                     )
                 }
                 "profile-totp" => {

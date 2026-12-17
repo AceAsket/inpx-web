@@ -25,7 +25,7 @@ class SearchPage extends BasePage {
             type: req.query.type || '',
             term: req.query.term || '',
             genre: req.query.genre || '',
-            page: parseInt(req.query.page, 10) || 1,
+            page: Math.max(1, parseInt(req.query.page, 10) || 1),
         };
 
         let entry = [];
@@ -54,7 +54,7 @@ class SearchPage extends BasePage {
                                 link: this.acqLink({href: `/book?uid=${encodeURIComponent(book._uid)}`}),
                                 content: {
                                     '*ATTRS': {type: 'text'},
-                                    '*TEXT': subtitle,
+                                    '*TEXT': this.escape(subtitle),
                                 },
                             }),
                         );
@@ -105,7 +105,7 @@ class SearchPage extends BasePage {
                             this.makeEntry({
                                 id: row.id,
                                 title: `${(from === 'series' ? 'Серия: ' : '')}${from === 'author' ? this.bookAuthor(row[from]) : row[from]}`,
-                                link: this.navLink({href: `/${from}?${from}==${encodeURIComponent(row[from])}`}),
+                                link: this.navLink({href: `/${from}?${from}==${encodeURIComponent(row[from])}${query.genre ? `&genre=${encodeURIComponent(query.genre)}` : ''}`}),
                                 content: {
                                     '*ATTRS': {type: 'text'},
                                     '*TEXT': `${row.bookCount} книг${utils.wordEnding(row.bookCount, 8)}`,

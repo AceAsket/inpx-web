@@ -60,6 +60,9 @@ fn layout(input: &File) -> Option<Layout> {
                 if name == "image" || name == "binary" {
                     for attr in tag.attributes().flatten() {
                         let key = attr.key.as_ref().rsplit(':').next()?;
+                        if !matches!((name.as_str(), key), ("image", "href") | ("binary", "id")) {
+                            continue;
+                        }
                         let value = attr
                             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .ok()?;
@@ -266,5 +269,16 @@ pub(crate) fn restore(
     drop(output);
     drop(xml);
     staged.persist(raw)?;
+    Ok(())
+}
+
+#[test]
+fn layout_ignores_unrelated_image_attributes() -> Result<()> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(br##"<FictionBook><body><image alt="A &amp; B & C &mdash;" href="#test"/></body><binary title="&mdash;" id="other">AAAA</binary></FictionBook>"##)?;
+    file.rewind()?;
+    let result = layout(&file).unwrap();
+    assert!(result.images.contains("test"));
+    assert!(result.binaries.contains("other"));
     Ok(())
 }

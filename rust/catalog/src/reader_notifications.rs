@@ -70,6 +70,42 @@ impl ReaderState {
         Ok(Value::Null)
     }
 
+    /// Copy only data needed by the inbox. The caller runs QuickJS after
+    /// dropping the profile store lock, without any client-provided payload.
+    pub fn notification_list(
+        &self,
+        owner: &str,
+        stamp: &str,
+        admin_access: bool,
+        summary: bool,
+        signals: Vec<Value>,
+    ) -> Result<impl FnOnce() -> Result<Value> + use<>> {
+        let snapshot = self.snapshot(stamp)?;
+        let users = snapshot.data["users"].as_array().ok_or("Нет профилей")?;
+        let user = users
+            .iter()
+            .find(|u| u["id"] == owner && eligible(u))
+            .ok_or("need_profile_login")?;
+        let admin = admin_access && profiles::is_admin(user);
+        let input = json!({"stored":user["notificationInbox"], "earned":user["readingGoals"]["earned"],
+            "badges":*BADGES, "signals":signals, "admin":admin, "summary":summary,
+            "operation":"list", "payload":{}});
+        let recipients = (admin && !summary).then(|| {
+            users
+                .iter()
+                .filter(|u| eligible(u))
+                .map(|u| json!({"id":u["id"], "name":u["name"]}))
+                .collect::<Vec<_>>()
+        });
+        Ok(move || {
+            let mut reply = view(input)?["view"].take();
+            if let Some(rows) = recipients {
+                reply["recipients"] = rows.into();
+            }
+            Ok(reply)
+        })
+    }
+
     pub fn notifications(
         &self,
         owner: &str,
@@ -78,6 +114,15 @@ impl ReaderState {
         request: &Value,
         signals: Vec<Value>,
     ) -> Result<Value> {
+        if request["action"] == "get-notifications" || request["operation"] == "list" {
+            return self.notification_list(
+                owner,
+                stamp,
+                admin_access,
+                request["summary"] == true,
+                signals,
+            )?();
+        }
         let mut snapshot = self.snapshot(stamp)?;
         let users = snapshot.data["users"]
             .as_array_mut()
@@ -87,11 +132,7 @@ impl ReaderState {
             .position(|u| u["id"] == owner && eligible(u))
             .ok_or("need_profile_login")?;
         let admin = admin_access && profiles::is_admin(&users[position]);
-        let operation = if request["action"] == "get-notifications" {
-            "list"
-        } else {
-            string(&request["operation"])
-        };
+        let operation = string(&request["operation"]);
         let payload = &request["payload"];
         let summary = request["summary"] == true;
         let mut changed = false;
@@ -123,7 +164,7 @@ impl ReaderState {
         let out = view(
             json!({"stored":user["notificationInbox"], "earned":user["readingGoals"]["earned"],
             "badges":*BADGES, "signals":signals, "admin":admin, "summary":summary,
-            "operation":if operation=="announce" {"list"} else {operation}, "payload":payload}),
+            "operation":if operation=="announce" {"list"} else {operation}, "payload":if operation=="announce" { &Value::Null } else { payload }}),
         )?;
         if matches!(operation, "seen" | "settings") && user["notificationInbox"] != out["state"] {
             user["notificationInbox"] = out["state"].clone();

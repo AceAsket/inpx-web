@@ -971,7 +971,11 @@ impl Policy {
         route: Option<ServiceRoute>,
     ) -> Result<ServiceAccess, Forward> {
         if protocol == Protocol::Http
-            && route == Some(ServiceRoute::Share)
+            && (route == Some(ServiceRoute::Share)
+                || (route.is_none()
+                    && path
+                        .strip_prefix(&self.settings.root)
+                        .is_some_and(|suffix| suffix.starts_with("/s/"))))
             && matches!(*request.method(), Method::GET | Method::HEAD)
         {
             return Ok(ServiceAccess::Share);
@@ -1242,6 +1246,41 @@ impl Denial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_share_exemption_is_confined_to_its_root_and_read_methods() {
+        let policy = Policy::new(Settings {
+            revision: 1,
+            require_proxy: true,
+            proxy_header: "remote-user".into(),
+            trust_proxy: true,
+            express_trust_proxy: false,
+            trusted_ranges: vec![],
+            auth_exempt_health: false,
+            root: "/library".into(),
+            metrics: None,
+            metadata_service: None,
+        });
+        for (method, path, expected) in [
+            ("GET", "/library/s/link/cover", true),
+            ("HEAD", "/library/s/link/download", true),
+            ("POST", "/library/s/link/download", false),
+            ("GET", "/library/settings", false),
+            ("GET", "/s/link/cover", false),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(())
+                .unwrap();
+            let service = policy.service_access(&req, path, Protocol::Http, false, None);
+            assert_eq!(
+                matches!(service, Ok(ServiceAccess::Share)),
+                expected,
+                "{method} {path}"
+            );
+        }
+    }
 
     #[test]
     fn ipv6_proxy_networks_match_prefixes_and_single_hosts() {

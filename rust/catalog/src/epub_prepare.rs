@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufWriter, Cursor, Read, Seek, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sevenz_rust2::{ArchiveReader, Password};
+use sevenz_rust2::{Archive, BlockDecoder, Password};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, result::ZipError, write::SimpleFileOptions};
 
 use crate::Result;
@@ -63,7 +63,7 @@ struct Entry {
 
 enum Source<R: BufRead + Seek> {
     Zip(Box<ZipArchive<R>>),
-    SevenZip(Box<ArchiveReader<R>>),
+    SevenZip(Box<Archive>, R, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +107,7 @@ pub(crate) fn restore(
     let mut input = EpubInput::open(raw)?;
     let seven = input.fill_buf()?.starts_with(b"7z\xbc\xaf\x27\x1c");
     let prepared = if seven {
-        book_archive::with_large_decoder(|| repack_from(input, true, &output))?
+        repack_from(input, true, &output)?
     } else {
         // A regular ZIP needs rebuilding only if its images were split out.
         let Ok(archive) = ZipArchive::new(input) else {
@@ -163,19 +163,37 @@ pub(crate) fn restore(
                     &names,
                     IMAGE_LIMIT,
                     |i, bytes| {
-                        let paths = &targets[i];
-                        let Some(image) =
-                            decoder.epub_image(bytes, paths[0], cache, IMAGE_LIMIT as usize)?
-                        else {
-                            return Ok(());
-                        };
-                        for &name in paths {
-                            remaining = remaining
-                                .checked_sub(image.bytes.len() as u64)
-                                .ok_or(OutputLimit)?;
-                            zip.start_file(name, zip_options())?;
-                            zip.write_all(&image.bytes)?;
-                            found.insert(name);
+                        // Reuse a conversion only when the target formats agree.
+                        let mut groups = indexmap::IndexMap::<String, Vec<&str>>::new();
+                        for &name in &targets[i] {
+                            let ext = Path::new(name)
+                                .extension()
+                                .and_then(|v| v.to_str())
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            groups.entry(ext).or_default().push(name);
+                        }
+                        let mut bytes = Some(bytes);
+                        let last = groups.len() - 1;
+                        for (index, paths) in groups.values().enumerate() {
+                            let input = if index == last {
+                                bytes.take().unwrap()
+                            } else {
+                                bytes.as_ref().unwrap().clone()
+                            };
+                            let Some(image) =
+                                decoder.epub_image(input, paths[0], cache, IMAGE_LIMIT as usize)?
+                            else {
+                                continue;
+                            };
+                            for &name in paths {
+                                remaining = remaining
+                                    .checked_sub(image.bytes.len() as u64)
+                                    .ok_or(OutputLimit)?;
+                                zip.start_file(name, zip_options())?;
+                                zip.write_all(&image.bytes)?;
+                                found.insert(name);
+                            }
                         }
                         Ok(())
                     },
@@ -196,8 +214,26 @@ pub(crate) fn repack_bytes(input: Vec<u8>, output: &Path) -> Result<Prepared> {
     repack_from(Cursor::new(input), false, output)
 }
 
-fn repack_from(input: impl BufRead + Seek, seven_zip: bool, output: &Path) -> Result<Prepared> {
-    match Source::open(input, seven_zip).and_then(|source| try_repack(source, output)) {
+fn repack_from(mut input: impl BufRead + Seek, seven_zip: bool, output: &Path) -> Result<Prepared> {
+    let result = if seven_zip || input.fill_buf()?.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        book_archive::with_large_decoder(|cap| {
+            let source = Source::open_seven(input, cap)?;
+            try_repack(source, output)
+        })
+    } else {
+        ZipArchive::new(input)
+            .map_err(Into::into)
+            .and_then(|zip| try_repack(Source::Zip(Box::new(zip)), output))
+    };
+    match result {
+        Err(error)
+            if matches!(
+                error.downcast_ref::<sevenz_rust2::Error>(),
+                Some(sevenz_rust2::Error::MaxMemLimited { .. })
+            ) =>
+        {
+            Err(Failure::from(*error.downcast::<sevenz_rust2::Error>().unwrap()).into())
+        }
         Err(error) if unsupported(error.as_ref()) => Ok(Prepared::Fallback),
         result => result,
     }
@@ -304,14 +340,9 @@ pub(crate) fn append_images(output: &Path, manifest: &Path, mut remaining: u64) 
 }
 
 impl<R: BufRead + Seek> Source<R> {
-    fn open(mut reader: R, seven_zip: bool) -> Result<Self> {
-        if seven_zip || reader.fill_buf()?.starts_with(b"7z\xbc\xaf\x27\x1c") {
-            let mut archive =
-                ArchiveReader::new_with_memory_limit(reader, Password::empty(), 256 * 1024)?;
-            archive.set_thread_count(1);
-            return Ok(Self::SevenZip(Box::new(archive)));
-        }
-        Ok(Self::Zip(Box::new(ZipArchive::new(reader)?)))
+    fn open_seven(mut reader: R, cap: usize) -> Result<Self> {
+        let archive = Archive::read_with_memory_limit(&mut reader, &Password::empty(), cap)?;
+        Ok(Self::SevenZip(Box::new(archive), reader, cap))
     }
 
     fn entries(&mut self) -> Result<(Vec<Entry>, bool)> {
@@ -338,12 +369,11 @@ impl<R: BufRead + Seek> Source<R> {
                 }
                 Ok((entries, exotic))
             }
-            Self::SevenZip(archive) => {
-                if archive.archive().files.len() > COUNT_LIMIT {
+            Self::SevenZip(archive, ..) => {
+                if archive.files.len() > COUNT_LIMIT {
                     return Err(OutputLimit.into());
                 }
                 let entries = archive
-                    .archive()
                     .files
                     .iter()
                     .map(|entry| {
@@ -374,28 +404,45 @@ impl<R: BufRead + Seek> Source<R> {
                     }
                 }
             }
-            Self::SevenZip(archive) => {
+            Self::SevenZip(archive, source, cap) => {
                 let positions: HashMap<_, _> = entries
                     .iter()
                     .enumerate()
                     .map(|(index, entry)| (entry.source.as_str(), index))
                     .collect();
-                let mut failure = None;
-                let result = archive.for_each_entries_with_decision(|entry, reader| {
-                    use sevenz_rust2::EntryDecision;
-                    let Some(&index) = positions.get(entry.name.as_str()) else {
-                        return Ok(EntryDecision::Continue);
+                let password = Password::empty();
+                for (index, block) in archive.blocks.iter().enumerate() {
+                    // Only a single PPMd7 model can use the live page budget.
+                    // LZMA dictionaries and compressed headers must fit up front.
+                    let ppmd =
+                        block.coders.len() == 1 && block.coders[0].encoder_method_id() == [3, 4, 1];
+                    let limit = if ppmd {
+                        book_archive::LARGE_DECODER_KIB
+                    } else {
+                        *cap
                     };
-                    if let Err(error) = process(index, reader) {
-                        failure = Some(error);
-                        return Ok(EntryDecision::Stop);
+                    let decoder = BlockDecoder::new_with_memory_limit(
+                        1, limit, index, archive, &password, source,
+                    );
+                    let mut failure = None;
+                    let result = decoder.for_each_entries(&mut |entry, reader| {
+                        let Some(&position) = positions.get(entry.name.as_str()) else {
+                            failure = Some("Unexpected EPUB entry".into());
+                            return Ok(false);
+                        };
+                        failure = process(position, reader).err();
+                        Ok(failure.is_none())
+                    });
+                    if let Some(error) = failure {
+                        return Err(error);
                     }
-                    Ok(EntryDecision::Continue)
-                });
-                if let Some(error) = failure {
-                    return Err(error);
+                    result?;
                 }
-                result?;
+                for (index, block) in archive.stream_map.file_block_index.iter().enumerate() {
+                    if block.is_none() {
+                        process(index, &mut std::io::empty())?;
+                    }
+                }
             }
         }
         Ok(())
@@ -591,7 +638,6 @@ fn unsupported(error: &(dyn std::error::Error + 'static)) -> bool {
                 | Unsupported(_)
                 | UnsupportedVersion { .. }
                 | UnsupportedCompressionMethod(_)
-                | MaxMemLimited { .. }
                 | PasswordRequired
         )
     )
@@ -600,6 +646,31 @@ fn unsupported(error: &(dyn std::error::Error + 'static)) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::epub_fb2_input::parse_xml;
+
+    #[test]
+    fn inner_seven_zip_checks_the_dictionary_before_reading_members() {
+        use super::{Cursor, Source, Use};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        // Two streams in one LZMA2 block. The archive header fits in 1 KiB,
+        // but the decoder needs a larger dictionary.
+        let data = STANDARD.decode("N3q8ryccAARHVEZwXgAAAAAAAABWAAAAAAAAAF1gI6ngANkAVl0AHhGJJjPZvDvmec9to3EqFkDfLoTPW156hzIm6036HCcwK6slm5qhVfPL+TyAD6CYydMsXUhLoAaUS7TZq/61MpDjHny8mzz8eCuyGCWXw/vT8qXHQAAAAQQGAAEJXgAHCwEAASEhAQAMgNoACA0CCW0KAWYY+qCsiVIeAAAFAhkDAAAAERkAMQAuAGYAYgAyAAAAMgAuAGYAYgAyAAAAFQoBACAAAAAgAAAAAAA=").unwrap();
+        let read = |cap| {
+            let mut source = Source::open_seven(Cursor::new(&data), cap)?;
+            let (entries, _) = source.entries()?;
+            let mut bytes = Vec::new();
+            source.read_selected(&entries, &[Use::File; 2], true, |_, file| {
+                file.read_to_end(&mut bytes)?;
+                Ok(())
+            })?;
+            Ok::<_, Box<dyn std::error::Error>>(bytes.len())
+        };
+        let error = read(1).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<sevenz_rust2::Error>(),
+            Some(sevenz_rust2::Error::MaxMemLimited { .. })
+        ));
+        assert_eq!(read(1024).unwrap(), 218);
+    }
 
     #[test]
     fn missing_div_end_in_xhtml_heading_preserves_following_text() {

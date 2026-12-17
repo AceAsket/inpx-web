@@ -162,7 +162,10 @@ async function testDiscoveryConcurrentLoadsShareWorkAndReturnIndependentValues()
 }
 
 async function testConnectionQrPreservesHttpHttpsAndRootWithoutCredentials(){
-    const {serverUrl,connectionUrls,qrPayload,downloadUrl}=require('../shared/AppConnection');
+    const {serverUrl,connectionUrls,opdsUrl,qrPayload,downloadUrl}=require('../shared/AppConnection');
+    assert.equal(opdsUrl('https://books.example/library/', '/library', '/opds'), 'https://books.example/opds');
+    assert.equal(opdsUrl('https://books.example/library/', '/library', '/library/opds'), 'https://books.example/library/opds');
+    assert.equal(opdsUrl('https://books.example/proxy/library/', '/library/', '/opds'), 'https://books.example/proxy/opds');
     const downloadSvg=await require('qrcode').toString(downloadUrl,{type:'svg',width:288,margin:4,errorCorrectionLevel:'M'});
     const storedSvg=await require('fs-extra').readFile(require('path').join(__dirname,'../client/assets/inpx-reader-download-qr.svg'),'utf8');
     assert.equal(storedSvg.replace(/\r\n/g,'\n'),downloadSvg.replace(/\r\n/g,'\n'),

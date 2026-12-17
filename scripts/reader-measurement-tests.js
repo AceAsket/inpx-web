@@ -65,4 +65,25 @@ async function testPagedFootnoteOpensAtItsStartAfterCompaction() {
     assert.strictEqual(reader.findPagedPageIndexByAnchor('previous'), 0);
 }
 
-module.exports = [testReaderMeasuresCanonicalPageAcrossFullscreenTransitions, testPagedFootnoteOpensAtItsStartAfterCompaction];
+async function testCompactionKeepsTheNextSectionAfterAnAbsorbedPage() {
+    const source = await fs.readFile(path.resolve(__dirname, '../client/components/Reader/Reader.vue'), 'utf8');
+    const start = source.indexOf('    compactMobilePair(');
+    const end = source.indexOf('    collectPagedAnchorIdsFromUnits(', start);
+    assert.ok(start >= 0 && end > start);
+    const Reader = new Function('return class {' + source.slice(start, end) + '}')();
+    const reader = Object.assign(new Reader(), {
+        isCompactLayout:true, isPagedMode:true,
+        extractPagedContentUnits: html => [html],
+        wrapPagedMeasureHtml: units => units.join(''),
+        doesPagedMeasureOverflow: (_, html) => html.innerHTML.length > 2,
+        splitUnitToFitCurrentPage: () => [],
+        isBlankPagedPageUnits: units => !units.length,
+        createPagedPage: (units, sectionId) => ({sectionId,html:units.join('')}),
+    });
+    const pages = ['a','b','c','d'].map(html => ({html, sectionId:html}));
+    assert.deepEqual(reader.compactMobilePagedPages(pages, {}, {}), [
+        {sectionId:'a', html:'ab'}, {sectionId:'c', html:'cd'},
+    ]);
+}
+
+module.exports = [testCompactionKeepsTheNextSectionAfterAnAbsorbedPage, testReaderMeasuresCanonicalPageAcrossFullscreenTransitions, testPagedFootnoteOpensAtItsStartAfterCompaction];

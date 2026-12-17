@@ -400,7 +400,12 @@ async function testReaderAnnotationStaysOutsideReadingFlow() {
     assert.match(readerSource, /contentsPanelView === 'annotation'/);
     assert.match(readerSource, /this\.findPagedPageIndexByAnchor\(targetId\)/);
     assert.match(readerSource, /this\.readerHtmlHasAnchor\(targetId\)/);
-    assert.match(readerSource, /bindReaderImageListeners\(\) \{[\s\S]{0,450}img\.closest\('\.reader-annotation-html'\)/);
+    const imageHandlerStart = readerSource.indexOf('    bindReaderImageListeners() {');
+    const imageHandlerEnd = readerSource.indexOf('\n    }', imageHandlerStart);
+    assert.ok(imageHandlerStart >= 0 && imageHandlerEnd > imageHandlerStart);
+    const imageHandler = readerSource.slice(imageHandlerStart, imageHandlerEnd);
+    assert.match(imageHandler, /img\.closest\('\.reader-annotation-html'\)/);
+    assert.match(imageHandler, /this\.\$refs\.footnote\?\.\$el/);
     assert.match(readerSource, /bindReaderLinkDelegation\(\) \{[\s\S]{0,600}target\.closest\('\.reader-annotation-html'\)/);
     assert.strictEqual((readerSource.match(/this\.createReaderImageHtml\(this\.resolveReaderImage\(attrs, imageMap\)\)/g) || []).length, 2);
 

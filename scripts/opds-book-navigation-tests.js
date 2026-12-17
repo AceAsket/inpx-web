@@ -279,7 +279,28 @@ async function testOpdsDisconnectStopsListWithoutCancellingSharedPreview() {
     assert.strictEqual((await shared).bookPreview.annotation, 'shared');
 }
 
-module.exports = [testAlReaderXInlinePreview, testOpdsConfigurableListTimeout, testOpdsDisconnectStopsListWithoutCancellingSharedPreview,
+async function testSearchEscapingAndNavigationScope() {
+    const SearchPage = require('../server/core/opds/SearchPage');
+    const value = fixture({book:{author:'Smith & Sons', series:'A < B'}});
+    const page = Object.assign(Object.create(SearchPage.prototype), value.pages.get('series'), {id:'search'});
+    page.config.opds.listAnnotations = false;
+    page.webWorker.bookSearch = async () => ({found:[value.book], totalFound:1});
+    const result = await page.body(value.request('search', {type:'title', term:'book'}));
+    assert(result.includes('Smith &amp; Sons'));
+    assert(result.includes('A &lt; B'));
+    for (const type of ['author','series']) {
+        let offset;
+        page.webWorker.search = async (field, query) => {
+            offset = query.offset;
+            return {found:[{id:'one',[field]:'Example',bookCount:1}],totalFound:1};
+        };
+        const xml = await page.body(value.request('search', {type,term:'Ex',page:'-2',genre:'sf'}));
+        assert.strictEqual(offset, 0);
+        assert(xml.includes('&amp;genre=sf'));
+    }
+}
+
+module.exports = [testSearchEscapingAndNavigationScope, testAlReaderXInlinePreview, testOpdsConfigurableListTimeout, testOpdsDisconnectStopsListWithoutCancellingSharedPreview,
     testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,
     testOpdsFb2AuthorsAndMultipleSeriesAreClickable, testOpdsFb2YearWithoutPublicationInfo,
     testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues];

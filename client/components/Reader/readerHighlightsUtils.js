@@ -172,19 +172,16 @@ export function computePagedHighlightBaseOffsets(documentText = '', pageTexts = 
 
         let foundAt = -1;
         if (doc) {
-            const strictStart = starts.length ? Math.max(starts[starts.length - 1] + 1, searchFrom) : 0;
+            const relaxedStart = searchFrom ? Math.max(starts[starts.length - 1] + 1, searchFrom - 4) : 0;
             for (const needle of needles) {
-                foundAt = doc.indexOf(needle, strictStart);
+                // A short, repeated heading far ahead isn't a reliable fallback.
+                const end = needle.length <= 24 ? estimatedOffset + 256 + needle.length : doc.length;
+                const text = end < doc.length ? doc.slice(0, end) : doc;
+                foundAt = text.indexOf(needle, searchFrom);
+                if (foundAt < 0 && relaxedStart < searchFrom)
+                    foundAt = text.indexOf(needle, relaxedStart);
                 if (foundAt >= 0)
                     break;
-            }
-            if (foundAt < 0 && starts.length) {
-                const relaxedStart = Math.max(starts[starts.length - 1] + 1, searchFrom - 4);
-                for (const needle of needles) {
-                    foundAt = doc.indexOf(needle, relaxedStart);
-                    if (foundAt >= 0)
-                        break;
-                }
             }
         }
         if (foundAt < 0)

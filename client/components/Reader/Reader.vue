@@ -1850,6 +1850,7 @@
         />
 
         <ReaderFootnotePopup
+            ref="footnote"
             :visible="footnotePopup.visible"
             :html="footnotePopup.html"
             :target-id="footnotePopup.targetId"
@@ -6145,7 +6146,8 @@ class Reader {
         if (typeof window === 'undefined' || !this.$refs || !this.$refs.page)
             return;
 
-        if (this.readerActive) this._lazyImages?.sync(this.$refs.page, this._dialogAnnotation);
+        if (this.readerActive) this._lazyImages?.sync(this.$refs.page, this._dialogAnnotation,
+            this.footnotePopup.visible ? this.$refs.footnote?.$el : null);
         const images = this.$refs.page.getElementsByTagName('img');
         for (let i = 0; i < images.length; i++) {
             const img = images[i];
@@ -7246,8 +7248,11 @@ class Reader {
             units: this.extractPagedContentUnits(page.html),
         }));
 
-        for (let index = 0; index < compacted.length - 1; index += 1)
-            this.compactMobilePair(compacted[index], compacted[index + 1], measureHost, measureHtml);
+        let tail = null;
+        for (const page of compacted) {
+            if (tail) this.compactMobilePair(tail, page, measureHost, measureHtml);
+            if (page.units.length) tail = page;
+        }
 
         const result = compacted
             .filter((page) => page.units && page.units.length && !this.isBlankPagedPageUnits(page.units))
@@ -8007,9 +8012,9 @@ class Reader {
                     const next = {sectionId, units: this.extractPagedContentUnits(this.wrapPagedContentHtml(currentUnits))};
                     if (mobileTail) {
                         this.compactMobilePair(mobileTail, next, measureHost, measureHtml);
-                        flushMobileTail();
+                        if (next.units.length) flushMobileTail();
                     }
-                    mobileTail = next;
+                    if (next.units.length) mobileTail = next;
                 } else {
                     pages.push(this.createPagedPage(currentUnits, sectionId, measureHost, measureHtml));
                 }
@@ -9663,6 +9668,7 @@ class Reader {
                 html: this.hydrateReaderImages(popupHtml),
                 targetId: target,
             };
+            this.scheduleBindReaderImageListeners();
             return;
         }
         this.jumpToReaderAnchor(target, {returnPoint: this.captureReaderNoteReturnPoint()});
@@ -9672,6 +9678,7 @@ class Reader {
         if (!this.footnotePopup.visible)
             return;
         this.footnotePopup = {visible: false, html: '', targetId: ''};
+        this.scheduleBindReaderImageListeners();
     }
 
     jumpFromFootnotePopup(targetId = '') {

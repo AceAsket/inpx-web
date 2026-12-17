@@ -208,7 +208,7 @@ class BookPage extends BasePage {
                     e.author = atomAuthors(bookInfo.book.author);
                 }
 
-                e['dc:language'] = bookInfo.book.lang;
+                e['dc:language'] = this.escape(bookInfo.book.lang || '');
                 if (ext === 'fb2')
                     e['dc:format'] = 'application/fb2+xml';
                 else if (ext === 'epub')
@@ -216,7 +216,7 @@ class BookPage extends BasePage {
                 else if (ext === 'mobi')
                     e['dc:format'] = 'application/x-mobipocket-ebook';
                 else
-                    e['dc:format'] = `application/${ext}`;
+                    e['dc:format'] = `application/${this.escape(ext)}`;
 
                 //genre
                 const genre = String(bookInfo.book.genre || '').split(',');
@@ -226,7 +226,7 @@ class BookPage extends BasePage {
                         if (!e.category)
                             e.category = [];
                         e.category.push({
-                            '*ATTRS': {term: genreName, label: genreName},
+                            '*ATTRS': {term: this.escape(genreName), label: this.escape(genreName)},
                         });
                     }
                 }

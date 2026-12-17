@@ -16,6 +16,10 @@ async function testWebSocketOriginUsesTrustedProxyPairs() {
     const request = {headers:{host:'backend.example.test','x-forwarded-host':'library.example.test',
         'x-forwarded-proto':'https',origin:'https://library.example.test'},socket:{remoteAddress:'192.0.2.7'}};
     assert.equal(security.isSameOrigin(request), true);
+    const chain = {...request, headers:{...request.headers, 'x-forwarded-host':'old.example.test, library.example.test',
+        'x-forwarded-proto':'http, https'}};
+    assert.equal(security.isSameOrigin(chain), true);
+    assert.equal(security.forwardedProto(chain), 'https');
     assert.match(security.cookieOptions(request), /\bSecure\b/);
     const customPort = {...request, headers:{...request.headers, 'x-forwarded-host':'library.example.test:8443', origin:'https://library.example.test:8443'}};
     assert.equal(security.isSameOrigin(customPort), true);

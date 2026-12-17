@@ -109,7 +109,9 @@ async function testReaderThemeEventsAndProfileIsolation() {
         if (!event.bookUid) sync.refresh();
     },()=>assert.fail());
     const event = bookUid=>observer.event({type:'client-event',kind:'reader',bookUid},connection.ws);
-    await sleep(155);
+    // The initial subscription and the refresh are separate timers. On busy
+    // runners the event loop may not start the second one within 55 ms.
+    for (let i=0; i<100 && !values.length; i++) await sleep(20);
     assert.deepEqual(values,[true]);
     event('book');
     await sleep(125);
@@ -127,7 +129,7 @@ async function testReaderThemeEventsAndProfileIsolation() {
     observer.close();
     connection.ws={};
     observer.open(connection.ws);
-    await sleep(405);
+    for (let i=0; i<100 && values.length<2; i++) await sleep(20);
     assert.deepEqual(values,[true,false]);
     const old = Promise.withResolvers();
     response = old.promise;

@@ -488,6 +488,9 @@ impl Access {
         headers: &HeaderMap,
         admission: &Admission,
     ) -> Result<(), Rejection> {
+        if !self.http_library_allowed(headers, admission.cookie_port) {
+            return Err(Rejection::Unauthorized);
+        }
         if !self.profile_transport(admission).permits(true) {
             return Err(Rejection::ProxyScope);
         }
@@ -516,11 +519,11 @@ impl Access {
         }
     }
 
-    pub(crate) fn with_personal_profile(
+    pub(crate) fn with_personal_profile<T>(
         &self,
         query: BrowserProfileRequest<'_>,
-        run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<Value>,
-    ) -> inpx_catalog::Result<Value> {
+        run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<T>,
+    ) -> inpx_catalog::Result<T> {
         let (owner, stamp) = self.authorize_browser_profile(query, true)?;
         let reader = self
             .reader

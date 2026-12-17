@@ -338,7 +338,8 @@ class Security {
         if (!this.isTrustedProxy(req))
             return '';
 
-        return this.headerFirstValue(req, name);
+        const values = String(req.headers[String(name || '').toLowerCase()] || '').split(',');
+        return values.map(value => value.trim()).filter(Boolean).pop() || '';
     }
 
     headerFirstValue(req, name = '') {

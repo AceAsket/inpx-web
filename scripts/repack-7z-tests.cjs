@@ -43,6 +43,11 @@ test('publish without hard links never overwrites a concurrent output', function
     }
     link.mock.restore()
   }
+  const partial = path.join(dir, 'partial.7z')
+  t.mock.method(fs, 'linkSync', () => { throw Object.assign(Error(), { code: 'EPERM' }) })
+  t.mock.method(fs, 'fsyncSync', () => { throw Object.assign(Error(), { code: 'ENOSPC' }) })
+  assert.throws(() => publish(packed, partial), { code: 'ENOSPC' })
+  assert.equal(fs.existsSync(partial), false)
   assert.equal(fs.readFileSync(packed, 'utf8'), 'verified')
 })
 
@@ -56,9 +61,12 @@ test('repack, preserve names and refuse to replace either archive', { skip: !exe
   })
   const archive = path.join(dir, 'sample.7z')
   const target = path.join(dir, 'output')
-  const names = ['1.fb2', '2.fb2', 'Книга с пробелами.fb2']
+  const names = ['1.fb2', '2.fb2', 'Книга с пробелами.fb2', 'a.txt']
+  fs.mkdirSync(path.join(dir, 'nested'))
+  fs.writeFileSync(path.join(dir, 'nested', 'a.fb2'), 'chapter')
+  fs.mkdirSync(path.join(dir, 'empty'))
   for (const name of names) fs.writeFileSync(path.join(dir, name), name.repeat(500))
-  execFileSync(exe, ['a', '-t7z', '-m0=PPMd:mem=1m', '-ms=off', archive, ...names],
+  execFileSync(exe, ['a', '-t7z', '-m0=PPMd:mem=1m', '-ms=on', '-mqs=on', archive, 'nested', 'empty', ...names],
     { cwd: dir, windowsHide: true })
   const original = fs.readFileSync(archive)
   await repack(exe, archive)

@@ -36,7 +36,7 @@ const SEVEN_ZIP_MEMORY_KIB: usize = 128 * 1024;
 const LOW_MEMORY_SEVEN_ZIP_KIB: usize = 16 * 1024;
 // Flibusta uses PPMd with a 256 MiB model. Only one high-memory decoder
 // may run at once, while ordinary archive reads remain independent.
-const LARGE_DECODER_KIB: usize = 256 * 1024;
+pub(crate) const LARGE_DECODER_KIB: usize = 256 * 1024;
 static LARGE_DECODER: Mutex<()> = Mutex::new(());
 
 // This mutex is only a permit. A failed decoder leaves no shared state to repair.
@@ -272,11 +272,11 @@ pub fn is_low_memory_mode() -> bool {
 
 // The inner EPUB decoder can allocate the full 256 MiB model. Call only after
 // the outer archive has been extracted and before opening any sidecars.
-pub(crate) fn with_large_decoder<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_large_decoder<T>(read: impl FnOnce(usize) -> Result<T>) -> Result<T> {
     let result = {
         let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
         let cap = budget::available_kib();
-        let (result, exhausted) = ppmd_rust::with_ppmd7_budget(cap as u64 * 1024, read);
+        let (result, exhausted) = ppmd_rust::with_ppmd7_budget(cap as u64 * 1024, || read(cap));
         if exhausted {
             Err(Failure::DecoderMemory {
                 needed: LARGE_DECODER_KIB,
