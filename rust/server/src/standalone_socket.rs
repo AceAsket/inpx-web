@@ -1046,27 +1046,23 @@ impl Socket {
                 } else {
                     Vec::new()
                 };
-                if request["action"] == "get-notifications" || request["operation"] == "list" {
-                    state
-                        .access
-                        .with_personal_profile(profile_request, |store, owner, stamp| {
-                            store.notification_list(
-                                owner,
-                                stamp,
-                                admin,
-                                request["summary"] == true,
-                                signals,
-                            )
-                        })
-                        .and_then(|render| render())
-                } else {
-                    state
-                        .access
-                        .with_personal_profile(profile_request, |store, owner, stamp| {
-                            store.notifications(owner, stamp, admin, &request, signals)
-                        })
-                }
-                .unwrap_or_else(|failure| fault(&failure.to_string()))
+                state
+                    .access
+                    .with_personal_profile(profile_request, |store, owner, stamp| {
+                        store.prepare_notifications(owner, stamp, admin, &request, signals)
+                    })
+                    .and_then(|task| task.render())
+                    .and_then(|(reply, update)| {
+                        if let Some(change) = update {
+                            state
+                                .access
+                                .with_personal_profile(profile_request, |store, owner, stamp| {
+                                    change.commit(store, owner, stamp)
+                                })?;
+                        }
+                        Ok(reply)
+                    })
+                    .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
             "get-library-follows" | "change-library-follow" => state
                 .access

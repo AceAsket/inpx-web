@@ -3361,6 +3361,8 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal(result.user.audioProgress['audio:fixture'].time,42);
             assert.equal(result.user.readerPreferences.einkProfile.backgroundImage,image);
             assert.equal(result.user.readerPreferences.backgroundImage,'data:image/png;base64,'+largeImage.toString('base64'));
+            assert(!Object.hasOwn(result.user.readerBookmarks,old));
+            assert.deepEqual(result.user.readerBookmarks[uid].map(mark=>mark.note),['Заметка из RC15']);
             assert(!Object.hasOwn(result.user,'passwordHash'));
             const shelf = result.lists.find(row=>row.name==='Полка RC15');
             assert.equal(shelf.visibility,'private');
@@ -3375,7 +3377,7 @@ async function verifyReaderTransfer(binary, root) {
             const restored = await admin('import-reading-lists',{data:exported});
             assert.equal(restored.importedLists,2,restored.error);
             assert.equal(restored.importedProgress,4);
-            assert.equal(restored.importedBookmarks,2);
+            assert.equal(restored.importedBookmarks,1);
             const repeated = await admin('import-reading-lists',{data:exported});
             assert.equal(repeated.importedLists,0,repeated.error);
             assert.equal(repeated.importedBooks,0);
@@ -3383,6 +3385,7 @@ async function verifyReaderTransfer(binary, root) {
             const roundTrip = await admin('export-reading-lists');
             assert.equal(roundTrip.user.opdsEnabled,false);
             assert.equal(roundTrip.user.readerPreferences.backgroundImage,result.user.readerPreferences.backgroundImage);
+            assert.deepEqual(roundTrip.user.readerBookmarks,result.user.readerBookmarks);
             assert.deepEqual(roundTrip.user.overviewShelfNames,result.user.overviewShelfNames);
             assert.equal(roundTrip.user.readerProgress[uid].revision,2);
             assert.equal(roundTrip.user.readerProgress['missing-epub-seed'].bookTitle,'Пропавшая EPUB');

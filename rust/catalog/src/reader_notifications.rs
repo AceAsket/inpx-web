@@ -1,4 +1,4 @@
-use super::{ReaderState, now, profiles, string};
+use super::{ReaderState, Snapshot, now, profiles, string};
 use crate::{Result, crypto_support};
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde_json::{Value, json};
@@ -40,6 +40,80 @@ fn append(user: &mut Value, event: &Value) {
     user["notificationInbox"]["events"] = rows.into();
 }
 
+// Keep arbitrary request fields out of QuickJS. The shared inbox still decides
+// which categories and notification IDs are visible to this profile.
+fn mutation_payload(operation: &str, payload: &Value) -> Result<Value> {
+    match operation {
+        "seen" => {
+            let ids = payload["ids"]
+                .as_array()
+                .filter(|ids| ids.len() <= 256)
+                .filter(|ids| {
+                    ids.iter()
+                        .all(|id| id.as_str().is_some_and(|s| s.len() <= 1024))
+                })
+                .ok_or("Некорректный список уведомлений")?;
+            Ok(json!({"ids":ids}))
+        }
+        "settings" => {
+            let invalid = "Некорректная категория уведомлений";
+            let kind = payload["kind"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .ok_or(invalid)?;
+            let enabled = payload["enabled"].as_bool().ok_or(invalid)?;
+            Ok(json!({"kind":kind,"enabled":enabled}))
+        }
+        "list" | "announce" => Ok(Value::Null),
+        _ => Err("Неизвестное действие с уведомлениями".into()),
+    }
+}
+
+pub struct NotificationRender {
+    input: Value,
+    recipients: Option<Vec<Value>>,
+    update: Option<NotificationUpdate>,
+}
+
+pub struct NotificationUpdate {
+    snapshot: Snapshot,
+    stamp: String,
+    position: usize,
+}
+
+impl NotificationRender {
+    /// Run the shared inbox only after releasing the profile store lock.
+    pub fn render(self) -> Result<(Value, Option<NotificationUpdate>)> {
+        // An announcement is already in the pending snapshot, possibly only
+        // for other profiles. Its list response must not cancel that write.
+        let edits_inbox = self.input["operation"] != "list";
+        let mut out = view(self.input)?;
+        let mut reply = out["view"].take();
+        if let Some(rows) = self.recipients {
+            reply["recipients"] = rows.into();
+        }
+        let mut update = self.update;
+        if edits_inbox && let Some(change) = &mut update {
+            let inbox = &mut change.snapshot.data["users"][change.position]["notificationInbox"];
+            if *inbox == out["state"] {
+                update = None;
+            } else {
+                *inbox = out["state"].take();
+            }
+        }
+        Ok((reply, update))
+    }
+}
+
+impl NotificationUpdate {
+    pub fn commit(self, store: &ReaderState, owner: &str, stamp: &str) -> Result<()> {
+        if self.stamp != stamp || self.snapshot.data["users"][self.position]["id"] != owner {
+            return Err("Состояние читалки изменилось, повторите запрос".into());
+        }
+        store.publish(self.snapshot, stamp)
+    }
+}
+
 impl ReaderState {
     pub fn record_admin_notification(&self, stamp: &str, title: &str) -> Result<Value> {
         let mut snapshot = self.snapshot(stamp)?;
@@ -70,59 +144,21 @@ impl ReaderState {
         Ok(Value::Null)
     }
 
-    /// Copy only data needed by the inbox. The caller runs QuickJS after
-    /// dropping the profile store lock, without any client-provided payload.
-    pub fn notification_list(
-        &self,
-        owner: &str,
-        stamp: &str,
-        admin_access: bool,
-        summary: bool,
-        signals: Vec<Value>,
-    ) -> Result<impl FnOnce() -> Result<Value> + use<>> {
-        let snapshot = self.snapshot(stamp)?;
-        let users = snapshot.data["users"].as_array().ok_or("Нет профилей")?;
-        let user = users
-            .iter()
-            .find(|u| u["id"] == owner && eligible(u))
-            .ok_or("need_profile_login")?;
-        let admin = admin_access && profiles::is_admin(user);
-        let input = json!({"stored":user["notificationInbox"], "earned":user["readingGoals"]["earned"],
-            "badges":*BADGES, "signals":signals, "admin":admin, "summary":summary,
-            "operation":"list", "payload":{}});
-        let recipients = (admin && !summary).then(|| {
-            users
-                .iter()
-                .filter(|u| eligible(u))
-                .map(|u| json!({"id":u["id"], "name":u["name"]}))
-                .collect::<Vec<_>>()
-        });
-        Ok(move || {
-            let mut reply = view(input)?["view"].take();
-            if let Some(rows) = recipients {
-                reply["recipients"] = rows.into();
-            }
-            Ok(reply)
-        })
-    }
-
-    pub fn notifications(
+    pub fn prepare_notifications(
         &self,
         owner: &str,
         stamp: &str,
         admin_access: bool,
         request: &Value,
         signals: Vec<Value>,
-    ) -> Result<Value> {
-        if request["action"] == "get-notifications" || request["operation"] == "list" {
-            return self.notification_list(
-                owner,
-                stamp,
-                admin_access,
-                request["summary"] == true,
-                signals,
-            )?();
-        }
+    ) -> Result<NotificationRender> {
+        let operation = if request["action"] == "get-notifications" {
+            "list"
+        } else {
+            string(&request["operation"])
+        };
+        let payload = &request["payload"];
+        let data = mutation_payload(operation, payload)?;
         let mut snapshot = self.snapshot(stamp)?;
         let users = snapshot.data["users"]
             .as_array_mut()
@@ -132,10 +168,7 @@ impl ReaderState {
             .position(|u| u["id"] == owner && eligible(u))
             .ok_or("need_profile_login")?;
         let admin = admin_access && profiles::is_admin(&users[position]);
-        let operation = string(&request["operation"]);
-        let payload = &request["payload"];
         let summary = request["summary"] == true;
-        let mut changed = false;
         if operation == "announce" {
             if !admin {
                 return Err("Требуются права администратора".into());
@@ -147,6 +180,7 @@ impl ReaderState {
             let target = string(&payload["recipient"]);
             let event = json!({"id":format!("announcement:{}",crypto_support::hex(&crypto_support::random::<16>()?)),
                 "kind":"announcement","title":"Сообщение администратора","body":body,"at":now()});
+            let mut changed = false;
             for user in users
                 .iter_mut()
                 .filter(|u| eligible(u) && (target == "*" || u["id"] == target))
@@ -157,31 +191,28 @@ impl ReaderState {
             if !changed {
                 return Err("Получатель не найден".into());
             }
-        } else if !matches!(operation, "list" | "seen" | "settings") {
-            return Err("Неизвестное действие с уведомлениями".into());
         }
-        let user = &mut users[position];
-        let out = view(
-            json!({"stored":user["notificationInbox"], "earned":user["readingGoals"]["earned"],
+        let user = &users[position];
+        let input = json!({"stored":user["notificationInbox"], "earned":user["readingGoals"]["earned"],
             "badges":*BADGES, "signals":signals, "admin":admin, "summary":summary,
-            "operation":if operation=="announce" {"list"} else {operation}, "payload":if operation=="announce" { &Value::Null } else { payload }}),
-        )?;
-        if matches!(operation, "seen" | "settings") && user["notificationInbox"] != out["state"] {
-            user["notificationInbox"] = out["state"].clone();
-            changed = true;
-        }
-        let mut reply = out["view"].clone();
-        if admin && !summary {
-            reply["recipients"] = users
+            "operation":if operation=="announce" {"list"} else {operation}, "payload":data});
+        let recipients = (admin && !summary).then(|| {
+            users
                 .iter()
                 .filter(|u| eligible(u))
                 .map(|u| json!({"id":u["id"],"name":u["name"]}))
-                .collect();
-        }
-        if changed {
-            self.publish(snapshot, stamp)?;
-        }
-        Ok(reply)
+                .collect()
+        });
+        let update = (operation != "list").then(|| NotificationUpdate {
+            snapshot,
+            stamp: stamp.to_owned(),
+            position,
+        });
+        Ok(NotificationRender {
+            input,
+            recipients,
+            update,
+        })
     }
 }
 
@@ -191,20 +222,79 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn only_bounded_inbox_fields_reach_the_renderer() -> Result<()> {
+        let payload = json!({
+            "ids":["a"], "kind":"audio", "enabled":true, "ignored":{"text":"x".repeat(65536)}
+        });
+        assert_eq!(mutation_payload("seen", &payload)?, json!({"ids":["a"]}));
+        assert_eq!(
+            mutation_payload("settings", &payload)?,
+            json!({"kind":"audio","enabled":true})
+        );
+        for operation in ["list", "announce"] {
+            assert_eq!(mutation_payload(operation, &payload)?, Value::Null);
+        }
+        for ids in [
+            json!([{}]),
+            json!(vec!["a"; 257]),
+            json!(["x".repeat(1025)]),
+        ] {
+            assert!(mutation_payload("seen", &json!({"ids":ids})).is_err());
+        }
+        for invalid in [
+            json!({"kind":{},"enabled":false}),
+            json!({"kind":"x".repeat(65),"enabled":true}),
+            json!({"kind":"audio","enabled":"true"}),
+        ] {
+            assert!(mutation_payload("settings", &invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_inbox_update_cannot_overwrite_a_concurrent_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("reading-lists.json");
+        fs::write(&file, json!({"users":[{"id":"alice"}]}).to_string())?;
+        let state = ReaderState::new(dir.path());
+        let stamp = crate::atomic_file::current_stamp(&file)?.unwrap();
+        let request = json!({"action":"change-notifications","operation":"settings",
+            "payload":{"kind":"audio","enabled":false}});
+        let task = state.prepare_notifications("alice", &stamp, false, &request, vec![])?;
+        let event = json!({"id":"audio:1","kind":"audio","title":"Ready"});
+        state.record_notification(&stamp, "alice", event)?;
+        let current = crate::atomic_file::current_stamp(&file)?.unwrap();
+        let (_, update) = task.render()?;
+        assert!(update.unwrap().commit(&state, "alice", &current).is_err());
+        let get = json!({"action":"get-notifications","operation":"settings","payload":request["payload"]});
+        let (reply, update) = state
+            .prepare_notifications("alice", &current, false, &get, vec![])?
+            .render()?;
+        assert!(update.is_none());
+        assert_eq!(reply["notifications"][0]["id"], "audio:1");
+        Ok(())
+    }
+
+    #[test]
     fn inbox_is_profile_scoped_and_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("reading-lists.json");
         fs::write(&file,json!({"users":[{"id":"admin","isAdmin":true},{"id":"alice"},{"id":"bob"},{"id":"default"}]}).to_string()).unwrap();
-        let call = |owner: &str, action: &str, payload: Value| {
+        let call = |owner: &str, action: &str, payload: Value| -> Result<Value> {
             let state = ReaderState::new(dir.path());
             let stamp = crate::atomic_file::current_stamp(&file).unwrap().unwrap();
-            state.notifications(
+            let render = state.prepare_notifications(
                 owner,
                 &stamp,
                 owner == "admin",
                 &json!({"action":"change-notifications","operation":action,"payload":payload}),
                 vec![json!({"kind":"backup","title":"Сбой бэкапа","id":"backup:1"})],
-            )
+            )?;
+            let (reply, update) = render.render()?;
+            if let Some(change) = update {
+                change.commit(&state, owner, &stamp)?;
+            }
+            Ok(reply)
         };
         assert!(call("default", "list", Value::Null).is_err());
         assert!(call("alice", "announce", json!({"recipient":"*","body":"test"})).is_err());

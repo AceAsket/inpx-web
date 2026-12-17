@@ -63,9 +63,10 @@ fn layout(input: &File) -> Option<Layout> {
                         if !matches!((name.as_str(), key), ("image", "href") | ("binary", "id")) {
                             continue;
                         }
-                        let value = attr
-                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                            .ok()?;
+                        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        else {
+                            continue;
+                        };
                         let id = value.trim();
                         if name == "binary" && key == "id" {
                             result.binaries.insert(id.to_owned());
@@ -280,5 +281,25 @@ fn layout_ignores_unrelated_image_attributes() -> Result<()> {
     let result = layout(&file).unwrap();
     assert!(result.images.contains("test"));
     assert!(result.binaries.contains("other"));
+    Ok(())
+}
+
+#[test]
+fn layout_skips_only_malformed_image_references() -> Result<()> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(
+        br##"<FictionBook>
+        <description><title-info><coverpage>
+            <image l:href="#bad&cover"/><image l:href="#a&amp;b"/>
+        </coverpage></title-info></description>
+        <body><image href="#next"/></body>
+        <binary id="bad&id">AAAA</binary><binary id="a&amp;b">BBBB</binary>
+    </FictionBook>"##,
+    )?;
+    file.rewind()?;
+    let result = layout(&file).unwrap();
+    assert_eq!(result.cover.as_deref(), Some("a&b"));
+    assert_eq!(result.images, BTreeSet::from(["a&b".into(), "next".into()]));
+    assert_eq!(result.binaries, BTreeSet::from(["a&b".into()]));
     Ok(())
 }

@@ -102,6 +102,14 @@ async function verifyInbox(admin, reader, secondReader) {
     const marked = await change(reader,user,'seen',{ids:[item.id]});
     assert.equal(marked.notificationCount,personal.notificationCount,marked.error);
     assert.equal((await inbox(secondReader,second,{summary:true})).notificationCount,personal.notificationCount);
+    const category = reply => reply.categories.find(row => row.kind === 'announcement').enabled;
+    const muted = await change(secondReader,second,'settings',{kind:'announcement',enabled:false,ignored:{ids:[item.id]}});
+    assert.equal(category(muted),false);
+    assert.equal(category(await inbox(reader,user)),false);
+    assert.equal(category(await inbox(admin,owner)),true);
+    const invalid = await change(reader,user,'seen',{ids:[{id:item.id}]});
+    assert(invalid.error);
+    assert.equal(category(await change(reader,user,'settings',{kind:'announcement',enabled:true})),true);
 }
 
 async function verify(base, root = '') {

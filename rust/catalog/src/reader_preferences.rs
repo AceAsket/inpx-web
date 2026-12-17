@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{ReaderState, now, shelves::truthy, string};
-use crate::{Result, atomic_file, book_cache, library_sources::js_string};
+use crate::{Result, atomic_file, book_cache, library_sources::js_string, reader_document::Image};
 
 const VERSION: i64 = 2;
 const IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -55,24 +55,18 @@ impl ReaderState {
                 let Some((head, encoded)) = image.split_once(',') else {
                     continue;
                 };
-                let head = head.to_ascii_lowercase();
-                let Some(kind) = head
-                    .strip_prefix("data:image/")
-                    .and_then(|kind| kind.split(';').next())
-                else {
-                    continue;
+                let Some((ext, mime)) = background_format(head) else {
+                    return Err("Недопустимый формат фона читалки".into());
                 };
-                let ext = match kind {
-                    "png" | "gif" | "webp" => kind,
-                    "jpg" | "jpeg" => "jpg",
-                    _ => continue,
-                };
-                if !head.ends_with(";base64") || encoded.len() > IMAGE_BYTES.div_ceil(3) * 4 {
+                if encoded.len() > IMAGE_BYTES.div_ceil(3) * 4 {
                     return Err("Фон должен быть PNG, JPEG, GIF или WebP размером до 4 МиБ".into());
                 }
                 let bytes = STANDARD.decode(encoded)?;
-                if bytes.is_empty() || bytes.len() > IMAGE_BYTES {
+                if bytes.len() > IMAGE_BYTES {
                     return Err("Превышен размер фона".into());
+                }
+                if Image::detect_type(&bytes) != Some(mime) {
+                    return Err("Данные фона не соответствуют формату изображения".into());
                 }
                 let name = format!("{:x}.{ext}", Sha256::digest(&bytes));
                 let path = self.background_path(owner, &name, true)?;
@@ -167,7 +161,10 @@ impl ReaderState {
         };
         let mut bytes = Vec::new();
         file.take(IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > IMAGE_BYTES || format!("{:x}", Sha256::digest(&bytes)) != name[..64] {
+        if bytes.len() > IMAGE_BYTES
+            || Image::detect_type(&bytes) != Some(mime)
+            || format!("{:x}", Sha256::digest(&bytes)) != name[..64]
+        {
             return Err("Файл фона повреждён".into());
         }
         Ok(Some((mime, bytes)))
@@ -211,16 +208,24 @@ fn reference<'a>(value: &'a str, owner: &str) -> Option<&'a str> {
     }
 }
 
+fn background_format(head: &str) -> Option<(&'static str, &'static str)> {
+    match head.to_ascii_lowercase().as_str() {
+        "data:image/png;base64" => Some(("png", "image/png")),
+        "data:image/jpeg;base64" | "data:image/jpg;base64" => Some(("jpg", "image/jpeg")),
+        "data:image/webp;base64" => Some(("webp", "image/webp")),
+        "data:image/gif;base64" => Some(("gif", "image/gif")),
+        _ => None,
+    }
+}
+
 fn safe_background(value: &str) -> &str {
+    // Legacy profiles can still contain inline images. Only decode the header
+    // here, so reading preferences doesn't allocate a second copy of the image.
+    let mut prefix = [0; 12];
     if let Some((head, data)) = value.split_once(',')
-        && matches!(
-            head.to_ascii_lowercase().as_str(),
-            "data:image/png;base64"
-                | "data:image/jpeg;base64"
-                | "data:image/jpg;base64"
-                | "data:image/webp;base64"
-                | "data:image/gif;base64"
-        )
+        && let Some((_, mime)) = background_format(head)
+        && let Ok(n) = STANDARD.decode_slice(&data.as_bytes()[..data.len().min(16)], &mut prefix)
+        && Image::detect_type(&prefix[..n]) == Some(mime)
         && data
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
@@ -564,15 +569,42 @@ mod background_tests {
     fn accepts_only_local_backgrounds_and_raster_data() {
         let file = format!("/library/reader-background/alice/{}.png", "a".repeat(64));
         assert_eq!(safe_background(&file), file);
-        let png = "data:image/png;base64,AAAA";
-        assert_eq!(safe_background(png), png);
+        for (kind, bytes) in [
+            ("png", b"\x89PNG\r\n\x1a\n".as_slice()),
+            ("jpeg", b"\xff\xd8\xff"),
+            ("jpg", b"\xff\xd8\xff"),
+            ("gif", b"GIF87a"),
+            ("gif", b"GIF89a"),
+            ("webp", b"RIFF1234WEBPVP8 "),
+        ] {
+            let image = format!("data:image/{kind};base64,{}", STANDARD.encode(bytes));
+            assert_eq!(safe_background(&image), image);
+        }
         for bad in [
             "https://example.org/bg.png",
             "//example.org/bg.png",
             "data:image/svg+xml;base64,AAAA",
+            "data:image/png;base64,AAAA",
+            "data:image/png;base64,R0lGODlh",
+            "data:image/webp;base64,UklGRjEyMzRXQVZF",
             "data:image/jpeg;base64,AA')",
         ] {
             assert_eq!(safe_background(bad), "");
         }
+    }
+
+    #[test]
+    fn rejects_disguised_backgrounds_on_restore_and_disk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = ReaderState::new(dir.path());
+        let bytes = b"<svg/>";
+        let image = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
+        let mut prefs = json!({"einkProfile":{"backgroundImage":image}});
+        assert!(state.restore_preferences("alice", "", &mut prefs).is_err());
+        assert!(!dir.path().join("reader-backgrounds").exists());
+        let name = format!("{:x}.png", Sha256::digest(bytes));
+        fs::write(state.background_path("alice", &name, true)?, bytes)?;
+        assert!(state.read_background("alice", &name).is_err());
+        Ok(())
     }
 }
