@@ -158,6 +158,8 @@ impl Stamps {
 pub(crate) struct IsbnStamps {
     archives: Option<Stamps>,
     loose: Option<(PathBuf, Stamps)>,
+    #[cfg(test)]
+    pub(crate) loose_hashes: usize,
 }
 
 impl IsbnStamps {
@@ -190,6 +192,10 @@ impl IsbnStamps {
             // rounded time match into a hit. Verify the file directly.
             _ => {
                 let digest = if loose_root.is_some() {
+                    #[cfg(test)]
+                    {
+                        self.loose_hashes += 1;
+                    }
                     crate::standalone_catalogue::hash_file(path).ok()?
                 } else {
                     archive_digest(path, file.len).ok()?

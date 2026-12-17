@@ -18,7 +18,7 @@ use crate::book_metadata::Format;
 use crate::book_source::{Folder, member_name};
 use crate::crypto_support::{hex, random};
 use crate::file_stamp::{FileStamp, path_stamp};
-use crate::library_sources::Source;
+use crate::library_sources::{Kind, Source};
 use crate::portable_stamps::IsbnStamps;
 use crate::standalone_catalogue::Catalogue;
 
@@ -683,9 +683,18 @@ impl CacheSource {
         let raw = path_stamp(path).ok()?;
         let (key, inode, modified_ns) = if let Some(base) = &source.index_dir {
             let label = base.join(folder.relative_file(path)?);
-            let root = (!folder.archived).then(|| folder.stamp_label(base));
-            let token =
-                portable.fingerprint(index.file.parent()?, &label, path, &raw, root.as_deref())?;
+            // Folder sources inventory the whole tree under one label. INPX
+            // sources may instead reference independent loose directories.
+            let directory;
+            let root = if folder.archived {
+                None
+            } else if source.kind == Some(Kind::Folder) {
+                Some(base.as_path())
+            } else {
+                directory = folder.stamp_label(base);
+                Some(directory.as_path())
+            };
+            let token = portable.fingerprint(index.file.parent()?, &label, path, &raw, root)?;
             // Separate portable entries from ordinary absolute paths, including
             // legacy labels that still contain the original drive letter.
             let mut key = b"\0portable\0".to_vec();
@@ -763,6 +772,61 @@ mod tests {
         })
     }
 
+    fn portable_source(lib: &Path) -> Source {
+        Source {
+            kind: None,
+            id: "lib".into(),
+            name: "Lib".into(),
+            enabled: true,
+            inpx: PathBuf::new(),
+            inpx_file: PathBuf::new(),
+            lib_dir: lib.to_owned(),
+            index_dir: Some(PathBuf::from("../Books")),
+            remote: false,
+        }
+    }
+
+    #[test]
+    fn portable_folder_reuses_root_stamps_for_nested_books() -> Result<()> {
+        use crate::isbn_revision::IsbnInputs;
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let lib = dir.path().join("lib");
+        fs::create_dir_all(lib.join("sub/deeper"))?;
+        let mut source = portable_source(&lib);
+        source.kind = Some(Kind::Folder);
+        let folders = [".", "sub", "sub/deeper"];
+        for folder in folders {
+            fs::write(lib.join(folder).join("book.fb2"), fb2("0-306-40615-2"))?;
+        }
+        let inputs = IsbnInputs {
+            books: "test".into(),
+            locations: folders
+                .map(|name| ("lib".into(), String::new(), name.to_owned()))
+                .into(),
+        };
+        inputs.signature(std::slice::from_ref(&source), Some(dir.path()));
+        let index = IsbnIndex::new(dir.path().join("isbn-index.json"), 1024 * 1024);
+        let mut stamps = IsbnStamps::default();
+        let read = |folder: &str, stamps: &mut IsbnStamps| -> Result<_> {
+            let folder = Folder::resolve(&lib, folder)?;
+            let path = folder.loose_path("book.fb2")?;
+            Ok(CacheSource::read(&path, &source, &folder, &index, stamps)
+                .unwrap()
+                .stamp)
+        };
+        let original = read(".", &mut stamps)?;
+        assert_eq!(read("sub", &mut stamps)?, original);
+        assert_eq!(read("sub/deeper", &mut stamps)?, original);
+        assert_eq!(stamps.loose_hashes, 0);
+
+        fs::write(lib.join("sub/book.fb2"), fb2(""))?;
+        assert_ne!(read("sub", &mut stamps)?, original);
+        assert_eq!(stamps.loose_hashes, 1);
+        Ok(())
+    }
+
     #[test]
     fn portable_isbn_update_reuses_moved_files_and_invalidates_edits() {
         use crate::isbn_revision::IsbnInputs;
@@ -775,20 +839,9 @@ mod tests {
         for path in [&old, &new, &data] {
             fs::create_dir(path).unwrap();
         }
-        let source = |lib: &Path| Source {
-            kind: None,
-            id: "lib".into(),
-            name: "Lib".into(),
-            enabled: true,
-            inpx: PathBuf::new(),
-            inpx_file: PathBuf::new(),
-            lib_dir: lib.to_owned(),
-            index_dir: Some(PathBuf::from("../Books")),
-            remote: false,
-        };
         let index = IsbnIndex::new(data.join("isbn-index.json"), 1024 * 1024);
         let scan = |lib: &Path, rows: Vec<Value>| {
-            let sources = [source(lib)];
+            let sources = [portable_source(lib)];
             let inputs = IsbnInputs {
                 books: "test".into(),
                 locations: rows
@@ -851,7 +904,10 @@ mod tests {
                 .map(|name| ("lib".into(), String::new(), name.to_owned()))
                 .into(),
         };
-        assert_eq!(old_inputs.signature(&[source(&new)], Some(&data)), original);
+        assert_eq!(
+            old_inputs.signature(&[portable_source(&new)], Some(&data)),
+            original
+        );
         write_zip(&new.join("b.zip"), &[("3.fb2", &fb2("0-131-10362-8"))]);
         rows.push(book_row(3, "b.zip", "3"));
         let (signature, reads) = scan(&new, rows.clone());
