@@ -118,6 +118,13 @@ async function fixture(directory) {
 async function assertPersonalization(browser, base) {
     const page = await browser.newPage({serviceWorkers: 'block', viewport: {width: 1440, height: 1000}});
     try {
+        const paletteSaved = holdReply(), followSaved = holdReply();
+        page.on('websocket', socket => socket.on('framereceived', ({payload}) => {
+            let reply;
+            try { reply = JSON.parse(payload); } catch { return; }
+            if (reply.uiPreferences?.uiTheme === 'eink') paletteSaved.resolve();
+            if (reply.preferences?.followAppTheme === true) followSaved.resolve();
+        }));
         await page.addInitScript(() => {
             if (!localStorage.getItem('vuex'))
                 localStorage.setItem('vuex', JSON.stringify({settings: {bookClickAction: 'reader'}}));
@@ -140,7 +147,8 @@ async function assertPersonalization(browser, base) {
             });
             assert(contrastRatio(...hex) >= 4.5, `Active link contrast for ${colors}`);
         }
-        await panel.getByRole('button', {name: 'E-Ink', exact: true}).click();
+        const eink = panel.getByRole('button', {name: 'E-Ink', exact: true});
+        await eink.click();
         await panel.getByRole('button', {name: 'Тёмная', exact: true}).click();
         await follow.click();
         await page.getByRole('link', {name: 'Каталог', exact: true}).click();
@@ -166,17 +174,21 @@ async function assertPersonalization(browser, base) {
         await page.getByRole('button', {name: 'OK', exact: true}).click();
         await page.locator('.profile-bottom .profile-logout').waitFor();
         assert.equal(await follow.getAttribute('aria-checked'), 'false', 'Guest theme must stay scoped to the guest');
+        assert.equal(await eink.getAttribute('aria-pressed'), 'false', 'Guest palette must not replace the profile palette');
+        await eink.click();
+        await paletteSaved.wait();
         await follow.click();
-        await panel.locator('[role="switch"][aria-checked="true"]').waitFor();
+        await followSaved.wait();
         await page.reload();
         await page.locator('.profile-bottom .profile-logout').waitFor();
+        assert.equal(await eink.getAttribute('aria-pressed'), 'true', 'Profile palette persists across a reload');
         assert.equal(await follow.getAttribute('aria-checked'), 'true');
         await page.goto(base + '/#/reader');
         await page.locator('.reader-theme-eink').waitFor();
         await page.locator('.reader-home-theme').getByRole('button', {name: 'AMOLED', exact: true}).click();
         await page.locator('.reader-theme-oled').waitFor();
         await page.goto(base + '/#/profile');
-        await panel.locator('[role="switch"][aria-checked="false"]').waitFor();
+        await panel.getByRole('switch', {name: 'Тема читалки следует за приложением', checked: false}).waitFor();
         await page.reload();
         await page.locator('.profile-bottom .profile-logout').waitFor();
         assert.equal(await follow.getAttribute('aria-checked'), 'false', 'Manual reader theme persists in the profile');
