@@ -18,6 +18,9 @@ pub use cache::{AnnotationCache, MissingCover, OpdsPreview, PagePreviewLimits};
 
 pub(crate) const EPUB_BYTES: u64 = 32 * 1024 * 1024;
 const ANNOTATION_CHARS: usize = 6000;
+// Most FB2 descriptions fit in the first few KiB. Keep the decoder's
+// read-ahead in step with the parser, including for solid PPMd archives.
+const FB2_FIRST_READ: usize = 2048;
 
 struct Preview {
     data: Value,
@@ -78,7 +81,7 @@ fn preview(input: book_source::Input, ext: &str) -> Result<Preview, Failure> {
             return member_preview(ext, PreviewMember::Epub(file));
         }
         return read_member(&input.path, input.file, &member, |_, reader| {
-            fb2(BufReader::new(reader))
+            fb2(BufReader::with_capacity(FB2_FIRST_READ, reader))
         });
     }
     if ext == "fb2" {
@@ -96,7 +99,9 @@ fn preview(input: book_source::Input, ext: &str) -> Result<Preview, Failure> {
 fn member_preview(ext: &str, member: PreviewMember<'_>) -> Result<Preview, Failure> {
     let data = match member {
         PreviewMember::Epub(file) => book_metadata::read_epub(BufReader::new(file), false)?,
-        PreviewMember::Stream(_, reader) if ext == "fb2" => return fb2(BufReader::new(reader)),
+        PreviewMember::Stream(_, reader) if ext == "fb2" => {
+            return fb2(BufReader::with_capacity(FB2_FIRST_READ, reader));
+        }
         PreviewMember::Stream(size, reader) => {
             let bytes = book_metadata::bounded(size, EPUB_BYTES, reader)?;
             book_metadata::read_epub(std::io::Cursor::new(bytes), false)?
@@ -135,11 +140,14 @@ fn fb2(mut input: impl BufRead) -> Result<Preview, Failure> {
 }
 
 fn fb2_prefix(mut input: impl Read) -> Result<Preview, Failure> {
-    let mut bytes = Vec::with_capacity(8192);
+    let mut bytes = Vec::with_capacity(FB2_FIRST_READ);
     // A closing tag in a comment or CDATA is not enough. Stop only when
     // the XML parser has actually reached the end of the description.
     loop {
-        let chunk = bytes.len().max(8192).min(FB2_PREFIX as usize - bytes.len());
+        let chunk = bytes
+            .len()
+            .max(FB2_FIRST_READ)
+            .min(FB2_PREFIX as usize - bytes.len());
         let read = input.by_ref().take(chunk as u64).read_to_end(&mut bytes)?;
         let done = read < chunk || bytes.len() == FB2_PREFIX as usize;
         if (done || memchr::memmem::find(&bytes, b"description").is_some())
@@ -153,6 +161,22 @@ fn fb2_prefix(mut input: impl Read) -> Result<Preview, Failure> {
         if done {
             return Err(Failure::Unsupported);
         }
+    }
+}
+
+#[test]
+fn preview_stops_early_but_reads_past_a_false_closing_tag() {
+    for padding in [0, 9000] {
+        let book = format!(
+            "<FictionBook><description><!-- </description> {} --><title-info><annotation><p>Полный текст</p></annotation></title-info></description><body>{}</body></FictionBook>",
+            " ".repeat(padding),
+            "x".repeat(65536)
+        );
+        let mut reader = std::io::Cursor::new(book.as_bytes());
+        let preview =
+            member_preview("fb2", PreviewMember::Stream(book.len() as u64, &mut reader)).unwrap();
+        assert_eq!(preview.data["annotation"], "Полный текст");
+        assert_eq!(reader.position(), if padding == 0 { 2048 } else { 16384 });
     }
 }
 

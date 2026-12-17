@@ -378,12 +378,13 @@ pub(crate) fn visit_preview_members(
     members: &[(&str, &str)],
     visit: impl FnMut(usize, std::result::Result<PreviewMember<'_>, &Failure>),
 ) -> Extraction<()> {
-    visit_preview_members_limited(path, file, members, None, &|| false, visit)
+    visit_preview_members_limited(path, file, None, members, None, &|| false, visit)
 }
 
 pub(crate) fn visit_preview_members_limited(
     path: &Path,
     file: File,
+    prepared: Option<SevenZip>,
     members: &[(&str, &str)],
     solid_scan_left: Option<&mut u64>,
     should_stop: &dyn Fn() -> bool,
@@ -392,7 +393,19 @@ pub(crate) fn visit_preview_members_limited(
     if should_stop() {
         return Ok(());
     }
-    let mut directory = input_directory(path, file)?;
+    // A list reads a directory and usually just a few compressed KiB per
+    // member. Avoid 128 KiB of read-ahead on each seek and the initial
+    // signature read for .7z (Archive::read validates it again).
+    let mut source = BufReader::with_capacity(8192, file);
+    let mut directory = if let Some(header) = prepared {
+        Directory::SevenZip(source, Arc::new(header))
+    } else {
+        let seven_zip = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+            || source.fill_buf()?.starts_with(b"7\x7a\xbc\xaf\x27\x1c");
+        Directory::open(source, seven_zip)?
+    };
     visit_members(&mut directory, members, solid_scan_left, should_stop, visit)
 }
 
@@ -1345,6 +1358,23 @@ impl SevenZip {
             }
             result => result?,
         };
+        Self::from_archive(archive, password)
+    }
+
+    // Speculative header reads must never contend for LARGE_DECODER with
+    // the current book. On failure the ordinary open seeks back and retries.
+    pub(crate) fn preview_header(file: &File) -> Option<Self> {
+        let password = Password::empty();
+        let archive = Archive::read_with_memory_limit(
+            &mut BufReader::new(file),
+            &password,
+            LOW_MEMORY_SEVEN_ZIP_KIB,
+        )
+        .ok()?;
+        Self::from_archive(archive, password).ok()
+    }
+
+    fn from_archive(archive: Archive, password: Password) -> Extraction<Self> {
         let mut names = HashMap::with_capacity(archive.files.len());
         for (index, entry) in archive.files.iter().enumerate() {
             let name = entry.name.replace('\\', "/");
@@ -1364,6 +1394,18 @@ impl SevenZip {
         &self,
         source: &mut (impl Read + Seek),
         name: &str,
+        process: impl FnMut(u64, &mut dyn Read) -> Extraction<T>,
+    ) -> Extraction<T> {
+        self.read_with_prior(source, name, |_, _| Ok(()), process)
+    }
+
+    // A solid block already has to decode the entries before the target.
+    // Allow a caller to retain a small earlier member during that same pass.
+    pub(crate) fn read_with_prior<T>(
+        &self,
+        source: &mut (impl Read + Seek),
+        name: &str,
+        mut prior: impl FnMut(&sevenz_rust2::ArchiveEntry, &mut dyn Read) -> io::Result<()>,
         mut process: impl FnMut(u64, &mut dyn Read) -> Extraction<T>,
     ) -> Extraction<T> {
         let name = name.replace('\\', "/");
@@ -1388,6 +1430,9 @@ impl SevenZip {
                     if scanned > MAX_SOLID_SCAN {
                         result = Err(Failure::Limit);
                         return Ok(false);
+                    }
+                    if candidate.has_stream && regular_7z(candidate) {
+                        prior(candidate, reader)?;
                     }
                     return Ok(true);
                 }
@@ -1630,6 +1675,7 @@ mod tests {
         visit_preview_members_limited(
             &path,
             File::open(&path).unwrap(),
+            None,
             &members,
             Some(&mut budget),
             &|| false,
@@ -1645,6 +1691,7 @@ mod tests {
             visit_preview_members_limited(
                 &path,
                 File::open(&path).unwrap(),
+                None,
                 &members,
                 Some(&mut budget),
                 &|| false,
@@ -1685,9 +1732,12 @@ mod tests {
             let path = dir.path().join(name);
             fs::write(&path, &archive).unwrap();
             let mut count = 0;
+            let file = File::open(&path).unwrap();
+            let header = SevenZip::preview_header(&file).unwrap();
             visit_preview_members_limited(
                 &path,
-                File::open(&path).unwrap(),
+                file,
+                Some(header),
                 &[("one.epub", "epub"), ("two.epub", "epub")],
                 Some(&mut left),
                 &|| false,

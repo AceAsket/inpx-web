@@ -376,10 +376,24 @@ impl Budget {
 
     /// Optional OPDS list annotations must never queue behind an active reader.
     pub(crate) fn try_archive(&self) -> Option<Permit<'_>> {
+        self.try_archive_slot(false)
+    }
+
+    pub(crate) fn try_prefetch(&self) -> Option<Permit<'_>> {
+        self.try_archive_slot(true)
+    }
+
+    fn try_archive_slot(&self, speculative: bool) -> Option<Permit<'_>> {
         let mut q = self.queue.try_lock().ok()?;
         let limits = q.policy.selected.limits;
+        // Even an unlimited profile may be running in a small container.
+        let total = if speculative {
+            limits.total.min(q.policy.hard_max)
+        } else {
+            limits.total
+        };
         if !q.waiting.is_empty()
-            || q.active.iter().sum::<usize>() >= limits.total
+            || q.active.iter().sum::<usize>() >= total
             || q.active[Kind::Archives as usize] >= limits.reviews
         {
             return None;
@@ -854,6 +868,26 @@ mod tests {
             .waiting
             .push_back((1, Kind::Images));
         assert!(budget.try_benchmark(Kind::Archives, limits).is_none());
+    }
+
+    #[test]
+    fn preview_read_ahead_uses_only_spare_memory_and_archive_slots() {
+        let mut policy = Policy::new(8, None, &Value::Null).unwrap();
+        policy.selected.limits.total = 8;
+        policy.selected.limits.reviews = 8;
+        policy.hard_max = 1;
+        let budget = Budget::new(policy.clone());
+        let _primary = budget.try_archive().unwrap();
+        assert!(budget.try_prefetch().is_none());
+        assert!(budget.try_archive().is_some());
+        policy.hard_max = 2;
+        budget.configure(policy.clone());
+        let extra = budget.try_prefetch().unwrap();
+        assert!(budget.try_prefetch().is_none());
+        drop(extra);
+        policy.selected.limits.reviews = 1;
+        budget.configure(policy);
+        assert!(budget.try_prefetch().is_none());
     }
 
     #[test]

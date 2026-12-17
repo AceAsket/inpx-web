@@ -435,6 +435,18 @@ impl AnnotationCache {
         sources: &[Source],
         limits: &PagePreviewLimits<'_>,
         acquire: impl Fn() -> Result<P>,
+        emit: impl FnMut(&str, OpdsPreview),
+    ) -> Result<()> {
+        self.visit_page_with_prefetch(books, sources, limits, acquire, || None, emit)
+    }
+
+    pub fn visit_page_with_prefetch<P>(
+        &self,
+        books: &[Book],
+        sources: &[Source],
+        limits: &PagePreviewLimits<'_>,
+        acquire: impl Fn() -> Result<P>,
+        try_spare: impl Fn() -> Option<P>,
         mut emit: impl FnMut(&str, OpdsPreview),
     ) -> Result<()> {
         // A caller may explicitly request warm hits only. During an active
@@ -579,12 +591,23 @@ impl AnnotationCache {
         }
         let mut scan_limit = limits.solid_scan_limit;
         let stopped = || limits.stopped();
-        for (path, (file, _, mut reads)) in archives {
+        let mut pending: Vec<_> = archives
+            .into_iter()
+            .filter(|(_, (_, _, reads))| !reads.is_empty())
+            .collect();
+        if limits.best_effort {
+            // A nested EPUB can require a full solid block to reach its OPF.
+            // Publish inexpensive FB2 prefixes before spending that time.
+            pending.sort_by_key(|(_, (_, _, reads))| {
+                reads.iter().any(|(member, _)| member.format == "epub")
+            });
+        }
+        let mut archives = pending.into_iter().peekable();
+        let mut prepared = None;
+        while let Some((path, (file, _, mut reads))) = archives.next() {
+            let header = prepared.take();
             if stopped() {
                 break;
-            }
-            if reads.is_empty() {
-                continue;
             }
             let _permit = match acquire() {
                 Ok(permit) => permit,
@@ -615,27 +638,52 @@ impl AnnotationCache {
             if members.is_empty() {
                 continue;
             }
-            let extraction = crate::book_archive::visit_preview_members_limited(
-                &path,
-                file,
-                &members,
-                scan_limit.as_mut(),
-                &stopped,
-                |i, reader| {
-                    let (group, slot) = &mut slots[i];
-                    **slot = match reader {
-                        Ok(member) => {
-                            Cached::from_read(super::member_preview(members[i].1, member))
+            // Only overlap the next directory with this extraction. Decode
+            // members serially to share one solid scan budget and never lose
+            // a PPMd annotation to another decoder on the same page.
+            let extract = || {
+                crate::book_archive::visit_preview_members_limited(
+                    &path,
+                    file,
+                    header,
+                    &members,
+                    scan_limit.as_mut(),
+                    &stopped,
+                    |i, reader| {
+                        let (group, slot) = &mut slots[i];
+                        **slot = match reader {
+                            Ok(member) => {
+                                Cached::from_read(super::member_preview(members[i].1, member))
+                            }
+                            Err(error) => Cached::failed(error),
+                        };
+                        if let Some(data) = slot.result() {
+                            for (book, _) in group.iter() {
+                                emit(book.uid, data.clone());
+                            }
                         }
-                        Err(error) => Cached::failed(error),
-                    };
-                    if let Some(data) = slot.result() {
-                        for (book, _) in group.iter() {
-                            emit(book.uid, data.clone());
-                        }
-                    }
-                },
-            );
+                    },
+                )
+            };
+            let extraction = if !stopped()
+                && !crate::book_archive::is_low_memory_mode()
+                && let Some((next, (source, _, _))) = archives.peek()
+                && next
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+                && let Some(_spare) = try_spare()
+            {
+                std::thread::scope(|scope| {
+                    let pending = std::thread::Builder::new().spawn_scoped(scope, || {
+                        crate::book_archive::SevenZip::preview_header(source)
+                    });
+                    let result = extract();
+                    prepared = pending.ok().and_then(|task| task.join().ok()).flatten();
+                    result
+                })
+            } else {
+                extract()
+            };
             if let Err(error) = extraction {
                 // The archive directory itself could not be opened.
                 for (_, mut slot) in slots {

@@ -169,9 +169,28 @@ pub(crate) fn read_epub(
     }) else {
         return Ok(empty(isbn_only));
     };
-    let container_doc = archive.read(&container, None, |size, entry| {
-        document(&bounded(size, EPUB_CONTAINER_BYTES, entry)?)
-    })?;
+    let read_container =
+        |size, entry: &mut dyn Read| document(&bounded(size, EPUB_CONTAINER_BYTES, entry)?);
+    // Some collections repack EPUB as solid 7z with the OPF immediately
+    // before container.xml. Keep just the last small OPF. Only the exact
+    // rootfile path declared by the container can select it.
+    let mut prior_package = None;
+    let container_doc = match &mut archive {
+        Directory::SevenZip(source, seven) => seven.read_with_prior(
+            source,
+            &container,
+            |entry, reader| {
+                if entry.size <= 128 * 1024 && entry.name.ends_with(".opf") {
+                    let mut bytes = vec![0; entry.size as usize];
+                    reader.read_exact(&mut bytes)?;
+                    prior_package = Some((entry.name.replace('\\', "/"), bytes));
+                }
+                Ok(())
+            },
+            read_container,
+        )?,
+        Directory::Zip(..) => archive.read(&container, None, read_container)?,
+    };
     let Some(root) = container_doc.all("rootfile").into_iter().next() else {
         return Ok(empty(isbn_only));
     };
@@ -184,12 +203,16 @@ pub(crate) fn read_epub(
         Some(value) => value,
         None => return Ok(empty(isbn_only)),
     };
-    let package = match archive.read(&path, None, |size, entry| {
-        document(&bounded(size, EPUB_PACKAGE_BYTES, entry)?)
-    }) {
-        Ok(package) => package,
-        Err(Failure::Missing | Failure::InvalidType) => return Ok(empty(isbn_only)),
-        Err(error) => return Err(error),
+    let package = if let Some((_, bytes)) = prior_package.filter(|(name, _)| *name == path) {
+        document(&bytes)?
+    } else {
+        match archive.read(&path, None, |size, entry| {
+            document(&bounded(size, EPUB_PACKAGE_BYTES, entry)?)
+        }) {
+            Ok(package) => package,
+            Err(Failure::Missing | Failure::InvalidType) => return Ok(empty(isbn_only)),
+            Err(error) => return Err(error),
+        }
     };
     let Some(metadata) = package.all("metadata").into_iter().next() else {
         return Ok(empty(isbn_only));
@@ -257,6 +280,49 @@ pub(crate) fn bounded(size: u64, limit: u64, input: &mut dyn Read) -> Result<Vec
         return Err(std::io::Error::other("Неверный размер метаданных").into());
     }
     Ok(bytes)
+}
+
+#[test]
+fn solid_epub_reuses_only_the_declared_package() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{self, SeekFrom};
+
+    // Both fixtures store a.opf, b.opf, META-INF/container.xml in a single
+    // LZMA2 block at offset 32. Only the declared rootfile differs.
+    let b = concat!(
+        "N3q8ryccAATTxMrv6QAAAAAAAAAhAAAAAAAAAAw7C3jgANwAZV0AHhwIJk0GYC+9FIzR/XN8hBKhuEUyQNXbMwVNM6xoe81",
+        "D1ccPIphgsAa/8A3Vy9gjeUwFBQdAovVeQ9NTZ/9yGlzTuFPvS0w68RXZJwXzhSej5NqhITxNGy+poqyiOZKyww0AgSMAAA",
+        "CBMweuD9Q3oj1AwJDS/31pTY8b5ntmsMbJ11FimoVyjKilvdKYGyTqdeGXQTS1ejcrs8Q2e5kRBHkGA0fze2j4Qrie1ooTN",
+        "vdGA/rzhp3mVR47GiUUVoNIAJo/8QyG5oz037eygCh21HZoW9ijP0x/ey182cDzz4V7nRcGbQEJfAAHCwEAASMDAQEFXQAQ",
+        "AAAMgK4KAcKiAz4AAA==",
+    );
+    let a = concat!(
+        "N3q8ryccAATkq4fw6QAAAAAAAAAhAAAAAAAAAA7wulrgANwAZV0AHhwIJk0GYC+9FIzR/XN8hBKhuEUyQNXbMwVNM6xoe81",
+        "D1ccPIphgsAa/8A3Vy9gjeUwFBQdAovVeQ9NTZ/9yGlzTuFPvS0w68RXZJwXzhSej5NqhIJSRAg6HnKsT5bfpG5lfUxsAAA",
+        "CBMweuD9Q3oj1AwJDS/31pTY8b5ntmsMbJ11FimoVyjKilvdKXzsTy8IE3wQ6fThc8teDTbtfqJ9ZtrqUeAP/enposS96DW",
+        "Hfn7QztXfdfd6lD0eZ8aga11/dwBlEWjbrF+qrpk6g0yL3lHkQGugoxuUR3rw3taKY2ABcGbQEJfAAHCwEAASMDAQEFXQAQ",
+        "AAAMgK4KAVsaHwsAAA==",
+    );
+    struct Count(Cursor<Vec<u8>>, usize);
+    impl Read for Count {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Seek for Count {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if pos == SeekFrom::Start(32) {
+                self.1 += 1;
+            }
+            self.0.seek(pos)
+        }
+    }
+    for (encoded, description, passes) in [(b, "Text b", 1), (a, "Text a", 2)] {
+        let mut reader = Count(Cursor::new(STANDARD.decode(encoded).unwrap()), 0);
+        let metadata = read_epub(BufReader::new(&mut reader), false).unwrap();
+        assert_eq!(metadata["description"], description);
+        assert_eq!(reader.1, passes);
+    }
 }
 
 fn lookup_path(prefix: &str, relative: &str) -> Option<String> {

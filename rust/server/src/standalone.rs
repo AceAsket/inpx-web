@@ -1411,31 +1411,39 @@ impl State {
                         .into_iter()
                         .filter_map(|row| serde_json::from_value(row).ok())
                         .collect();
-                    let _ = state.downloads.local_books.previews.visit_page_limited(
-                        &books,
-                        &sources,
-                        limits,
-                        || {
-                            let remaining = limits
-                                .deadline
-                                .unwrap()
-                                .saturating_duration_since(Instant::now());
-                            let slot = tokio::runtime::Handle::current()
-                                .block_on(tokio::time::timeout(
-                                    remaining.min(OPDS_LIST_AUX_BUDGET),
-                                    state.socket.previews.take(),
-                                ))
-                                .ok()
-                                .flatten()
-                                .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
-                            let archive = state
-                                .resources
-                                .try_archive()
-                                .ok_or(std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
-                            Ok((slot, archive))
-                        },
-                        emit,
-                    );
+                    let _ = state
+                        .downloads
+                        .local_books
+                        .previews
+                        .visit_page_with_prefetch(
+                            &books,
+                            &sources,
+                            limits,
+                            || {
+                                let remaining = limits
+                                    .deadline
+                                    .unwrap()
+                                    .saturating_duration_since(Instant::now());
+                                let slot = tokio::runtime::Handle::current()
+                                    .block_on(tokio::time::timeout(
+                                        remaining.min(OPDS_LIST_AUX_BUDGET),
+                                        state.socket.previews.take(),
+                                    ))
+                                    .ok()
+                                    .flatten()
+                                    .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+                                let archive = state
+                                    .resources
+                                    .try_archive()
+                                    .ok_or(std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
+                                Ok((slot, archive))
+                            },
+                            || {
+                                let slot = state.socket.previews.try_take()?;
+                                Some((slot, state.resources.try_prefetch()?))
+                            },
+                            emit,
+                        );
                     // Give cover checks up to 250 ms after preview extraction,
                     // using only the time and slots still available for this page.
                     let hint_deadline =
