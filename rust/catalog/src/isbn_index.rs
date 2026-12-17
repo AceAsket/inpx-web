@@ -546,6 +546,23 @@ pub struct BookIsbnReader {
     limit: u64,
 }
 
+fn on_original_volume(source: &Source) -> bool {
+    let Some(label) = source.index_dir.as_deref() else {
+        return false;
+    };
+    if label == source.lib_dir {
+        return true;
+    }
+    // After a CMD launch the working directory may contain 8.3 aliases.
+    // A relative portable label or two failed lookups do not prove identity.
+    cfg!(windows)
+        && label.is_absolute()
+        && matches!(
+            (label.canonicalize(), source.lib_dir.canonicalize()),
+            (Ok(old), Ok(current)) if old == current
+        )
+}
+
 impl Catalogue {
     pub fn attach_isbn_index(&mut self, index: Arc<IsbnIndex>) {
         self.isbn_index = Some(index);
@@ -575,11 +592,9 @@ impl Catalogue {
             // Only the original volume can prove the RC22 path + inode + ns
             // signature. Upgrade once, before copying, never on a mere size match.
             if let Some(index) = &self.isbn_index
-                && sources
-                    .iter()
-                    .any(|source| source.index_dir.as_ref() == Some(&source.lib_dir))
                 && self.isbn_revision.lock().expect("ISBN revision").is_none()
                 && index.has_saved()
+                && sources.iter().any(on_original_volume)
             {
                 let limit = index.book_limit.load(Ordering::Relaxed);
                 let next = index_signature(&signature, limit);
@@ -784,6 +799,24 @@ mod tests {
             index_dir: Some(PathBuf::from("../Books")),
             remote: false,
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn portable_isbn_migration_needs_the_same_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = root.path().join("Мои книги");
+        std::fs::create_dir(&lib).unwrap();
+        let mut source = portable_source(&lib);
+        assert!(!on_original_volume(&source));
+        // Force different spellings even on a volume without 8.3 aliases.
+        source.index_dir = Some(lib.canonicalize().unwrap());
+        assert!(on_original_volume(&source));
+        source.index_dir = Some(root.path().to_owned());
+        assert!(!on_original_volume(&source));
+        source.index_dir = Some(root.path().join("missing-old"));
+        source.lib_dir = root.path().join("missing-new");
+        assert!(!on_original_volume(&source));
     }
 
     #[test]

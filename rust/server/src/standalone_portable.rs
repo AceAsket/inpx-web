@@ -1,9 +1,30 @@
 //! Paths for a standalone installation that moves as a unit.
 //! Only index labels may refer to a previous drive, never file operations.
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use inpx_catalog::{Result, library_sources::Source};
 use serde_json::Value;
+
+// cmd can start the executable through an 8.3 alias while the UI supplies
+// long names. Expand the existing prefix even for a not-yet-created log,
+// temp directory or tool. A missing previous volume keeps its old spelling.
+pub(super) fn comparison_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    for parent in path.ancestors() {
+        match inpx_catalog::realpath(parent) {
+            Ok(mut long) => {
+                if parent != path {
+                    long.push(path.strip_prefix(parent).expect("ancestor of path"));
+                }
+                return Cow::Owned(long);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => break,
+        }
+    }
+    Cow::Borrowed(path)
+}
 
 // A double click on the original executable must not switch a portable
 // installation back to the caller's working directory or a different index.
@@ -109,7 +130,7 @@ fn portable_path(value: &mut Value, base: &Path, library_exe: Option<&Path>) -> 
     };
     if let Some(path) = value.as_str().map(Path::new)
         && path.is_absolute()
-        && let Some(local) = resolve(path)
+        && let Some(local) = resolve(&comparison_path(path))
         && let Some(name) = local.to_str()
     {
         *value = name.into();
@@ -136,6 +157,7 @@ pub(super) fn paths(config: &mut Value, base: &Path) -> bool {
 }
 
 fn paths_from(config: &mut Value, base: &Path, exe: &Path) -> bool {
+    let base = &*comparison_path(base);
     let mut changed = false;
     for key in [
         "libDir",
@@ -225,7 +247,8 @@ pub(super) fn configure(
             }
         }
     }
-    let local_data = serde_json::to_value(relative(data, exe).as_deref().unwrap_or(data))?;
+    let local = relative(&comparison_path(data), &comparison_path(exe));
+    let local_data = serde_json::to_value(local.as_deref().unwrap_or(data))?;
     if config["dataDir"] != local_data {
         config["dataDir"] = local_data;
         changed = true;
@@ -234,12 +257,13 @@ pub(super) fn configure(
 }
 
 pub(super) fn label_sources(sources: &mut [Source], exe: &Path, config: &Value) {
+    let exe = &*comparison_path(exe);
     let legacy = config["portableIndexBase"]
         .as_str()
         .map(Path::new)
         .filter(|p| p.is_absolute());
     for source in sources {
-        if let Some(local) = library_relative(&source.lib_dir, exe, exe) {
+        if let Some(local) = library_relative(&comparison_path(&source.lib_dir), exe, exe) {
             source.index_dir = Some(if let Some(old) = legacy {
                 let mut label = old.to_owned();
                 for part in local.components() {
@@ -324,6 +348,42 @@ mod tests {
         assert!(!paths(&mut cfg, &exe));
         cfg["kindlingPath"] = "kindling".into();
         assert!(!paths(&mut cfg, &exe));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_portable_paths_expand_existing_parents_for_missing_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("Мои книги");
+        let exe = base.join("inpx-web");
+        let library = base.join("LibFlib");
+        fs::create_dir_all(&exe).unwrap();
+        fs::create_dir(&library).unwrap();
+        let alias = exe.canonicalize().unwrap();
+        let mut config = json!({
+            "libDir": library,
+            "tempDir": exe.join("work/tmp"),
+            "kindlingPath": exe.join("kindling.exe"),
+            "converterPaths": {"fbc":exe.join("bin/fbc.exe")},
+            "inpxFilterFile":alias.join("filters/test.json")
+        });
+        assert!(paths(&mut config, &alias));
+        for (field, expected) in [
+            ("libDir", "../LibFlib"),
+            ("tempDir", "work/tmp"),
+            ("kindlingPath", "./kindling.exe"),
+            ("inpxFilterFile", "filters/test.json"),
+        ] {
+            assert_eq!(
+                Path::new(config[field].as_str().unwrap()),
+                Path::new(expected)
+            );
+        }
+        assert_eq!(
+            Path::new(config["converterPaths"]["fbc"].as_str().unwrap()),
+            Path::new("bin/fbc.exe")
+        );
+        assert!(!paths(&mut config, &exe));
     }
 
     #[test]

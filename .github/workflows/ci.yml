@@ -23,6 +23,10 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.browser_only }}
     uses: ./.github/workflows/linux-x86.yml
 
+  windows-x86:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.browser_only }}
+    uses: ./.github/workflows/windows-x86.yml
+
   rust-catalog:
     name: Rust reader and catalog
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.browser_only }}

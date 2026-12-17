@@ -111,6 +111,8 @@ pub use jemba::{build_book_table, build_index_table, build_number_index_table};
 pub use jemba_identity::read_book_identities;
 pub use lookup::{LookupIndex, LookupRequest, build_lookup, build_lookup_with_cache, seal_lookup};
 pub use shelves::ShelfRequest;
+#[cfg(windows)]
+pub use startup_paths::realpath;
 pub use store::{BookStore, StoreResponse, build_store};
 pub use wide_search::seal_book_order;
 

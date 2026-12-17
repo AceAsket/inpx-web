@@ -125,26 +125,37 @@ async function testRustPrepackagingNeedsOnlyTheServerBinary() {
 async function testPortableAndX86Archives() {
     await temporary(async dir => {
         const dist = path.join(dir,'dist'), server = path.join(dir,'server');
-        const archive = path.join(dir,'fixture.zip');
         await fs.outputFile(path.join(dist,'tmp/public/index.html'),'<html></html>');
-        const header = Buffer.alloc(52);
-        header.set([0x7f,0x45,0x4c,0x46,1,1]);
-        header.writeUInt16LE(3,18);
-        await fs.outputFile(server,header);
-        for (const target of ['win','linux-x86-sse2']) {
+        const elf = Buffer.alloc(52);
+        elf.set([0x7f,0x45,0x4c,0x46,1,1]);
+        elf.writeUInt16LE(3,18);
+        const pe = Buffer.alloc(128);
+        pe.write('MZ');
+        pe.writeUInt32LE(64,0x3c);
+        pe.write('PE',64);
+        pe.writeUInt16LE(0x14c,68);
+        pe.writeUInt16LE(0x10b,88);
+        const options = {windowsHide:true, env:{...process.env,INPX_BUILD_DIST_DIR:dist,INPX_RUST_SERVER_BINARY:server}};
+        for (const target of ['win','linux-x86-sse2','win-x86-sse2']) {
             const source = path.join(dist,target);
-            execFileSync(process.execPath,[path.resolve(__dirname,'../build/prepkg.js'),target,'--rust'],{
-                windowsHide:true, env:{...process.env,INPX_BUILD_DIST_DIR:dist,INPX_RUST_SERVER_BINARY:server},
-            });
-            await createReleaseArchive(source,archive,target);
+            const label = target === 'win' ? 'win' : target + '-experimental';
+            const archive = path.join(dist,'release',`inpx-web-${require('../package.json').version}-${label}.zip`);
+            await fs.outputFile(server,target === 'linux-x86-sse2' ? elf : pe);
+            execFileSync(process.execPath,[path.resolve(__dirname,'../build/prepkg.js'),target,'--rust'],options);
+            execFileSync(process.execPath,[path.resolve(__dirname,'../build/release.js'),target,'--application-only'],options);
             await checkArchivePermissions(archive,target,false,true);
-            if (target === 'win') {
-                assert(!await fs.pathExists(path.join(source,'start-portable.bat')));
-            } else {
-                header[4] = 2;
-                await fs.writeFile(path.join(source,'inpx-web'),header);
+            assert(!await fs.pathExists(path.join(source,'start-portable.bat')));
+            if (target === 'linux-x86-sse2') {
+                elf[4] = 2;
+                await fs.writeFile(path.join(source,'inpx-web'),elf);
                 await createReleaseArchive(source,archive,target);
                 await assert.rejects(checkArchivePermissions(archive,target,false,true),/ELF32/);
+            } else if (target === 'win-x86-sse2') {
+                pe.writeUInt16LE(0x8664,68);
+                pe.writeUInt16LE(0x20b,88);
+                await fs.writeFile(path.join(source,'inpx-web.exe'),pe);
+                await createReleaseArchive(source,archive,target);
+                await assert.rejects(checkArchivePermissions(archive,target,false,true),/I386/);
             }
         }
     });

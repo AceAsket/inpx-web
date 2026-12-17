@@ -1227,7 +1227,7 @@ docker build --build-arg INPX_SERVER_RUNTIME=rust --target runtime-calibre -t in
 
 #### Linux x86 с SSE2
 
-Экспериментальный ZIP `inpx-web-<версия>-linux-x86-sse2.zip` содержит статический сервер i686 с musl, веб-интерфейс и читалку. Для работы нужны 32-битные приложения x86 и поддержка SSE2. Проверить флаг процессора можно командой `grep -w -m1 sse2 /proc/cpuinfo`. Системные Node.js и glibc серверу не требуются.
+Экспериментальный ZIP `inpx-web-<версия>-linux-x86-sse2-experimental.zip` содержит статический сервер i686 с musl, веб-интерфейс и читалку. Для работы нужны 32-битные приложения x86 и поддержка SSE2. Проверить флаг процессора можно командой `grep -w -m1 sse2 /proc/cpuinfo`. Системные Node.js и glibc серверу не требуются.
 
 Распакуйте ZIP целиком и запустите `./inpx-web --lib-dir=/srv/books --inpx=/srv/books/library.inpx`. У 32-битного процесса ограничено адресное пространство. Для большой библиотеки включите Low Memory и начните с бережного режима. Внешние fb2cng, Kindling, MuPDF и djxl в архив не входят. Для конвертации, требующей внешних программ, нужны совместимые утилиты на самом компьютере.
 
@@ -1240,10 +1240,31 @@ docker buildx build --target rust-linux-x86-standalone --output "type=local,dest
 export INPX_RUST_SERVER_BINARY="$INPX_BUILD_DIST_DIR/tools/inpx-server"
 npm run build:rust -- linux-x86-sse2
 node build/release.js linux-x86-sse2 --application-only
-node scripts/release-archive-smoke-test.js linux-x86-sse2 "$INPX_BUILD_DIST_DIR"/release/*-linux-x86-sse2.zip --rust --application-only
+node scripts/release-archive-smoke-test.js linux-x86-sse2 "$INPX_BUILD_DIST_DIR"/release/*-linux-x86-sse2-experimental.zip --rust --application-only
 ```
 
 Для последней команды нужны `unzip`, `readelf` и возможность запуска 32-битных программ. В CI стадия `rust-linux-x86-ci` дополнительно выдаёт тестовый `qemu-i386` из Debian Trixie. Для повторной проверки укажите путь к нему в `INPX_SMOKE_QEMU_I386`. На QEMU 7.2.22 при возврате из обработчика SIGTERM воспроизводилась подмена данных потока. Под QEMU 10.0.13 и при прямом запуске проверка проходит. Тест требует завершения сервера с кодом 0.
+
+#### Windows x86 с SSE2
+
+Экспериментальный ZIP `inpx-web-<версия>-win-x86-sse2-experimental.zip` предназначен для 32-битной Windows с поддержкой SSE2. Распакуйте его целиком и запустите `inpx-web.exe`. Для переносной библиотеки используйте [start-portable.cmd](./README.md#портативный-режим-на-внешнем-диске). В архив входят сервер, веб-интерфейс и читалка. Отдельного установщика и внешних конвертеров для x86 нет. На больших библиотеках включите Low Memory и бережный режим.
+
+В CI сервер запускается через WOW64 на Windows x64. Совместимость с устаревшими выпусками Windows на физическом 32-битном компьютере не проверена.
+
+Для самостоятельной сборки откройте **x64 Native Tools Command Prompt for VS 2022** с компонентами C++ для x86 и x64. Нужны Rust через rustup, Node.js 24, NASM и LLVM с `libclang.dll`. Если LLVM установлен в другой каталог, измените `LIBCLANG_PATH`.
+
+```bat
+npm ci --ignore-scripts
+rustup toolchain install 1.100.0 --profile minimal --target i686-pc-windows-msvc
+set "LIBCLANG_PATH=C:\Program Files\LLVM\bin"
+set "CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static"
+cargo +1.100.0 build --manifest-path rust/Cargo.toml --locked --release --target i686-pc-windows-msvc -p inpx-server
+set "INPX_BUILD_DIST_DIR=%CD%\dist\rust-win-x86"
+set "INPX_RUST_SERVER_BINARY=%CD%\rust\target\i686-pc-windows-msvc\release\inpx-server.exe"
+npm run build:rust -- win-x86-sse2
+node build/release.js win-x86-sse2 --application-only
+for %F in ("%INPX_BUILD_DIST_DIR%\release\*-win-x86-sse2-experimental.zip") do node scripts/release-archive-smoke-test.js win-x86-sse2 "%~fF" --rust --application-only
+```
 
 <a id="native_run" />
 

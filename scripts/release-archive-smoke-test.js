@@ -2,9 +2,30 @@ const assert = require('assert/strict');
 const fs = require('fs-extra');
 const path = require('path');
 const os = require('os');
-const {execFileSync} = require('child_process');
+const {execFileSync, spawn} = require('child_process');
 const StreamZip = require('node-stream-zip');
-const {executableNames,rustProgramEntry} = require('../build/release-archive');
+const {executableNames,rustProgramEntry,isWindows,experimentalTargets} = require('../build/release-archive');
+
+async function checkExperimentalArchive(zip, entries, target) {
+    const windows = isWindows(target);
+    const [program] = executableNames(target,false);
+    const files = ['bin/LICENSE.quickjs','bin/public.json',program,'readme.html'];
+    if (windows) files.push('start-portable.cmd');
+    assert.deepEqual(Object.keys(entries).filter(name=>!entries[name].isDirectory).sort(),files.sort());
+    assert(entries['bin/LICENSE.quickjs'].size, 'Missing QuickJS license');
+    // Both build runners are x64. Reject the host executable even if it runs.
+    const binary = await zip.entryData(program);
+    if (windows) {
+        assert.equal(binary.toString('ascii',0,2),'MZ','Expected a Windows executable');
+        const pe = binary.readUInt32LE(0x3c);
+        assert.equal(binary.readUInt32LE(pe),0x4550,'Expected PE signature');
+        assert.equal(binary.readUInt16LE(pe+4),0x14c,'Expected IMAGE_FILE_MACHINE_I386');
+        assert.equal(binary.readUInt16LE(pe+24),0x10b,'Expected PE32');
+    } else {
+        assert.equal(binary.subarray(0,6).toString('hex'),'7f454c460101','Expected little-endian ELF32');
+        assert.equal(binary.readUInt16LE(18),3,'Expected EM_386');
+    }
+}
 
 async function checkArchivePermissions(archive, target, converters = true, rust = false, classic = false) {
     const zip = new StreamZip.async({file:archive});
@@ -21,25 +42,19 @@ async function checkArchivePermissions(archive, target, converters = true, rust 
             const required = process.env[program==='server' ? 'INPX_SMOKE_REQUIRE_RUST_HTTP' : 'INPX_SMOKE_REQUIRE_RUST_CATALOG']==='true';
             if (required || entries[name]) {
                 assert(entries[name] && !entries[name].isDirectory,`Missing Rust executable: ${name}`);
-                if (target !== 'win') assert.equal((entries[name].attr >>> 16) & 0o7777,0o755);
+                if (!isWindows(target)) assert.equal((entries[name].attr >>> 16) & 0o7777,0o755);
             }
         }
         if (rust) {
             assert(entries['bin/public.json'] && !entries['bin/public.json'].isDirectory,'Missing packaged web application');
-            if (target === 'win') {
+            if (isWindows(target)) {
                 assert(entries['start-portable.cmd']?.size, 'Missing start-portable.cmd');
                 const launcher = (await zip.entryData('start-portable.cmd')).toString('utf8');
                 assert(launcher.includes('"%~dps0inpx-web.exe" --portable %*\r\n'), 'Invalid portable launcher');
             }
-            if (target === 'linux-x86-sse2') {
+            if (experimentalTargets.includes(target)) {
                 assert(!converters, 'The x86 archive is application-only');
-                assert(entries['bin/LICENSE.quickjs']?.size, 'Missing QuickJS license');
-                assert.deepEqual(Object.keys(entries).filter(name=>!entries[name].isDirectory).sort(),
-                    ['bin/LICENSE.quickjs','bin/public.json','inpx-web','readme.html']);
-                // Guard against accidentally packaging the x64 host compiler output.
-                const elf = await zip.entryData('inpx-web');
-                assert.equal(elf.subarray(0,6).toString('hex'),'7f454c460101','Expected little-endian ELF32');
-                assert.equal(elf.readUInt16LE(18),3,'Expected EM_386');
+                await checkExperimentalArchive(zip,entries,target);
             }
             assert(!Object.keys(entries).some(name=>/\.(?:node|wasm)$|(?:^|\/)node(?:\.exe)?$/i.test(name)),
                 'Rust archive must not contain Node runtimes, addons or its authentication module');
@@ -57,7 +72,7 @@ async function checkArchivePermissions(archive, target, converters = true, rust 
         for (const name of executableNames(target, converters)) {
             assert(entries[name] && !entries[name].isDirectory, `Missing release executable: ${name}`);
             assert(entries[name].size > 0, `Empty release executable: ${name}`);
-            if (target !== 'win')
+            if (!isWindows(target))
                 assert.equal((entries[name].attr >>> 16) & 0o7777, 0o755, `ZIP must store mode 755 for ${name}`);
         }
     } finally { await zip.close(); }
@@ -76,20 +91,56 @@ async function extractArchive(archive, directory) {
     } else execFileSync('unzip', ['-q', path.resolve(archive), '-d', directory], {stdio:'inherit'});
 }
 
+// Run the actual launcher: --version exits before portable paths are processed.
+async function checkWindowsPortable(directory) {
+    const {fixture, waitFor} = require('./rust-events-tests');
+    const {unusedPort} = require('./binary-smoke-test');
+    const library = path.join(path.dirname(directory), 'LibFlib');
+    await fixture(library, 1);
+    const port = await unusedPort();
+    const command = 'start-portable.cmd --host=127.0.0.1 --port=' + port +
+        ' --lib-dir="%TEST_LIBRARY%" --inpx="%TEST_LIBRARY%\\events.inpx"';
+    const child = spawn(process.env.ComSpec || 'cmd.exe', ['/d','/v:off','/c',command], {
+        cwd:directory, windowsVerbatimArguments:true, windowsHide:true, stdio:['ignore','pipe','pipe'],
+        env:{...process.env, TEST_LIBRARY:library, INPX_ADMIN_PASSWORD:'portable-test-fixture'},
+    });
+    let output = '';
+    for (const stream of [child.stdout,child.stderr]) stream.on('data',data=>{output=(output+data).slice(-2000);});
+    const closed = new Promise(resolve=>child.once('close',resolve));
+    child.once('error',error=>{output=error.message;});
+    try {
+        const ready = await waitFor(async()=>{
+            if (child.exitCode !== null) throw Error(output);
+            return fetch('http://127.0.0.1:'+port+'/ready',{signal:AbortSignal.timeout(1000)})
+                .then(r=>r.json()).catch(()=>null);
+        },r=>r?.ready && r.recsLoaded===2,'portable launcher did not index the test library',1000);
+        assert.equal(ready.version,require('../package.json').version);
+        const config = await fs.readJson(path.join(directory,'.inpx-web','config.json'));
+        assert.equal(config.dataDir,'.inpx-web');
+        assert.equal(config.libDir,path.join('..','LibFlib'));
+        assert.equal(config.inpx,path.join('..','LibFlib','events.inpx'));
+        console.log('ok portable CMD with absolute library paths');
+    } finally {
+        if (child.pid && child.exitCode === null) {
+            const taskkill = path.join(process.env.SystemRoot,'System32','taskkill.exe');
+            execFileSync(taskkill,['/pid',String(child.pid),'/t','/f'],{windowsHide:true,stdio:'ignore',timeout:5000});
+        }
+        await closed;
+    }
+}
+
 async function main() {
     const [target, archive, ...options] = process.argv.slice(2);
     const converters = !options.includes('--application-only');
     const rust = options.includes('--rust');
     const names = executableNames(target, converters);
     await checkArchivePermissions(archive, target, converters, rust);
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-release-extracted-'));
+    const portable = rust && isWindows(target) && process.platform === 'win32';
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),portable ? 'Мои книги ' : 'inpx-release-extracted-')));
+    const directory = portable ? path.join(root,'inpx-web') : root;
     try {
         await extractArchive(archive, directory);
-        if (rust && target === 'win' && process.platform === 'win32') {
-            const version = execFileSync(process.env.ComSpec || 'cmd.exe', ['/d','/c','start-portable.cmd','--version'],
-                {cwd:directory, encoding:'utf8', windowsHide:true, timeout:15000});
-            assert.equal(version.trim(), 'inpx-web v' + require('../package.json').version);
-        }
+        if (portable) await checkWindowsPortable(directory);
         const bundledDjxl = target === 'linux' || target === 'linux-arm64';
         if (bundledDjxl) {
             const djxl = path.join(directory, 'bin', 'djxl');
@@ -111,7 +162,7 @@ async function main() {
             assert(WebAssembly.validate(await fs.readFile(authState)), 'Release must include a valid Rust authentication module');
         }
         for (const name of names) {
-            if (target !== 'win')
+            if (!isWindows(target))
                 assert.equal((await fs.stat(path.join(directory, name))).mode & 0o7777, 0o755, `Extracted mode: ${name}`);
         }
         const run = (script, args) => execFileSync(process.execPath, [path.join(__dirname, script), ...args], {stdio:'inherit', windowsHide:true});
@@ -124,7 +175,7 @@ async function main() {
             run('mobi-integration-tests.js', ['--fbc', path.join(directory, names[1]), '--kindling', path.join(directory, names[2])]);
         }
         console.log(`Release ZIP: stored/extracted permissions and real application${converters ? '/EPUB/MOBI' : ''} passed (${target})`);
-    } finally { await fs.remove(directory); }
+    } finally { await fs.remove(root); }
 }
 
 module.exports = {checkArchivePermissions, extractArchive};

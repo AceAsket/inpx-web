@@ -38,7 +38,7 @@ jobs:
           node build/release.js linux-x86-sse2 --application-only
       - name: Check the extracted archive and clean shutdown on both CPUs
         run: |
-          archive="$INPX_BUILD_DIST_DIR/release/inpx-web-$(node -p "require('./package.json').version")-linux-x86-sse2.zip"
+          archive="$INPX_BUILD_DIST_DIR/release/inpx-web-$(node -p "require('./package.json').version")-linux-x86-sse2-experimental.zip"
           test_zip=(node scripts/release-archive-smoke-test.js linux-x86-sse2 "$archive" --application-only --rust)
           "${test_zip[@]}"
           export INPX_SMOKE_QEMU_I386="$RUNNER_TEMP/x86-tools/qemu-i386"
@@ -47,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: inputs.upload
         with:
-          name: release-linux-x86-sse2
+          name: release-linux-x86-sse2-experimental
           path: ${{ runner.temp }}/inpx-x86/release/*.zip
           if-no-files-found: error
           retention-days: 3

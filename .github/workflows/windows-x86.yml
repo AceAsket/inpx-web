@@ -1,0 +1,71 @@
+name: Experimental Windows x86 SSE2
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      upload:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Windows x86 SSE2 (experimental)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: rustup toolchain install 1.100.0 --profile minimal --target i686-pc-windows-msvc
+      - name: Locate MSVC and LLVM and stage NASM for 32-bit AWS-LC
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC x86 tools missing' }
+          "VS_DEV_CMD=$vs\Common7\Tools\VsDevCmd.bat" >> $env:GITHUB_ENV
+          $llvm = Split-Path (Get-Command clang.exe).Source
+          if (!(Test-Path "$llvm\libclang.dll")) { throw 'libclang missing' }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          $zip = "$env:RUNNER_TEMP\nasm.zip"
+          Invoke-WebRequest 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6') { throw 'NASM SHA-256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\nasm-2.16.03" >> $env:GITHUB_PATH
+          "INPX_BUILD_DIST_DIR=$env:RUNNER_TEMP\inpx-x86" >> $env:GITHUB_ENV
+          "INPX_RUST_SERVER_BINARY=$PWD\rust\target\i686-pc-windows-msvc\release\inpx-server.exe" >> $env:GITHUB_ENV
+      - name: Cross-compile the server with the static Visual C++ runtime
+        shell: cmd
+        env:
+          CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          call "%VS_DEV_CMD%" -arch=x64 -host_arch=x64 || exit /b 1
+          cargo +1.100.0 build --manifest-path rust/Cargo.toml --locked --release --target i686-pc-windows-msvc -p inpx-server || exit /b 1
+          dumpbin /dependents "%INPX_RUST_SERVER_BINARY%" > "%RUNNER_TEMP%\imports.txt" || exit /b 1
+          findstr /i "vcruntime msvcp" "%RUNNER_TEMP%\imports.txt" && exit /b 1
+          exit /b 0
+      - run: npm run build:rust -- win-x86-sse2
+      - run: node build/release.js win-x86-sse2 --application-only
+      - name: Check PE32, portable launcher and real application under WOW64
+        shell: pwsh
+        run: |
+          $version = node -p "require('./package.json').version"
+          $zip = "$env:INPX_BUILD_DIST_DIR\release\inpx-web-$version-win-x86-sse2-experimental.zip"
+          node scripts/release-archive-smoke-test.js win-x86-sse2 $zip --rust --application-only
+      - uses: actions/upload-artifact@v6
+        if: inputs.upload
+        with:
+          name: release-win-x86-sse2-experimental
+          path: ${{ runner.temp }}/inpx-x86/release/*.zip
+          if-no-files-found: error
+          retention-days: 3

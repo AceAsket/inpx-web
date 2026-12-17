@@ -4,7 +4,7 @@ const yazl = require('yazl');
 
 const MarkdownIt = require('markdown-it');
 const {fileName: authStateFile} = require('../server/core/RustAuthState');
-const {executableNames, rustProgramEntry} = require('./release-archive');
+const {executableNames, rustProgramEntry, isWindows, experimentalTargets} = require('./release-archive');
 
 const args = process.argv.slice(2);
 const native = args.includes('--rust');
@@ -77,7 +77,7 @@ async function build() {
     if (!platform || args.filter(value => value !== '--rust').length !== 1)
         throw new Error('Usage: node build/prepkg.js <target> [--rust]');
     const [application] = executableNames(platform, false);
-    if (platform === 'linux-x86-sse2' && !native)
+    if (experimentalTargets.includes(platform) && !native)
         throw new Error('The experimental x86 package requires --rust');
 
     const rustTarget = process.env.CARGO_TARGET_DIR || path.resolve(__dirname,'../rust/target');
@@ -107,7 +107,7 @@ async function build() {
 
     await fs.emptyDir(outDir);
     await fs.ensureDir(path.join(outDir,'bin'));
-    if (native && platform === 'win') {
+    if (native && isWindows(platform)) {
         const launcher = await fs.readFile(path.join(__dirname, 'start-portable.cmd'), 'utf8');
         await fs.writeFile(path.join(outDir, 'start-portable.cmd'), launcher.replace(/\r?\n/g, '\r\n'));
     }
@@ -118,7 +118,7 @@ async function build() {
     for (const {source,entry} of programs) {
         const output = path.join(outDir,entry);
         await fs.copyFile(source,output);
-        if (platform!=='win') await fs.chmod(output,0o755);
+        if (!isWindows(platform)) await fs.chmod(output,0o755);
     }
     if (programs.length) {
         await fs.copyFile(path.resolve(__dirname, '../rust/catalog/LICENSE.quickjs'),

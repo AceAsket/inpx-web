@@ -2,11 +2,12 @@
 
 ARG NODE_IMAGE=node:24-bookworm-slim
 ARG RUNTIME_IMAGE=debian:bookworm-slim
+ARG RUST_VERSION=1.100.0
 ARG INPX_SERVER_RUNTIME=rust
 ARG FB2CNG_VERSION=v2.1.1
 ARG FB2CNG_ARCH=linux-amd64
 
-FROM rust:1.99.1-alpine3.23 AS kindling-build
+FROM rust:${RUST_VERSION}-alpine3.23 AS kindling-build
 
 RUN apk add --no-cache build-base nasm
 # Pinned upstream source and locked Rust dependencies; musl avoids a glibc
@@ -34,7 +35,7 @@ COPY shared/ebook.css shared/app-reset.html shared/NotificationInbox.js shared/r
 
 # Cross-build on amd64. Rust supplies the static musl CRT and libc. Use the
 # i386 musl headers for both bindgen and the C parts of the server.
-FROM rust:1.100.0-slim-trixie AS rust-x86-build
+FROM rust:${RUST_VERSION}-slim-trixie AS rust-x86-build
 RUN dpkg --add-architecture i386 \
     && sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
@@ -48,6 +49,7 @@ ENV CC_i686_unknown_linux_musl=i386-linux-musl-gcc \
     CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER=i686-linux-gnu-gcc \
     BINDGEN_EXTRA_CLANG_ARGS="--target=i686-unknown-linux-musl -isystem /usr/include/i386-linux-musl"
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo build --manifest-path rust/Cargo.toml --locked --target i686-unknown-linux-musl --release -p inpx-server
 
 FROM scratch AS rust-linux-x86-standalone
@@ -61,7 +63,7 @@ RUN apt-get install -y --no-install-recommends qemu-user
 FROM rust-linux-x86-standalone AS rust-linux-x86-ci
 COPY --from=rust-x86-emulator /usr/bin/qemu-i386 /
 
-FROM rust:1.99.1-alpine3.23 AS rust-server-build
+FROM rust:${RUST_VERSION}-alpine3.23 AS rust-server-build
 RUN apk add --no-cache build-base cmake nasm
 WORKDIR /src
 COPY --from=rust-source /src/ ./

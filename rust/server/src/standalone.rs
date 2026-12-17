@@ -266,6 +266,12 @@ pub(crate) async fn run(args: Args) -> Result<()> {
 
     let executable = std::env::current_exe()?;
     let exec_dir = executable.parent().ok_or("Missing executable directory")?;
+    // prepare() has already set the working directory using the launch path.
+    // Use the long name for new portable configuration and source labels.
+    #[cfg(windows)]
+    let portable_dir = args.portable.then(|| portable::comparison_path(exec_dir));
+    #[cfg(windows)]
+    let exec_dir = portable_dir.as_deref().unwrap_or(exec_dir);
     let default_data = args
         .nonempty("--data-dir")
         .or_else(|| args.nonempty("--app-dir"))
