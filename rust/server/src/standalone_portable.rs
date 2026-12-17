@@ -58,7 +58,10 @@ fn relative(path: &Path, base: &Path) -> Option<PathBuf> {
 // shares external. On Unix compare the device with the common ancestor
 // as well, so two sibling mount points don't become one portable library.
 fn library_relative(path: &Path, base: &Path, _exe: &Path) -> Option<PathBuf> {
-    if let Some(local) = relative(path, base) {
+    // On Unix even a single ".." can leave a mount point.
+    if let Some(local) = relative(path, base)
+        && (!cfg!(unix) || !local.starts_with(".."))
+    {
         return Some(local);
     }
     #[cfg(windows)]
@@ -321,6 +324,30 @@ mod tests {
         assert!(!paths(&mut cfg, &exe));
         cfg["kindlingPath"] = "kindling".into();
         assert!(!paths(&mut cfg, &exe));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sibling_libraries_must_share_the_device_with_their_parent() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("inpx-web");
+        let books = root.path().join("Books");
+        fs::create_dir(&exe).unwrap();
+        fs::create_dir(&books).unwrap();
+        assert_eq!(
+            library_relative(&books, &exe, &exe),
+            Some("../Books".into())
+        );
+
+        // A symlink lets the test exercise different devices without mounting a volume.
+        if fs::metadata("/dev").unwrap().dev() != root.path().metadata().unwrap().dev() {
+            let external = root.path().join("other-volume");
+            symlink("/dev", &external).unwrap();
+            assert_eq!(library_relative(&external, &exe, &exe), None);
+            assert_eq!(library_relative(&books, &external, &external), None);
+        }
     }
 
     #[test]
