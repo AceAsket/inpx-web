@@ -1,0 +1,53 @@
+name: Experimental Linux x86 SSE2
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      upload:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Linux x86 SSE2 (experimental)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Compile the static i686 server and get the test emulator
+        run: |
+          docker buildx build --target rust-linux-x86-ci --output "type=local,dest=$RUNNER_TEMP/x86-tools" .
+          echo "INPX_BUILD_DIST_DIR=$RUNNER_TEMP/inpx-x86" >> "$GITHUB_ENV"
+          echo "INPX_RUST_SERVER_BINARY=$RUNNER_TEMP/x86-tools/inpx-server" >> "$GITHUB_ENV"
+      - name: Package server and web client without external converters
+        run: |
+          npm run build:rust -- linux-x86-sse2
+          node build/release.js linux-x86-sse2 --application-only
+      - name: Check the extracted archive and clean shutdown on both CPUs
+        run: |
+          archive="$INPX_BUILD_DIST_DIR/release/inpx-web-$(node -p "require('./package.json').version")-linux-x86-sse2.zip"
+          test_zip=(node scripts/release-archive-smoke-test.js linux-x86-sse2 "$archive" --application-only --rust)
+          "${test_zip[@]}"
+          export INPX_SMOKE_QEMU_I386="$RUNNER_TEMP/x86-tools/qemu-i386"
+          "$INPX_SMOKE_QEMU_I386" --version
+          "${test_zip[@]}"
+      - uses: actions/upload-artifact@v6
+        if: inputs.upload
+        with:
+          name: release-linux-x86-sse2
+          path: ${{ runner.temp }}/inpx-x86/release/*.zip
+          if-no-files-found: error
+          retention-days: 3

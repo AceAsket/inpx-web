@@ -25,13 +25,46 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM scratch AS kindling-tools
 COPY --from=kindling-build /out/ /
 
-FROM rust:1.99.1-alpine3.23 AS rust-server-build
-RUN apk add --no-cache build-base cmake nasm
+FROM scratch AS rust-source
 WORKDIR /src
 COPY rust/ ./rust/
 COPY package.json ./
 COPY server/core/genres/genresText.js ./server/core/genres/
 COPY shared/ebook.css shared/app-reset.html shared/NotificationInbox.js shared/reading-goals.json shared/ui-preferences.json ./shared/
+
+# Cross-build on amd64. Rust supplies the static musl CRT and libc. Use the
+# i386 musl headers for both bindgen and the C parts of the server.
+FROM rust:1.100.0-slim-trixie AS rust-x86-build
+RUN dpkg --add-architecture i386 \
+    && sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gcc-i686-linux-gnu g++-i686-linux-gnu musl-dev:i386 libclang-dev cmake make nasm \
+    && rustup target add i686-unknown-linux-musl
+WORKDIR /src
+COPY --from=rust-source /src/ ./
+ENV CC_i686_unknown_linux_musl=i386-linux-musl-gcc \
+    CXX_i686_unknown_linux_musl=i686-linux-gnu-g++ \
+    CFLAGS_i686_unknown_linux_musl="-march=i686 -msse2 -mfpmath=sse" \
+    CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER=i686-linux-gnu-gcc \
+    BINDGEN_EXTRA_CLANG_ARGS="--target=i686-unknown-linux-musl -isystem /usr/include/i386-linux-musl"
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    cargo build --manifest-path rust/Cargo.toml --locked --target i686-unknown-linux-musl --release -p inpx-server
+
+FROM scratch AS rust-linux-x86-standalone
+COPY --from=rust-x86-build /src/rust/target/i686-unknown-linux-musl/release/inpx-server /
+
+# QEMU 7.2 can switch i386 thread-local storage on signal return. Keep
+# the Trixie emulator strictly in the CI output, outside the application.
+FROM rust-x86-build AS rust-x86-emulator
+RUN apt-get install -y --no-install-recommends qemu-user
+
+FROM rust-linux-x86-standalone AS rust-linux-x86-ci
+COPY --from=rust-x86-emulator /usr/bin/qemu-i386 /
+
+FROM rust:1.99.1-alpine3.23 AS rust-server-build
+RUN apk add --no-cache build-base cmake nasm
+WORKDIR /src
+COPY --from=rust-source /src/ ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo build --manifest-path rust/Cargo.toml --locked --release -p inpx-server

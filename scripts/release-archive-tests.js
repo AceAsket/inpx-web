@@ -78,6 +78,7 @@ async function testIncompleteStandaloneConverterBundlesAreRejected() {
             if (target.startsWith('linux')) files.push('bin/djxl', 'bin/djxl-licenses/LICENSE.jpeg-xl');
             if (target === 'win') files.push('bin/7za.exe', 'bin/djxl.exe', 'bin/dwebp.exe', 'vcruntime140.dll', 'bin/vcruntime140.dll');
             for (const name of files) await fs.outputFile(path.join(source, name), 'payload');
+            if (target === 'win') await fs.outputFile(path.join(source,'start-portable.cmd'),'"%~dps0inpx-web.exe" --portable %*\r\n');
             await createReleaseArchive(source, archive, target);
             await checkArchivePermissions(archive, target, true, true);
 
@@ -121,5 +122,33 @@ async function testRustPrepackagingNeedsOnlyTheServerBinary() {
     });
 }
 
+async function testPortableAndX86Archives() {
+    await temporary(async dir => {
+        const dist = path.join(dir,'dist'), server = path.join(dir,'server');
+        const archive = path.join(dir,'fixture.zip');
+        await fs.outputFile(path.join(dist,'tmp/public/index.html'),'<html></html>');
+        const header = Buffer.alloc(52);
+        header.set([0x7f,0x45,0x4c,0x46,1,1]);
+        header.writeUInt16LE(3,18);
+        await fs.outputFile(server,header);
+        for (const target of ['win','linux-x86-sse2']) {
+            const source = path.join(dist,target);
+            execFileSync(process.execPath,[path.resolve(__dirname,'../build/prepkg.js'),target,'--rust'],{
+                windowsHide:true, env:{...process.env,INPX_BUILD_DIST_DIR:dist,INPX_RUST_SERVER_BINARY:server},
+            });
+            await createReleaseArchive(source,archive,target);
+            await checkArchivePermissions(archive,target,false,true);
+            if (target === 'win') {
+                assert(!await fs.pathExists(path.join(source,'start-portable.bat')));
+            } else {
+                header[4] = 2;
+                await fs.writeFile(path.join(source,'inpx-web'),header);
+                await createReleaseArchive(source,archive,target);
+                await assert.rejects(checkArchivePermissions(archive,target,false,true),/ELF32/);
+            }
+        }
+    });
+}
+
 module.exports = [testReleaseZipPreservesExecutablesAfterNativeExtraction,testReleaseZipRejectsMissingOrNonExecutablePayload,
-    testIncompleteStandaloneConverterBundlesAreRejected, testRustPrepackagingNeedsOnlyTheServerBinary];
+    testIncompleteStandaloneConverterBundlesAreRejected, testRustPrepackagingNeedsOnlyTheServerBinary, testPortableAndX86Archives];

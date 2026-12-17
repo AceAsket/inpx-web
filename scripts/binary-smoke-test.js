@@ -322,6 +322,7 @@ async function main() {
     const dataVolume = rust && imageName ? `${containerName}-data` : null;
     let child;
     let exited;
+    let checkShutdown = false;
     let output = '';
     try {
         const nativeJxlCover = !rust && binary !== null && (!allowMissingNativeJxl
@@ -391,6 +392,10 @@ async function main() {
             delete env.INPX_MOBI_ENABLED;
             delete env.INPX_CONVERSION_FORMATS;
             delete env.INPX_KINDLING_PATH;
+        }
+        if (rust && binary && process.env.INPX_SMOKE_QEMU_I386) {
+            args.unshift('-cpu', 'qemu32,-pni', command);
+            command = path.resolve(process.env.INPX_SMOKE_QEMU_I386);
         }
         child = spawn(command, args, {cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
         exited = new Promise(resolve => {
@@ -484,6 +489,7 @@ async function main() {
                 adminPassword:'local-smoke-fixture',
                 firstSnippet:'Smoke text',secondSnippet:'Second paragraph for reader synchronization.',
             });
+            checkShutdown = binary && process.platform === 'linux';
             console.log('ok packaged Rust application and assets without a Node.js runtime');
             return;
         }
@@ -529,6 +535,10 @@ async function main() {
             try { await exited; } finally { clearTimeout(timer); }
         }
         await fs.rm(dir, {recursive:true, force:true, maxRetries:5, retryDelay:200});
+        if (checkShutdown) {
+            assert.equal(child.exitCode, 0, `Rust server failed to stop cleanly (${child.signalCode || child.exitCode}):\n${output}`);
+            console.log('ok clean SIGTERM shutdown');
+        }
     }
 }
 

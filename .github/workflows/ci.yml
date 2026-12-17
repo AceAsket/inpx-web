@@ -19,6 +19,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  linux-x86:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.browser_only }}
+    uses: ./.github/workflows/linux-x86.yml
+
   rust-catalog:
     name: Rust reader and catalog
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.browser_only }}

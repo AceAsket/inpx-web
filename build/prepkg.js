@@ -77,6 +77,8 @@ async function build() {
     if (!platform || args.filter(value => value !== '--rust').length !== 1)
         throw new Error('Usage: node build/prepkg.js <target> [--rust]');
     const [application] = executableNames(platform, false);
+    if (platform === 'linux-x86-sse2' && !native)
+        throw new Error('The experimental x86 package requires --rust');
 
     const rustTarget = process.env.CARGO_TARGET_DIR || path.resolve(__dirname,'../rust/target');
     const authState = process.env.INPX_RUST_AUTH_WASM || path.join(rustTarget,'wasm32-unknown-unknown/release',authStateFile);
@@ -106,8 +108,8 @@ async function build() {
     await fs.emptyDir(outDir);
     await fs.ensureDir(path.join(outDir,'bin'));
     if (native && platform === 'win') {
-        const launcher = await fs.readFile(path.join(__dirname, 'start-portable.bat'), 'utf8');
-        await fs.writeFile(path.join(outDir, 'start-portable.bat'), launcher.replace(/\r?\n/g, '\r\n'));
+        const launcher = await fs.readFile(path.join(__dirname, 'start-portable.cmd'), 'utf8');
+        await fs.writeFile(path.join(outDir, 'start-portable.cmd'), launcher.replace(/\r?\n/g, '\r\n'));
     }
     if (authBytes) {
         await bundleJxlDecoder();

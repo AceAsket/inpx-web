@@ -6,7 +6,7 @@ const {ZipFile} = require('yazl');
 const {fileName} = require('../server/core/RustPrograms');
 
 function executableNames(target, converters = true) {
-    if (!['linux', 'linux-arm64', 'macos', 'win'].includes(target))
+    if (!['linux', 'linux-arm64', 'linux-x86-sse2', 'macos', 'win'].includes(target))
         throw new Error(`Unknown release target: ${target}`);
     const suffix = target === 'win' ? '.exe' : '';
     const tools = ['fbc', 'kindling', 'mutool'];

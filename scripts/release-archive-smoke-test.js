@@ -26,6 +26,21 @@ async function checkArchivePermissions(archive, target, converters = true, rust 
         }
         if (rust) {
             assert(entries['bin/public.json'] && !entries['bin/public.json'].isDirectory,'Missing packaged web application');
+            if (target === 'win') {
+                assert(entries['start-portable.cmd']?.size, 'Missing start-portable.cmd');
+                const launcher = (await zip.entryData('start-portable.cmd')).toString('utf8');
+                assert(launcher.includes('"%~dps0inpx-web.exe" --portable %*\r\n'), 'Invalid portable launcher');
+            }
+            if (target === 'linux-x86-sse2') {
+                assert(!converters, 'The x86 archive is application-only');
+                assert(entries['bin/LICENSE.quickjs']?.size, 'Missing QuickJS license');
+                assert.deepEqual(Object.keys(entries).filter(name=>!entries[name].isDirectory).sort(),
+                    ['bin/LICENSE.quickjs','bin/public.json','inpx-web','readme.html']);
+                // Guard against accidentally packaging the x64 host compiler output.
+                const elf = await zip.entryData('inpx-web');
+                assert.equal(elf.subarray(0,6).toString('hex'),'7f454c460101','Expected little-endian ELF32');
+                assert.equal(elf.readUInt16LE(18),3,'Expected EM_386');
+            }
             assert(!Object.keys(entries).some(name=>/\.(?:node|wasm)$|(?:^|\/)node(?:\.exe)?$/i.test(name)),
                 'Rust archive must not contain Node runtimes, addons or its authentication module');
             if (converters) {
@@ -70,11 +85,19 @@ async function main() {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-release-extracted-'));
     try {
         await extractArchive(archive, directory);
-        if (target.startsWith('linux')) {
+        if (rust && target === 'win' && process.platform === 'win32') {
+            const version = execFileSync(process.env.ComSpec || 'cmd.exe', ['/d','/c','start-portable.cmd','--version'],
+                {cwd:directory, encoding:'utf8', windowsHide:true, timeout:15000});
+            assert.equal(version.trim(), 'inpx-web v' + require('../package.json').version);
+        }
+        const bundledDjxl = target === 'linux' || target === 'linux-arm64';
+        if (bundledDjxl) {
             const djxl = path.join(directory, 'bin', 'djxl');
             assert.equal((await fs.stat(djxl)).mode & 0o7777, 0o755);
             await fs.access(path.join(directory, 'bin', 'djxl-licenses', 'LICENSE.jpeg-xl'));
             execFileSync(djxl, ['--version'], {stdio:'inherit'});
+        }
+        if (target.startsWith('linux')) {
             const programs = rust ? [names[0]] : ['server','catalog','reader'].map(program => rustProgramEntry(target,program));
             for (const name of programs) {
                 const binary = path.join(directory,name);
@@ -93,7 +116,7 @@ async function main() {
         }
         const run = (script, args) => execFileSync(process.execPath, [path.join(__dirname, script), ...args], {stdio:'inherit', windowsHide:true});
         run('binary-smoke-test.js', [path.join(directory, names[0]), ...(!converters ? ['--allow-missing-native-jxl'] : []),
-            ...(rust && target.startsWith('linux') ? ['--bundled-djxl'] : []),
+            ...(rust && bundledDjxl ? ['--bundled-djxl'] : []),
             ...(rust ? ['--rust'] : []), ...(rust && converters ? ['--require-converters'] : [])]);
         if (converters) {
             run('standalone-pdf-test.js', [directory, ...(rust ? [] : ['--node'])]);

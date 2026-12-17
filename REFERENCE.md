@@ -1174,7 +1174,7 @@ npm run build:win-installer
 Для сборки версии с сервером на Rust используйте отдельный каталог сборки. Node.js
 используется для сборки и упаковки веб-интерфейса. Из распакованного архива
 сервер запускается командой `inpx-web` без установленного Node.js.
-При упаковке Linux ZIP скрипт скачивает официальный статический `djxl`. Для распаковки его архива GNU tar использует `lzip`.
+При упаковке Linux ZIP для x64 и ARM64 скрипт скачивает официальный статический `djxl`. Для распаковки его архива GNU tar использует `lzip`.
 
 ```sh
 export INPX_BUILD_DIST_DIR="$PWD/dist/rust-preview"
@@ -1225,6 +1225,26 @@ docker build --build-arg INPX_SERVER_RUNTIME=rust --target runtime-rust -t inpx-
 docker build --build-arg INPX_SERVER_RUNTIME=rust --target runtime-calibre -t inpx-web:rust-calibre .
 ```
 
+#### Linux x86 с SSE2
+
+Экспериментальный ZIP `inpx-web-<версия>-linux-x86-sse2.zip` содержит статический сервер i686 с musl, веб-интерфейс и читалку. Для работы нужны 32-битные приложения x86 и поддержка SSE2. Проверить флаг процессора можно командой `grep -w -m1 sse2 /proc/cpuinfo`. Системные Node.js и glibc серверу не требуются.
+
+Распакуйте ZIP целиком и запустите `./inpx-web --lib-dir=/srv/books --inpx=/srv/books/library.inpx`. У 32-битного процесса ограничено адресное пространство. Для большой библиотеки включите Low Memory и начните с бережного режима. Внешние fb2cng, Kindling, MuPDF и djxl в архив не входят. Для конвертации, требующей внешних программ, нужны совместимые утилиты на самом компьютере.
+
+На Linux x86-64 с Docker Buildx и Node.js 24 выполните эти команды из корня репозитория.
+
+```sh
+npm ci --ignore-scripts
+export INPX_BUILD_DIST_DIR="$PWD/dist/rust-x86"
+docker buildx build --target rust-linux-x86-standalone --output "type=local,dest=$INPX_BUILD_DIST_DIR/tools" .
+export INPX_RUST_SERVER_BINARY="$INPX_BUILD_DIST_DIR/tools/inpx-server"
+npm run build:rust -- linux-x86-sse2
+node build/release.js linux-x86-sse2 --application-only
+node scripts/release-archive-smoke-test.js linux-x86-sse2 "$INPX_BUILD_DIST_DIR"/release/*-linux-x86-sse2.zip --rust --application-only
+```
+
+Для последней команды нужны `unzip`, `readelf` и возможность запуска 32-битных программ. В CI стадия `rust-linux-x86-ci` дополнительно выдаёт тестовый `qemu-i386` из Debian Trixie. Для повторной проверки укажите путь к нему в `INPX_SMOKE_QEMU_I386`. На QEMU 7.2.22 при возврате из обработчика SIGTERM воспроизводилась подмена данных потока. Под QEMU 10.0.13 и при прямом запуске проверка проходит. Тест требует завершения сервера с кодом 0.
+
 <a id="native_run" />
 
 ### Локальный запуск через Node.js без Docker
@@ -1236,7 +1256,7 @@ docker build --build-arg INPX_SERVER_RUNTIME=rust --target runtime-calibre -t in
 * распакуйте архив в отдельную папку
 * положите рядом с ним `.inpx` и файлы библиотеки или укажите их через параметры
 * при необходимости задайте отдельный каталог данных через `--data-dir`
-* для готовых архивов дополнительные fb2cng-инструменты для `epub` / `epub3` / `kepub` / `kfx` / `azw3` / `azw8` вручную ставить не нужно: `fbc` лежит в каталоге `bin` рядом с приложением
+* для полных архивов дополнительные fb2cng-инструменты для `epub` / `epub3` / `kepub` / `kfx` / `azw3` / `azw8` вручную ставить не нужно. `fbc` лежит в каталоге `bin` рядом с приложением
 
 Примеры для готового Windows-бинарника:
 
