@@ -285,6 +285,11 @@ impl Access {
         run(&reader, &stamp)
     }
 
+    pub(crate) fn profile_changed(&self, access: &BrowserAccess) -> bool {
+        self.profile_stamp()
+            .is_ok_and(|stamp| stamp != access.stamp)
+    }
+
     fn profile_stamp(&self) -> inpx_catalog::Result<String> {
         Ok(self
             .profiles
@@ -412,12 +417,7 @@ impl Access {
         query: BrowserProfileRequest<'_>,
         run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<Value>,
     ) -> inpx_catalog::Result<Value> {
-        let (owner, stamp) = self.authorize_browser_profile(query, false)?;
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        run(&reader, &owner, &stamp)
+        self.with_reader_profile(query, false, run)
     }
 
     pub(super) fn backup<T>(
@@ -524,11 +524,22 @@ impl Access {
         query: BrowserProfileRequest<'_>,
         run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<T>,
     ) -> inpx_catalog::Result<T> {
-        let (owner, stamp) = self.authorize_browser_profile(query, true)?;
+        self.with_reader_profile(query, true, run)
+    }
+
+    fn with_reader_profile<T>(
+        &self,
+        query: BrowserProfileRequest<'_>,
+        personal: bool,
+        run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<T>,
+    ) -> inpx_catalog::Result<T> {
+        // Get the current authorization and stamp after waiting for any pending
+        // reader write. A settings save can replace the file while we queue.
         let reader = self
             .reader
             .lock()
             .map_err(|_| "Хранилище профилей недоступно")?;
+        let (owner, stamp) = self.authorize_browser_profile(query, personal)?;
         run(&reader, &owner, &stamp)
     }
 

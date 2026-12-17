@@ -104,6 +104,16 @@
             label="Тема читалки следует за приложением"
             @update:model-value="setFollowAppTheme"
         />
+        <div v-if="profile && sync.available" class="theme-panel__sync">
+            <q-toggle class="theme-panel__device" dense color="primary" :model-value="sync.local"
+                label="Использовать отдельные настройки на этом устройстве"
+                @update:model-value="root.api.uiSync.setLocal($event)" />
+            <small v-if="sync.error && !sync.local" role="status">
+                Синхронизация не удалась.
+                <button type="button" class="theme-panel__retry" @click="root.api.uiSync.flush()">Повторить</button>
+            </small>
+            <small v-else>{{ sync.local ? 'Оформление, каталог и витрина сохраняются в этом браузере для текущего адреса.' : 'Оформление, каталог и витрина синхронизируются с профилем.' }}</small>
+        </div>
     </div>
 </template>
 
@@ -124,6 +134,7 @@ const accentPresets = uiThemes.ACCENT_PRESETS;
 const densities = uiThemes.UI_DENSITIES;
 
 const settings = computed(() => store.state.settings || {});
+const sync = computed(() => store.state.uiSync);
 const profile = computed(() => {
     const config = store.state.config;
     return config.profileAuthorized && !config.currentUserProfile?.anonymousProfile ? config.currentUserProfile : null;
@@ -219,6 +230,8 @@ async function setFollowAppTheme(value) {
 </script>
 
 <style scoped>
+.theme-panel__sync small {display: block; color: var(--app-muted); line-height: 1.4; margin-top: 6px;}
+.theme-panel__retry {background: none; border: 0; color: var(--app-link); cursor: pointer; padding: 0; text-decoration: underline;}
 .theme-panel {display: flex; flex-direction: column; gap: 16px; min-width: 0;}
 .theme-panel--compact {gap: 13px;}
 .theme-panel__block {display: flex; flex-direction: column; gap: 8px; min-width: 0;}
@@ -246,7 +259,7 @@ async function setFollowAppTheme(value) {
 .accent-picker.is-active {border-color: var(--app-primary); box-shadow: 0 0 0 2px var(--app-primary);}
 .accent-picker__input {position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; border: 0; padding: 0;}
 .accent-picker__swatch {display: grid; place-items: center; width: 22px; height: 22px; border-radius: 999px;}
-.theme-panel__toggle {margin-top: 2px; font-size: 13px;}
+.theme-panel__toggle, .theme-panel__device {margin-top: 2px; font-size: 13px;}
 @media (max-width: 479px) {
     .theme-cards {grid-template-columns: repeat(2, minmax(0, 1fr));}
     .theme-segment__btn {font-size: 12px; gap: 4px; padding: 4px;}

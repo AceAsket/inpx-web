@@ -12,7 +12,7 @@ use crate::{Result, atomic_file, profile_decode, profile_snapshot, profile_totp,
 
 pub(crate) const CHANGED: &str = "Файл профилей изменился, повторите операцию";
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Account {
     pub(crate) id: String,
@@ -63,7 +63,7 @@ impl Account {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Policy {
     pub(crate) otp_required: bool,

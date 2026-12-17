@@ -1,6 +1,7 @@
 // initial state
 const state = {
     config: {},
+    uiSync: {available: false, local: false, error: false},
     settings: {
         accessToken: '',
         currentUserId: '',
@@ -66,6 +67,9 @@ const actions = {};
 
 // mutations
 const mutations = {
+    setUiSync(state, status) {
+        state.uiSync = status;
+    },
     setConfig(state, value) {
         state.config = value;
     },

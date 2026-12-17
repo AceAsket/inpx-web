@@ -222,7 +222,7 @@ pub enum LoginLookup {
 pub struct PreparedLogin {
     profile: Account,
     policy: Policy,
-    snapshot: Option<(PathBuf, crate::profile_store::Position)>,
+    snapshot: Option<PathBuf>,
     key_file: PathBuf,
     password: Secret,
     otp: Option<Secret>,
@@ -233,7 +233,7 @@ pub struct PreparedLogin {
 /// Result of unlocked cryptographic verification, ready to be committed to `Store`.
 pub struct VerifiedLogin {
     decision: Decision,
-    snapshot: Option<(PathBuf, crate::profile_store::Position)>,
+    snapshot: Option<(PathBuf, Account, Policy)>,
     patch: Option<CredentialPatch>,
 }
 
@@ -252,9 +252,7 @@ pub fn prepare_login(request: Request, store: &mut Store) -> Result<LoginLookup>
             Lookup::Legacy => return Ok(LoginLookup::Legacy),
             Lookup::Missing => return Ok(LoginLookup::Missing(MissingLogin(password))),
             Lookup::Changed => return Ok(LoginLookup::Changed),
-            Lookup::Found(account, policy, position) => {
-                (account.clone(), policy, Some((file, position)))
-            }
+            Lookup::Found(account, policy, _) => (account.clone(), policy, Some(file)),
         },
         Source::Profile { profile } => (profile.account, profile.profile_auth_policy, None),
     };
@@ -414,19 +412,29 @@ pub fn verify_prepared(
     };
     Ok(VerifiedLogin {
         decision: Decision::Accepted(Accepted {
-            user_id: profile.id,
+            user_id: profile.id.clone(),
             credential_version,
             patch: accepted_patch,
             device_grant,
         }),
-        snapshot,
+        snapshot: snapshot.map(|file| (file, profile, policy)),
         patch: store_patch,
     })
 }
 
-/// Phase 3 (fast, under store lock): verify file stamp and commit any credential upgrade.
+/// A settings write by another device can replace the file during password verification.
+/// Recheck the entire account (including OTP state and trusted devices) and policy,
+/// then use the current row and its stamp for the conditional credential update.
 pub fn finish_verified(verified: VerifiedLogin, store: &mut Store) -> Result<Decision> {
-    if let Some((file, position)) = verified.snapshot {
+    if let Some((file, original, policy)) = verified.snapshot {
+        let Lookup::Found(current, current_policy, position) =
+            store.lookup(&file, &original.login)?
+        else {
+            return Err(CHANGED.into());
+        };
+        if *current != original || current_policy != policy {
+            return Err(CHANGED.into());
+        }
         store.finish_login(&file, position, verified.patch.as_ref())?;
     }
     Ok(verified.decision)
@@ -458,4 +466,53 @@ pub fn authenticate_with_role_check(
     };
     let verified = verify_prepared(*prepared, attempts, permits)?;
     finish_verified(verified, store)
+}
+
+#[test]
+fn login_tolerates_concurrent_ui_writes_but_rejects_account_and_policy_changes() -> Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("reading-lists.json");
+    let mut data = json!({"version":5, "users":[
+        {"id":"admin","login":"admin","isAdmin":true,"passwordHash":"admin-hash","opdsEnabled":false,"opdsAuthEnabled":false},
+        {"id":"one","login":"reader","passwordHash":"original","name":"Reader"}
+    ]});
+    std::fs::write(&path, data.to_string())?;
+    let mut store = Store::default();
+    let Lookup::Found(original, policy, _) = store.lookup(&path, "reader")? else {
+        panic!("missing test profile");
+    };
+    let original = original.clone();
+    let verified = || VerifiedLogin {
+        decision: Decision::Accepted(Accepted {
+            user_id: original.id.clone(),
+            credential_version: credential_version(&original, policy, &original.password_hash),
+            patch: None,
+            device_grant: None,
+        }),
+        snapshot: Some((path.clone(), original.clone(), policy)),
+        patch: None,
+    };
+    data["users"][1]["uiPreferences"] = json!({"uiTheme":"sepia"});
+    std::fs::write(&path, data.to_string())?;
+    assert!(matches!(
+        finish_verified(verified(), &mut store)?,
+        Decision::Accepted(_)
+    ));
+    for (field, value) in [
+        ("passwordHash", json!("changed-password")),
+        ("blocked", json!(true)),
+        ("isAdmin", json!(true)),
+        ("otpRequired", json!(true)),
+        ("id", json!("another-reader")),
+    ] {
+        let mut changed = data.clone();
+        changed["users"][1][field] = value;
+        std::fs::write(&path, changed.to_string())?;
+        assert!(finish_verified(verified(), &mut store).is_err(), "{field}");
+    }
+    data["profileAuthPolicy"] = json!({"otpRequired":true});
+    std::fs::write(&path, data.to_string())?;
+    assert!(finish_verified(verified(), &mut store).is_err());
+    Ok(())
 }

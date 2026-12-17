@@ -11,7 +11,7 @@ const {unusedPort} = require('./binary-smoke-test');
 const {connect, signIn, title, password, waitFor, zip} = require('./rust-events-tests');
 
 async function fixtures(dir) {
-    const web = resolve('dist/tmp/public');
+    const web = resolve(require('../build/dist-dir'), 'tmp/public');
     const files = await fs.readdir(web, {recursive:true, withFileTypes:true});
     const entries = await Promise.all(files.filter(item => item.isFile()).map(async item => {
         const path = join(item.parentPath, item.name);
@@ -56,6 +56,7 @@ async function browserClient(browser, url, errors, checkGuest = false) {
         });
         server.onMessage(raw => {
             const event = JSON.parse(String(raw));
+            if (event.error?.includes('Файл профилей изменился')) errors.push(event.error);
             if (state.drop && event.type === 'client-event' && event.kind === 'reader') return;
             if (state.heldId != null && event.requestId === state.heldId && !event._rok) {
                 state.heldId = null;

@@ -37,6 +37,8 @@ import * as utils from '../../share/utils';
 import * as cryptoUtils from '../../share/cryptoUtils';
 import LockQueue from '../../../server/core/LockQueue';
 import {watchReaderEvents} from './readerEvents';
+import {createUiSync} from './uiSync';
+import uiThemes from '../../../shared/UiThemes';
 
 const webAppVersion = (typeof __INPX_WEB_VERSION__ !== 'undefined' ? __INPX_WEB_VERSION__ : '');
 
@@ -89,6 +91,7 @@ class Api {
     profileAccessToken = '';
     profileSigningOut = false;
     readerThemeSync = null;
+    uiSync = null;
     readerBookRequests = new Set();
     profileLoginPromise = null;
     _configFetchPromise = null;
@@ -98,7 +101,9 @@ class Api {
     created() {
         this.commit = this.$store.commit;
         this.lock = new LockQueue();
-
+        this.uiSync = createUiSync(this.$store, (userId, preferences, initialize, signal) =>
+            this.request({action:'update-ui-preferences', preferences, initialize}, 10,
+                {userId, signal, suppressProfileLogin:true, suppressAccessLogin:true}));
         this.loadSettings();
     }
 
@@ -116,6 +121,7 @@ class Api {
 
     beforeUnmount() {
         this.removeAccessObserver?.();
+        this.uiSync?.dispose();
     }
 
     async saveAdminAccess(access) {
@@ -237,6 +243,7 @@ class Api {
             this.loadSettings();
             const sync = this.readerThemeSync;
             const stamp = sync?.snapshot();
+            const uiStamp = this.uiSync?.snapshot();
             const owner = this.settings.currentUserId;
             let config = await this.getConfig();
             if (this.profileSigningOut || this.settings.currentUserId !== owner || sync !== this.readerThemeSync) return;
@@ -263,6 +270,7 @@ class Api {
             if (this.profileLoginPromise && loginWasRequired && !config.profileLoginRequired)
                 this.$root.stdDialog.dismissRequiredProfileLogin();
             if (config.profileLoginRequired && !config.profileAuthorized) {
+                this.uiSync?.leave();
                 this.accessGranted = false;
                 if (options.skipProfileLogin)
                     return;
@@ -287,6 +295,13 @@ class Api {
             const defaults = config.uiDefaults;
             if (!this.settings.defaultsSet && defaults && typeof defaults === 'object' && !Array.isArray(defaults))
                 this.commit('setSettings', {...defaults, defaultsSet:true});
+            this.uiSync?.connect(config, uiStamp);
+            // The router resolved a bare URL before the remote profile was available.
+            if (!this.accessGranted && this.$route?.redirectedFrom?.fullPath === '/') {
+                const settings = this.$store.state.settings;
+                const path = uiThemes.resolveStartPath(settings.startPage, settings.lastSection);
+                if (path !== this.$route.path) await this.$router.replace(path);
+            }
             this.accessGranted = true;
         } catch (e) {
             if (this.profileSigningOut) return;
@@ -1193,17 +1208,20 @@ class Api {
     }
 
     async logoutUserProfile() {
+        if (!this.profileSigningOut) await this.uiSync?.flush();
         return await this.request({action: 'logout-user-profile'}, 120);
     }
 
     async signOutProfile() {
         if (this.$store.state.config.profileBoundId)
             throw new Error('Профиль выбран через SSO. Для выхода завершите сеанс SSO.');
+        await this.uiSync?.flush();
         this.profileSigningOut = true;
         for (const controller of this.readerBookRequests)
             controller.abort(new Error('Выполняется выход из профиля'));
         try { await this.logoutUserProfile(); }
         catch (error) { this.profileSigningOut = false; throw error; }
+        this.uiSync?.leave();
         // Clear the stored credentials before settings watchers can restore them.
         this.writeStoredProfileSession('', '');
         this.currentUserId = 'default';

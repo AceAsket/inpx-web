@@ -33,7 +33,7 @@
                     <span>Общие ссылки<small>Активные временные ссылки на книги и полки</small></span>
                     <q-icon name="la la-angle-right" aria-hidden="true" />
                 </button>
-                <button type="button" @click="library.openSettings()"><q-icon name="la la-sliders-h" size="25px" /><span>Настройки библиотеки<small>{{ config.currentUserProfile?.isAdmin ? 'Каталог, источники и администрирование' : 'Каталог, карточки и подборки' }}</small></span><q-icon name="la la-angle-right" /></button>
+                <button type="button" @click="library.openSettings()"><q-icon name="la la-sliders-h" size="25px" /><span>Настройки библиотеки<small>{{ config.profileAuthorized && config.currentUserProfile?.isAdmin ? 'Каталог, источники и администрирование' : 'Каталог, карточки и подборки' }}</small></span><q-icon name="la la-angle-right" /></button>
             </section>
             <ShareLinksManagerDialog v-if="hasShareLinks" v-model="shareLinksOpen" />
             <DialogSurface v-if="hasReadingGoals" v-model="goalsOpen" variant="reading-goals">
@@ -67,11 +67,11 @@ async function openProfileSettings() {
     if (active.value && config.value.profileAuthorized) library.openProfiles('settings');
 }
 
-const name = computed(() => config.value.currentUserProfile?.name || 'Общий профиль');
+const name = computed(() => config.value.profileAuthorized ? config.value.currentUserProfile?.name || 'Мой профиль' : 'Гость');
 const genreBadge = computed(() => profileGenreFilter.badge(config.value.currentUserProfile?.genreFilter));
 const profileSubtitle = computed(() => {
     if (!config.value.profileAuthorized)
-        return genreBadge.value ? 'Общий профиль (фильтр жанров)' : 'Общий профиль';
+        return 'Вы не вошли в профиль';
     if (config.value.currentUserProfile?.isAdmin)
         return 'Администратор библиотеки';
     if (genreBadge.value?.kind === 'child')

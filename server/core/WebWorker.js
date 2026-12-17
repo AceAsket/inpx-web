@@ -3942,6 +3942,7 @@ class WebWorker {
                 opdsAuthEnabled: user.opdsAuthEnabled === true,
                 genreFilter: require('../../shared/ProfileGenreFilter').normalizeFilter(user.genreFilter, {isAdmin: !!user.isAdmin}),
                 overviewShelfLayout: profileAuthorized ? user.overviewShelfLayout || [] : [],
+                uiPreferences: profileAuthorized ? user.uiPreferences || {} : null,
                 readerPreferences: (profileAuthorized ? this.readingListStore.normalizeReaderPreferences(user.readerPreferences) : null),
                 currentReading: readingSummary.items,
                 currentReadingCount: readingSummary.count,
@@ -4345,6 +4346,14 @@ class WebWorker {
     async getReaderState(userId = '', bookUid = '') {
         this.checkMyState();
         return await this.readingListStore.getReaderState(userId, bookUid);
+    }
+
+    async updateUiPreferences(userId, token, patch, initialize) {
+        this.checkMyState();
+        return withFileTransaction(this.readingListStore.file, async() => {
+            const user = await this.personalLibraryUser(userId, token);
+            return {uiPreferences: await this.readingListStore.updateUiPreferences(user.id, patch, initialize)};
+        });
     }
 
     async updateReaderPreferences(userId = '', patch = {}) {

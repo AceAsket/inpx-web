@@ -1066,7 +1066,10 @@ async function testUserBackupExportsAndRestoresReaderState() {
             }],
         });
 
+        const ui = {uiTheme:'indigo',showDates:true};
+        await store.updateUiPreferences('reader-a',ui);
         const exported = await store.exportData('reader-a');
+        assert.deepStrictEqual(exported.user.uiPreferences,ui);
         assert.strictEqual(exported.version, 4);
         assert.strictEqual(exported.user.emailTo, 'reader@example.test');
         assert.strictEqual(exported.user.readerPreferences.theme, 'sepia');
@@ -1083,6 +1086,7 @@ async function testUserBackupExportsAndRestoresReaderState() {
 
         const restored = await store.exportData('reader-b');
         assert.strictEqual(restored.user.name, 'Reader B');
+        assert.deepStrictEqual(restored.user.uiPreferences,ui);
         assert.strictEqual(restored.user.telegramChatId, '12345');
         assert.strictEqual(restored.user.readerPreferences.fontFamily, 'sans');
         assert.strictEqual(restored.user.readerProgress['source:book:1'].sectionId, 'chapter-3');
@@ -1956,6 +1960,7 @@ const tests = [
     ...require('./rc13-io-tests'),
     ...require('./rc13-client-tests'),
     ...require('./reader-theme-sync-tests'),
+    ...require('./ui-sync-tests'),
     ...Object.values(require('./catalog-discovery-tests')),
     require('./backup-vault-tests').testEncryptedBackupPreviewRestoreAndRotation,
     ...Object.values(require('./telegram-bot-tests')),

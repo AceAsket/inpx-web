@@ -27,6 +27,7 @@ HTTP разрешён с предупреждением о передаче па
 | Feature | Контракт |
 | --- | --- |
 | `resumeSession` | `resume-user-profile {userId, profileAccessToken}` привязывает действительный токен к новой HTTP-cookie без пароля. Требуются CSRF и совпадение владельца. |
+| `uiPreferences` | После входа `get-config` возвращает `currentUserProfile.uiPreferences`. Команда `update-ui-preferences {preferences, initialize?}` сохраняет переданные поля и возвращает `uiPreferences`. При `initialize: true` заполняется только пустой профиль. См. [синхронизацию интерфейса](./inpx-reader-settings.md#синхронизация-интерфейса). |
 | `profileTotp` | `login-user-profile` принимает строку `otp` вместе с `login` и `password`. Верный пароль профиля с TOTP без кода возвращает `errorCode: "need_profile_otp"` и не выдаёт сессию. Клиент запрашивает шестизначный или резервный код и повторяет вход. Сохранённые приложения токены возобновляют сессию обычным способом, пока сервер считает их действительными. |
 | `readerEvents` | `subscribe-client-events` подписывает вошедший профиль. Событие `{type: "client-event", kind: "reader"|"audio", bookUid}` не содержит пользовательских данных. Оно не отправляется автору изменения, гостю, другому профилю или неподписанному старому клиенту. Отзыв токена закрывает подписку. CAS не меняется. |
 | `mobileHome` | `get-mobile-home {limit}` возвращает безопасные `profile`, `reading`, `lists`, `indexGeneration`; история ограничена 300. Подборки считаются отдельно. |

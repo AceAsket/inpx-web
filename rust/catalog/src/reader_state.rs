@@ -43,6 +43,8 @@ mod published;
 mod telegram;
 #[path = "reader_transfer.rs"]
 mod transfer;
+#[path = "ui_preferences.rs"]
+mod ui_preferences;
 pub use published::PublishedReading;
 pub(crate) use shelves::{FILTERS, normalize_filters, relative_date};
 pub use telegram::persist_telegram_offset;

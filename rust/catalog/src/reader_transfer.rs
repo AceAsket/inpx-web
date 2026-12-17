@@ -327,6 +327,7 @@ impl ReaderState {
             "emailAsZip":user["emailAsZip"]==true,"telegramAsZip":user["telegramAsZip"]==true,
             "opdsEnabled":user["opdsEnabled"]!=false,"opdsAuthEnabled":user["opdsAuthEnabled"]==true,
             "overviewShelfLayout":overview_layout(&user["overviewShelfLayout"]),
+            "uiPreferences":super::ui_preferences::normalize(&user["uiPreferences"]),
             "personalRecommendationsEnabled":user["personalRecommendationsEnabled"]!=false,
             "readingGoals":user["readingGoals"],"readerPreferences":preferences,"readerProgress":normalize_progress(&user["readerProgress"]),
             "readerBookmarks":bookmarks,"audioProgress":normalize_audio(&user["audioProgress"]),
@@ -551,6 +552,9 @@ fn import_settings(user: &mut Value, incoming: &Value) -> Result<()> {
     }
     if let Some(layout) = incoming.get("overviewShelfLayout") {
         user["overviewShelfLayout"] = overview_layout(layout);
+    }
+    if let Some(settings) = incoming.get("uiPreferences") {
+        user["uiPreferences"] = super::ui_preferences::normalize(settings);
     }
     for key in ["opdsEnabled", "personalRecommendationsEnabled"] {
         if let Some(value) = incoming.get(key) {

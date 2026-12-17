@@ -8,6 +8,7 @@ const trustedDevices = require('./ProfileTrustedDevices');
 const profileAuthPolicy = require('./ProfileAuthPolicy');
 const profileGenreFilter = require('../../shared/ProfileGenreFilter');
 const overviewShelves = require('../../shared/OverviewShelves');
+const uiPreferences = require('../../shared/UiPreferences');
 const bookFormats = require('../../shared/BookFormats');
 const {withFileTransaction} = require('./FilePersistence');
 const progressJournal = require('./ReaderProgressJournal');
@@ -805,6 +806,7 @@ class ReadingListStore {
         normalized.telegramAsZip = normalized.telegramAsZip === true;
         normalized.opdsEnabled = (normalized.opdsEnabled !== false);
         normalized.overviewShelfLayout = overviewShelves.normalize(normalized.overviewShelfLayout);
+        normalized.uiPreferences = uiPreferences.normalize(normalized.uiPreferences);
         normalized.personalRecommendationsEnabled = normalized.personalRecommendationsEnabled !== false;
         normalized.opdsAuthEnabled = (normalized.opdsAuthEnabled === true);
         const appPasswordHash = String(normalized.opdsAppPasswordHash || '');
@@ -1906,6 +1908,20 @@ class ReadingListStore {
         return target.libraryFollows;
     }
 
+    async updateUiPreferences(userId, patch, initialize) {
+        const data = await this.load();
+        const target = data.users.find(item => item.id === userId);
+        if (!target) throw new Error('Пользователь не найден');
+        const current = target.uiPreferences || {};
+        if (initialize && Object.keys(current).length) return current;
+        const changes = uiPreferences.normalize(patch);
+        if (!Object.keys(changes).some(key => changes[key] !== current[key])) return current;
+        target.uiPreferences = {...current, ...changes};
+        target.updatedAt = this.nowIso();
+        await this.save(data);
+        return target.uiPreferences;
+    }
+
     async updateReaderPreferences(userId = '', patch = {}) {
         const {data, user} = await this.resolveUser(userId);
         const target = data.users.find((item) => item.id === user.id);
@@ -2903,6 +2919,7 @@ class ReadingListStore {
                 telegramAsZip: user.telegramAsZip === true,
                 opdsEnabled: user.opdsEnabled,
                 overviewShelfLayout: overviewShelves.normalize(user.overviewShelfLayout),
+                uiPreferences: uiPreferences.normalize(user.uiPreferences),
                 personalRecommendationsEnabled: user.personalRecommendationsEnabled !== false,
                 opdsAuthEnabled: user.opdsAuthEnabled,
                 readerPreferences: await this.assets.inlinePreferences(user.id, this.normalizeReaderPreferences(user.readerPreferences)),
@@ -2961,6 +2978,8 @@ class ReadingListStore {
                 target.opdsEnabled = (incomingUser.opdsEnabled !== false);
             if (utilsHasProp(incomingUser, 'overviewShelfLayout'))
                 target.overviewShelfLayout = overviewShelves.normalize(incomingUser.overviewShelfLayout);
+            if (utilsHasProp(incomingUser, 'uiPreferences'))
+                target.uiPreferences = uiPreferences.normalize(incomingUser.uiPreferences);
             if (utilsHasProp(incomingUser, 'personalRecommendationsEnabled'))
                 target.personalRecommendationsEnabled = incomingUser.personalRecommendationsEnabled !== false;
             if (utilsHasProp(incomingUser, 'opdsAuthEnabled'))

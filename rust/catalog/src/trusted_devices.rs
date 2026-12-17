@@ -7,7 +7,7 @@ use crate::crypto_support::{KEY_BYTES, equal, hex, parse_hex, random};
 const MAX_DEVICES: usize = 10;
 const SECONDS_PER_DAY: u32 = 86_400;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Device {
     hash: String,

@@ -158,7 +158,7 @@ impl Socket {
         web_config.extend(json!({
             "name":NAME,"version":VERSION,"branch":"production","dbVersion":"15",
             "rootPathStatic":root,"freeAccess":free_access,
-            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","notificationInbox","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","catalogRandomBook","adminDashboard","adminBackupHttpUpload","adminBookUploadHttp","shareLinks","readerBookHttp","readerLazyImages"]},
+            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","notificationInbox","overviewPinnedShelves","overviewShelfLayout","uiPreferences","overviewRecommendations","separateExternalDiscovery","catalogSuggest","catalogRandomBook","adminDashboard","adminBackupHttpUpload","adminBookUploadHttp","shareLinks","readerBookHttp","readerLazyImages"]},
             "libraryProtocol":{"version":1,"features":["metadata","ratings"]},
             "opdsRoot":config["opds"]["root"].as_str().unwrap_or("/opds"),
             "extendedSearch":config["extendedSearch"]!=false,
@@ -360,6 +360,7 @@ impl Socket {
                 | "forget-hidden-book"
                 | "clear-reader-progress"
                 | "update-reader-preferences"
+                | "update-ui-preferences"
                 | "subscribe-client-events"
                 | "profile-totp-enrollment"
                 | "profile-totp"
@@ -449,7 +450,28 @@ impl Socket {
             .unwrap_or_default();
         let response = match action.as_str() {
             "test" => json!({"message":format!("{NAME} project is awesome")}),
-            "get-config" => self.config(state, &access, requested, connection_access, &request),
+            "get-config" => {
+                let config = self.config(state, &access, requested, connection_access, &request);
+                // Another device can publish a profile between authorization and reading
+                // its details. Refresh the whole authorization snapshot before retrying.
+                if config["profileAuthorized"] == true
+                    && config["currentUserProfile"]["uiPreferences"].is_null()
+                    && state.access.profile_changed(&access)
+                {
+                    match state
+                        .access
+                        .browser(browser, profile_request.token, admission)
+                    {
+                        Ok(fresh) => {
+                            self.config(state, &fresh, requested, connection_access, &request)
+                        }
+                        Err(Rejection::Blocked) => fault(BLOCKED_PROFILE),
+                        Err(_) => fault("need_profile_login"),
+                    }
+                } else {
+                    config
+                }
+            }
             "get-app-connection" => super::app_connection::options(state, connection_access),
             "get-worker-state" => worker_state(state, &access, text(&request, "workerId")),
             "get-user-profiles" => profiles(&access, requested),
@@ -958,6 +980,25 @@ impl Socket {
                     )
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
+            "update-ui-preferences" => {
+                let save = || {
+                    state
+                        .access
+                        .with_personal_profile(profile_request, |store, owner, stamp| {
+                            store.update_ui_preferences(
+                                owner,
+                                stamp,
+                                &request["preferences"],
+                                request["initialize"] == true,
+                            )
+                        })
+                };
+                let mut result = save();
+                if result.is_err() && state.access.profile_changed(&access) {
+                    result = save();
+                }
+                result.unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
             "update-reader-preferences" | "export-reading-lists" | "import-reading-lists" => state
                 .access
                 .with_profile(profile_request, |store, owner, stamp| {
@@ -1360,6 +1401,7 @@ impl Socket {
                     "emailAsZip",
                     "telegramAsZip",
                     "overviewShelfLayout",
+                    "uiPreferences",
                     "readerPreferences",
                 ] {
                     if let Some(value) = details.get(key) {
@@ -2347,6 +2389,7 @@ fn reader_change(action: &str) -> bool {
                 | "forget-hidden-book"
                 | "clear-reader-progress"
                 | "update-reader-preferences"
+                | "update-ui-preferences"
                 | "add-reader-bookmark"
                 | "update-reader-bookmark"
                 | "delete-reader-bookmark"

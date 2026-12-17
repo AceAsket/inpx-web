@@ -369,6 +369,8 @@ class WebSocketController {
                     await this.clearReaderProgress(req, ws); break;
                 case 'update-reader-preferences':
                     await this.updateReaderPreferences(req, ws); break;
+                case 'update-ui-preferences':
+                    this.send(await this.webWorker.updateUiPreferences(req.userId, req.profileAccessToken, req.preferences, req.initialize === true), req, ws); break;
                 case 'add-reader-bookmark':
                     await this.addReaderBookmark(req, ws); break;
                 case 'update-reader-bookmark':
@@ -584,6 +586,7 @@ class WebSocketController {
             'forget-hidden-book',
             'clear-reader-progress',
             'update-reader-preferences',
+            'update-ui-preferences',
             'add-reader-bookmark',
             'update-reader-bookmark',
             'delete-reader-bookmark',

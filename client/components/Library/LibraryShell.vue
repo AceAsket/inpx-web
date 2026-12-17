@@ -144,12 +144,13 @@ const commandPaletteVisible = ref(false), randomBookVisible = ref(false), random
 let detailRequest = 0;
 let genreRequest = null;
 let catalogOptions = null;
-const profileName = computed(() => config.value.currentUserProfile?.name || (config.value.profileAuthorized ? 'Мой профиль' : 'Общий профиль'));
+const profileName = computed(() => config.value.profileAuthorized ? config.value.currentUserProfile?.name || 'Мой профиль' : 'Гость');
 const profileBadge = computed(() => profileGenreFilter.badge(config.value.currentUserProfile?.genreFilter));
 const profileSubtitle = computed(() => {
+    if (!config.value.profileAuthorized) return 'Вы не вошли в профиль';
     if (profileBadge.value?.kind === 'child') return 'Детский профиль';
     if (profileBadge.value) return 'Фильтр жанров';
-    return config.value.profileAuthorized ? 'Личная библиотека' : 'Общая библиотека';
+    return 'Личная библиотека';
 });
 const collection = computed(() => String(config.value.dbConfig?.inpxInfo?.collection || 'Ваша библиотека').split('\n')[0]);
 const activeSection = computed(() => route.path === '/overview' ? 'overview' : route.path === '/my-books' ? 'books' : route.path === '/profile' ? 'profile' : 'catalog');
@@ -220,7 +221,12 @@ watch([() => config.value.profileAuthorized, () => config.value.clientApi?.featu
     if (!authorized || !api || api.profileSigningOut || (selected && selected !== userId)) return;
     const sync = userId && !anonymous ? createReaderThemeSync(userId,
         config.value.currentUserProfile.readerPreferences?.followAppTheme,
-        (id, signal) => api.getConfig(id, {signal, suppressProfileLogin:true, suppressAccessLogin:true}),
+        async(id, signal) => {
+            const stamp = api.uiSync?.snapshot();
+            const config = await api.getConfig(id, {signal, suppressProfileLogin:true, suppressAccessLogin:true});
+            if (!signal.aborted) api.uiSync?.receive(config, stamp);
+            return config;
+        },
         value => store.commit('setProfileFollowAppTheme', {userId, value})) : null;
     api.readerThemeSync = sync;
     const resume = () => {if (!document.hidden) sync?.refresh();};
