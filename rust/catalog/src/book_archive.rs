@@ -4,8 +4,8 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 mod solid_isbn;
 thread_local! { static LARGE_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -37,7 +37,17 @@ const LOW_MEMORY_SEVEN_ZIP_KIB: usize = 16 * 1024;
 // Flibusta uses PPMd with a 256 MiB model. Only one high-memory decoder
 // may run at once, while ordinary archive reads remain independent.
 const LARGE_DECODER_KIB: usize = 256 * 1024;
-static LARGE_DECODER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LARGE_DECODER: Mutex<()> = Mutex::new(());
+
+// This mutex is only a permit. A failed decoder leaves no shared state to repair.
+fn try_decoder_permit(lock: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 static LOW_MEMORY_MODE: AtomicBool = AtomicBool::new(false);
 // Exercise the real fallback with the tiny PPMd fixture, without changing
 // other tests' thresholds or allocating hundreds of MiB in CI.
@@ -1434,7 +1444,7 @@ impl SevenZip {
                         if !ppmd {
                             return Ok(());
                         }
-                        let Ok(permit) = LARGE_DECODER.try_lock() else {
+                        let Some(permit) = try_decoder_permit(&LARGE_DECODER) else {
                             return Ok(());
                         };
                         permit
@@ -1592,6 +1602,20 @@ mod tests {
         let invalid = dir.path().join("file");
         fs::write(&invalid, b"").unwrap();
         assert!(stage(Some(&invalid)).is_err());
+    }
+
+    #[test]
+    fn optional_preview_can_reuse_a_poisoned_decoder_permit() {
+        let lock = Mutex::new(());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("decoder failed");
+        });
+        assert!(lock.is_poisoned());
+        let permit = try_decoder_permit(&lock).unwrap();
+        assert!(try_decoder_permit(&lock).is_none());
+        drop(permit);
+        assert!(try_decoder_permit(&lock).is_some());
     }
 
     #[test]

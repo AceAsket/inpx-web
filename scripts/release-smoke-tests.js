@@ -762,6 +762,17 @@ async function testAppCacheRecoveryBootstrapAndRoute() {
     });
 }
 
+async function testOpdsTimeoutConfigFallbackAndValidation() {
+    for (const ms of [null, 99, 30001, '4000', 123.5]) {
+        const opds = {listAnnotationsTimeoutMs:ms};
+        const worker = makeWorker({opds});
+        assert.strictEqual(worker.getAdminOpdsConfig().listAnnotationsTimeoutMs, 4000);
+        assert.throws(() => worker.normalizeAdminOpdsPatch(opds), RangeError);
+        assert.throws(() => worker.normalizeImportedAdminSettings({settings:{opds}}), RangeError);
+        assert.strictEqual(worker.normalizeAdminOpdsPatch({listAnnotationsTimeoutMs:250}).listAnnotationsTimeoutMs, 250);
+    }
+}
+
 async function testAdminSettingsRestoreKeepsSecrets() {
     const worker = makeWorker({
         opds: {
@@ -2020,6 +2031,7 @@ const tests = [
     testReaderImageDataUrlsAreValidated,
     testConvertedBookFileNames,
     testFb2cngConfigAndConversionCache,
+    testOpdsTimeoutConfigFallbackAndValidation,
     testAdminSettingsRestoreKeepsSecrets,
     testAdminBackupArchiveAndDownload,
     testUserBackupExportsAndRestoresReaderState,

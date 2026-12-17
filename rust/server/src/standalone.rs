@@ -1402,7 +1402,6 @@ impl State {
                 Err(_) => return Ok(error(StatusCode::INTERNAL_SERVER_ERROR)),
             };
             let state = self.clone();
-            let hint_deadline = Instant::now() + OPDS_LIST_AUX_BUDGET;
             let previews = list_previews(
                 &self.opds_list_workers,
                 timeout,
@@ -1437,8 +1436,10 @@ impl State {
                         },
                         emit,
                     );
-                    // Yield to queued previews before borrowing the last
-                    // archive slot. Cover hints share the list deadline.
+                    // Give cover checks up to 250 ms after preview extraction,
+                    // using only the time and slots still available for this page.
+                    let hint_deadline =
+                        (Instant::now() + OPDS_LIST_AUX_BUDGET).min(limits.deadline.unwrap());
                     if !limits.stopped()
                         && Instant::now() < hint_deadline
                         && let Some(_slot) = state.socket.previews.try_take()

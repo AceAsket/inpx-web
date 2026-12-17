@@ -209,7 +209,7 @@ async function testAlReaderXInlinePreview() {
     const req = value.request('series', {series:'=' + value.book.series, user:'reader'});
     req.opdsUser = {id:'reader'};
     // Disabled globally: no client loads list annotations regardless of User-Agent.
-    page.config.opds = {...page.config.opds, listAnnotations:false};
+    page.config.opds = {...page.config.opds, listAnnotations:false, listAnnotationsTimeoutMs:null};
     const disabled = readXml(await page.body({...req, headers:{'user-agent':'AlReaderX'}}));
     assert.strictEqual(calls.length, 0);
     const disabledBook = disabled.$$array('feed/entry').find(entry => entry.text('/id') === 'one');

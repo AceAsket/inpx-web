@@ -46,9 +46,9 @@ async function prepare(content, req, page) {
 
     const restriction = await page.getRestriction(req);
     const {genreMap} = await page.getGenres(restriction);
-    const deadline = performance.now() + listTimeoutMs(page.config?.opds?.listAnnotationsTimeoutMs);
     let load = page.config?.opds?.listAnnotations !== false && !page.webWorker.remoteLib
         && typeof page.webWorker.getBookPreview === 'function';
+    const deadline = load ? performance.now() + listTimeoutMs(page.config?.opds?.listAnnotationsTimeoutMs) : 0;
     const result = [];
     for (const entry of entries) {
         const book = entry[bookRecord];
@@ -59,7 +59,7 @@ async function prepare(content, req, page) {
         if (!profileGenres.allowsBook(restriction, book)) continue;
         let annotation = '';
         let issued = year(book.publishedYear) || year(book.year);
-        const remaining = deadline - performance.now();
+        const remaining = load ? deadline - performance.now() : 0;
         if (load && /^(fb2|epub)$/i.test(book.ext) && !(req.socket?.destroyed ?? req.destroyed) && remaining > 0) {
             try {
                 const response = await previewUntil(() => page.webWorker.getBookPreview(entry.id, restriction),

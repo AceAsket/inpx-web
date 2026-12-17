@@ -5,7 +5,10 @@ const defaultListTimeoutMs = 4000;
 function validListTimeoutMs(ms) {
     return Number.isInteger(ms) && ms >= 100 && ms <= 30000;
 }
-function listTimeoutMs(ms = defaultListTimeoutMs) {
+function listTimeoutMs(ms) {
+    return validListTimeoutMs(ms) ? ms : defaultListTimeoutMs;
+}
+function requireListTimeoutMs(ms) {
     if (!validListTimeoutMs(ms))
         throw new RangeError('Ожидание аннотаций OPDS должно быть целым числом от 100 до 30 000 мс');
     return ms;
@@ -19,4 +22,4 @@ function annotationText(value) {
 }
 function year(value){const match=String(value||'').trim().match(/^([1-9]\d{3})(?:$|[-/.\s])/);return match?match[1]:'';}
 function tokens(value){return [...new Set((Array.isArray(value)?value.slice(0,12):String(value||'').slice(0,1200).split(/[,;\n]/)).map(v=>String(v||'').trim().slice(0,120)).filter(Boolean))].slice(0,12);}
-module.exports={limits,statuses,annotationText,year,tokens,defaultListTimeoutMs,validListTimeoutMs,listTimeoutMs};
+module.exports={limits,statuses,annotationText,year,tokens,defaultListTimeoutMs,validListTimeoutMs,listTimeoutMs,requireListTimeoutMs};

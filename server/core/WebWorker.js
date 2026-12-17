@@ -5100,7 +5100,7 @@ class WebWorker {
             normalized.listAnnotations = patch.listAnnotations;
         }
         if (utils.hasProp(patch, 'listAnnotationsTimeoutMs'))
-            normalized.listAnnotationsTimeoutMs = previewMetadata.listTimeoutMs(patch.listAnnotationsTimeoutMs);
+            normalized.listAnnotationsTimeoutMs = previewMetadata.requireListTimeoutMs(patch.listAnnotationsTimeoutMs);
         if (utils.hasProp(patch, 'root')) {
             let root = String(patch.root || '/opds').trim() || '/opds';
             if (!root.startsWith('/'))
@@ -5302,7 +5302,7 @@ class WebWorker {
             const currentOpds = this.config.opds || {};
             const opds = Object.assign({}, currentOpds, patch.opds);
             if (utils.hasProp(patch.opds, 'listAnnotationsTimeoutMs'))
-                opds.listAnnotationsTimeoutMs = previewMetadata.listTimeoutMs(patch.opds.listAnnotationsTimeoutMs);
+                opds.listAnnotationsTimeoutMs = previewMetadata.requireListTimeoutMs(patch.opds.listAnnotationsTimeoutMs);
             if (utils.hasProp(opds, 'passwordSet'))
                 delete opds.passwordSet;
             if (!utils.hasProp(patch.opds, 'password'))
