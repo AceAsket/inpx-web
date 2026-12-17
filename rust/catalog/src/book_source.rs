@@ -27,6 +27,20 @@ pub(crate) struct Folder {
 }
 
 impl Folder {
+    // A join with an empty relative path changes the bytes used to name
+    // the catalogue's portable stamps file.
+    pub(crate) fn stamp_label(&self, base: &Path) -> PathBuf {
+        if self.relative_path().as_os_str().is_empty() {
+            base.to_owned()
+        } else {
+            base.join(self.relative_path())
+        }
+    }
+
+    pub(crate) fn relative_file<'a>(&self, file: &'a Path) -> Option<&'a Path> {
+        file.strip_prefix(&self.root).ok()
+    }
+
     pub(crate) fn relative_path(&self) -> &Path {
         self.path
             .strip_prefix(&self.root)

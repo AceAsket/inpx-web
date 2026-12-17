@@ -94,18 +94,19 @@ impl Stamps {
         mut original: i128,
         digest: impl FnOnce() -> Result<String>,
     ) -> i128 {
-        let mut previous = self.rows.get_mut(key).filter(|r| r.size == size);
-        if let Some(record) = previous.as_deref_mut()
-            && record.observed == observed
-        {
+        let mut previous = self.rows.get_mut(key);
+        if let Some(record) = previous.as_deref_mut() {
+            // A failed fingerprint is not evidence that the file disappeared.
             record.seen = true;
-            return record.original;
+            if record.size == size && record.observed == observed {
+                return record.original;
+            }
         }
         let Ok(digest) = digest() else {
             // An unreadable or concurrently modified file cannot prove identity.
             return original;
         };
-        if let Some(record) = previous {
+        if let Some(record) = previous.filter(|r| r.size == size) {
             if record.digest == digest {
                 original = record.original;
             } else if original == record.original {
@@ -149,6 +150,65 @@ impl Stamps {
         atomic_file::publish(file, &self.file, self.expected.as_deref())?;
         Ok(())
     }
+}
+
+// Read the fingerprints already checked by the portable catalogue/ISBN scan.
+// Only keep the current loose library and the archive directory during a build.
+#[derive(Default)]
+pub(crate) struct IsbnStamps {
+    archives: Option<Stamps>,
+    loose: Option<(PathBuf, Stamps)>,
+}
+
+impl IsbnStamps {
+    pub(crate) fn fingerprint(
+        &mut self,
+        data: &Path,
+        label: &Path,
+        path: &Path,
+        file: &file_stamp::FileStamp,
+        loose_root: Option<&Path>,
+    ) -> Option<i128> {
+        let (stamps, key, observed) = if let Some(root) = loose_root {
+            if self.loose.as_ref().is_none_or(|(name, _)| name != root) {
+                self.loose = Some((root.to_owned(), Stamps::load(data, Some(root))));
+            }
+            let key = label.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+            let modified = folder_inventory::modified_ms_from_ns(file.modified_ns);
+            (&self.loose.as_ref()?.1, key, i128::from(modified.to_bits()))
+        } else {
+            let stamps = self
+                .archives
+                .get_or_insert_with(|| Stamps::load(data, None));
+            (&*stamps, label.to_str()?.to_owned(), file.modified_ns)
+        };
+        let digest = match stamps.rows.get(&key) {
+            Some(record) if record.size == file.len && record.observed == observed => {
+                record.digest.as_str()
+            }
+            // A missing/unwritable stamp cache must never turn a size or
+            // rounded time match into a hit. Verify the file directly.
+            _ => {
+                let digest = if loose_root.is_some() {
+                    crate::standalone_catalogue::hash_file(path).ok()?
+                } else {
+                    archive_digest(path, file.len).ok()?
+                };
+                if file_stamp::path_stamp(path).ok()? != *file {
+                    return None;
+                }
+                return digest_token(&digest);
+            }
+        };
+        digest_token(digest)
+    }
+}
+
+// Use the existing 128-bit stamp slot without changing the redb format.
+fn digest_token(digest: &str) -> Option<i128> {
+    u128::from_str_radix(digest.get(..32)?, 16)
+        .ok()
+        .map(|n| n as i128)
 }
 
 // Hash small archives in full. For large ones fingerprint the directory
@@ -202,10 +262,19 @@ mod tests {
             123
         );
         // A same-size edit that lands back on the original timestamp is real.
-        assert_ne!(stamps.resolve("book", 10, 123, 123, || Ok("b".into())), 123);
+        let changed = stamps.resolve("book", 10, 123, 123, || Ok("b".into()));
+        assert_ne!(changed, 123);
+        stamps.save();
+        let mut stamps = Stamps::load(dir.path(), None);
         assert_eq!(
             stamps.resolve("book", 10, 125, 125, || Err("unavailable".into())),
             125
+        );
+        stamps.save();
+        let mut stamps = Stamps::load(dir.path(), None);
+        assert_eq!(
+            stamps.resolve("book", 10, 125, 125, || Ok("b".into())),
+            changed
         );
         assert_eq!(stamps.resolve("book", 11, 126, 126, || Ok("b".into())), 126);
     }

@@ -126,7 +126,14 @@ impl IsbnInputs {
                         }
                     } else {
                         hash.update([3]);
-                        loose.insert(path.clone(), (folder.path, label.is_some()));
+                        // Keep the original label bytes (including a trailing
+                        // separator) in the ISBN signature. Share root stamps
+                        // with the catalogue, which uses the unjoined label.
+                        let stamps = source
+                            .index_dir
+                            .as_deref()
+                            .map(|base| folder.stamp_label(base));
+                        loose.insert(path.clone(), (folder.path, stamps));
                     }
                 }
                 None => hash.update([4]),
@@ -136,14 +143,14 @@ impl IsbnInputs {
             archives.save();
         }
         let mut parent = None::<PathBuf>;
-        for (label, (directory, portable)) in loose {
+        for (label, (directory, stamp_label)) in loose {
             if parent.as_ref().is_some_and(|path| label.starts_with(path)) {
                 continue;
             }
             hash_bytes(&mut hash, label.as_os_str().as_encoded_bytes());
             let mut stamps = data
-                .filter(|_| portable)
-                .map(|d| Stamps::load(d, Some(&label)));
+                .zip(stamp_label.as_deref())
+                .map(|(d, name)| Stamps::load(d, Some(name)));
             let result = folder_inventory::visit_inventory(&directory, |mut file| {
                 if let Some(stamps) = &mut stamps {
                     stamps.loose(&directory, &mut file);

@@ -188,6 +188,9 @@ fn run(
             log::debug!(target: "inpx::isbn", "job={} phase=checkpoint saved_id={}", build.revision(), build.last_id());
         }
         if next.is_none() {
+            // Release archive readers and portable stamps before the final
+            // signature pass reopens the inventories.
+            drop(reader);
             let lock = state.index.catalogue.read().expect("open catalogue");
             let current = lock
                 .as_ref()

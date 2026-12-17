@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const {randomBytes,createHash} = require('node:crypto');
-const {join,resolve,dirname,relative} = require('node:path');
+const {join,resolve,dirname,relative,sep} = require('node:path');
 const {fixture,connect,signIn,waitFor} = require('./rust-events-tests');
 
 async function fingerprint(dir) {
@@ -52,6 +52,7 @@ async function verifyPortable(binary, root, {start,bundle}, destination = root) 
             const stamp = upgrade ? fractional : 1700000000;
             await fs.utimes(file,stamp,stamp);
             await fs.writeFile(config(original),JSON.stringify({dataDir:data(original),
+                kindlingPath:join(app(original),'kindling'),
                 converterPaths:{mutool:[join(app(original),'bin','mutool')],fbc:join(app(original),'bin','fbc')},
                 librarySources:[{id:'one',name:'Перенос',libDir:books(original),inpx:inpx(original)},
                     {id:'two',name:'Папка',type:'folder',libDir:loose(original)}]}));
@@ -191,6 +192,7 @@ async function verifyPortable(binary, root, {start,bundle}, destination = root) 
         assert.equal(saved.dataDir,'.inpx-web');
         if (legacy) {
             assert.deepEqual(saved.converterPaths,{mutool:[join('bin','mutool')],fbc:join('bin','fbc')});
+            assert.equal(saved.kindlingPath,'.'+sep+'kindling');
         }
         const source = legacy ? saved.librarySources[0] : saved;
         assert.equal(source.libDir,relative(app(copy),books(copy)));

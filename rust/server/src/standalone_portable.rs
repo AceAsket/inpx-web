@@ -57,7 +57,7 @@ fn relative(path: &Path, base: &Path) -> Option<PathBuf> {
 // A library can be several levels away. Keep unrelated volumes and UNC
 // shares external. On Unix compare the device with the common ancestor
 // as well, so two sibling mount points don't become one portable library.
-fn library_relative(path: &Path, base: &Path) -> Option<PathBuf> {
+fn library_relative(path: &Path, base: &Path, _exe: &Path) -> Option<PathBuf> {
     if let Some(local) = relative(path, base) {
         return Some(local);
     }
@@ -77,9 +77,18 @@ fn library_relative(path: &Path, base: &Path) -> Option<PathBuf> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let device = base.metadata().ok()?.dev();
-                if ancestor.metadata().ok()?.dev() != device
-                    || path.metadata().ok()?.dev() != device
+                // During direct migration the old mount may be gone. Verify the
+                // same layout on the new disk, including the common ancestor.
+                let root = if base != _exe && !base.try_exists().ok()? {
+                    _exe
+                } else {
+                    base
+                };
+                let common = root.ancestors().nth(up.components().count())?;
+                common.parent()?;
+                let device = root.metadata().ok()?.dev();
+                if common.metadata().ok()?.dev() != device
+                    || common.join(tail).metadata().ok()?.dev() != device
                 {
                     return None;
                 }
@@ -90,11 +99,14 @@ fn library_relative(path: &Path, base: &Path) -> Option<PathBuf> {
     None
 }
 
-fn portable_path(value: &mut Value, base: &Path, library: bool) -> bool {
-    let resolve = if library { library_relative } else { relative };
+fn portable_path(value: &mut Value, base: &Path, library_exe: Option<&Path>) -> bool {
+    let resolve = |path: &Path| match library_exe {
+        Some(exe) => library_relative(path, base, exe),
+        None => relative(path, base),
+    };
     if let Some(path) = value.as_str().map(Path::new)
         && path.is_absolute()
-        && let Some(local) = resolve(path, base)
+        && let Some(local) = resolve(path)
         && let Some(name) = local.to_str()
     {
         *value = name.into();
@@ -103,7 +115,24 @@ fn portable_path(value: &mut Value, base: &Path, library: bool) -> bool {
     false
 }
 
+fn portable_tool(value: &mut Value, base: &Path) -> bool {
+    if !portable_path(value, base, None) {
+        return false;
+    }
+    // A plain file name means "search PATH" to Tool::find.
+    if let Some(name) = value.as_str()
+        && Path::new(name).components().count() == 1
+    {
+        *value = Path::new(".").join(name).to_string_lossy().as_ref().into();
+    }
+    true
+}
+
 pub(super) fn paths(config: &mut Value, base: &Path) -> bool {
+    paths_from(config, base, base)
+}
+
+fn paths_from(config: &mut Value, base: &Path, exe: &Path) -> bool {
     let mut changed = false;
     for key in [
         "libDir",
@@ -112,11 +141,13 @@ pub(super) fn paths(config: &mut Value, base: &Path) -> bool {
         "tempDir",
         "logDir",
         "fb2cngConfigPath",
-        "kindlingPath",
     ] {
         if let Some(path) = config.get_mut(key) {
-            changed |= portable_path(path, base, matches!(key, "libDir" | "inpx"));
+            changed |= portable_path(path, base, matches!(key, "libDir" | "inpx").then_some(exe));
         }
+    }
+    if let Some(path) = config.get_mut("kindlingPath") {
+        changed |= portable_tool(path, base);
     }
     if let Some(tools) = config
         .get_mut("converterPaths")
@@ -128,15 +159,7 @@ pub(super) fn paths(config: &mut Value, base: &Path) -> bool {
                 path => std::slice::from_mut(path),
             };
             for path in paths {
-                if portable_path(path, base, false) {
-                    // A plain file name means "search PATH" to Tool::find.
-                    if let Some(name) = path.as_str()
-                        && Path::new(name).components().count() == 1
-                    {
-                        *path = Path::new(".").join(name).to_string_lossy().as_ref().into();
-                    }
-                    changed = true;
-                }
+                changed |= portable_tool(path, base);
             }
         }
     }
@@ -147,7 +170,7 @@ pub(super) fn paths(config: &mut Value, base: &Path) -> bool {
         for row in rows {
             for key in ["libDir", "libraryDir", "inpx", "inpxFile"] {
                 if let Some(path) = row.get_mut(key) {
-                    changed |= portable_path(path, base, true);
+                    changed |= portable_path(path, base, Some(exe));
                 }
             }
         }
@@ -178,7 +201,7 @@ pub(super) fn configure(
             Path::new(".")
         };
         config["portableIndexBase"] = serde_json::to_value(label)?;
-        paths(config, &previous);
+        paths_from(config, &previous, exe);
         changed = true;
     }
     // Keep an initial single-library setup usable via the launcher. Subsequent
@@ -213,7 +236,7 @@ pub(super) fn label_sources(sources: &mut [Source], exe: &Path, config: &Value) 
         .map(Path::new)
         .filter(|p| p.is_absolute());
     for source in sources {
-        if let Some(local) = library_relative(&source.lib_dir, exe) {
+        if let Some(local) = library_relative(&source.lib_dir, exe, exe) {
             source.index_dir = Some(if let Some(old) = legacy {
                 let mut label = old.to_owned();
                 for part in local.components() {
@@ -276,8 +299,12 @@ mod tests {
         fs::create_dir(&books).unwrap();
         let mut cfg = json!({"librarySources":[{"libDir":books}],
             "converterPaths":{"fbc":exe.join("fbc"),"mutool":[exe.join("bin").join("mutool"),"custom"]},
-            "opdsFeedsFile":"feeds.json"});
+            "kindlingPath":exe.join("kindling.exe"), "opdsFeedsFile":"feeds.json"});
         assert!(paths(&mut cfg, &exe));
+        assert_eq!(
+            cfg["kindlingPath"],
+            json!(Path::new(".").join("kindling.exe"))
+        );
         assert_eq!(
             cfg["librarySources"][0]["libDir"],
             json!(Path::new("..").join("..").join("Books"))
@@ -292,5 +319,32 @@ mod tests {
         );
         assert_eq!(cfg["opdsFeedsFile"], "feeds.json");
         assert!(!paths(&mut cfg, &exe));
+        cfg["kindlingPath"] = "kindling".into();
+        assert!(!paths(&mut cfg, &exe));
+    }
+
+    #[test]
+    fn legacy_nested_library_after_direct_move() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old-drive");
+        let new = root.path().join("new-drive");
+        let exe = new.join("Apps/Web");
+        let data = exe.join(".inpx-web");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(new.join("Books")).unwrap();
+        fs::write(new.join("Books/library.inpx"), b"").unwrap();
+        let mut cfg = json!({"dataDir":old.join("Apps/Web/.inpx-web"),
+            "libDir":old.join("Books"), "inpx":old.join("Books/library.inpx")});
+        let args = super::super::Args::default();
+        assert!(configure(&mut cfg, &exe, &data, &args).unwrap());
+        let books = Path::new("..").join("..").join("Books");
+        assert_eq!(cfg["libDir"], json!(books));
+        assert_eq!(
+            Path::new(cfg["inpx"].as_str().unwrap()),
+            books.join("library.inpx")
+        );
+        assert!(!configure(&mut cfg, &exe, &data, &args).unwrap());
+        #[cfg(unix)]
+        assert!(library_relative(&old.join("Missing"), &old.join("Apps/Web"), &exe).is_none());
     }
 }
