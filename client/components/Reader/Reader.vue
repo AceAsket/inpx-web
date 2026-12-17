@@ -6966,10 +6966,12 @@ class Reader {
             }
         }
 
-        this.readerDebug = Object.assign({}, this.readerDebug, {
-            measureContentHeight: Math.round(measuredHeight),
-            measureOverflowPx: Math.round(measuredHeight - availableHeight),
-        });
+        if (this.readerDebugEnabled) {
+            this.readerDebug = Object.assign({}, this.readerDebug, {
+                measureContentHeight: Math.round(measuredHeight),
+                measureOverflowPx: Math.round(measuredHeight - availableHeight),
+            });
+        }
 
         return measuredHeight > limit;
     }
@@ -7218,6 +7220,10 @@ class Reader {
     // Only the following page can contribute content to this one. Once this
     // pair has been fitted, the first page is safe to show and never moves.
     compactMobilePair(page, next, measureHost, measureHtml) {
+        // The splitter already tried this exact boundary. If the preceding
+        // page took any of our content, finalizePage omits this hint.
+        if (page.rejected && page.rejected === next.units[0])
+            return;
         while (next.units.length) {
             const candidateUnits = page.units.concat(next.units[0]);
             measureHtml.innerHTML = this.wrapPagedMeasureHtml(candidateUnits);
@@ -7297,13 +7303,15 @@ class Reader {
         if (words.length <= 1)
             return [];
 
-        const fallbackChunks = this.splitTextIntoReadableChunks(sourceText, (this.isCompactLayout ? 220 : 420), (this.isCompactLayout ? 90 : 140));
-        const fastBudget = this.getFastPagedLineBudget(measureHost);
+        const fallback = () => this.wrapSplitTextChunks(root, unit, this.splitTextIntoReadableChunks(
+            sourceText, this.isCompactLayout ? 220 : 420, this.isCompactLayout ? 90 : 140,
+        ));
         if (!baseHtml.length) {
-            const fastSplit = this.splitFastRootByLineBudget(root, unit, fastBudget);
+            const fastSplit = this.splitFastRootByLineBudget(root, unit, this.getFastPagedLineBudget(measureHost));
             if (fastSplit.length > 1)
                 return fastSplit;
         } else if (measureHost && !this.isCompactLayout) {
+            const fastBudget = this.getFastPagedLineBudget(measureHost);
             const usedLines = baseHtml.reduce((acc, item) => {
                 const info = this.getFastPagedUnitInfo({html: item});
                 return acc + (info ? info.lines : fastBudget);
@@ -7315,22 +7323,46 @@ class Reader {
         }
 
         if (!measureHost || !measureHtml)
-            return this.wrapSplitTextChunks(root, unit, fallbackChunks);
+            return fallback();
 
         const chunks = [];
         let start = 0;
 
+        // During this synchronous binary search only the last paragraph
+        // changes. Footnote fitting can mutate the layout, so rebuild those
+        // pages for every probe as before.
+        const clone = root.cloneNode(false);
+        let paragraph;
+        let height;
         const fits = (end) => {
-            const clone = root.cloneNode(false);
-            clone.textContent = words.slice(start, end).join(' ');
-            measureHtml.innerHTML = this.wrapPagedMeasureHtml(baseHtml.concat(clone.outerHTML));
-            return !this.doesPagedMeasureOverflow(measureHost, measureHtml);
+            const text = words.slice(start, end).join(' ');
+            if (paragraph) {
+                paragraph.textContent = text;
+            } else {
+                clone.textContent = text;
+                measureHtml.innerHTML = this.wrapPagedMeasureHtml(baseHtml.concat(clone.outerHTML));
+                if (tagName === 'p' && this.isCompactLayout && !measureHtml.querySelector('.reader-page-layout')) {
+                    const last = measureHtml.querySelector('.reader-page-content')?.lastElementChild?.previousElementSibling;
+                    if (last?.outerHTML === clone.outerHTML) {
+                        paragraph = last;
+                        height = this.getPagedMeasureAvailableHeight(measureHost);
+                    }
+                }
+            }
+            return !this.doesPagedMeasureOverflow(measureHost, measureHtml, false, height);
         };
 
         while (start < words.length) {
             let low = start + 1;
             let high = words.length;
             let best = -1;
+
+            if (baseHtml.length && !allowOverflowFallback && this.isCompactLayout && words.length > 3) {
+                if (!fits(1))
+                    break;
+                best = 1;
+                low = 2;
+            }
 
             while (low <= high) {
                 const mid = Math.floor((low + high) / 2);
@@ -7364,7 +7396,7 @@ class Reader {
 
         measureHtml.innerHTML = '';
         if (chunks.length <= 1 || start < words.length)
-            return (allowOverflowFallback ? this.wrapSplitTextChunks(root, unit, fallbackChunks) : []);
+            return (allowOverflowFallback ? fallback() : []);
 
         return this.wrapSplitTextChunks(root, unit, chunks);
     }
@@ -8003,7 +8035,7 @@ class Reader {
                 pages.push(this.createPagedPage(mobileTail.units, mobileTail.sectionId, measureHost, measureHtml));
             mobileTail = null;
         };
-        const finalizePage = () => {
+        const finalizePage = (rejected = '') => {
             if (!currentUnits.length)
                 return;
             if (!this.isBlankPagedPageUnits(currentUnits)) {
@@ -8014,6 +8046,9 @@ class Reader {
                         this.compactMobilePair(mobileTail, next, measureHost, measureHtml);
                         if (next.units.length) flushMobileTail();
                     }
+                    if (rejected && next.units.length === currentUnits.length
+                        && next.units.every((html, i) => html === currentUnits[i]))
+                        next.rejected = rejected;
                     if (next.units.length) mobileTail = next;
                 } else {
                     pages.push(this.createPagedPage(currentUnits, sectionId, measureHost, measureHtml));
@@ -8025,6 +8060,7 @@ class Reader {
             applyUnits([]);
         };
         let sliceStarted = performance.now();
+        let lastTaskBreak = sliceStarted;
         let sliceHeight;
         let blockedBatchPage = -1;
         const overflows = () => {
@@ -8045,8 +8081,16 @@ class Reader {
             buildProgressPercent = Math.max(buildProgressPercent, percent);
             this.pagedBuildProgressPercent = buildProgressPercent;
             this.loadingMessage = `${this.uiText.loadingPages} ${buildProgressPercent}%`;
-            if (!streamPages || firstPage || !window.scheduler?.yield) await this.waitForAnimationFrames(1);
-            else await window.scheduler.yield();
+            if (!streamPages || firstPage || !window.scheduler?.yield) {
+                await this.waitForAnimationFrames(1);
+            } else if (performance.now() - lastTaskBreak >= 60) {
+                // Chained scheduler continuations can outrank ordinary tasks
+                // for the whole book. Let timers and image loads run too.
+                await new Promise(resolve => setTimeout(resolve, 0));
+                lastTaskBreak = performance.now();
+            } else {
+                await window.scheduler.yield();
+            }
             sliceHeight = undefined;
             sliceStarted = performance.now();
         };
@@ -8155,7 +8199,7 @@ class Reader {
                         continue;
                     }
 
-                    finalizePage();
+                    finalizePage(unit.html);
                     currentPageSectionId = unit.sectionId || activeSectionId || '';
                     currentUnits = [unit.html];
                     applyUnits(currentUnits);
