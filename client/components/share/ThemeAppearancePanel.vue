@@ -107,7 +107,7 @@
         <div v-if="profile && sync.available" class="theme-panel__sync">
             <q-toggle class="theme-panel__device" dense color="primary" :model-value="sync.local"
                 label="Использовать отдельные настройки на этом устройстве"
-                @update:model-value="root.api.uiSync.setLocal($event)" />
+                @update:model-value="setLocal" />
             <small v-if="sync.error && !sync.local" role="status">
                 Синхронизация не удалась.
                 <button type="button" class="theme-panel__retry" @click="root.api.uiSync.flush()">Повторить</button>
@@ -194,6 +194,11 @@ function selectMode(mode) {
         return;
     }
     store.commit('setSettings', {themeMode: mode, darkTheme: mode === 'dark'});
+}
+
+function setLocal(local) {
+    root.api.uiSync.setLocal(local);
+    if (!local) root.api.readerThemeSync?.refresh();
 }
 
 function selectTheme(id) {

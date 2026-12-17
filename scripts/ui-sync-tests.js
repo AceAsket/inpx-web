@@ -96,6 +96,82 @@ async function testUiPreferencesDeviceIsolationAndRetries() {
     g.sync.dispose();
 }
 
+async function testUiPreferencesRejoinDiscardsOfflineEdits() {
+    let remote = {uiTheme:'indigo'}, offline = true;
+    const writes = [];
+    const f = fixture(async(id,patch)=>{
+        writes.push(patch);
+        if (offline) throw new Error('offline');
+        remote = {...remote,...patch};
+        return {uiPreferences:remote};
+    });
+    f.login('alice',remote);
+    f.edit({uiTheme:'sepia'});
+    await f.sync.flush();
+    assert.equal(f.store.state.uiSync.error,true);
+    f.sync.setLocal(true);
+    assert.equal(f.store.state.settings.uiTheme,'sepia');
+    offline = false;
+    remote = {uiTheme:'oled'};
+    f.sync.receive(f.config('alice',remote),f.sync.snapshot());
+    f.sync.setLocal(false);
+    await f.sync.flush();
+    assert.equal(remote.uiTheme,'oled');
+    assert.equal(f.store.state.settings.uiTheme,'oled');
+    assert.deepEqual(writes,[{uiTheme:'sepia'}]);
+    f.sync.setLocal(true);
+    assert.equal(f.store.state.settings.uiTheme,'sepia');
+    f.sync.dispose();
+}
+
+async function testUiPreferencesRejoinIgnoresDelayedWriter() {
+    let finish, signal;
+    const writes = [];
+    const f = fixture((id,patch,initialize,abort)=>{
+        writes.push(patch);
+        if (writes.length > 1) return Promise.resolve({uiPreferences:{uiTheme:'oled',...patch}});
+        signal = abort;
+        return new Promise(resolve=>{finish=resolve;});
+    });
+    f.login('alice',{uiTheme:'indigo'});
+    f.edit({uiTheme:'graphite'});
+    const sending = f.sync.flush();
+    f.edit({limit:50});
+    f.sync.setLocal(true);
+    f.sync.receive(f.config('alice',{uiTheme:'oled',limit:30}),f.sync.snapshot());
+    f.sync.setLocal(false);
+    finish({uiPreferences:{uiTheme:'graphite'}});
+    await sending;
+    assert.equal(signal.aborted,true);
+    assert.equal(f.store.state.settings.uiTheme,'oled');
+    assert.equal(f.store.state.settings.limit,30);
+    assert.deepEqual(writes,[{uiTheme:'graphite'}]);
+    f.edit({limit:40});
+    await f.sync.flush();
+    assert.deepEqual(writes[1],{limit:40});
+    f.sync.dispose();
+}
+
+async function testUiPreferencesRejoinClearsOldDeviceQueue() {
+    const key = 'inpx-web-ui-v1:user:alice';
+    const items = new Map([[key,JSON.stringify({local:true,device:{uiTheme:'sepia'},
+        seed:{uiTheme:'indigo'},pending:{limit:50}})]]);
+    const writes = [];
+    const f = fixture(async(id,patch)=>{
+        writes.push(patch);
+        return {uiPreferences:patch};
+    },null,items);
+    f.login('alice',{});
+    assert.equal(f.store.state.settings.uiTheme,'sepia');
+    f.sync.setLocal(false);
+    await f.sync.flush();
+    assert.deepEqual(writes,[]);
+    assert.deepEqual(JSON.parse(items.get(key)),{local:false,device:{uiTheme:'sepia'},seed:{},pending:{}});
+    assert.equal(f.store.state.settings.uiTheme,'emerald');
+    assert.equal(f.store.state.settings.limit,20);
+    f.sync.dispose();
+}
+
 async function testUiPreferencesDelayedReplyCannotChangeNewProfile() {
     let finish;
     const f = fixture(()=>new Promise(resolve=>{finish=resolve;}));
@@ -110,4 +186,6 @@ async function testUiPreferencesDelayedReplyCannotChangeNewProfile() {
 }
 
 module.exports = [testUiPreferencesWhitelistAndMigration,testUiPreferencesDeviceIsolationAndRetries,
+    testUiPreferencesRejoinDiscardsOfflineEdits,testUiPreferencesRejoinIgnoresDelayedWriter,
+    testUiPreferencesRejoinClearsOldDeviceQueue,
     testUiPreferencesDelayedReplyCannotChangeNewProfile];

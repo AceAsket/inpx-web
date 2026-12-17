@@ -130,6 +130,12 @@ async function main() {
                     await theme(b,'Графит');
                     await theme(a,'Изумруд');
                     await waitFor(remote,p=>p.uiTheme==='emerald','desktop change');
+                    // Older clients could persist an unsent edit even in local mode.
+                    await b.evaluate(id=>{
+                        const key = 'inpx-web-ui-v1:user:'+id;
+                        const saved = JSON.parse(localStorage.getItem(key));
+                        localStorage.setItem(key,JSON.stringify({...saved,pending:{uiTheme:'sepia'}}));
+                    },id);
                     await b.reload();
                     await toggle(b).waitFor();
                     assert.equal(await toggle(b).getAttribute('aria-checked'),'true');

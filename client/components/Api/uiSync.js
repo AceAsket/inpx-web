@@ -142,16 +142,17 @@ function createUiSync(store, send, storage) {
     function setLocal(local) {
         const s = active;
         if (!s || s.local === local) return;
-        if (local) {
-            flush();
-            if (!has(s.device)) s.device = snapshot(store.state.settings);
-        }
-        s.local = local;
+        // A mode change ends the old writer. A late reply must not replace a
+        // newer remote snapshot, even after switching back to this same profile.
+        clearTimeout(s.timer);
+        s.controller.abort();
+        const device = local && !has(s.device) ? snapshot(store.state.settings) : s.device;
+        active = {id:s.id, key:s.key, remote:s.remote, device, local,
+            seed:{}, pending:{}, controller:new AbortController()};
         revision++;
-        persist(s);
-        render(s);
+        persist(active);
+        render(active);
         status();
-        if (!local) flush();
     }
 
     const unsubscribe = store.subscribe(({type}, state) => {
