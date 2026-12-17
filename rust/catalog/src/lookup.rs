@@ -409,6 +409,10 @@ pub struct LookupIndex {
 }
 
 impl LookupIndex {
+    pub(crate) fn trim_read_cache(&mut self) {
+        self.db.trim();
+    }
+
     pub(crate) fn release_idle_views(&mut self, close: bool) {
         self.orders = Default::default();
         self.old_counts = Mutex::default();

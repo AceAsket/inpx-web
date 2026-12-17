@@ -71,6 +71,11 @@ impl ReadDatabase {
             .map_or(0, |db| db.cache_stats().used_bytes())
     }
 
+    /// Drop only redb's private copy. Keep clean filesystem pages hot.
+    pub(crate) fn trim(&mut self) {
+        self.handle.take();
+    }
+
     pub(crate) fn release(&mut self) {
         if self.handle.take().is_some() {
             release_cached_pages(&self.path);

@@ -218,9 +218,21 @@ fn balanced_closes_after_twenty_quiet_minutes_and_preserves_search_and_shelves()
         assert!(catalogue.store.read_cache_bytes() > 0);
         assert_eq!(books(&catalogue)?, expected);
     }
+    // A read resets the idle clock. A shared snapshot prevents even the
+    // lightweight trim, and the next quiet tick retries without a rebuild.
+    assert!(!catalogue.release_if_idle(IdlePolicy::KeepWarm));
+    let snapshot = catalogue.store.clone();
+    assert!(!catalogue.release_if_idle(IdlePolicy::KeepWarm));
+    assert!(snapshot.read_cache_bytes() > 0);
+    drop(snapshot);
     for _ in 0..25 {
         assert!(!catalogue.release_if_idle(IdlePolicy::KeepWarm));
+        assert_eq!(catalogue.store.read_cache_bytes(), 0);
     }
+    assert_eq!(books(&catalogue)?, expected);
+    assert_eq!(shelves(&catalogue)?, overview);
+    assert!(catalogue.store.read_cache_bytes() > 0);
+    assert!(!catalogue.release_if_idle(IdlePolicy::Balanced));
     for _ in 1..20 {
         assert!(!catalogue.release_if_idle(IdlePolicy::Balanced));
     }

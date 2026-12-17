@@ -477,7 +477,23 @@ impl BookStore {
         }
         self.active_books.take();
         self.wide_order = Mutex::default();
-        // The catalogue and store share one lookup. Do not disturb any other readers.
+        self.with_exclusive_lookup(lookup, |index| index.release_idle_views(close));
+    }
+
+    pub(crate) fn trim_read_cache(&mut self, lookup: &mut Arc<LookupIndex>) {
+        self.base.trim();
+        if let Some(patch) = &mut self.patch {
+            patch.trim();
+        }
+        self.with_exclusive_lookup(lookup, LookupIndex::trim_read_cache);
+    }
+
+    // The catalogue and store share one lookup. Do not disturb any other readers.
+    fn with_exclusive_lookup(
+        &mut self,
+        lookup: &mut Arc<LookupIndex>,
+        visit: impl FnOnce(&mut LookupIndex),
+    ) {
         if self
             .lookup
             .get()
@@ -485,7 +501,7 @@ impl BookStore {
         {
             self.lookup.take();
             if let Some(index) = Arc::get_mut(lookup) {
-                index.release_idle_views(close);
+                visit(index);
             }
             self.lookup = OnceCell::with_value(lookup.clone());
         }

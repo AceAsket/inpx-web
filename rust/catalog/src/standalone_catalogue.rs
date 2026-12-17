@@ -539,8 +539,21 @@ impl Catalogue {
     /// Called once per minute under the catalogue write lock. Count only full
     /// quiet intervals. The catalogue lease stays live even with closed files.
     pub fn release_if_idle(&mut self, policy: IdlePolicy) -> bool {
-        if self.accessed.swap(false, Ordering::Relaxed) || policy == IdlePolicy::KeepWarm {
+        if self.accessed.swap(false, Ordering::Relaxed) {
             self.quiet_minutes = 0;
+            return false;
+        }
+        if policy == IdlePolicy::KeepWarm {
+            self.quiet_minutes = 0;
+            // After one full quiet interval discard duplicate redb pages only.
+            // Keep search orders, prepared browse, previews and OS pages hot.
+            // Returning false preserves the server's book and cover caches.
+            if let Some(store) = Arc::get_mut(&mut self.store)
+                && store.read_cache_bytes() != 0
+            {
+                store.trim_read_cache(&mut self.lookup);
+                collect_unused_memory();
+            }
             return false;
         }
         let low_memory = policy == IdlePolicy::LowMemory;
