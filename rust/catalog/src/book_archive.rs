@@ -1422,19 +1422,34 @@ impl SevenZip {
         };
         let limit = initial_seven_zip_memory_kib();
         match decode(limit, false) {
-            // A listing must not allocate a 256 MiB PPMd dictionary for a
-            // speculative annotation. Leave the slot pending. Explicit book
-            // requests can still use the serialized large decoder below.
-            Err(sevenz_rust2::Error::MaxMemLimited { .. }) if optional => return Ok(()),
             Err(sevenz_rust2::Error::MaxMemLimited { .. }) => {
                 let result = {
-                    let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
-                    LARGE_USED.set(true);
-                    let cap = budget::available_kib();
                     let coders = &self.archive.blocks[block].coders;
                     // PPMd7 reserves virtual address space. A single model can
                     // use the header's full range subject to the live budget.
                     let ppmd = coders.len() == 1 && coders[0].encoder_method_id() == [3, 4, 1];
+                    let _guard = if optional {
+                        // Only PPMd7 can enforce a smaller working set than
+                        // its declared dictionary. Never queue behind a reader.
+                        if !ppmd {
+                            return Ok(());
+                        }
+                        let Ok(permit) = LARGE_DECODER.try_lock() else {
+                            return Ok(());
+                        };
+                        permit
+                    } else {
+                        LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner())
+                    };
+                    LARGE_USED.set(true);
+                    let available = budget::available_kib();
+                    // A list may touch at most the ordinary preview budget,
+                    // even if the host can fit an entire 256 MiB model.
+                    let cap = if optional {
+                        available.min(limit)
+                    } else {
+                        available
+                    };
                     let header_limit = if ppmd { LARGE_DECODER_KIB } else { cap };
                     let bytes = if cap == LARGE_DECODER_KIB {
                         u64::MAX
@@ -1580,22 +1595,46 @@ mod tests {
     }
 
     #[test]
-    fn optional_preview_skips_large_decoder_without_blocking_explicit_reads() {
+    fn optional_ppmd_preview_skips_busy_decoder_and_retries_with_a_page_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("books.7z");
         fs::write(&path, nested_epubs()).unwrap();
         let members = [("one.epub", "epub")];
         let old_limit = BLOCK_LIMIT_KIB.replace(32);
         let mut budget = u64::MAX;
+        let busy = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
         visit_preview_members_limited(
             &path,
             File::open(&path).unwrap(),
             &members,
             Some(&mut budget),
             &|| false,
-            |_, _| panic!("the list must skip blocks requiring the large decoder"),
+            |_, _| panic!("a list must skip a busy decoder"),
         )
         .unwrap();
+        drop(busy);
+        // Other tests may briefly hold the shared decoder. Retry just as a
+        // second page request would, without ever making the worker wait.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut listed = false;
+        while !listed && std::time::Instant::now() < until {
+            visit_preview_members_limited(
+                &path,
+                File::open(&path).unwrap(),
+                &members,
+                Some(&mut budget),
+                &|| false,
+                |_, result| {
+                    result.unwrap();
+                    listed = true;
+                },
+            )
+            .unwrap();
+            if !listed {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(listed, "a 64 KiB header must not hide a small preview");
         let mut read = false;
         visit_preview_members(&path, File::open(&path).unwrap(), &members, |_, result| {
             read = result.is_ok();

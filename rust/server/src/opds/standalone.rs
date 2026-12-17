@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLockReadGuard};
+use std::time::Duration;
 
 use flate2::{Compression, write::GzEncoder};
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -39,7 +40,7 @@ pub(crate) struct Opds {
     static_root: String,
     book_path: String,
     tolino: bool,
-    list_annotations: bool,
+    list_annotation_timeout: Option<Duration>,
     formats: Vec<String>,
     shared_shelves: shelves::SharedShelves,
 }
@@ -93,6 +94,7 @@ pub(crate) struct BookExtras<'a> {
 pub(crate) enum Reply {
     Ready(Response<Body>),
     List {
+        timeout: Duration,
         rows: Vec<Value>,
         finish: FinishList,
     },
@@ -235,7 +237,7 @@ impl Opds {
         static_root: &str,
         book_path: &str,
         tolino: bool,
-        list_annotations: bool,
+        list_annotation_timeout: Option<Duration>,
         formats: &[&str],
         shelves_file: Option<(PathBuf, Option<PathBuf>)>,
     ) -> Self {
@@ -246,7 +248,7 @@ impl Opds {
             static_root: static_root.into(),
             book_path: book_path.into(),
             tolino,
-            list_annotations,
+            list_annotation_timeout,
             formats: formats.iter().map(|value| (*value).to_owned()).collect(),
             shared_shelves: shelves::SharedShelves::new(shelves_file),
         }
@@ -428,7 +430,7 @@ impl Opds {
             page.pages(&mut feed, "page", current, more);
         }
         let rows = if !page.json
-            && self.list_annotations
+            && self.list_annotation_timeout.is_some()
             && detail.is_none()
             && !feed.entries.is_empty()
         {
@@ -497,9 +499,10 @@ impl Opds {
             }
             let media = if single_entry { ATOM_ENTRY } else { ATOM };
             let tolino = self.tolino;
-            if !rows.is_empty() {
+            if let Some(timeout) = self.list_annotation_timeout.filter(|_| !rows.is_empty()) {
                 let (private, head, headers) = (page.private, page.head, page.headers.clone());
                 return Ok(Some(Reply::List {
+                    timeout,
                     rows,
                     finish: Box::new(move |previews, missing| {
                         feed.annotate(previews);

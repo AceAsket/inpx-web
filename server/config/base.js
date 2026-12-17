@@ -130,6 +130,7 @@ module.exports = {
         password: '',
         root: '/opds',
         listAnnotations: true,
+        listAnnotationsTimeoutMs: require('../../shared/BookPreview').defaultListTimeoutMs,
         compatibility: process.env.INPX_OPDS_COMPATIBILITY === 'tolino' ? 'tolino' : 'standard',
     },
 

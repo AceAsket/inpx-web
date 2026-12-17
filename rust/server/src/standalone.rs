@@ -675,8 +675,8 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     }
 }
 
-// List annotations are optional. A direct book request still reads full metadata.
-const OPDS_LIST_PREVIEW_BUDGET: Duration = Duration::from_millis(250);
+// Keep contention and cover hints short even if the configured list timeout is long.
+const OPDS_LIST_AUX_BUDGET: Duration = Duration::from_millis(250);
 
 // A synchronous filesystem read or decompression cannot always be interrupted.
 // Only the bounded preview worker waits for it. Publish each hit independently.
@@ -751,7 +751,7 @@ async fn list_deadline_returns_partial_results_while_decoder_is_busy() {
     assert_eq!(workers.available_permits(), 0);
     let skipped = list_previews(
         &workers,
-        OPDS_LIST_PREVIEW_BUDGET,
+        Duration::from_secs(4),
         Arc::new(AtomicBool::new(false)),
         |_, emit| {
             emit(
@@ -1384,9 +1384,11 @@ impl State {
                     },
                 ) {
                     Ok(Reply::Ready(response)) => Break(response),
-                    Ok(Reply::List { rows, finish }) => {
-                        Continue((rows, finish, sources, generation))
-                    }
+                    Ok(Reply::List {
+                        timeout,
+                        rows,
+                        finish,
+                    }) => Continue((timeout, rows, finish, sources, generation)),
                     Err(_) => {
                         log::error!(target: "inpx::opds", "Не удалось сформировать выдачу OPDS");
                         Break(error(StatusCode::INTERNAL_SERVER_ERROR))
@@ -1394,15 +1396,16 @@ impl State {
                 }
             })
             .await;
-            let (rows, finish, sources, generation) = match prepared {
+            let (timeout, rows, finish, sources, generation) = match prepared {
                 Ok(Break(response)) => return Ok(response),
                 Ok(Continue(page)) => page,
                 Err(_) => return Ok(error(StatusCode::INTERNAL_SERVER_ERROR)),
             };
             let state = self.clone();
+            let hint_deadline = Instant::now() + OPDS_LIST_AUX_BUDGET;
             let previews = list_previews(
                 &self.opds_list_workers,
-                OPDS_LIST_PREVIEW_BUDGET,
+                timeout,
                 cancelled,
                 move |limits, emit| {
                     let books: Vec<_> = rows
@@ -1420,7 +1423,7 @@ impl State {
                                 .saturating_duration_since(Instant::now());
                             let slot = tokio::runtime::Handle::current()
                                 .block_on(tokio::time::timeout(
-                                    remaining,
+                                    remaining.min(OPDS_LIST_AUX_BUDGET),
                                     state.socket.previews.take(),
                                 ))
                                 .ok()
@@ -1437,11 +1440,12 @@ impl State {
                     // Yield to queued previews before borrowing the last
                     // archive slot. Cover hints share the list deadline.
                     if !limits.stopped()
+                        && Instant::now() < hint_deadline
                         && let Some(_slot) = state.socket.previews.try_take()
                         && let Some(_permit) = state.resources.try_archive()
                     {
                         for book in &books {
-                            if limits.stopped() {
+                            if limits.stopped() || Instant::now() >= hint_deadline {
                                 break;
                             }
                             state

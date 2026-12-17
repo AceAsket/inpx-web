@@ -4463,10 +4463,16 @@ async function verifyProfileGenreFilters(binary, root) {
             xml.fromString(await response.text());
             return xml;
         };
+        const invalidTimeout = await adminClient.send('update-admin-opds', {...adminAuth, opds: {listAnnotationsTimeoutMs: 30001}});
+        assert.ok(invalidTimeout.error);
         for (const listAnnotations of [false, true]) {
-            const saved = await adminClient.send('update-admin-opds', {...adminAuth, opds: {listAnnotations}});
+            const opds = listAnnotations ? {listAnnotations} : {listAnnotations, listAnnotationsTimeoutMs: 1250};
+            const saved = await adminClient.send('update-admin-opds', {...adminAuth, opds});
             assert.equal(saved.opds?.listAnnotations, listAnnotations, saved.error);
-            assert.equal((await readJson(config)).opds.listAnnotations, listAnnotations);
+            assert.equal(saved.opds.listAnnotationsTimeoutMs, 1250);
+            const stored = (await readJson(config)).opds;
+            assert.equal(stored.listAnnotations, listAnnotations);
+            assert.equal(stored.listAnnotationsTimeoutMs, 1250);
             const feed = await readAtom(searchPathAtom);
             const alternates = feed.$$array('feed/entry').flatMap(entry => entry.$$array('/link'))
                 .map(link => link.attrs()).filter(link => link.rel === 'alternate')

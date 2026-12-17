@@ -500,8 +500,13 @@
                         <div v-show="opdsExpanded" class="admin-collapse-body">
                             <p v-if="!config.adminCache" class="admin-mail-subtitle">{{ opdsUi.subtitle }}</p>
                             <div class="admin-mail-grid">
-                                <q-checkbox v-model="opdsSettings.enabled" size="34px" :label="opdsUi.enabled" />
+                                <q-checkbox v-model="opdsSettings.enabled" class="admin-mail-wide" size="34px" :label="opdsUi.enabled" />
                                 <q-checkbox v-model="opdsSettings.listAnnotations" size="34px" label="Загружать аннотации в списках OPDS" />
+                                <q-input v-model="opdsTimeoutSeconds" outlined dense inputmode="decimal"
+                                    label="Ожидание аннотаций, с" :disable="!opdsTimeoutEnabled"
+                                    hint="0,1–30 с на всю страницу. По умолчанию 4 с."
+                                    :error="opdsTimeoutEnabled && opdsTimeoutMs === null"
+                                    error-message="Введите от 0,1 до 30 с, до трёх знаков после запятой." />
                                 <q-input v-model="opdsSettings.root" outlined dense clearable :label="opdsUi.root" />
                                 <q-input v-model="opdsSettings.user" outlined dense clearable :label="opdsUi.user" />
                                 <template v-if="config.adminRuntime">
@@ -519,7 +524,8 @@
                                 </q-input>
                             </div>
                             <div class="admin-mail-actions">
-                                <q-btn color="primary" dense no-caps icon="la la-save" :loading="opdsSaveLoading" @click="saveOpdsSettings">
+                                <q-btn color="primary" dense no-caps icon="la la-save" :loading="opdsSaveLoading"
+                                    :disable="opdsTimeoutEnabled && opdsTimeoutMs === null" @click="saveOpdsSettings">
                                     {{ opdsUi.save }}
                                 </q-btn>
                             </div>
@@ -702,6 +708,7 @@ import TelegramBotStatus from './TelegramBotStatus.vue';
 import {telegramProbeNotice} from './telegramStatusModel';
 import ThemeAppearancePanel from '../../share/ThemeAppearancePanel.vue';
 import uiThemes from '../../../../shared/UiThemes';
+import {defaultListTimeoutMs, validListTimeoutMs} from '../../../../shared/BookPreview';
 
 const componentOptions = {
     emits: ['update:modelValue', 'open-library-tasks'],
@@ -917,6 +924,7 @@ class SettingsDialog {
     telegramApiModes = [{label:'Стандартный · до 50 МБ',value:'cloud'}, {label:'Локальный · до 2000 МБ',value:'local'}];
     telegramProxyProtocols = [{label:'HTTP',value:'http'}, {label:'HTTPS',value:'https'}, {label:'SOCKS5',value:'socks5'}, {label:'SOCKS5 (DNS через прокси)',value:'socks5h'}];
     opdsSettings = this.makeDefaultOpdsSettings();
+    opdsTimeoutSeconds = String(defaultListTimeoutMs / 1000);
     opdsModes = [{label: 'Стандартный', value: 'standard'}, {label: 'Tolino', value: 'tolino'}];
     adminUi = {
         refresh: 'Обновить',
@@ -1222,11 +1230,22 @@ class SettingsDialog {
         return 'Используются HTTPS_PROXY, ALL_PROXY и NO_PROXY в окружении процесса сервера. Настройки браузера, ОС и PAC не читаются.';
     }
 
-    loadOpdsSettings() {
-        const source = this.config.adminOpds || {};
+    loadOpdsSettings(source = this.config.adminOpds || {}) {
         this.opdsSettings = Object.assign(this.makeDefaultOpdsSettings(), source, {
             password: source.password || (source.passwordSet ? '__KEEP__' : ''),
         });
+        this.opdsTimeoutSeconds = String((source.listAnnotationsTimeoutMs ?? defaultListTimeoutMs) / 1000).replace('.', ',');
+    }
+
+    get opdsTimeoutEnabled() {
+        return this.opdsSettings.enabled && this.opdsSettings.listAnnotations;
+    }
+
+    get opdsTimeoutMs() {
+        const seconds = String(this.opdsTimeoutSeconds).trim().replace(',', '.');
+        if (!/^(?:\d+(?:\.\d{0,3})?|\.\d{1,3})$/.test(seconds)) return null;
+        const ms = Math.round(Number(seconds) * 1000);
+        return validListTimeoutMs(ms) ? ms : null;
     }
 
     loadSettings() {
@@ -2256,13 +2275,14 @@ class SettingsDialog {
     }
 
     async saveOpdsSettings() {
-        if (!this.canEditExternalDiscovery)
+        if (!this.canEditExternalDiscovery || (this.opdsTimeoutEnabled && this.opdsTimeoutMs === null))
             return false;
 
         this.opdsSaveLoading = true;
         try {
             const {compatibilityLocked, feedsFileLocked} = this.opdsSettings;
             const opds = {...this.opdsSettings};
+            if (this.opdsTimeoutMs !== null) opds.listAnnotationsTimeoutMs = this.opdsTimeoutMs;
             delete opds.compatibilityLocked;
             delete opds.feedsFileLocked;
             delete opds.passwordSet;
@@ -2271,9 +2291,7 @@ class SettingsDialog {
             if ((opds.feedsFile || '') === (this.config.adminOpds?.feedsFile || '')) delete opds.feedsFile;
             const result = await this.api.updateAdminOpds(opds);
             if (result && result.opds)
-                this.opdsSettings = Object.assign(this.makeDefaultOpdsSettings(), result.opds, {
-                    password: result.opds.password || (result.opds.passwordSet ? '__KEEP__' : ''),
-                });
+                this.loadOpdsSettings(result.opds);
             await this.api.updateConfig();
             this.$root.notify.success(this.opdsUi.saved);
             return true;

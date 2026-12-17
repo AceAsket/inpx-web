@@ -1,10 +1,9 @@
 const profileGenres = require('../../../shared/ProfileGenreFilter');
 const acquisition = require('./AcquisitionLinks');
 const {bookRecord} = require('./JsonFeed');
-const {year} = require('../../../shared/BookPreview');
+const {year, listTimeoutMs} = require('../../../shared/BookPreview');
 
 const pageSize = 20;
-const listPreviewBudgetMs = 4000;
 
 function isAtom(config) {
     return Boolean(config) && config.opdsVersion !== 2;
@@ -47,7 +46,7 @@ async function prepare(content, req, page) {
 
     const restriction = await page.getRestriction(req);
     const {genreMap} = await page.getGenres(restriction);
-    const deadline = performance.now() + listPreviewBudgetMs;
+    const deadline = performance.now() + listTimeoutMs(page.config?.opds?.listAnnotationsTimeoutMs);
     let load = page.config?.opds?.listAnnotations !== false && !page.webWorker.remoteLib
         && typeof page.webWorker.getBookPreview === 'function';
     const result = [];

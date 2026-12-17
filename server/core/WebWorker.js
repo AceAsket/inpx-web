@@ -4410,6 +4410,7 @@ class WebWorker {
         return {
             enabled: opds.enabled !== false,
             listAnnotations: opds.listAnnotations !== false,
+            listAnnotationsTimeoutMs: previewMetadata.listTimeoutMs(opds.listAnnotationsTimeoutMs),
             root: String(opds.root || '/opds'),
             user: String(opds.user || ''),
             password: hasPassword ? '__KEEP__' : '',
@@ -5098,6 +5099,8 @@ class WebWorker {
             if (typeof patch.listAnnotations !== 'boolean') throw new Error('opds.listAnnotations: true или false');
             normalized.listAnnotations = patch.listAnnotations;
         }
+        if (utils.hasProp(patch, 'listAnnotationsTimeoutMs'))
+            normalized.listAnnotationsTimeoutMs = previewMetadata.listTimeoutMs(patch.listAnnotationsTimeoutMs);
         if (utils.hasProp(patch, 'root')) {
             let root = String(patch.root || '/opds').trim() || '/opds';
             if (!root.startsWith('/'))
@@ -5298,6 +5301,8 @@ class WebWorker {
         if (patch.opds && typeof patch.opds === 'object') {
             const currentOpds = this.config.opds || {};
             const opds = Object.assign({}, currentOpds, patch.opds);
+            if (utils.hasProp(patch.opds, 'listAnnotationsTimeoutMs'))
+                opds.listAnnotationsTimeoutMs = previewMetadata.listTimeoutMs(patch.opds.listAnnotationsTimeoutMs);
             if (utils.hasProp(opds, 'passwordSet'))
                 delete opds.passwordSet;
             if (!utils.hasProp(patch.opds, 'password'))

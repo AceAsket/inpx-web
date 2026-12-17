@@ -237,6 +237,27 @@ async function testAlReaderXInlinePreview() {
     assert(second.$$array('feed/entry').some(entry => entry.text('/id') === 'book-21'));
 }
 
+async function testOpdsConfigurableListTimeout() {
+    const value = fixture();
+    const page = value.pages.get('series');
+    const req = value.request('series', {series:'=' + value.book.series});
+    let calls = 0;
+    page.webWorker.getBookPreview = () => {
+        calls++;
+        return new Promise(resolve => setTimeout(() => resolve({bookPreview:{annotation:'Описание книги'}}), 250));
+    };
+    page.config.opds.listAnnotationsTimeoutMs = 100;
+    const short = await page.body(req);
+    assert.strictEqual(calls, 1);
+    assert(!short.includes('Описание книги'));
+    assert.strictEqual(readXml(short).$$array('feed/entry').length, 2);
+
+    page.config.opds.listAnnotationsTimeoutMs = 2000;
+    const full = await page.body(req);
+    assert.strictEqual(calls, 3);
+    assert.strictEqual(full.split('Описание книги').length - 1, 2);
+}
+
 async function testOpdsDisconnectStopsListWithoutCancellingSharedPreview() {
     const value = fixture();
     const page = value.pages.get('series');
@@ -258,7 +279,7 @@ async function testOpdsDisconnectStopsListWithoutCancellingSharedPreview() {
     assert.strictEqual((await shared).bookPreview.annotation, 'shared');
 }
 
-module.exports = [testAlReaderXInlinePreview, testOpdsDisconnectStopsListWithoutCancellingSharedPreview,
+module.exports = [testAlReaderXInlinePreview, testOpdsConfigurableListTimeout, testOpdsDisconnectStopsListWithoutCancellingSharedPreview,
     testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,
     testOpdsFb2AuthorsAndMultipleSeriesAreClickable, testOpdsFb2YearWithoutPublicationInfo,
     testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues];

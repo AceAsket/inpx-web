@@ -266,6 +266,7 @@ impl Settings {
 
     pub(super) fn build_opds(&self, config: &Value, formats: &[&str]) -> Result<LiveOpds> {
         let opds = &config["opds"];
+        let timeout = Duration::from_millis(list_annotations_timeout_ms(opds)?);
         let list_annotations = match opds.get("listAnnotations") {
             Some(value) => value
                 .as_bool()
@@ -297,7 +298,7 @@ impl Settings {
                 &self.prefix,
                 &format!("{}/book", self.prefix),
                 tolino,
-                list_annotations,
+                list_annotations.then_some(timeout),
                 formats,
                 feeds,
             )
@@ -993,10 +994,25 @@ pub(super) fn diagnose(source: &Value) -> Result<Value> {
     Ok(result)
 }
 
+const DEFAULT_LIST_ANNOTATIONS_TIMEOUT_MS: u64 = 4000;
+
+fn list_annotations_timeout_ms(opds: &Value) -> Result<u64> {
+    let Some(value) = opds.get("listAnnotationsTimeoutMs") else {
+        return Ok(DEFAULT_LIST_ANNOTATIONS_TIMEOUT_MS);
+    };
+    value
+        .as_u64()
+        .filter(|ms| (100..=30_000).contains(ms))
+        .ok_or_else(|| {
+            "Ожидание аннотаций OPDS должно быть целым числом от 100 до 30 000 мс".into()
+        })
+}
+
 pub(super) fn opds_view(opds: &Value, placeholder: bool) -> Value {
     let password = !str_value(opds, "password").is_empty();
     let mut result = json!({"enabled":opds["enabled"]!=false,"root":opds["root"].as_str().unwrap_or("/opds"),
-        "user":str_value(opds,"user"),"passwordSet":password,"listAnnotations":opds["listAnnotations"]!=false});
+        "user":str_value(opds,"user"),"passwordSet":password,"listAnnotations":opds["listAnnotations"]!=false,
+        "listAnnotationsTimeoutMs":list_annotations_timeout_ms(opds).unwrap_or(DEFAULT_LIST_ANNOTATIONS_TIMEOUT_MS)});
     if let Some(mode) = opds.get("compatibility") {
         result["compatibility"] = mode.clone();
     }
@@ -1041,6 +1057,9 @@ fn opds_patch(current: &Value, patch: &Value) -> Result<Value> {
             .as_bool()
             .ok_or("opds.listAnnotations: true или false")?
             .into();
+    }
+    if patch.get("listAnnotationsTimeoutMs").is_some() {
+        next["listAnnotationsTimeoutMs"] = list_annotations_timeout_ms(patch)?.into();
     }
     if let Some(root) = patch.get("root") {
         let input = root
@@ -1422,6 +1441,34 @@ fn valid_discovery_object(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opds_list_timeout_defaults_round_trips_and_rejects_bad_imports() {
+        assert_eq!(admin_opds(&json!({}))["listAnnotationsTimeoutMs"], 4000);
+        for ms in [100, 250, 4000, 30_000] {
+            let patch = json!({"listAnnotationsTimeoutMs":ms});
+            let opds = opds_patch(&json!({}), &patch).unwrap();
+            let disabled = opds_patch(&opds, &json!({"listAnnotations":false})).unwrap();
+            assert_eq!(opds_view(&disabled, false)["listAnnotationsTimeoutMs"], ms);
+            assert_eq!(list_annotations_timeout_ms(&disabled).unwrap(), ms as u64);
+            let imported = import(&json!({}), &json!({"settings":{"opds":patch}}), 65536).unwrap();
+            assert_eq!(admin_opds(&imported)["listAnnotationsTimeoutMs"], ms);
+        }
+        for invalid in [
+            json!(-1),
+            json!(0),
+            json!(99),
+            json!(30001),
+            json!(250.5),
+            json!(null),
+            json!("1000"),
+        ] {
+            let patch = json!({"listAnnotationsTimeoutMs":invalid});
+            assert!(list_annotations_timeout_ms(&patch).is_err());
+            assert!(opds_patch(&json!({}), &patch).is_err());
+            assert!(import(&json!({}), &json!({"settings":{"opds":patch}}), 65536).is_err());
+        }
+    }
 
     #[test]
     fn opds_feeds_resolution_enforces_data_dir_and_symlink_containment() {
