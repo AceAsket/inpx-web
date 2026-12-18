@@ -893,6 +893,8 @@ async function verifyCatalogue(binary, root) {
         } finally { guest.close(); admin.close(); }
     } finally { await server.stop(); }
     console.log('ok standalone OPDS and author/series pages, scope, pagination, progress and guest isolation');
+    // Tolino's link compatibility and the optional page folders are independent.
+    await fs.writeFile(settings,JSON.stringify({...config,opds:{...opds,pageEntries:false}}));
     await verifySharedOpdsShelves(binary,args,data,opds.root);
 
     const release = process.env.INPX_STANDALONE_COMPAT_PACKAGE;
