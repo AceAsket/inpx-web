@@ -40,7 +40,8 @@ async function prepare(content, req, page) {
             if (!show) continue;
             const href = page.scopedHref(req.originalUrl, req, {page:number});
             links.push(page.navLink({href, hrefAsIs:true, rel}));
-            entries.push(page.makeEntry({id:rel, title, link:page.navLink({href, hrefAsIs:true})}));
+            if (page.needsPageEntries(req))
+                entries.push(page.makeEntry({id:rel, title, link:page.navLink({href, hrefAsIs:true})}));
         }
     }
 

@@ -964,6 +964,12 @@ async function verifySharedOpdsShelves(binary, args, data, root) {
         const atom = await (await fetch(server.url+root+'/catalog-shelves?id=routes')).text();
         assert.match(atom,/rel="next"/);
         assert.equal((atom.match(/<entry>/g) || []).length,21);
+        const alReader = await fetch(server.url+root+'/catalog-shelves?id=routes&page=2', {headers:{'user-agent':'AlReaderX/1.33'}});
+        assert.match(alReader.headers.get('vary'), /User-Agent/i);
+        const middle = await alReader.text();
+        assert.match(middle,/rel="previous"/);
+        assert.match(middle,/rel="next"/);
+        assert.equal((middle.match(/<entry>/g) || []).length,20);
         assert.equal((await fetch(server.url+jsonRoot+'/catalog-shelves?id=disabled')).status,404);
 
         const groups = await get(jsonRoot+'/catalog-shelves?id=grouped');

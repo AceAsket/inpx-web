@@ -37,7 +37,7 @@ class ReadingListPage extends BasePage {
             if (!enabled) continue;
             const link = this.navLink({href:href({page:number}), hrefAsIs:true, req, rel});
             links.push(link);
-            entry.push(this.makeEntry({id:rel, title:'[' + title + ']', link}));
+            if (this.needsPageEntries(req)) entry.push(this.makeEntry({id:rel, title:'[' + title + ']', link}));
         }
         if (page.group) entry.unshift(this.makeEntry({id:'groups', title:'[Все группы]', link:this.navLink({href:href({group:''}), hrefAsIs:true, req})}));
         if (!entry.length) entry.push(this.makeEntry({id:'empty', title:'[Список пуст]', link:this.navLink({href:emptyPath, req})}));

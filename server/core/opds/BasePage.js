@@ -171,6 +171,11 @@ class BasePage {
         return inlinePreviews.isAtom(this.config) ? inlinePreviews.pageSize : fallback;
     }
 
+    // AlReaderX supplies its own arrows for the feed's next/previous links.
+    needsPageEntries(req) {
+        return this.config?.opdsVersion !== 2 && !/^AlReaderX(?:[\/\s]|$)/i.test(req.headers?.['user-agent'] || '');
+    }
+
     makeBody(content, req) {
         if (inlinePreviews.isAtom(this.config) && this.id !== 'book'
             && typeof this.webWorker?.getGenreTree === 'function'

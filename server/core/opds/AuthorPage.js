@@ -77,7 +77,7 @@ class AuthorPage extends BasePage {
             if (!enabled) continue;
             const href = this.scopedHref(req.originalUrl, req, {[key]:number});
             result.link.push(this.navLink({href, hrefAsIs:true, rel}));
-            if (!json) result.entry.push(this.makeEntry({id:rel, title, link:this.navLink({href, hrefAsIs:true})}));
+            if (this.needsPageEntries(req)) result.entry.push(this.makeEntry({id:rel, title, link:this.navLink({href, hrefAsIs:true})}));
         }
         return result;
     }

@@ -201,6 +201,9 @@ async function testCatalogShelfHttpAuthPaginationAndHotReload() {
             const links = feed.$$array('feed/link').map(link => link.attrs());
             const next = new URL(he.decode(links.find(link => link.rel === 'next').href), base);
             assert.strictEqual(next.searchParams.get('user'), user.id); assert.strictEqual(next.searchParams.get('page'), '2');
+            const reader = xml(await (await fetch(next, {headers:{...auth, 'user-agent':'AlReaderX/1.33'}})).text());
+            assert.equal(reader.$$array('feed/entry').length, 20);
+            assert.deepEqual(reader.$$array('feed/link').map(l=>l.attrs().rel).filter(r=>r==='previous'||r==='next'), ['previous','next']);
             response = await fetch(next, {headers:auth}); assert.strictEqual(response.status, 200);
             assert.strictEqual(xml(await response.text()).$$array('feed/entry').filter(entry => !['previous', 'next', 'groups'].includes(entry.text('/id'))).length, 20);
             const body = await (await request({})).text(); assert(!body.includes('Не прочитано'), 'Shared catalog does not publish personal reading state');

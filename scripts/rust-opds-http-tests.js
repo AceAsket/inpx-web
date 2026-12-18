@@ -284,6 +284,18 @@ async function checkStandaloneBookCards(port, listAnnotations) {
         seriesNames.push(...names);
     }
     assert.equal(new Set(seriesNames).size, 22);
+    const alReader = {'user-agent':'AlReaderX'};
+    for (const [view, count] of [['series',2],['books',3],['recent',3]]) {
+        const path = views.get(view) + '&page=2';
+        const xml = await fetchListing(path, alReader);
+        assert.equal(xml.$$array('feed/entry').length, count, view);
+        const back = xml.$$array('feed/link').map(link => link.attrs()).find(link => link.rel === 'previous');
+        const first = new URL(he.decode(back.href), 'http://localhost');
+        assert.equal(first.searchParams.get('view'), view);
+        assert.equal(first.searchParams.get('page'), '1');
+        assert.equal(first.searchParams.get('genre'), 'sf');
+        assert.equal(first.searchParams.get('author'), '=Кларк Артур Чарльз');
+    }
     const singles = await fetchListing(views.get('standalone'));
     assert.equal(bookIds(singles).length, 1);
     assert.equal(he.decode(singles.text('feed/entry/content') || ''), listAnnotations ? 'Аннотация Кларка' : '');
@@ -323,6 +335,10 @@ async function checkStandaloneBookCards(port, listAnnotations) {
         const links = xml.$$array('feed/link').map(link => link.attrs());
         assert.equal(links.some(link => link.rel === 'previous'), i > 0);
         assert.equal(links.some(link => link.rel === 'next'), i < 2);
+        const reader = await fetchListing(seriesPath + '&page=' + (i + 1), alReader);
+        assert.deepEqual(bookIds(reader), bookIds(xml));
+        assert.equal(reader.$$array('feed/entry').length, bookIds(xml).length);
+        assert.deepEqual(reader.$$array('feed/link').map(link => link.attrs()), links);
     }
     const volumes = pages.flatMap(xml => xml.$$array('feed/entry')
         .map(entry => entry.text('/title')?.match(/Volume (\d+)/)?.[1]).filter(Boolean).map(Number));

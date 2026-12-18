@@ -229,6 +229,10 @@ async function testAuthorViewsAreIndependentAndLazy() {
     assert.equal(new Set(collections).size, 40);
     assert.equal(previews, 0);
     assert.equal(biographies, 0);
+    const alReader = readXml(await page.body({...value.request('author',params), headers:{'user-agent':'AlReaderX'}}));
+    assert.equal(alReader.$$array('feed/entry').length, 20);
+    assert.equal(two.$$array('feed/entry').length, 22);
+    assert.deepEqual(alReader.$$array('feed/link').map(l=>l.attrs()), two.$$array('feed/link').map(l=>l.attrs()));
     const books = readXml(await read({view:'books'}));
     assert.equal(previews, 20);
     assert(!books.$$array('feed/entry').some(e => e.text('/title').startsWith('Серия:')));
@@ -268,10 +272,12 @@ async function testAlReaderXInlinePreview() {
     assert.ok(!(disabledBook.text('/content') || '').includes('Описание'));
     assert.equal(he.decode(disabledBook.text('/content')), 'Серия: Мир & «Полдень» · Том 2');
     assert(disabled.$$array('feed/link').some(link => link.attrs().rel === 'next'));
+    assert.equal(disabled.$$array('feed/entry').length, 20);
     // Enabled globally: ordinary OPDS 1.2 clients (without AlReaderX User-Agent) get inline previews and 20-book pages.
     page.config.opds = {...page.config.opds, listAnnotations:true};
     const first = readXml(await page.body(req));
     assert.strictEqual(calls.length, 20);
+    assert.equal(first.$$array('feed/entry').length, 21);
     const firstBook = first.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
     assert.strictEqual(he.decode(firstBook.text('/content')), 'Год: 2018\n\nСерия: Мир & «Полдень» · Том 2\n\nОписание <one> & текст');
     assert.equal(firstBook.text('/dc:issued'), '2018');
