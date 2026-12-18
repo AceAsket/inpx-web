@@ -51,9 +51,6 @@ jobs:
         run: |
           call "%VS_DEV_CMD%" -arch=x64 -host_arch=x64 || exit /b 1
           cargo +1.100.0 build --manifest-path rust/Cargo.toml --locked --release --target i686-pc-windows-msvc -p inpx-server || exit /b 1
-          dumpbin /dependents "%INPX_RUST_SERVER_BINARY%" > "%RUNNER_TEMP%\imports.txt" || exit /b 1
-          findstr /i "vcruntime msvcp" "%RUNNER_TEMP%\imports.txt" && exit /b 1
-          exit /b 0
       - run: npm run build:rust -- win-x86-sse2
       - name: Build and package 32-bit converters
         shell: cmd
@@ -62,6 +59,12 @@ jobs:
         run: |
           call "%VS_DEV_CMD%" -arch=x64 -host_arch=x64 || exit /b 1
           node scripts/bundle-x86-tools.js win-x86-sse2 || exit /b 1
+          for %%F in ("%INPX_BUILD_DIST_DIR%\win-x86-sse2\inpx-web.exe" "%INPX_BUILD_DIST_DIR%\win-x86-sse2\bin\*.exe") do (
+            echo Checking runtime imports of %%~nxF
+            dumpbin /dependents "%%~fF" > "%RUNNER_TEMP%\imports.txt" || exit /b 1
+            findstr /i /l "vcruntime msvcp api-ms-win-crt ucrtbase" "%RUNNER_TEMP%\imports.txt" && exit /b 1
+            if errorlevel 2 exit /b 1
+          )
           node build/release.js win-x86-sse2
       - name: Check PE32, portable launcher and real application under WOW64
         shell: pwsh

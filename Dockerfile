@@ -60,8 +60,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && i686-linux-gnu-strip -o /out/kindling target/i686-unknown-linux-musl/release/kindling-cli \
     && cp LICENSE /out/LICENSE.kindling
 
-FROM scratch AS kindling-x86-tools
+FROM ${NODE_IMAGE} AS node-x86-builder
+
+# Use the same i686 toolchain as the server. Ubuntu 24.04's cross libm.a
+# cannot link fmod/fmodf for static MuPDF on the Actions host.
+FROM rust-x86-toolchain AS mupdf-x86-build
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
+COPY --from=node-x86-builder /usr/local/bin/node /usr/local/bin/node
+COPY scripts/bundle-mutool.js /tools/bundle-mutool.js
+RUN node -e "require('/tools/bundle-mutool').bundleMutool('linux-x86-sse2','/out').catch(e=>{console.error(e);process.exit(1)})"
+
+FROM scratch AS converters-x86-tools
 COPY --from=kindling-x86-build /out/ /
+COPY --from=mupdf-x86-build /out/ /
 
 FROM rust-x86-toolchain AS rust-x86-build
 WORKDIR /src

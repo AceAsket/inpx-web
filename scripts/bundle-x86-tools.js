@@ -30,14 +30,7 @@ async function bundleFbc(target,bin,tmp) {
     await fs.writeFile(path.join(bin,'fb2cng-source.txt'),`fb2cng ${fbcVersion}\nhttps://github.com/${repo}/tree/${fbcVersion}\n${name} SHA256 ${sha}\n`);
 }
 
-async function bundleKindling(target,bin,tmp) {
-    if (!isWindows(target)) {
-        execFileSync('docker',['buildx','build','--target','kindling-x86-tools','--output',`type=local,dest=${tmp}`,'.'],
-            {cwd:path.resolve(__dirname,'..'),stdio:'inherit'});
-        for (const file of ['kindling','LICENSE.kindling']) await fs.copyFile(path.join(tmp,file),path.join(bin,file));
-        await fs.chmod(path.join(bin,'kindling'),0o755);
-        return;
-    }
+async function bundleWindowsKindling(bin,tmp) {
     const archive = path.join(tmp,'kindling.tar.gz');
     await download(`https://codeload.github.com/ciscoriordan/kindling/tar.gz/refs/tags/${kindlingVersion}`,
         '6b85364aa51c041c2920fade89f2695a3037bda607bb71051df0ca5f25e9d0b3',archive);
@@ -62,11 +55,19 @@ async function main(target) {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(),'inpx-x86-'));
     try {
         await bundleFbc(target,bin,tmp);
-        await bundleKindling(target,bin,tmp);
+        if (isWindows(target)) {
+            await bundleWindowsKindling(bin,tmp);
+        } else {
+            const tools = path.join(tmp,'tools');
+            execFileSync('docker',['buildx','build','--target','converters-x86-tools','--output',`type=local,dest=${tools}`,'.'],
+                {cwd:path.resolve(__dirname,'..'),stdio:'inherit'});
+            await fs.cp(tools,bin,{recursive:true});
+            for (const file of ['kindling','mutool']) await fs.chmod(path.join(bin,file),0o755);
+        }
     } finally {
         await fs.rm(tmp,{recursive:true,force:true,maxRetries:5,retryDelay:250});
     }
-    await bundleMutool(target,bin);
+    if (isWindows(target)) await bundleMutool(target,bin);
 }
 
 module.exports = {bundleFbc};

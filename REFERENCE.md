@@ -1233,7 +1233,7 @@ docker build --build-arg INPX_SERVER_RUNTIME=rust --target runtime-calibre -t in
 
 Если на изолированном компьютере fb2cng сообщает `unable to prepare configuration` и `lookup` с именем хоста, проверьте `getent ahostsv4 "$(hostname)"`. Без активного сетевого интерфейса имя должно разрешаться локально. Для тестового контейнера без сети можно задать `--network none --hostname inpx-test --add-host inpx-test:127.0.0.1`.
 
-Для сборки на Linux x86-64 нужны Docker Buildx, Node.js 24, Make и кросс-компиляторы i686. В Debian или Ubuntu установите `gcc-i686-linux-gnu`, `g++-i686-linux-gnu` и `libc6-dev-i386-cross`. Выполните команды из корня репозитория.
+Для сборки на Linux x86-64 нужны Docker Buildx и Node.js 24. Сервер, Kindling и MuPDF собираются в Docker с одним набором инструментов i686. Выполните команды из корня репозитория.
 
 ```sh
 npm ci --ignore-scripts

@@ -2,7 +2,8 @@ const assert = require('assert/strict');
 const fs = require('fs-extra');
 const path = require('path');
 const os = require('os');
-const {execFileSync, spawn} = require('child_process');
+const {execFile, execFileSync, spawn} = require('child_process');
+const {promisify} = require('node:util');
 const StreamZip = require('node-stream-zip');
 const {executableNames,rustProgramEntry,isWindows,experimentalTargets} = require('../build/release-archive');
 
@@ -130,9 +131,18 @@ async function checkWindowsPortable(directory) {
         assert.equal(config.inpx,path.join('..','LibFlib','events.inpx'));
         console.log('ok portable CMD with absolute library paths');
     } finally {
-        if (child.pid && child.exitCode === null) {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
             const taskkill = path.join(process.env.SystemRoot,'System32','taskkill.exe');
-            execFileSync(taskkill,['/pid',String(child.pid),'/t','/f'],{windowsHide:true,stdio:'ignore',timeout:5000});
+            try {
+                await promisify(execFile)(taskkill,['/pid',String(child.pid),'/t','/f'],{windowsHide:true,timeout:5000});
+            } catch (error) {
+                // The launcher may have exited before taskkill reached it.
+                // Keep the original assertion and let pending close events run.
+                if (child.exitCode === null && child.signalCode === null) {
+                    console.warn('Portable launcher cleanup:',error.message);
+                    child.kill();
+                }
+            }
         }
         await closed;
     }
