@@ -145,17 +145,30 @@ async function testPortableAndX86Archives() {
             execFileSync(process.execPath,[path.resolve(__dirname,'../build/release.js'),target,'--application-only'],options);
             await checkArchivePermissions(archive,target,false,true);
             assert(!await fs.pathExists(path.join(source,'start-portable.bat')));
-            if (target === 'linux-x86-sse2') {
-                elf[4] = 2;
-                await fs.writeFile(path.join(source,'inpx-web'),elf);
+            if (target === 'win') continue;
+            await assert.rejects(checkArchivePermissions(archive,target,true,true),/licenses/);
+            const linux = target === 'linux-x86-sse2';
+            const header = linux ? elf : pe;
+            const programs = executableNames(target);
+            for (const file of programs.slice(1)) await fs.outputFile(path.join(source,file),header);
+            for (const file of ['LICENSE.fb2cng','fb2cng-source.txt','LICENSE.kindling','LICENSE.mupdf',
+                'mupdf-source.txt','mupdf-third-party.rst','mupdf-licenses/example/LICENSE'])
+                await fs.outputFile(path.join(source,'bin',file),'notice');
+            execFileSync(process.execPath,[path.resolve(__dirname,'../build/release.js'),target],options);
+            await checkArchivePermissions(archive,target,true,true);
+
+            const host = Buffer.from(header);
+            if (linux) host[4] = 2;
+            else {
+                host.writeUInt16LE(0x8664,68);
+                host.writeUInt16LE(0x20b,88);
+            }
+            for (const name of programs) {
+                await fs.writeFile(path.join(source,name),host);
                 await createReleaseArchive(source,archive,target);
-                await assert.rejects(checkArchivePermissions(archive,target,false,true),/ELF32/);
-            } else if (target === 'win-x86-sse2') {
-                pe.writeUInt16LE(0x8664,68);
-                pe.writeUInt16LE(0x20b,88);
-                await fs.writeFile(path.join(source,'inpx-web.exe'),pe);
-                await createReleaseArchive(source,archive,target);
-                await assert.rejects(checkArchivePermissions(archive,target,false,true),/I386/);
+                await assert.rejects(checkArchivePermissions(archive,target,true,true),err=>
+                    err.message.includes(name) && err.message.includes(linux ? 'ELF32' : 'I386'));
+                await fs.writeFile(path.join(source,name),header);
             }
         }
     });

@@ -44,4 +44,5 @@ async function main() {
     console.log(`Bundled Kindling ${version} for ${target}`);
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = {download, version};
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });

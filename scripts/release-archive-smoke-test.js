@@ -6,15 +6,7 @@ const {execFileSync, spawn} = require('child_process');
 const StreamZip = require('node-stream-zip');
 const {executableNames,rustProgramEntry,isWindows,experimentalTargets} = require('../build/release-archive');
 
-async function checkExperimentalArchive(zip, entries, target) {
-    const windows = isWindows(target);
-    const [program] = executableNames(target,false);
-    const files = ['bin/LICENSE.quickjs','bin/public.json',program,'readme.html'];
-    if (windows) files.push('start-portable.cmd');
-    assert.deepEqual(Object.keys(entries).filter(name=>!entries[name].isDirectory).sort(),files.sort());
-    assert(entries['bin/LICENSE.quickjs'].size, 'Missing QuickJS license');
-    // Both build runners are x64. Reject the host executable even if it runs.
-    const binary = await zip.entryData(program);
+function checkX86Binary(binary, windows) {
     if (windows) {
         assert.equal(binary.toString('ascii',0,2),'MZ','Expected a Windows executable');
         const pe = binary.readUInt32LE(0x3c);
@@ -24,6 +16,25 @@ async function checkExperimentalArchive(zip, entries, target) {
     } else {
         assert.equal(binary.subarray(0,6).toString('hex'),'7f454c460101','Expected little-endian ELF32');
         assert.equal(binary.readUInt16LE(18),3,'Expected EM_386');
+    }
+}
+
+async function checkExperimentalArchive(zip, entries, target, converters) {
+    const windows = isWindows(target);
+    const programs = executableNames(target,converters);
+    const files = ['bin/LICENSE.quickjs','bin/public.json',...programs,'readme.html'];
+    if (windows) files.push('start-portable.cmd');
+    if (converters) files.push('bin/LICENSE.fb2cng','bin/fb2cng-source.txt','bin/LICENSE.kindling',
+        'bin/LICENSE.mupdf','bin/mupdf-source.txt','bin/mupdf-third-party.rst');
+    const actual = Object.keys(entries).filter(name=>!entries[name].isDirectory);
+    const notices = name=>name.startsWith('bin/mupdf-licenses/');
+    if (converters) assert(actual.some(notices),'Missing MuPDF third-party licenses');
+    assert.deepEqual(actual.filter(name=>!converters || !notices(name)).sort(),files.sort());
+    for (const file of files) assert(entries[file].size, 'Empty file: ' + file);
+    // Both build runners are x64. Reject a host program even if it runs in CI.
+    for (const program of programs) {
+        try { checkX86Binary(await zip.entryData(program),windows); }
+        catch (error) { throw new Error(program+': '+error.message,{cause:error}); }
     }
 }
 
@@ -52,13 +63,11 @@ async function checkArchivePermissions(archive, target, converters = true, rust 
                 const launcher = (await zip.entryData('start-portable.cmd')).toString('utf8');
                 assert(launcher.includes('"%~dps0inpx-web.exe" --portable %*\r\n'), 'Invalid portable launcher');
             }
-            if (experimentalTargets.includes(target)) {
-                assert(!converters, 'The x86 archive is application-only');
-                await checkExperimentalArchive(zip,entries,target);
-            }
+            if (experimentalTargets.includes(target))
+                await checkExperimentalArchive(zip,entries,target,converters);
             assert(!Object.keys(entries).some(name=>/\.(?:node|wasm)$|(?:^|\/)node(?:\.exe)?$/i.test(name)),
                 'Rust archive must not contain Node runtimes, addons or its authentication module');
-            if (converters) {
+            if (converters && !experimentalTargets.includes(target)) {
                 const required = ['bin/LICENSE.kindling', 'bin/LICENSE.quickjs', 'bin/public.json',
                     'bin/LICENSE.mupdf', 'bin/mupdf-source.txt', 'bin/mupdf-third-party.rst'];
                 if (target.startsWith('linux'))
@@ -149,7 +158,8 @@ async function main() {
             execFileSync(djxl, ['--version'], {stdio:'inherit'});
         }
         if (target.startsWith('linux')) {
-            const programs = rust ? [names[0]] : ['server','catalog','reader'].map(program => rustProgramEntry(target,program));
+            const programs = rust ? (experimentalTargets.includes(target) ? names : [names[0]])
+                : ['server','catalog','reader'].map(program => rustProgramEntry(target,program));
             for (const name of programs) {
                 const binary = path.join(directory,name);
                 if (!rust && !await fs.pathExists(binary)) continue;

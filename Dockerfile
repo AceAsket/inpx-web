@@ -7,12 +7,14 @@ ARG INPX_SERVER_RUNTIME=rust
 ARG FB2CNG_VERSION=v2.1.1
 ARG FB2CNG_ARCH=linux-amd64
 
-FROM rust:${RUST_VERSION}-alpine3.23 AS kindling-build
-
-RUN apk add --no-cache build-base nasm
+FROM scratch AS kindling-source
 # Pinned upstream source and locked Rust dependencies; musl avoids a glibc
 # version requirement in the standalone Linux and Synology packages.
 ADD --checksum=sha256:6b85364aa51c041c2920fade89f2695a3037bda607bb71051df0ca5f25e9d0b3 https://codeload.github.com/ciscoriordan/kindling/tar.gz/refs/tags/v0.45.6 /tmp/kindling.tar.gz
+
+FROM rust:${RUST_VERSION}-alpine3.23 AS kindling-build
+RUN apk add --no-cache build-base nasm
+COPY --from=kindling-source /tmp/kindling.tar.gz /tmp/
 WORKDIR /kindling
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
@@ -35,19 +37,35 @@ COPY shared/ebook.css shared/app-reset.html shared/NotificationInbox.js shared/r
 
 # Cross-build on amd64. Rust supplies the static musl CRT and libc. Use the
 # i386 musl headers for both bindgen and the C parts of the server.
-FROM rust:${RUST_VERSION}-slim-trixie AS rust-x86-build
+FROM rust:${RUST_VERSION}-slim-trixie AS rust-x86-toolchain
 RUN dpkg --add-architecture i386 \
     && sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
     && apt-get install -y --no-install-recommends gcc-i686-linux-gnu g++-i686-linux-gnu musl-dev:i386 libclang-dev cmake make nasm \
     && rustup target add i686-unknown-linux-musl
-WORKDIR /src
-COPY --from=rust-source /src/ ./
 ENV CC_i686_unknown_linux_musl=i386-linux-musl-gcc \
     CXX_i686_unknown_linux_musl=i686-linux-gnu-g++ \
     CFLAGS_i686_unknown_linux_musl="-march=i686 -msse2 -mfpmath=sse" \
     CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER=i686-linux-gnu-gcc \
     BINDGEN_EXTRA_CLANG_ARGS="--target=i686-unknown-linux-musl -isystem /usr/include/i386-linux-musl"
+
+FROM rust-x86-toolchain AS kindling-x86-build
+COPY --from=kindling-source /tmp/kindling.tar.gz /tmp/
+WORKDIR /kindling
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    tar -xzf /tmp/kindling.tar.gz --strip-components=1 \
+    && cargo build --locked --release --bin kindling-cli --target i686-unknown-linux-musl \
+    && mkdir /out \
+    && i686-linux-gnu-strip -o /out/kindling target/i686-unknown-linux-musl/release/kindling-cli \
+    && cp LICENSE /out/LICENSE.kindling
+
+FROM scratch AS kindling-x86-tools
+COPY --from=kindling-x86-build /out/ /
+
+FROM rust-x86-toolchain AS rust-x86-build
+WORKDIR /src
+COPY --from=rust-source /src/ ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo build --manifest-path rust/Cargo.toml --locked --target i686-unknown-linux-musl --release -p inpx-server

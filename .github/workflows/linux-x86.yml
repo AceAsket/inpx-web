@@ -32,14 +32,19 @@ jobs:
           docker buildx build --target rust-linux-x86-ci --output "type=local,dest=$RUNNER_TEMP/x86-tools" .
           echo "INPX_BUILD_DIST_DIR=$RUNNER_TEMP/inpx-x86" >> "$GITHUB_ENV"
           echo "INPX_RUST_SERVER_BINARY=$RUNNER_TEMP/x86-tools/inpx-server" >> "$GITHUB_ENV"
-      - name: Package server and web client without external converters
+      - name: Build and package the server, web client and i686 converters
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-i686-linux-gnu g++-i686-linux-gnu libc6-dev-i386-cross
           npm run build:rust -- linux-x86-sse2
-          node build/release.js linux-x86-sse2 --application-only
+          node scripts/bundle-x86-tools.js linux-x86-sse2
+          node build/release.js linux-x86-sse2
       - name: Check the extracted archive and clean shutdown on both CPUs
+        env:
+          INPX_SMOKE_EPUB: 'true'
         run: |
           archive="$INPX_BUILD_DIST_DIR/release/inpx-web-$(node -p "require('./package.json').version")-linux-x86-sse2-experimental.zip"
-          test_zip=(node scripts/release-archive-smoke-test.js linux-x86-sse2 "$archive" --application-only --rust)
+          test_zip=(node scripts/release-archive-smoke-test.js linux-x86-sse2 "$archive" --rust)
           "${test_zip[@]}"
           export INPX_SMOKE_QEMU_I386="$RUNNER_TEMP/x86-tools/qemu-i386"
           "$INPX_SMOKE_QEMU_I386" --version

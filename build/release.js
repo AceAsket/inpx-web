@@ -1,5 +1,5 @@
 const fs = require('fs-extra');
-const {createReleaseArchive, archiveLabel, experimentalTargets} = require('./release-archive');
+const {createReleaseArchive, archiveLabel, experimentalTargets, executableNames, isWindows} = require('./release-archive');
 const {bundleLinuxDjxl} = require('./linux-djxl');
 const {bundleMutool, nativeTarget} = require('../scripts/bundle-mutool');
 
@@ -19,9 +19,10 @@ async function makeRelease(target) {
 
         const bin = `${srcDir}/bin`;
         if (!applicationOnly) {
-            if (experimentalTargets.includes(target)) throw new Error('Use --application-only for experimental x86 archives');
             if (target === nativeTarget) await bundleMutool(target, bin);
-            else if (!await fs.pathExists(`${bin}/mutool${target === 'win' ? '.exe' : ''}`))
+            else if (experimentalTargets.includes(target)) {
+                for (const program of executableNames(target)) await fs.access(`${srcDir}/${program}`);
+            } else if (!await fs.pathExists(`${bin}/mutool${isWindows(target) ? '.exe' : ''}`))
                 throw new Error(`Stage the ${target} MuPDF files in ${bin} before cross-packaging, or pass --application-only.`);
         }
         if (target === 'linux' || target === 'linux-arm64')

@@ -55,13 +55,22 @@ jobs:
           findstr /i "vcruntime msvcp" "%RUNNER_TEMP%\imports.txt" && exit /b 1
           exit /b 0
       - run: npm run build:rust -- win-x86-sse2
-      - run: node build/release.js win-x86-sse2 --application-only
+      - name: Build and package 32-bit converters
+        shell: cmd
+        env:
+          RUSTUP_TOOLCHAIN: '1.100.0'
+        run: |
+          call "%VS_DEV_CMD%" -arch=x64 -host_arch=x64 || exit /b 1
+          node scripts/bundle-x86-tools.js win-x86-sse2 || exit /b 1
+          node build/release.js win-x86-sse2
       - name: Check PE32, portable launcher and real application under WOW64
         shell: pwsh
+        env:
+          INPX_SMOKE_EPUB: 'true'
         run: |
           $version = node -p "require('./package.json').version"
           $zip = "$env:INPX_BUILD_DIST_DIR\release\inpx-web-$version-win-x86-sse2-experimental.zip"
-          node scripts/release-archive-smoke-test.js win-x86-sse2 $zip --rust --application-only
+          node scripts/release-archive-smoke-test.js win-x86-sse2 $zip --rust
       - uses: actions/upload-artifact@v6
         if: inputs.upload
         with:

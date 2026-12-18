@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {checkArchivePermissions} = require('./release-archive-smoke-test');
-const {archiveLabel, experimentalTargets, releaseTargets} = require('../build/release-archive');
+const {archiveLabel, releaseTargets} = require('../build/release-archive');
 const {name, version} = require('../package.json');
 
 async function main(directory) {
@@ -17,7 +17,7 @@ async function main(directory) {
             assert(file.isFile() && file.size > 0, 'Missing installer: ' + installer);
         }
         assert.deepEqual((await fs.readdir(path.dirname(prefix))).sort(), expected.sort());
-        await checkArchivePermissions(prefix + '.zip', target, !experimentalTargets.includes(target), true);
+        await checkArchivePermissions(prefix + '.zip', target, true, true);
     }
     console.log(`Verified ${releaseTargets.length} Rust archives and the Windows installer`);
 }

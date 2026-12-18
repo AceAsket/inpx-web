@@ -1122,7 +1122,7 @@ cargo build --manifest-path rust/Cargo.toml --locked --release -p inpx-server
 
 В Rust-поставку входят сервер, веб-интерфейс и инструменты для конвертации и изображений. Для отдельной диагностики соберите CLI-команды через `cargo build --manifest-path rust/Cargo.toml --locked --release -p inpx-catalog -p inpx-reader`.
 
-Готовые Linux ZIP рассчитаны на x86-64 и ARM64. Для 32-битного Linux используйте свою сборку для целевой архитектуры. Разрядность системы покажет `getconf LONG_BIT`, архитектуру ядра — `uname -m`, а архитектуру готового бинарника — `file /path/to/inpx-server`. Например, для 32-битного x86 или ARMv7 с glibc выберите подходящую цель `i686-unknown-linux-gnu` или `armv7-unknown-linux-gnueabihf` и установите соответствующий Rust target и линкер. После сборки с `--target` бинарник лежит в `rust/target/<target>/release`. Внешние конвертеры подбираются для этой же архитектуры. Веб-интерфейс из `bin/public.json` общий.
+Готовые Linux ZIP доступны для x86-64, ARM64 и [32-битного x86 с SSE2](#linux-x86-с-sse2). Разрядность системы покажет `getconf LONG_BIT`, архитектуру ядра — `uname -m`, а архитектуру готового бинарника — `file /path/to/inpx-server`. Для самостоятельной сборки под ARMv7 с glibc установите Rust target `armv7-unknown-linux-gnueabihf` и соответствующий линкер. После сборки с `--target` бинарник лежит в `rust/target/<target>/release`. Внешние конвертеры подбираются для этой же архитектуры. Веб-интерфейс из `bin/public.json` общий.
 
 <a id="build" />
 
@@ -1229,9 +1229,11 @@ docker build --build-arg INPX_SERVER_RUNTIME=rust --target runtime-calibre -t in
 
 Экспериментальный ZIP `inpx-web-<версия>-linux-x86-sse2-experimental.zip` содержит статический сервер i686 с musl, веб-интерфейс и читалку. Для работы нужны 32-битные приложения x86 и поддержка SSE2. Проверить флаг процессора можно командой `grep -w -m1 sse2 /proc/cpuinfo`. Системные Node.js и glibc серверу не требуются.
 
-Распакуйте ZIP целиком и запустите `./inpx-web --lib-dir=/srv/books --inpx=/srv/books/library.inpx`. У 32-битного процесса ограничено адресное пространство. Для большой библиотеки включите Low Memory и начните с бережного режима. Внешние fb2cng, Kindling, MuPDF и djxl в архив не входят. Для конвертации, требующей внешних программ, нужны совместимые утилиты на самом компьютере.
+Распакуйте ZIP целиком и запустите `./inpx-web --lib-dir=/srv/books --inpx=/srv/books/library.inpx`. У 32-битного процесса ограничено адресное пространство. Для большой библиотеки включите Low Memory и начните с бережного режима. В `bin` уже есть 32-битные fb2cng, Kindling и MuPDF. Для JPEG XL используется встроенный декодер.
 
-На Linux x86-64 с Docker Buildx и Node.js 24 выполните эти команды из корня репозитория.
+Если на изолированном компьютере fb2cng сообщает `unable to prepare configuration` и `lookup` с именем хоста, проверьте `getent ahostsv4 "$(hostname)"`. Без активного сетевого интерфейса имя должно разрешаться локально. Для тестового контейнера без сети можно задать `--network none --hostname inpx-test --add-host inpx-test:127.0.0.1`.
+
+Для сборки на Linux x86-64 нужны Docker Buildx, Node.js 24, Make и кросс-компиляторы i686. В Debian или Ubuntu установите `gcc-i686-linux-gnu`, `g++-i686-linux-gnu` и `libc6-dev-i386-cross`. Выполните команды из корня репозитория.
 
 ```sh
 npm ci --ignore-scripts
@@ -1239,15 +1241,16 @@ export INPX_BUILD_DIST_DIR="$PWD/dist/rust-x86"
 docker buildx build --target rust-linux-x86-standalone --output "type=local,dest=$INPX_BUILD_DIST_DIR/tools" .
 export INPX_RUST_SERVER_BINARY="$INPX_BUILD_DIST_DIR/tools/inpx-server"
 npm run build:rust -- linux-x86-sse2
-node build/release.js linux-x86-sse2 --application-only
-node scripts/release-archive-smoke-test.js linux-x86-sse2 "$INPX_BUILD_DIST_DIR"/release/*-linux-x86-sse2-experimental.zip --rust --application-only
+node scripts/bundle-x86-tools.js linux-x86-sse2
+node build/release.js linux-x86-sse2
+INPX_SMOKE_EPUB=true node scripts/release-archive-smoke-test.js linux-x86-sse2 "$INPX_BUILD_DIST_DIR"/release/*-linux-x86-sse2-experimental.zip --rust
 ```
 
 Для последней команды нужны `unzip`, `readelf` и возможность запуска 32-битных программ. В CI стадия `rust-linux-x86-ci` дополнительно выдаёт тестовый `qemu-i386` из Debian Trixie. Для повторной проверки укажите путь к нему в `INPX_SMOKE_QEMU_I386`. На QEMU 7.2.22 при возврате из обработчика SIGTERM воспроизводилась подмена данных потока. Под QEMU 10.0.13 и при прямом запуске проверка проходит. Тест требует завершения сервера с кодом 0.
 
 #### Windows x86 с SSE2
 
-Экспериментальный ZIP `inpx-web-<версия>-win-x86-sse2-experimental.zip` предназначен для 32-битной Windows с поддержкой SSE2. Распакуйте его целиком и запустите `inpx-web.exe`. Для переносной библиотеки используйте [start-portable.cmd](./README.md#портативный-режим-на-внешнем-диске). В архив входят сервер, веб-интерфейс и читалка. Отдельного установщика и внешних конвертеров для x86 нет. На больших библиотеках включите Low Memory и бережный режим.
+Экспериментальный ZIP `inpx-web-<версия>-win-x86-sse2-experimental.zip` предназначен для 32-битной Windows с поддержкой SSE2. Распакуйте его целиком и запустите `inpx-web.exe`. Для переносной библиотеки используйте [start-portable.cmd](./README.md#портативный-режим-на-внешнем-диске). В архив входят сервер, веб-интерфейс, читалка и 32-битные fb2cng, Kindling и MuPDF. Отдельного установщика для x86 нет. На больших библиотеках включите Low Memory и бережный режим.
 
 В CI сервер запускается через WOW64 на Windows x64. Совместимость с устаревшими выпусками Windows на физическом 32-битном компьютере не проверена.
 
@@ -1262,8 +1265,11 @@ cargo +1.100.0 build --manifest-path rust/Cargo.toml --locked --release --target
 set "INPX_BUILD_DIST_DIR=%CD%\dist\rust-win-x86"
 set "INPX_RUST_SERVER_BINARY=%CD%\rust\target\i686-pc-windows-msvc\release\inpx-server.exe"
 npm run build:rust -- win-x86-sse2
-node build/release.js win-x86-sse2 --application-only
-for %F in ("%INPX_BUILD_DIST_DIR%\release\*-win-x86-sse2-experimental.zip") do node scripts/release-archive-smoke-test.js win-x86-sse2 "%~fF" --rust --application-only
+set "RUSTUP_TOOLCHAIN=1.100.0"
+node scripts/bundle-x86-tools.js win-x86-sse2
+node build/release.js win-x86-sse2
+set "INPX_SMOKE_EPUB=true"
+for %F in ("%INPX_BUILD_DIST_DIR%\release\*-win-x86-sse2-experimental.zip") do node scripts/release-archive-smoke-test.js win-x86-sse2 "%~fF" --rust
 ```
 
 <a id="native_run" />
