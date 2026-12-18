@@ -270,6 +270,13 @@ pub fn is_low_memory_mode() -> bool {
     LOW_MEMORY_MODE.load(Ordering::Relaxed)
 }
 
+pub(crate) fn low_memory_temp_dir() -> Option<PathBuf> {
+    LOW_MEMORY_TEMP_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 // The inner EPUB decoder can allocate the full 256 MiB model. Call only after
 // the outer archive has been extracted and before opening any sidecars.
 pub(crate) fn with_large_decoder<T>(read: impl FnOnce(usize) -> Result<T>) -> Result<T> {
@@ -325,10 +332,7 @@ fn stage_epub(size: u64, reader: &mut dyn Read, memory: usize) -> Extraction<Sta
 // ISBN extraction validates its own size limit before visiting the block.
 fn stage_epub_file(size: u64, reader: &mut dyn Read, memory: usize) -> Extraction<StagedEpub> {
     // Take one snapshot of the live setting, including the directory.
-    let temp_dir = LOW_MEMORY_TEMP_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let temp_dir = low_memory_temp_dir();
     stage_epub_in(size, reader, memory, temp_dir.as_deref())
 }
 

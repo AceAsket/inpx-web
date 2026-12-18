@@ -415,7 +415,7 @@ async function testReaderAnnotationStaysOutsideReadingFlow() {
     assert.doesNotMatch(annotationBuilder, /annotationHtml|v-html|innerHTML/);
     assert.doesNotMatch(readerBuilder, /annotation/i);
     assert.match(readerSource, /this\.readerAnnotationHtml = this\.hydrateReaderImages\(this\.buildReaderAnnotationHtml\(/);
-    assert.match(readerSource, /this\.readerSearchText = this\.normalizeReaderSearchText\(this\.stripHtml\(this\.readerHtml \|\| ''\)\)\.toLowerCase\(\);/);
+    assert.match(readerSource, /this\.documentSearchText = readerTextUtils\.createDocumentSearchText\(this\.readerHtml\)/);
     assert.match(readerSource, /get hasContentsMenu\(\)[\s\S]{0,160}this\.hasContents \|\| this\.hasAnnotation/);
     assert.match(readerSource, /v-if="hasContentsMenu"/);
     assert.match(readerSource, /contentsPanelView === 'annotation'/);

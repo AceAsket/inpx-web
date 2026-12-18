@@ -2005,7 +2005,7 @@ class Reader {
     readerAnnotationHtml = '';
     readerNotesAnchorId = '';
     readerPageFootnotes = new Map();
-    readerSearchText = '';
+    documentSearchText = null;
     pagedPages = [];
     currentPageIndex = 0;
     controlsOpen = false;
@@ -4428,7 +4428,8 @@ class Reader {
         this.readerAnnotationHtml = '';
         this.readerNotesAnchorId = '';
         this.readerPageFootnotes.clear();
-        this.readerSearchText = '';
+        this.documentSearchText?.stop();
+        this.documentSearchText = null;
         this.contents = [];
         this.bookmarks = [];
         this.title = this.uiText.readerHomeTitle;
@@ -6177,11 +6178,7 @@ class Reader {
     }
 
     getReaderDocumentSearchText() {
-        if (this.readerSearchText)
-            return this.readerSearchText;
-
-        this.readerSearchText = this.normalizeReaderSearchText(this.stripHtml(this.readerHtml || '')).toLowerCase();
-        return this.readerSearchText;
+        return this.documentSearchText?.get() ?? '';
     }
 
     isBlankPagedPageUnits(units = []) {
@@ -7001,8 +6998,9 @@ class Reader {
         const textSnippet = String(anchor.textSnippet || '').trim();
         const textOffset = Number(anchor.textOffset);
         // A partial page count cannot be the denominator of a saved position.
+        const documentLength = partial && textOffset >= 0 ? this.getReaderDocumentSearchText().length : 0;
         const percent = partial
-            ? (textOffset >= 0 && this.readerSearchText.length ? Math.min(1, textOffset / this.readerSearchText.length) : this.progress.percent)
+            ? (documentLength ? Math.min(1, textOffset / documentLength) : this.progress.percent)
             : (this.totalPagedLogicalPages > 1 ? safeIndex / (this.totalPagedLogicalPages - 1) : 0);
 
         this.currentPageIndex = safeIndex;
@@ -7682,6 +7680,8 @@ class Reader {
 
         const root = document.createElement('div');
         root.innerHTML = this.readerHtml || '';
+        // Reuse the pagination DOM before footnote indexing changes it.
+        this.documentSearchText?.usePlainText(root);
         this.indexReaderPageFootnotes(root);
 
         const flattenNode = (node, sectionBreak = false, noteAnchor = '') => {
@@ -7946,7 +7946,7 @@ class Reader {
         const hasSavedPlace = streamPages && (this.hasReaderProgressPlace(saved) || !!saved.textSnippet || saved.textOffset > 0);
         const preferred = Math.max(0, Number(saved.pageIndex) || 0);
         const needle = hasSavedPlace && this.normalizeReaderSearchText(saved.textSnippet ||
-            (saved.textOffset >= 0 ? this.readerSearchText.slice(saved.textOffset, saved.textOffset + 80) : '')).toLowerCase().slice(0, 180);
+            (saved.textOffset >= 0 ? this.getReaderDocumentSearchText().slice(saved.textOffset, saved.textOffset + 80) : '')).toLowerCase().slice(0, 180);
         let checkedPages = 0;
         let targetPage = hasSavedPlace ? -1 : 0;
         const publishReadyPages = () => {
@@ -7984,6 +7984,7 @@ class Reader {
                 this.currentPageIndex = targetPage;
                 this.pagesStreaming = true;
                 if (hasSavedPlace) this.setCurrentPagedRestorePage(targetPage, saved);
+                this.documentSearchText?.schedule();
                 return true;
             }
             if (pages.length > this.pagedPages.length)
@@ -8777,7 +8778,7 @@ class Reader {
         this.contents = this.sanitizeContents(this.extractReaderContents(parser));
         this.readerHtml = this.buildReaderHtml(parser, imageMap);
         this.pagedDocumentDigest = null;
-        this.readerSearchText = this.normalizeReaderSearchText(this.stripHtml(this.readerHtml || '')).toLowerCase();
+        this.documentSearchText = readerTextUtils.createDocumentSearchText(this.readerHtml);
 
         const emptyProgress = {percent: 0, sectionId: '', pageIndex: 0, textOffset: -1, textSnippet: '', updatedAt: ''};
         const progressResetAt = String((stateResponse && stateResponse.progressResetAt) || '').trim();
@@ -8835,6 +8836,7 @@ class Reader {
     }
 
     cancelReaderLoad() {
+        this.documentSearchText?.stop();
         this._lazyImages?.disconnect();
         this.clearPagedOrientation();
         this.readerLoadJobId++;
@@ -8854,6 +8856,7 @@ class Reader {
 
     async loadReader() {
         if (!this.readerSourceKey) return;
+        this.documentSearchText?.stop();
         this._pagedHighlightBaseOffsetsCache = null;
         this._lazyImages?.disconnect();
         this._lazyImages = null;
@@ -8929,7 +8932,7 @@ class Reader {
         this.readerAnnotationHtml = '';
         this.readerNotesAnchorId = '';
         this.readerPageFootnotes.clear();
-        this.readerSearchText = '';
+        this.documentSearchText = null;
         this.contents = [];
         this.bookmarks = [];
         this.currentPlacesTab = 'progress';
@@ -9093,6 +9096,7 @@ class Reader {
                 this.previewPageTurned = false;
                 this.pendingStreamPage = null;
                 this.loadingMessage = '';
+                if (!this.error) this.documentSearchText?.schedule();
                 this.captureStableReaderStatus(true);
                 if (this.isPagedMode && this.bottomClipCalibrationPending)
                     this.scheduleBottomClipCalibration();

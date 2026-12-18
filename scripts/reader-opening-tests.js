@@ -283,7 +283,50 @@ async function testReaderReflowPrefersTheMostSpecificTextMatch() {
     assert.strictEqual(reader.findPagedPageIndexByTextSnippet(position, 0), 2, 'A short repeated phrase must not send the reader to an earlier scene');
 }
 
-module.exports = [testReaderColdDocumentDoesNotWaitForReviewIndex, testCatalogOpensReaderBeforeColdFilePreparation,
+async function testDeferredDocumentSearchText() {
+    const source = await fs.readFile(path.join(__dirname, '../client/components/Reader/readerTextUtils.js'));
+    const {createDocumentSearchText, normalizeReaderSearchText} = await import('data:text/javascript;base64,' + source.toString('base64'));
+    const pending = new Map();
+    let id = 0;
+    const enqueue = fn => { pending.set(++id, fn); return id; };
+    const remove = key => pending.delete(key);
+    const host = {requestAnimationFrame:enqueue, cancelAnimationFrame:remove, requestIdleCallback:enqueue,
+        cancelIdleCallback:remove, setTimeout:enqueue, clearTimeout:remove};
+    const tick = () => {
+        assert.strictEqual(pending.size, 1);
+        const [key, fn] = pending.entries().next().value;
+        pending.delete(key);
+        fn();
+    };
+    const raw = '  АбВ\t'.repeat(32000) + 'ΟΣ😀'.repeat(66000) + '\n\u00a0  İ Ёж  ' + ' '.repeat(140000) + 'конец';
+    const expected = normalizeReaderSearchText(raw).toLowerCase();
+    for (const ticks of [0, 1, 2, 3, 10]) {
+        const index = createDocumentSearchText('', host);
+        index.usePlainText({textContent:raw});
+        index.schedule();
+        index.schedule();
+        for (let i = 0; i < ticks && pending.size; i++) tick();
+        assert.strictEqual(index.get(), expected);
+        index.schedule();
+        assert.strictEqual(index.get(), expected);
+        assert.strictEqual(pending.size, 0);
+    }
+    delete host.requestIdleCallback;
+    const old = createDocumentSearchText('', host);
+    old.usePlainText({textContent:raw});
+    old.schedule();
+    tick(); tick(); tick();
+    assert.strictEqual(pending.size, 1);
+    old.stop();
+    assert.strictEqual(pending.size, 0);
+    const current = createDocumentSearchText('  Позиция   в книге  ', host);
+    current.schedule();
+    tick(); tick(); tick();
+    assert.strictEqual(current.get(), 'позиция в книге');
+    assert.strictEqual(createDocumentSearchText('', host).get(), '');
+}
+
+module.exports = [testDeferredDocumentSearchText, testReaderColdDocumentDoesNotWaitForReviewIndex, testCatalogOpensReaderBeforeColdFilePreparation,
     testInactiveReaderSkipsCardRoutesAndDiscardsLateDocuments,
     testBookCardSkipsIllustrationsAndPreparesBookInBackground, testBackgroundLibraryWorkWaitsForUser,
     testBookGalleryReturnsFirstImagesWithoutCover, testReaderReflowPrefersTheMostSpecificTextMatch];

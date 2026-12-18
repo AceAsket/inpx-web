@@ -15,6 +15,75 @@ export function normalizeReaderSearchText(text = '') {
     return String(text || '').replace(/\s+/g, ' ').trim();
 }
 
+// A position or a search can need the whole text before the idle job finishes.
+// Both paths consume the same chunks, so offsets never refer to a partial index.
+export function createDocumentSearchText(html, host = window) {
+    let source = null;
+    let result = null;
+    let offset = 0;
+    const parts = [];
+    let cancel = null;
+
+    function advance() {
+        source ??= stripHtml(html);
+        // Only break at whitespace. This also keeps surrogate pairs and
+        // context-dependent lowercasing (e.g. final sigma) together.
+        let end = offset + 128 * 1024;
+        if (end < source.length) {
+            const boundary = source.slice(end).search(/\s/);
+            end = boundary < 0 ? source.length : end + boundary;
+        }
+        const part = normalizeReaderSearchText(source.slice(offset, end));
+        if (part) parts.push(part.toLowerCase());
+        offset = end + 1;
+        if (offset >= source.length) {
+            result = parts.join(' ');
+            parts.length = 0;
+            source = html = null;
+        }
+    }
+
+    function stop() {
+        cancel?.();
+        cancel = null;
+    }
+
+    function schedule() {
+        if (result !== null || cancel) return;
+        const step = () => {
+            cancel = null;
+            advance();
+            if (result !== null) return;
+            queue();
+        };
+        function queue() {
+            if (host.requestIdleCallback) {
+                const id = host.requestIdleCallback(step, {timeout: 250});
+                cancel = () => host.cancelIdleCallback(id);
+            } else {
+                const id = host.setTimeout(step, 16);
+                cancel = () => host.clearTimeout(id);
+            }
+        }
+        // Give the first visible page a paint before warming the search text.
+        let frame = host.requestAnimationFrame(() => { frame = host.requestAnimationFrame(queue); });
+        cancel = () => host.cancelAnimationFrame(frame);
+    }
+
+    return {
+        usePlainText(root) {
+            if (result === null && source === null) source = root.textContent || '';
+        },
+        schedule,
+        stop,
+        get() {
+            stop();
+            while (result === null) advance();
+            return result;
+        },
+    };
+}
+
 export function escapeHtmlText(value = '') {
     return String(value || '')
         .replace(/&/g, '&amp;')

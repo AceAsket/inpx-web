@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Cursor, Read, Seek};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, Write};
+use std::path::Path;
 use std::sync::LazyLock;
 
 use flate2::bufread::MultiGzDecoder;
@@ -16,6 +17,8 @@ pub(crate) const FB2_PREFIX: u64 = 2 * 1024 * 1024;
 const EPUB_CONTAINER: &str = "META-INF/container.xml";
 const EPUB_CONTAINER_BYTES: u64 = 1024 * 1024;
 const EPUB_PACKAGE_BYTES: u64 = 4 * 1024 * 1024;
+const PRIOR_OPF_BYTES: u64 = 512 * 1024;
+const LOW_MEMORY_OPF_BYTES: u64 = 128 * 1024;
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -153,6 +156,58 @@ pub(crate) fn trim_incomplete_utf8(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+// Keep one candidate during the existing solid scan. A failed scratch write
+// only disables reuse. Decoder errors must still reach the archive reader.
+enum PriorOpf {
+    Memory(Vec<u8>),
+    Disk(std::fs::File, u64),
+}
+
+impl PriorOpf {
+    fn capture(
+        size: u64,
+        reader: &mut dyn Read,
+        low_dir: Option<&Path>,
+    ) -> io::Result<Option<Self>> {
+        if size > PRIOR_OPF_BYTES {
+            return Ok(None);
+        }
+        if size > LOW_MEMORY_OPF_BYTES
+            && let Some(dir) = low_dir
+        {
+            let Ok(mut file) =
+                std::fs::create_dir_all(dir).and_then(|_| tempfile::tempfile_in(dir))
+            else {
+                return Ok(None);
+            };
+            let mut left = size as usize;
+            let mut buf = [0; 8192];
+            while left > 0 {
+                let n = left.min(buf.len());
+                reader.read_exact(&mut buf[..n])?;
+                if file.write_all(&buf[..n]).is_err() {
+                    return Ok(None);
+                }
+                left -= n;
+            }
+            return Ok(Some(Self::Disk(file, size)));
+        }
+        let mut bytes = vec![0; size as usize];
+        reader.read_exact(&mut bytes)?;
+        Ok(Some(Self::Memory(bytes)))
+    }
+
+    fn bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Memory(bytes) => Some(bytes),
+            Self::Disk(mut file, size) => {
+                file.rewind().ok()?;
+                bounded(size, PRIOR_OPF_BYTES, &mut file).ok()
+            }
+        }
+    }
+}
+
 pub(crate) fn read_epub(
     mut reader: impl BufRead + Seek,
     isbn_only: bool,
@@ -175,15 +230,18 @@ pub(crate) fn read_epub(
     // before container.xml. Keep just the last small OPF. Only the exact
     // rootfile path declared by the container can select it.
     let mut prior_package = None;
+    let low_dir = seven_zip
+        .then(crate::book_archive::low_memory_temp_dir)
+        .flatten();
     let container_doc = match &mut archive {
         Directory::SevenZip(source, seven) => seven.read_with_prior(
             source,
             &container,
             |entry, reader| {
-                if entry.size <= 128 * 1024 && entry.name.ends_with(".opf") {
-                    let mut bytes = vec![0; entry.size as usize];
-                    reader.read_exact(&mut bytes)?;
-                    prior_package = Some((entry.name.replace('\\', "/"), bytes));
+                if entry.size <= PRIOR_OPF_BYTES && entry.name.ends_with(".opf") {
+                    drop(prior_package.take());
+                    prior_package = PriorOpf::capture(entry.size, reader, low_dir.as_deref())?
+                        .map(|opf| (entry.name.replace('\\', "/"), opf));
                 }
                 Ok(())
             },
@@ -203,7 +261,10 @@ pub(crate) fn read_epub(
         Some(value) => value,
         None => return Ok(empty(isbn_only)),
     };
-    let package = if let Some((_, bytes)) = prior_package.filter(|(name, _)| *name == path) {
+    let package = if let Some(bytes) = prior_package
+        .filter(|(name, _)| *name == path)
+        .and_then(|(_, opf)| opf.bytes())
+    {
         document(&bytes)?
     } else {
         match archive.read(&path, None, |size, entry| {
@@ -303,6 +364,15 @@ fn solid_epub_reuses_only_the_declared_package() {
         "Hfn7QztXfdfd6lD0eZ8aga11/dwBlEWjbrF+qrpk6g0yL3lHkQGugoxuUR3rw3taKY2ABcGbQEJfAAHCwEAASMDAQEFXQAQ",
         "AAAMgK4KAVsaHwsAAA==",
     );
+    // A solid 7z with a 311 KiB book.opf before META-INF/container.xml.
+    let large = concat!(
+        "N3q8ryccAAQ1okG6UQEAAAAAAAAiAAAAAAAAAAwGYqbk3JsA1l0AHhwIJk0GYC+9FIzR/XN8hBKhuEUyQNXbMwVNM6xoe80I",
+        "jS4X/a/9i6KIUeTk5ql0DH23hdGlBq2p9mbbPuBouLX4v1zdKp0Qlwy1vbqB0e3wrlnJHrGN91UJduypqHkWfsVIfVD5p78y",
+        "jxLwyYuY2IYv7cr31o7gk6gnxfYRmBuYA5T+HtcB2pGwegmtR/0Kc3aIt5ZXrLZN4We7L9jSgKvBfM+3M++yxGLH09vm89kG",
+        "1UdCt+W+nk69Wca/PbqheYjdd6NtZHAaSx8bzI8Pr67zJioyAAAAAIEzB64P1TG8sJck0/6zcBaxb1cKUiunvPMmknWwGVyH",
+        "8fHkDplhfsIGRSUNs1hwqgR/1ps/SKa10CNJYmVO0u2vifwQERzaqCFIjDiXHuy7mPPFjvSUMarsc7GZXKNT+27c2VHgaTUE",
+        "okI+jWr2VSqAFwaA3gEJcwAHCwEAASMDAQEFXQAQAAAMgI4KAQokwiQAAA==",
+    );
     struct Count(Cursor<Vec<u8>>, usize);
     impl Read for Count {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -317,12 +387,39 @@ fn solid_epub_reuses_only_the_declared_package() {
             self.0.seek(pos)
         }
     }
-    for (encoded, description, passes) in [(b, "Text b", 1), (a, "Text a", 2)] {
+    for (encoded, description, passes) in [(b, "Text b", 1), (a, "Text a", 2), (large, "Large", 1)]
+    {
         let mut reader = Count(Cursor::new(STANDARD.decode(encoded).unwrap()), 0);
         let metadata = read_epub(BufReader::new(&mut reader), false).unwrap();
         assert_eq!(metadata["description"], description);
         assert_eq!(reader.1, passes);
     }
+}
+
+#[test]
+fn large_opf_staging_is_bounded_and_optional() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("scratch");
+    let data = vec![b'x'; PRIOR_OPF_BYTES as usize + 1];
+    let capture = |size, path| PriorOpf::capture(size, &mut data.as_slice(), path).unwrap();
+    assert!(matches!(
+        capture(PRIOR_OPF_BYTES, None),
+        Some(PriorOpf::Memory(_))
+    ));
+    assert!(matches!(
+        capture(LOW_MEMORY_OPF_BYTES, Some(&dir)),
+        Some(PriorOpf::Memory(_))
+    ));
+    assert!(!dir.exists());
+    let staged = capture(PRIOR_OPF_BYTES, Some(&dir)).unwrap();
+    assert!(matches!(staged, PriorOpf::Disk(..)));
+    assert_eq!(staged.bytes().unwrap(), data[..PRIOR_OPF_BYTES as usize]);
+    assert_eq!(dir.read_dir().unwrap().count(), 0);
+    assert!(capture(PRIOR_OPF_BYTES + 1, None).is_none());
+    let blocked = dir.join("not-a-directory");
+    std::fs::write(&blocked, b"keep").unwrap();
+    assert!(capture(PRIOR_OPF_BYTES, Some(&blocked)).is_none());
+    assert!(PriorOpf::capture(PRIOR_OPF_BYTES, &mut &b"short"[..], Some(&dir)).is_err());
 }
 
 fn lookup_path(prefix: &str, relative: &str) -> Option<String> {
