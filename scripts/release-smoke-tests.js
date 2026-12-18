@@ -768,6 +768,11 @@ async function testAppCacheRecoveryBootstrapAndRoute() {
 }
 
 async function testOpdsTimeoutConfigFallbackAndValidation() {
+    const worker = makeWorker({opds:{}});
+    assert.strictEqual(worker.getAdminOpdsConfig().pageEntries, false);
+    assert.strictEqual(worker.normalizeAdminOpdsPatch({pageEntries:true}).pageEntries, true);
+    assert.throws(() => worker.normalizeAdminOpdsPatch({pageEntries:'false'}), /pageEntries/);
+    assert.throws(() => worker.normalizeImportedAdminSettings({settings:{opds:{pageEntries:1}}}), /pageEntries/);
     for (const ms of [null, 99, 30001, '4000', 123.5]) {
         const opds = {listAnnotationsTimeoutMs:ms};
         const worker = makeWorker({opds});

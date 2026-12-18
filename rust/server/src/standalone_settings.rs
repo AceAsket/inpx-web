@@ -267,12 +267,8 @@ impl Settings {
     pub(super) fn build_opds(&self, config: &Value, formats: &[&str]) -> Result<LiveOpds> {
         let opds = &config["opds"];
         let timeout = Duration::from_millis(list_annotations_timeout_ms(opds)?);
-        let list_annotations = match opds.get("listAnnotations") {
-            Some(value) => value
-                .as_bool()
-                .ok_or("opds.listAnnotations: true или false")?,
-            None => true,
-        };
+        let list_annotations = opds_flag(opds, "listAnnotations", true)?;
+        let page_entries = opds_flag(opds, "pageEntries", false)?;
         let tolino = match std::env::var("INPX_OPDS_COMPATIBILITY") {
             Ok(value) if value == "tolino" => true,
             Ok(value) if value == "standard" => false,
@@ -296,8 +292,8 @@ impl Settings {
             Opds::new(
                 opds["root"].as_str().unwrap_or("/opds"),
                 &self.prefix,
-                &format!("{}/book", self.prefix),
                 tolino,
+                page_entries,
                 list_annotations.then_some(timeout),
                 formats,
                 feeds,
@@ -1012,6 +1008,7 @@ pub(super) fn opds_view(opds: &Value, placeholder: bool) -> Value {
     let password = !str_value(opds, "password").is_empty();
     let mut result = json!({"enabled":opds["enabled"]!=false,"root":opds["root"].as_str().unwrap_or("/opds"),
         "user":str_value(opds,"user"),"passwordSet":password,"listAnnotations":opds["listAnnotations"]!=false,
+        "pageEntries":opds["pageEntries"]==true,
         "listAnnotationsTimeoutMs":list_annotations_timeout_ms(opds).unwrap_or(DEFAULT_LIST_ANNOTATIONS_TIMEOUT_MS)});
     if let Some(mode) = opds.get("compatibility") {
         result["compatibility"] = mode.clone();
@@ -1043,6 +1040,15 @@ pub(super) fn admin_opds(config: &Value) -> Value {
     view
 }
 
+fn opds_flag(opds: &Value, key: &str, default: bool) -> Result<bool> {
+    match opds.get(key) {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("opds.{key}: true или false").into()),
+        None => Ok(default),
+    }
+}
+
 fn opds_patch(current: &Value, patch: &Value) -> Result<Value> {
     let mut next = if current.is_object() {
         current.clone()
@@ -1052,11 +1058,10 @@ fn opds_patch(current: &Value, patch: &Value) -> Result<Value> {
     if let Some(enabled) = patch.get("enabled") {
         next["enabled"] = (enabled != false).into();
     }
-    if let Some(value) = patch.get("listAnnotations") {
-        next["listAnnotations"] = value
-            .as_bool()
-            .ok_or("opds.listAnnotations: true или false")?
-            .into();
+    for key in ["listAnnotations", "pageEntries"] {
+        if patch.get(key).is_some() {
+            next[key] = opds_flag(patch, key, false)?.into();
+        }
     }
     if patch.get("listAnnotationsTimeoutMs").is_some() {
         next["listAnnotationsTimeoutMs"] = list_annotations_timeout_ms(patch)?.into();
@@ -1441,6 +1446,15 @@ fn valid_discovery_object(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opds_page_entries_are_opt_in_and_survive_import() {
+        assert_eq!(admin_opds(&json!({}))["pageEntries"], false);
+        let patch = json!({"pageEntries":true});
+        let imported = import(&json!({}), &json!({"settings":{"opds":patch}}), 65536).unwrap();
+        assert_eq!(admin_opds(&imported)["pageEntries"], true);
+        assert!(opds_patch(&json!({}), &json!({"pageEntries":"false"})).is_err());
+    }
 
     #[test]
     fn opds_list_timeout_defaults_round_trips_and_rejects_bad_imports() {

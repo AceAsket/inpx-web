@@ -40,6 +40,7 @@ pub(crate) struct Opds {
     static_root: String,
     book_path: String,
     tolino: bool,
+    page_entries: bool,
     list_annotation_timeout: Option<Duration>,
     formats: Vec<String>,
     shared_shelves: shelves::SharedShelves,
@@ -142,6 +143,7 @@ struct Page<'a> {
     uri: &'a Uri,
     query: HashMap<String, String>,
     json: bool,
+    page_entries: bool,
     headers: &'a HeaderMap,
     head: bool,
     private: bool,
@@ -207,18 +209,6 @@ impl Page<'_> {
         link
     }
 
-    // AlReaderX renders feed-level links as arrows. A second entry for the
-    // same URL opens a nested folder and loses the reader's page counter.
-    fn needs_page_entries(&self) -> bool {
-        !self.json
-            && !self
-                .headers
-                .get(header::USER_AGENT)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|agent| agent.split(['/', ' ', '\t']).next())
-                .is_some_and(|name| name.eq_ignore_ascii_case("AlReaderX"))
-    }
-
     fn pages(&self, feed: &mut Feed, key: &str, current: usize, more: bool) {
         for (enabled, page, rel) in [
             (current > 1, current - 1, "previous"),
@@ -230,7 +220,7 @@ impl Page<'_> {
                     "",
                     Some((key, &page.to_string())),
                 );
-                if self.needs_page_entries() {
+                if self.page_entries {
                     let mut link = Link::new(href.clone(), "subsection", NAV);
                     link.title = Some(
                         if rel == "next" {
@@ -252,8 +242,8 @@ impl Opds {
     pub(crate) fn new(
         root: &str,
         static_root: &str,
-        book_path: &str,
         tolino: bool,
+        page_entries: bool,
         list_annotation_timeout: Option<Duration>,
         formats: &[&str],
         shelves_file: Option<(PathBuf, Option<PathBuf>)>,
@@ -263,8 +253,9 @@ impl Opds {
             root: root.into(),
             json_root: format!("{root}/v2"),
             static_root: static_root.into(),
-            book_path: book_path.into(),
+            book_path: format!("{static_root}/book"),
             tolino,
+            page_entries,
             list_annotation_timeout,
             formats: formats.iter().map(|value| (*value).to_owned()).collect(),
             shared_shelves: shelves::SharedShelves::new(shelves_file),
@@ -310,6 +301,7 @@ impl Opds {
             uri,
             query,
             json,
+            page_entries: !json && self.page_entries,
             headers: request.headers(),
             head: *request.method() == Method::HEAD,
             private: grant.private(),
@@ -1218,9 +1210,6 @@ fn finish_document(
         parts
             .headers
             .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-        parts
-            .headers
-            .append(header::VARY, HeaderValue::from_static("User-Agent"));
     }
     let (payload, gzipped) =
         if !json && data.len() > GZIP_MIN_BYTES && crate::assets::accepts_gzip(request_headers) {

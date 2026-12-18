@@ -801,7 +801,7 @@ async function verifyCatalogue(binary, root) {
         ['1.fb2','<FictionBook><body><section><p>OPDS fixture</p></section></body></FictionBook>'],
     ]));
     await bundle(web);
-    const opds = {enabled:true,root:'/catalogue',compatibility:'tolino'};
+    const opds = {enabled:true,root:'/catalogue',compatibility:'tolino',pageEntries:true};
     const config = {server:{host:'127.0.0.1',root:'/reader'},opds,librarySources:[{id:'catalogue',inpx}]};
     await fs.writeFile(settings,JSON.stringify(config));
     const data = join(root,'data');
@@ -963,9 +963,8 @@ async function verifySharedOpdsShelves(binary, args, data, root) {
         assert.equal(new Set([plain,page2,page3].flatMap(feed=>feed.publications.map(book=>book.metadata.identifier))).size,105);
         const atom = await (await fetch(server.url+root+'/catalog-shelves?id=routes')).text();
         assert.match(atom,/rel="next"/);
-        assert.equal((atom.match(/<entry>/g) || []).length,21);
+        assert.equal((atom.match(/<entry>/g) || []).length,20);
         const alReader = await fetch(server.url+root+'/catalog-shelves?id=routes&page=2', {headers:{'user-agent':'AlReaderX/1.33'}});
-        assert.match(alReader.headers.get('vary'), /User-Agent/i);
         const middle = await alReader.text();
         assert.match(middle,/rel="previous"/);
         assert.match(middle,/rel="next"/);
@@ -4480,10 +4479,13 @@ async function verifyProfileGenreFilters(binary, root) {
         assert.ok(invalidTimeout.error);
         for (const listAnnotations of [false, true]) {
             const opds = listAnnotations ? {listAnnotations} : {listAnnotations, listAnnotationsTimeoutMs: 1250};
+            opds.pageEntries = !listAnnotations;
             const saved = await adminClient.send('update-admin-opds', {...adminAuth, opds});
+            assert.equal(saved.opds?.pageEntries, opds.pageEntries, saved.error);
             assert.equal(saved.opds?.listAnnotations, listAnnotations, saved.error);
             assert.equal(saved.opds.listAnnotationsTimeoutMs, 1250);
             const stored = (await readJson(config)).opds;
+            assert.equal(stored.pageEntries, opds.pageEntries);
             assert.equal(stored.listAnnotations, listAnnotations);
             assert.equal(stored.listAnnotationsTimeoutMs, 1250);
             const feed = await readAtom(searchPathAtom);

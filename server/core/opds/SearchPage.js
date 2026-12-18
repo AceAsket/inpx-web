@@ -29,6 +29,11 @@ class SearchPage extends BasePage {
         };
 
         let entry = [];
+        const addPages = more => {
+            result.link = this.baseLinks(req);
+            this.addPageLinks(result.link, entry, query.page, more,
+                page => this.scopedHref(this.opdsRoot + '/search', req, {...query, page}));
+        };
         if (query.type) {
             if (query.type == 'title') {
                 try {
@@ -60,15 +65,7 @@ class SearchPage extends BasePage {
                         );
                     }
 
-                    if (resultPage.totalFound > offset + limit) {
-                        entry.push(
-                            this.makeEntry({
-                                id: 'next_page',
-                                title: '[Следующая страница]',
-                                link: this.navLink({href: `/${this.id}?type=title&term=${encodeURIComponent(query.term)}&genre=${encodeURIComponent(query.genre)}&page=${page + 1}`}),
-                            })
-                        );
-                    }
+                    addPages(resultPage.totalFound > offset + limit);
                 } catch(e) {
                     entry.push(
                         this.makeEntry({
@@ -114,15 +111,7 @@ class SearchPage extends BasePage {
                         );
                     }
 
-                    if (queryRes.totalFound > offset + found.length) {
-                        entry.push(
-                            this.makeEntry({
-                                id: 'next_page',
-                                title: '[Следующая страница]',
-                                link: this.navLink({href: `/${this.id}?type=${from}&term=${encodeURIComponent(query.term)}&genre=${encodeURIComponent(query.genre)}&page=${page + 1}`}),
-                            })
-                        );
-                    }
+                    addPages(queryRes.totalFound > offset + found.length);
                 } catch(e) {
                     entry.push(
                         this.makeEntry({

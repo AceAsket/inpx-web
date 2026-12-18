@@ -232,7 +232,8 @@
 
 | Форма | Команда и поля |
 | --- | --- |
-| Общий OPDS | `update-admin-opds` с `opds` — `enabled`, `listAnnotations`, `listAnnotationsTimeoutMs`, `root`, `user`, `password`, `compatibility` (`standard` или `tolino`), `feedsFile`. Учитывать `compatibilityLocked` и `feedsFileLocked`, сами флаги не отправлять |
+| Общий OPDS | `update-admin-opds` с `opds` — `enabled`, `pageEntries`, `listAnnotations`, `listAnnotationsTimeoutMs`, `root`, `user`, `password`, `compatibility` (`standard` или `tolino`), `feedsFile`. Учитывать `compatibilityLocked` и `feedsFileLocked`, сами флаги не отправлять |
+| Переходы между страницами в виде папок | `pageEntries` по умолчанию `false`. Если включить, все клиенты OPDS 1.2 получат дополнительные папки для перехода. Стандартные ссылки сохраняются. На OPDS 2 не влияет. |
 | Ожидание аннотаций OPDS | `listAnnotationsTimeoutMs` — целое число от 100 до 30000 мс, по умолчанию 4000. В интерфейсе показывать секунды (0,1–30) на всю страницу OPDS 1.2. Если выключены OPDS или `listAnnotations`, блокировать поле с сохранением значения. Применяется без перезапуска |
 | Отправка книг | `update-admin-integrations` с `integrations`. Telegram и почта сохраняются вместе. В ответе — `integrations`. При ошибке сохранения проверку не запускать |
 | Telegram | `telegramShareEnabled`, `telegramBotEnabled`, `telegramBotToken`, `telegramCaptionTemplate`, `telegramApiMode` (`cloud` или `local`), `telegramApiUrl`, `telegramIpFamily` и `telegramProxyMode` (`direct`, `system` или `custom`). Для своего прокси добавить `telegramProxyProtocol`, `telegramProxyHost`, `telegramProxyPort`, `telegramProxyUsername` и `telegramProxyPassword`. Скрытые параметры прокси и заблокированные поля пропускать |

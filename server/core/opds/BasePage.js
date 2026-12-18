@@ -171,9 +171,18 @@ class BasePage {
         return inlinePreviews.isAtom(this.config) ? inlinePreviews.pageSize : fallback;
     }
 
-    // AlReaderX supplies its own arrows for the feed's next/previous links.
-    needsPageEntries(req) {
-        return this.config?.opdsVersion !== 2 && !/^AlReaderX(?:[\/\s]|$)/i.test(req.headers?.['user-agent'] || '');
+    addPageLinks(links, entries, current, more, hrefFor) {
+        for (const [show, number, rel, title] of [
+            [current > 1, current - 1, 'previous', '[Предыдущая страница]'],
+            [more, current + 1, 'next', '[Следующая страница]'],
+        ]) {
+            if (!show) continue;
+            const href = hrefFor(number);
+            links.push(this.navLink({href, hrefAsIs:true, rel}));
+            // Only old Atom clients need the same target as a browsable folder.
+            if (inlinePreviews.isAtom(this.config) && this.config.opds?.pageEntries === true)
+                entries.push(this.makeEntry({id:rel, title, link:this.navLink({href, hrefAsIs:true})}));
+        }
     }
 
     makeBody(content, req) {

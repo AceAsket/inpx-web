@@ -166,7 +166,10 @@ async function testOpdsExtrasEscapeMetadataAndKeepPersonalFormatLinks() {
         const text = await page.body(request), result = xml(text);
         assert(!text.includes('<script>')); assert(!text.includes('javascript:')); assert(!text.includes('onerror='));
         const entries = result.$$array('feed/entry');
-        if (kind === 'reviews') assert.strictEqual(entries.length,22, '20 reviews, next page and book link');
+        if (kind === 'reviews') {
+            assert.strictEqual(entries.length, 21, '20 reviews and book link');
+            assert(result.$$array('feed/link').some(link => link.attrs().rel === 'next'));
+        }
         const acquisition = entries[0].$$array('/link').map(link => link.attrs()).find(link => link.rel === 'http://opds-spec.org/acquisition');
         assert.strictEqual(acquisition.type,'application/epub+zip'); assert(acquisition.href.includes('format=epub'));
         const back = entries.at(-1).attrs('/link'); assert(back.href.includes('user=reader'));

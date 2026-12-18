@@ -507,6 +507,10 @@
                                     hint="0,1–30 с на всю страницу. По умолчанию 4 с."
                                     :error="opdsTimeoutEnabled && opdsTimeoutMs === null"
                                     error-message="Введите от 0,1 до 30 с, до трёх знаков после запятой." />
+                                <div class="admin-mail-wide">
+                                    <q-checkbox v-model="opdsSettings.pageEntries" size="34px" label="Переходы между страницами в виде папок" />
+                                    <div class="text-caption">Включите, если старая читалка не открывает следующую страницу. В AlReaderX и FBReader появятся дубли.</div>
+                                </div>
                                 <q-input v-model="opdsSettings.root" outlined dense clearable :label="opdsUi.root" />
                                 <q-input v-model="opdsSettings.user" outlined dense clearable :label="opdsUi.user" />
                                 <template v-if="config.adminRuntime">
@@ -1200,6 +1204,7 @@ class SettingsDialog {
         return {
             enabled: true,
             listAnnotations: true,
+            pageEntries: false,
             root: '/opds',
             user: '',
             password: '',

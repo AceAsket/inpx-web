@@ -376,7 +376,7 @@ fn finish_shelf(
             let args = [("id", id), ("group", group), ("page", &target.to_string())];
             let href = page.href(page.route, &args);
             feed.links.push(Link::new(href.clone(), rel, super::NAV));
-            if page.needs_page_entries() {
+            if page.page_entries {
                 let mut link = Link::new(href, "subsection", super::NAV);
                 link.title = Some(title.into());
                 feed.navigation.push(link);

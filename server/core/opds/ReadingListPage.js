@@ -32,13 +32,7 @@ class ReadingListPage extends BasePage {
                     personal ? (book._readingListRead ? 'Прочитано' : 'Не прочитано') : ''].filter(Boolean).join(' · '))}}));
         }
         const links = this.baseLinks(req, true);
-        const navigation = [[page.previous, page.number - 1, 'previous', 'Предыдущая страница'], [page.next, page.number + 1, 'next', 'Следующая страница']];
-        for (const [enabled, number, rel, title] of navigation) {
-            if (!enabled) continue;
-            const link = this.navLink({href:href({page:number}), hrefAsIs:true, req, rel});
-            links.push(link);
-            if (this.needsPageEntries(req)) entry.push(this.makeEntry({id:rel, title:'[' + title + ']', link}));
-        }
+        this.addPageLinks(links, entry, page.number, page.next, number => href({page:number}));
         if (page.group) entry.unshift(this.makeEntry({id:'groups', title:'[Все группы]', link:this.navLink({href:href({group:''}), hrefAsIs:true, req})}));
         if (!entry.length) entry.push(this.makeEntry({id:'empty', title:'[Список пуст]', link:this.navLink({href:emptyPath, req})}));
         return this.makeBody({title:this.escape(list.name + (page.group ? ' — ' + (page.groupTitle || page.group) : '')), entry, link:links}, req);

@@ -231,7 +231,12 @@ async function testAuthorViewsAreIndependentAndLazy() {
     assert.equal(biographies, 0);
     const alReader = readXml(await page.body({...value.request('author',params), headers:{'user-agent':'AlReaderX'}}));
     assert.equal(alReader.$$array('feed/entry').length, 20);
-    assert.equal(two.$$array('feed/entry').length, 22);
+    assert.equal(two.$$array('feed/entry').length, 20);
+    page.config.opds.pageEntries = true;
+    const legacy = readXml(await read(params));
+    assert.deepEqual(legacy.$$array('feed/entry').slice(20).map(e => e.text('/title')), ['[Предыдущая страница]', '[Следующая страница]']);
+    assert.deepEqual(legacy.$$array('feed/link').map(l=>l.attrs()), two.$$array('feed/link').map(l=>l.attrs()));
+    page.config.opds.pageEntries = false;
     assert.deepEqual(alReader.$$array('feed/link').map(l=>l.attrs()), two.$$array('feed/link').map(l=>l.attrs()));
     const books = readXml(await read({view:'books'}));
     assert.equal(previews, 20);
@@ -277,7 +282,7 @@ async function testAlReaderXInlinePreview() {
     page.config.opds = {...page.config.opds, listAnnotations:true};
     const first = readXml(await page.body(req));
     assert.strictEqual(calls.length, 20);
-    assert.equal(first.$$array('feed/entry').length, 21);
+    assert.equal(first.$$array('feed/entry').length, 20);
     const firstBook = first.$$array('feed/entry').find(entry => entry.text('/id') === 'one');
     assert.strictEqual(he.decode(firstBook.text('/content')), 'Год: 2018\n\nСерия: Мир & «Полдень» · Том 2\n\nОписание <one> & текст');
     assert.equal(firstBook.text('/dc:issued'), '2018');
@@ -336,6 +341,30 @@ async function testOpdsDisconnectStopsListWithoutCancellingSharedPreview() {
     assert.strictEqual((await shared).bookPreview.annotation, 'shared');
 }
 
+async function testPageLinksInSearchAndReviews() {
+    const value = fixture(), user = 'reader & 2';
+    const base = value.pages.get('series');
+    const search = Object.assign(Object.create(require('../server/core/opds/SearchPage').prototype), base, {id:'search'});
+    const reviews = Object.assign(Object.create(require('../server/core/opds/BookExtrasPage').prototype), base, {id:'book-reviews', kind:'reviews'});
+    base.webWorker.bookSearch = async () => ({found:[value.book], totalFound:41});
+    base.webWorker.getBookReviews = async () => Array.from({length:41}, () => ({text:'Отзыв'}));
+    for (const [page, name, args] of [[search, 'search', {type:'title', term:'A & B', genre:'sf'}], [reviews, 'book/reviews', {uid:'one'}]]) {
+        for (const enabled of [false, true]) {
+            page.config.opds.pageEntries = enabled;
+            const xml = readXml(await page.body(value.request(name, {...args, user, page:'2'})));
+            const links = xml.$$array('feed/link').map(l => l.attrs()).filter(l => ['previous','next'].includes(l.rel));
+            assert.deepEqual(links.map(l => l.rel), ['previous','next']);
+            for (const [i, link] of links.entries()) {
+                const url = new URL(he.decode(link.href), 'http://localhost');
+                assert.equal(url.pathname, value.root + '/' + name);
+                assert.deepEqual(Object.fromEntries(url.searchParams), {...args, user, page:i ? '3' : '1'});
+            }
+            const folders = xml.$$array('feed/entry').filter(e => ['previous','next'].includes(e.text('/id')));
+            assert.deepEqual(folders.map(e => e.attrs('/link').href), enabled ? links.map(l => l.href) : []);
+        }
+    }
+}
+
 async function testSearchEscapingAndNavigationScope() {
     const SearchPage = require('../server/core/opds/SearchPage');
     const value = fixture({book:{author:'Smith & Sons', series:'A < B'}});
@@ -357,7 +386,7 @@ async function testSearchEscapingAndNavigationScope() {
     }
 }
 
-module.exports = [testAuthorViewsAreIndependentAndLazy, testSearchEscapingAndNavigationScope, testAlReaderXInlinePreview, testOpdsConfigurableListTimeout, testOpdsDisconnectStopsListWithoutCancellingSharedPreview,
+module.exports = [testPageLinksInSearchAndReviews, testAuthorViewsAreIndependentAndLazy, testSearchEscapingAndNavigationScope, testAlReaderXInlinePreview, testOpdsConfigurableListTimeout, testOpdsDisconnectStopsListWithoutCancellingSharedPreview,
     testOpdsBookDescriptionLinksAndAuthorUris, testOpdsBookNavigationPreservesProfileAcrossFeeds,
     testOpdsFb2AuthorsAndMultipleSeriesAreClickable, testOpdsFb2YearWithoutPublicationInfo,
     testOpdsBookNavigationEscapesMetadataAndHandlesMissingValues];

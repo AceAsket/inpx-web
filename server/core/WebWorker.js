@@ -686,6 +686,16 @@ function getAuthorArchiveEntryHash(entryName = '') {
 //singleton
 let instance = null;
 
+function opdsFlags(patch) {
+    const flags = {};
+    for (const key of ['listAnnotations', 'pageEntries']) {
+        if (!utils.hasProp(patch, key)) continue;
+        if (typeof patch[key] !== 'boolean') throw new Error('opds.' + key + ': true или false');
+        flags[key] = patch[key];
+    }
+    return flags;
+}
+
 class WebWorker {
     constructor(config, readingListStore, options = {}) {
         if (!instance) {
@@ -4419,6 +4429,7 @@ class WebWorker {
         return {
             enabled: opds.enabled !== false,
             listAnnotations: opds.listAnnotations !== false,
+            pageEntries: opds.pageEntries === true,
             listAnnotationsTimeoutMs: previewMetadata.listTimeoutMs(opds.listAnnotationsTimeoutMs),
             root: String(opds.root || '/opds'),
             user: String(opds.user || ''),
@@ -5104,10 +5115,7 @@ class WebWorker {
 
         if (utils.hasProp(patch, 'enabled'))
             normalized.enabled = (patch.enabled !== false);
-        if (utils.hasProp(patch, 'listAnnotations')) {
-            if (typeof patch.listAnnotations !== 'boolean') throw new Error('opds.listAnnotations: true или false');
-            normalized.listAnnotations = patch.listAnnotations;
-        }
+        Object.assign(normalized, opdsFlags(patch));
         if (utils.hasProp(patch, 'listAnnotationsTimeoutMs'))
             normalized.listAnnotationsTimeoutMs = previewMetadata.requireListTimeoutMs(patch.listAnnotationsTimeoutMs);
         if (utils.hasProp(patch, 'root')) {
@@ -5309,7 +5317,7 @@ class WebWorker {
 
         if (patch.opds && typeof patch.opds === 'object') {
             const currentOpds = this.config.opds || {};
-            const opds = Object.assign({}, currentOpds, patch.opds);
+            const opds = Object.assign({}, currentOpds, patch.opds, opdsFlags(patch.opds));
             if (utils.hasProp(patch.opds, 'listAnnotationsTimeoutMs'))
                 opds.listAnnotationsTimeoutMs = previewMetadata.requireListTimeoutMs(patch.opds.listAnnotationsTimeoutMs);
             if (utils.hasProp(opds, 'passwordSet'))

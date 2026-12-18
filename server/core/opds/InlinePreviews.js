@@ -33,16 +33,7 @@ async function prepare(content, req, page) {
         const current = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
         const more = current * pageSize < entries.length;
         entries = entries.slice((current - 1) * pageSize, current * pageSize);
-        for (const [show, number, rel, title] of [
-            [current > 1, current - 1, 'previous', '[Предыдущая страница]'],
-            [more, current + 1, 'next', '[Следующая страница]'],
-        ]) {
-            if (!show) continue;
-            const href = page.scopedHref(req.originalUrl, req, {page:number});
-            links.push(page.navLink({href, hrefAsIs:true, rel}));
-            if (page.needsPageEntries(req))
-                entries.push(page.makeEntry({id:rel, title, link:page.navLink({href, hrefAsIs:true})}));
-        }
+        page.addPageLinks(links, entries, current, more, number => page.scopedHref(req.originalUrl, req, {page:number}));
     }
 
     const restriction = await page.getRestriction(req);

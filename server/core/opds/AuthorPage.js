@@ -70,15 +70,8 @@ class AuthorPage extends BasePage {
         for (const title of sorted.slice((current - 1) * size, current * size))
             result.entry.push(nav('Серия: ' + title, {series:title}));
         result.link = this.baseLinks(req);
-        for (const [enabled, number, rel, title] of [
-            [current > 1, current - 1, 'previous', '[Предыдущая страница]'],
-            [current * size < sorted.length, current + 1, 'next', '[Следующая страница]'],
-        ]) {
-            if (!enabled) continue;
-            const href = this.scopedHref(req.originalUrl, req, {[key]:number});
-            result.link.push(this.navLink({href, hrefAsIs:true, rel}));
-            if (this.needsPageEntries(req)) result.entry.push(this.makeEntry({id:rel, title, link:this.navLink({href, hrefAsIs:true})}));
-        }
+        this.addPageLinks(result.link, result.entry, current, current * size < sorted.length,
+            number => this.scopedHref(req.originalUrl, req, {[key]:number}));
         return result;
     }
 
