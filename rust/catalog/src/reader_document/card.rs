@@ -128,9 +128,7 @@ fn extract(
     input: Input,
     preview: Option<&AnnotationCache>,
 ) -> Result<Option<tempfile::TempDir>> {
-    let temp = tempfile::Builder::new()
-        .prefix(".extract-")
-        .tempdir_in(cache)?;
+    let temp = crate::scratch::workspace(".extract-", cache)?;
     let path = temp.path().join("book");
     let mut writer = BufWriter::new(File::create_new(&path)?);
     if let Some(preview) = preview {

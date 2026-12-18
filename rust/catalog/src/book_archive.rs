@@ -349,7 +349,10 @@ fn stage_epub_in(
             }
             file
         }
-        None => tempfile::spooled_tempfile(memory),
+        None => match crate::scratch::custom() {
+            Some(dir) => tempfile::spooled_tempfile_in(memory, dir),
+            None => tempfile::spooled_tempfile(memory),
+        },
     };
     if io::copy(&mut reader.take(size.saturating_add(1)), &mut file)? != size {
         return Err(io::Error::other("Неверный размер EPUB").into());

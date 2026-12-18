@@ -46,6 +46,27 @@ function createHttpServer(app) {
     });
 }
 
+async function testCustomTempDirIsNotEmptiedOrSavedAsAnOverride() {
+    const Config = require('../server/config');
+    await withTempDir(async dir => {
+        const original = path.join(dir,'Своя папка');
+        const cli = path.join(dir,'Разовый путь');
+        const manager = Object.create(Config.prototype);
+        Object.assign(manager, {inited:true, _config:{name:'inpx-web', tempDir:original}});
+        for (const override of [undefined, cli]) {
+            const target = override || original;
+            const marker = path.join(target,'other-app.txt');
+            await fs.outputFile(marker, 'keep');
+            assert.equal(await manager.prepareTempDir(override, dir), target);
+            assert.equal(await fs.readFile(marker,'utf8'), 'keep');
+            manager.config = {...manager.config, logDir:dir};
+            assert.equal(manager.config.tempDir, target);
+            assert.equal(manager._config.tempDir, original);
+        }
+        await assert.rejects(manager.prepareTempDir('',dir), /--temp-dir/);
+    });
+}
+
 async function testConfigSecretsSurviveRestart() {
     const execFile = require('util').promisify(require('child_process').execFile);
     const configModulePath = require.resolve('../server/config');
@@ -2032,6 +2053,7 @@ const tests = [
     ...require('./telegram-proxy-tests'),
     ...require('./dependency-smoke-tests'),
     ...require('./security-regression-tests'),
+    testCustomTempDirIsNotEmptiedOrSavedAsAnOverride,
     testConfigSecretsSurviveRestart,
     testAppCacheRecoveryBootstrapAndRoute,
     testTitleSearchKeepsIndexedPrefixFallbacks,

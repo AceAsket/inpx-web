@@ -303,9 +303,7 @@ impl LocalBooks {
             entries.push_front(entry);
             return Ok(Some(hit));
         }
-        let temp = tempfile::Builder::new()
-            .prefix(".extract-")
-            .tempdir_in(directory)?;
+        let temp = crate::scratch::workspace(".extract-", directory)?;
         let raw = temp.path().join("book");
         let mut output = BufWriter::new(File::create_new(&raw)?);
         if cover_only && fb2 {
@@ -349,9 +347,7 @@ pub fn prepare_remote(
     source: &Source,
     download: impl FnOnce(&Path, &dyn Fn(&str) -> bool) -> Result<String>,
 ) -> Result<Cached> {
-    let temporary = tempfile::Builder::new()
-        .prefix(".remote-")
-        .tempdir_in(directory)?;
+    let temporary = crate::scratch::workspace(".remote-", directory)?;
     let check = |hash: &str| {
         cached(directory, hash)
             .ok()

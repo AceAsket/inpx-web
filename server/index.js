@@ -6,7 +6,6 @@ if (process.argv[2] === nativeJxl.workerFlag) {
 
 const fs = require('fs-extra');
 const path = require('path');
-const os = require('os');
 
 const express = require('express');
 const http = require('http');
@@ -20,7 +19,7 @@ let log;
 let config;
 let argv;
 let branch = '';
-const argvStrings = ['host', 'port', 'config', 'data-dir', 'app-dir', 'lib-dir', 'inpx', 'library-sources', 'admin-login', 'admin-password'];
+const argvStrings = ['host', 'port', 'config', 'data-dir', 'app-dir', 'temp-dir', 'lib-dir', 'inpx', 'library-sources', 'admin-login', 'admin-password'];
 
 function applyEnvSecurityOverrides(targetConfig) {
     Object.assign(targetConfig,require('../shared/TelegramNetwork').environmentPatch(process.env));
@@ -101,6 +100,7 @@ Options:
   --port=<port>        Set web server port, default: ${defaultConfig.server.port}
   --config=<filepath>  Set config filename, default: <dataDir>/config.json
   --data-dir=<dirpath> (or --app-dir) Set application working directory, default: <execDir>/.${defaultConfig.name}
+  --temp-dir=<dirpath> Override tempDir for this run only
   --lib-dir=<dirpath>  Set library directory, default: the same as ${defaultConfig.name} executable's
   --inpx=<filepath>    Set INPX collection file, default: the one that found in library dir
   --library-sources=<json> Set multiple INPX sources, JSON array or "name|inpx|libDir;..."
@@ -137,9 +137,7 @@ async function init() {
     // Node 24's fs.watch can abort the process for paths containing RUNNER~1 etc.
     if (process.platform === 'win32')
         config.dataDir = await require('util').promisify(require('fs').realpath.native)(config.dataDir);
-    config.tempDir = config.tempDir || `${config.dataDir}/tmp`;
-    if (config.tempDir === '${OS}')
-        config.tempDir = `${os.tmpdir()}/${config.name}`
+    config.tempDir = await configManager.prepareTempDir(argv['temp-dir'], config.dataDir);
 
     config.logDir = config.logDir || `${config.dataDir}/log`;    
     config.publicDir = `${config.dataDir}/public`;
@@ -152,8 +150,6 @@ async function init() {
 
     await fs.ensureDir(config.bookDir);
     await fs.ensureDir(config.coverDir);
-    await fs.ensureDir(config.tempDir);
-    await fs.emptyDir(config.tempDir);
 
     //logger
     const appLogger = new (require('./core/AppLogger'))();//singleton

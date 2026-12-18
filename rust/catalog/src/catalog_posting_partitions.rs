@@ -33,9 +33,7 @@ pub(super) struct Partitions {
 impl Partitions {
     pub(super) fn new(parent: &Path) -> Result<Self> {
         Ok(Self {
-            directory: tempfile::Builder::new()
-                .prefix(".terms-")
-                .tempdir_in(parent)?,
+            directory: crate::scratch::workspace(".terms-", parent)?,
             hash: RandomState::new(),
             writers: (0..N).map(|_| None).collect(),
             ordinal: 0,

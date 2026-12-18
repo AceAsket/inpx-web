@@ -109,7 +109,7 @@ async function checkWindowsPortable(directory) {
     await fixture(library, 1);
     const port = await unusedPort();
     const command = 'start-portable.cmd --host=127.0.0.1 --port=' + port +
-        ' --lib-dir="%TEST_LIBRARY%" --inpx="%TEST_LIBRARY%\\events.inpx"';
+        ' --temp-dir="Временные файлы" --lib-dir="%TEST_LIBRARY%" --inpx="%TEST_LIBRARY%\\events.inpx"';
     const child = spawn(process.env.ComSpec || 'cmd.exe', ['/d','/v:off','/c',command], {
         cwd:directory, windowsVerbatimArguments:true, windowsHide:true, stdio:['ignore','pipe','pipe'],
         env:{...process.env, TEST_LIBRARY:library, INPX_ADMIN_PASSWORD:'portable-test-fixture'},
@@ -129,7 +129,9 @@ async function checkWindowsPortable(directory) {
         assert.equal(config.dataDir,'.inpx-web');
         assert.equal(config.libDir,path.join('..','LibFlib'));
         assert.equal(config.inpx,path.join('..','LibFlib','events.inpx'));
-        console.log('ok portable CMD with absolute library paths');
+        assert((await fs.stat(path.join(directory,'Временные файлы'))).isDirectory());
+        assert(!config.tempDir, 'Temporary CLI override was persisted');
+        console.log('ok portable CMD with absolute library paths and relative --temp-dir');
     } finally {
         if (child.pid && child.exitCode === null && child.signalCode === null) {
             const taskkill = path.join(process.env.SystemRoot,'System32','taskkill.exe');

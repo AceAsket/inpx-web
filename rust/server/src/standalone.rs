@@ -166,9 +166,9 @@ impl Args {
                 "--portable" if value.is_none() => parsed.portable = true,
                 // Accepted for CLI compatibility; Rust evaluates JS record predicates in a sandboxed QuickJS runtime without host access.
                 "--unsafe-filter" if value.is_none() => {}
-                "--host" | "--port" | "--config" | "--data-dir" | "--app-dir" | "--lib-dir"
-                | "--inpx" | "--library-sources" | "--admin-login" | "--admin-password"
-                | "--web-bundle" | "--log-level" => {
+                "--host" | "--port" | "--config" | "--data-dir" | "--app-dir" | "--temp-dir"
+                | "--lib-dir" | "--inpx" | "--library-sources" | "--admin-login"
+                | "--admin-password" | "--web-bundle" | "--log-level" => {
                     let value = value
                         .or_else(|| {
                             args.next()
@@ -176,6 +176,9 @@ impl Args {
                                 .filter(|value| !value.starts_with("--"))
                         })
                         .ok_or_else(|| format!("Missing value for {flag}"))?;
+                    if flag == "--temp-dir" && value.trim().is_empty() {
+                        return Err("Missing value for --temp-dir".into());
+                    }
                     parsed.values.insert(flag.into(), value.into());
                 }
                 _ => return Err(format!("Unsupported standalone option {flag}").into()),
@@ -255,10 +258,11 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     }
     if args.help {
         println!(
-            "{NAME} v{VERSION}\nUsage: inpx-web [--host=<ip>] [--port=<port>] [--data-dir=<dir>]\n\
+            "{NAME} v{VERSION}\nUsage: inpx-web [--host=<ip>] [--port=<port>] [--data-dir=<dir>] [--temp-dir=<dir>]\n\
             [--config=<file>] [--lib-dir=<dir>] [--inpx=<file>] [--library-sources=<sources>] [--web-bundle=<file>]\n\
             [--admin-login=<login>] [--admin-password=<password>] [--reset-admin-password] [--reset-admin-network] [--recreate]\n\
             [--log-level=<error|warn|info|debug>] [--portable]\n\
+            --temp-dir  Override tempDir for this run only.\n\
             --portable  Resolve paths from the executable directory and reuse a moved library index."
         );
         return Ok(());
@@ -337,6 +341,17 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         }
         println!("Ограничения входа администратора по сети в файле настроек сброшены.");
         return Ok(());
+    }
+    if let Some(value) = args
+        .nonempty("--temp-dir")
+        .or_else(|| text(&config["tempDir"]))
+    {
+        let path = match value {
+            concat!("$", "{OS}") => std::env::temp_dir().join(NAME),
+            _ => PathBuf::from(value),
+        };
+        inpx_catalog::scratch::configure(&path)
+            .map_err(|error| format!("tempDir: {}: {error}", path.display()))?;
     }
     let host = args
         .nonempty("--host")
@@ -444,7 +459,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     let index_files = settings.index_files(&config, policy.selected.id);
     let compact = index_files.low_memory;
     resources::configure_memory_pages(compact || policy.selected.id == "balanced");
-    inpx_catalog::book_archive::set_low_memory_temp_dir(compact.then(|| data.join("tmp")));
+    inpx_catalog::book_archive::set_low_memory_temp_dir(compact.then(|| temp_directory(&data)));
     let read_cache =
         index::read_cache_bytes(&config, index_files.low_memory, memory, policy.selected.id);
     let index = index::Index::new(
@@ -476,11 +491,11 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     let app_directory: &str = serde_json::from_str(include_str!("../app-directory.json"))?;
     let public_dir = data.join("public");
     if let Some(bundle) = args.get("--web-bundle") {
-        install_bundle(&data, &config, prefix, app_directory, Path::new(bundle))?;
+        install_bundle(&data, prefix, app_directory, Path::new(bundle))?;
     } else {
         let bundle = exec_dir.join("bin").join("public.json");
         if bundle.try_exists()? {
-            install_bundle(&data, &config, prefix, app_directory, &bundle)?;
+            install_bundle(&data, prefix, app_directory, &bundle)?;
         }
     }
     let assets = Assets::load(Some(assets::Config {
@@ -877,26 +892,19 @@ fn isbn_limit(config: &Value) -> u64 {
         .max(MIB)
 }
 
-fn install_bundle(
-    data: &Path,
-    config: &Value,
-    prefix: &str,
-    application: &str,
-    bundle: &Path,
-) -> Result<()> {
+fn temp_directory(data: &Path) -> PathBuf {
+    inpx_catalog::scratch::custom().map_or_else(|| data.join("tmp"), Path::to_owned)
+}
+
+fn install_bundle(data: &Path, prefix: &str, application: &str, bundle: &Path) -> Result<()> {
     #[derive(serde::Deserialize)]
     struct WebBundle {
         data: String,
     }
     let bundle: WebBundle = serde_json::from_reader(std::io::BufReader::new(File::open(bundle)?))?;
-    let temp_dir = match text(&config["tempDir"]) {
-        Some(concat!("$", "{OS}")) => std::env::temp_dir().join(NAME),
-        Some(path) => PathBuf::from(path),
-        None => data.join("tmp"),
-    };
     web_app::install(web_app::Install {
         public_dir: data.join("public"),
-        temp_dir,
+        temp_dir: temp_directory(data),
         version: VERSION.into(),
         prefix: prefix.into(),
         app_directory: application.into(),

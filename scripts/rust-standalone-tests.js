@@ -2431,10 +2431,15 @@ async function verifySeriesZip(binary, root) {
     const inpx = join(root,'books.inpx');
     await fs.writeFile(inpx,await zip([['collection.info','Series'],['version.info','20260101'],['books.inp',rows.join('\n')+'\n']]));
     const config = join(root,'config.json'), web = join(root,'web.json');
-    await fs.writeFile(config,JSON.stringify({server:{host:'127.0.0.1',root:'/reader'},librarySources:[{id:'main',inpx}]}));
+    const tempDir = join(root,'Временные файлы'), override = join(root,'Разовый путь');
+    await fs.writeFile(config,JSON.stringify({tempDir,server:{host:'127.0.0.1',root:'/reader'},librarySources:[{id:'main',inpx}]}));
     await bundle(web);
     const password = 'series-zip-fixture';
-    const server = await start(binary,['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password='+password]);
+    const args = ['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password='+password];
+    await fs.mkdir(override);
+    const marker = join(override,'batch-foreign.zip');
+    await fs.writeFile(marker,'keep');
+    const server = await start(binary,[...args,'--temp-dir',override]);
     try {
         const cookie = await browserCookie(server.url);
         const ws = await wsClient(server.url,cookie);
@@ -2449,6 +2454,10 @@ async function verifySeriesZip(binary, root) {
             const progress = [];
             const result = await ws.request(prepare, update=>progress.push(update));
             assert.equal(result.count,201,result.error);
+            assert.equal((await readJson(config)).tempDir, tempDir, 'CLI setting must not persist');
+            assert.equal(await fs.readFile(marker,'utf8'),'keep');
+            assert((await fs.readdir(override)).some(name=>name.startsWith('.batch-')));
+            await assert.rejects(fs.stat(tempDir), {code:'ENOENT'});
             assert.deepEqual(progress[0],{done:0,total:201});
             assert.deepEqual(progress.at(-1),{done:201,total:201});
             assert(progress.every((step,i)=>step.total===201 && (!i || step.done>progress[i-1].done)));
@@ -2465,7 +2474,13 @@ async function verifySeriesZip(binary, root) {
             } finally {await archive.close();}
         } finally {ws.close();}
     } finally {await server.stop();}
-    console.log('ok whole-series ZIP with per-request progress and live resource profile limits');
+    const saved = await start(binary,args);
+    try { assert((await fs.stat(tempDir)).isDirectory()); } finally { await saved.stop(); }
+    const invalid = spawnSync(binary,[...args,'--temp-dir='+marker],{env:environment(),encoding:'utf8',timeout:12000,windowsHide:true});
+    assert.notEqual(invalid.status,0);
+    assert.match(invalid.stderr,/tempDir/);
+    assert.equal(await fs.readFile(marker,'utf8'),'keep');
+    console.log('ok whole-series ZIP, live limits, temporary directory override and restart');
 }
 
 async function verifyMobileEvents(binary, root) {

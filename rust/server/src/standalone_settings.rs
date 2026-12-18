@@ -735,7 +735,7 @@ impl Settings {
                             compact || policy.selected.id == "balanced",
                         );
                         inpx_catalog::book_archive::set_low_memory_temp_dir(
-                            compact.then(|| self.data.join("tmp")),
+                            compact.then(|| super::temp_directory(&self.data)),
                         );
                         state.configure_admission(&current, &policy);
                     }

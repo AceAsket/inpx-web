@@ -82,9 +82,7 @@ pub(crate) struct Partitions {
 impl Partitions {
     fn new(directory: &Path) -> io::Result<Self> {
         Ok(Self {
-            directory: tempfile::Builder::new()
-                .prefix(".catalogue-files-")
-                .tempdir_in(directory)?,
+            directory: crate::scratch::workspace(".catalogue-files-", directory)?,
             hash: RandomState::new(),
             key: String::new(),
             writers: (0..PARTITIONS).map(|_| None).collect(),

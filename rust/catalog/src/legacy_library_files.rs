@@ -216,7 +216,7 @@ impl Covers {
         limit: usize,
     ) -> Result<tempfile::TempDir> {
         let exe = self.native_jxl.as_ref().ok_or(MissingDecoder)?;
-        let temp = tempfile::tempdir_in(cache)?;
+        let temp = crate::scratch::workspace(".image-", cache)?;
         let _decoder = self.decoders.enter(temp.path())?;
         for (i, (_, bytes)) in items.iter().enumerate() {
             fs::write(temp.path().join(format!("{i}.jxl")), bytes)?;
@@ -272,7 +272,7 @@ impl Covers {
         if tool.is_none() && native.is_none() {
             return Err(MissingDecoder.into());
         }
-        let temp = tempfile::tempdir_in(cache)?;
+        let temp = crate::scratch::workspace(".image-", cache)?;
         // Cover decoding can also be reached from book preparation and gallery requests.
         let _decoder = self.decoders.enter(temp.path())?;
         let input = temp.path().join(format!("cover.{extension}"));

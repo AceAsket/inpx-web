@@ -431,10 +431,7 @@ impl Diagnostics {
         let db = self.data.join("db");
         let book = state.downloads.cache();
         let legacy = state.downloads.legacy_covers();
-        let temp = config["tempDir"]
-            .as_str()
-            .filter(|path| !path.is_empty())
-            .map_or_else(|| self.data.join("tmp"), PathBuf::from);
+        let temp = super::temp_directory(&self.data);
         let mut limits = admin_cache::Cache::settings(&config);
         limits["maxFilesDirSize"] = config["maxFilesDirSize"].clone();
         let ratio = limits["cacheCleanTargetRatio"].as_f64().unwrap_or(1.0);

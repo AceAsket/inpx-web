@@ -685,7 +685,7 @@ mod dir_pin {
 }
 
 pub fn open_staged_upload() -> io::Result<File> {
-    tempfile::tempfile()
+    crate::scratch::custom().map_or_else(tempfile::tempfile, tempfile::tempfile_in)
 }
 
 pub fn commit_uploaded_book(

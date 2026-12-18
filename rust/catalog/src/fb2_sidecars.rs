@@ -115,7 +115,7 @@ pub(crate) fn restore(
     let Some(mut layout) = layout(&xml) else {
         return Ok(());
     };
-    let mut binaries = BufWriter::new(tempfile::tempfile_in(cache)?);
+    let mut binaries = BufWriter::new(tempfile::tempfile_in(crate::scratch::directory(cache))?);
     let mut size = xml.metadata()?.len();
     let mut append = |id: &str, image: Image| -> Result<()> {
         let tag = format!(

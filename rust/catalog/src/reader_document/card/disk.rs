@@ -411,6 +411,30 @@ fn evict(reader: &ReaderImages, mut entries: Vec<Entry>, mut total: u64, max: u6
     total <= max
 }
 
+/// Copy privately when the configured scratch disk and the cache are on
+/// different volumes. A failed copy must leave the original stage readable.
+fn copy_to_cache(source: &Path, cache: &Path, target: &Path, size: u64) -> io::Result<()> {
+    if !disk_ok(cache, size) {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".extract-")
+        .tempdir_in(cache)?;
+    let book = stage.path().join("book");
+    let input = File::open(source.join("book"))?;
+    let mut output = File::create_new(&book)?;
+    if io::copy(&mut input.take(size + 1), &mut output)? != size {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    drop(output);
+    if File::open(book)?.try_lock_shared().is_err() {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    fs::rename(stage.path(), target)?;
+    let _ = stage.keep();
+    Ok(())
+}
+
 pub(super) fn prepare(
     reader: &Arc<ReaderImages>,
     cache: &Path,
@@ -454,11 +478,16 @@ pub(super) fn prepare(
         let can_pin = File::open(temp.path().join("book"))?
             .try_lock_shared()
             .is_ok();
-        if can_pin
-            && room(reader, &root, size, reader.policy.limit())
-            && fs::rename(temp.path(), &path).is_ok()
-        {
-            let _ = temp.keep();
+        if can_pin && room(reader, &root, size, reader.policy.limit()) {
+            match fs::rename(temp.path(), &path) {
+                Ok(()) => {
+                    let _ = temp.keep();
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::CrossesDevices
+                        && copy_to_cache(temp.path(), cache, &path, size).is_ok() => {}
+                Err(_) => return Ok(Arc::new(Stage::Temporary(temp))),
+            }
             if let Some(stage) = Stage::open(reader, &path) {
                 return Ok(Arc::new(stage));
             }
@@ -471,6 +500,23 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_volume_copy_publishes_only_a_complete_book() -> io::Result<()> {
+        let source = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        if !disk_ok(cache.path(), 4) {
+            return Ok(());
+        }
+        fs::write(source.path().join("book"), b"text")?;
+        let target = cache.path().join("published");
+        assert!(copy_to_cache(source.path(), cache.path(), &target, 5).is_err());
+        assert_eq!(fs::read_dir(cache.path())?.count(), 0);
+        copy_to_cache(source.path(), cache.path(), &target, 4)?;
+        assert_eq!(fs::read(target.join("book"))?, b"text");
+        assert_eq!(fs::read(source.path().join("book"))?, b"text");
+        Ok(())
+    }
     fn entry(cache: &Path, id: char, age: u64) -> PathBuf {
         let path = cache.join(DIRECTORY).join(id.to_string().repeat(64));
         fs::create_dir_all(&path).unwrap();

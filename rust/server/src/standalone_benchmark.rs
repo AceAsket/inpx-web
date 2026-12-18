@@ -693,9 +693,10 @@ impl Run<'_> {
                             scenario: &scenario,
                             catalogue,
                             local_books: LocalBooks::default(),
-                            directory: tempfile::Builder::new()
-                                .prefix(".benchmark-")
-                                .tempdir_in(self.state.downloads.cache())?,
+                            directory: inpx_catalog::scratch::workspace(
+                                ".benchmark-",
+                                self.state.downloads.cache(),
+                            )?,
                         };
                         let mut observations = Vec::with_capacity(ROUNDS + 1);
                         for round in 0..=ROUNDS {
@@ -857,9 +858,10 @@ impl Run<'_> {
                     attempts += 1;
                     // XML validation alone can accept EPUBs the reader cannot open.
                     // Preflight each candidate in a disposable, unscored cache.
-                    let directory = tempfile::Builder::new()
-                        .prefix(".benchmark-sample-")
-                        .tempdir_in(self.state.downloads.cache())?;
+                    let directory = inpx_catalog::scratch::workspace(
+                        ".benchmark-sample-",
+                        self.state.downloads.cache(),
+                    )?;
                     let books = LocalBooks::default();
                     let _permit = self.permit(
                         Kind::Archives,

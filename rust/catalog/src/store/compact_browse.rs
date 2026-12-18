@@ -119,7 +119,7 @@ impl<'a, K: RunKey> Runs<'a, K> {
     fn flush(&mut self) -> Result<()> {
         self.buffer.sort_unstable();
         // Anonymous runs do not leave a named sort directory after a crash.
-        let mut file = tempfile::tempfile_in(self.dir)?;
+        let mut file = tempfile::tempfile_in(crate::scratch::directory(self.dir))?;
         {
             let mut out = BufWriter::with_capacity(65536, &mut file);
             for (key, pos) in self.buffer.drain(..) {

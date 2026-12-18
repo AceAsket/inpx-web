@@ -91,6 +91,7 @@ mod progress_snapshot;
 mod progress_update;
 pub mod reader_document;
 pub mod reader_state;
+pub mod scratch;
 mod secret_store;
 pub mod service_cache;
 pub mod share_links;
