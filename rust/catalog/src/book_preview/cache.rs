@@ -13,6 +13,9 @@ use crate::file_stamp::{FileStamp, stamp};
 // Each annotation already has a 6000 UTF-16 code unit limit in the parser.
 const CAPACITY: usize = 256;
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+// A feed refresh must not retry a large decoder on every request. Explicit
+// previews may have a larger budget and always get a chance immediately.
+const MEMORY_RETRY_DELAY: Duration = Duration::from_secs(15);
 
 #[derive(PartialEq, Eq)]
 struct Key {
@@ -70,6 +73,15 @@ pub struct PagePreviewLimits<'a> {
 }
 
 impl PagePreviewLimits<'_> {
+    fn needs_read(&self, cached: &Cached) -> bool {
+        if self.best_effort
+            && let Cached::MemoryPressure(until) = cached
+        {
+            return Instant::now() >= *until;
+        }
+        cached.needs_read()
+    }
+
     fn lock<'a>(&self, entry: &'a Entry) -> Option<std::sync::MutexGuard<'a, Cached>> {
         if self.best_effort {
             entry.try_lock().ok()
@@ -91,6 +103,7 @@ enum Cached {
     Pending,
     Ready(Preview),
     RetryAfter(Instant),
+    MemoryPressure(Instant),
 }
 
 type Entry = Arc<Mutex<Cached>>;
@@ -104,7 +117,7 @@ struct Member<'a> {
 impl Cached {
     fn needs_read(&self) -> bool {
         match self {
-            Self::Pending => true,
+            Self::Pending | Self::MemoryPressure(_) => true,
             Self::Ready(_) => false,
             Self::RetryAfter(until) => Instant::now() >= *until,
         }
@@ -145,8 +158,7 @@ impl Cached {
         Self::RetryAfter(Instant::now() + RETRY_DELAY)
     }
 
-    // Only failures tied to the stamped file/member should suppress another extraction.
-    // Busy slots, memory pressure and transient filesystem errors must remain retryable.
+    // Busy slots and transient filesystem errors must remain retryable.
     fn failed(error: &Failure) -> Self {
         use sevenz_rust2::Error as SevenError;
         use std::io::{Error, ErrorKind};
@@ -155,7 +167,10 @@ impl Cached {
             |io: &Error| matches!(io.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof);
         let permanent = match error {
             Failure::Missing | Failure::InvalidType | Failure::Unsupported => true,
-            Failure::DecoderMemory { .. } | Failure::Limit => false,
+            Failure::DecoderMemory { .. } => {
+                return Self::MemoryPressure(Instant::now() + MEMORY_RETRY_DELAY);
+            }
+            Failure::Limit => false,
             Failure::Other(error) => {
                 if let Some(io) = error.downcast_ref::<Error>() {
                     corrupt(io)
@@ -534,7 +549,7 @@ impl AnnotationCache {
                     let Some(cached) = limits.lock(&entry) else {
                         continue;
                     };
-                    if cached.needs_read() {
+                    if limits.needs_read(&cached) {
                         drop(cached);
                         reads.push((member, entry));
                     } else if let Some(data) = cached.result() {
@@ -554,7 +569,7 @@ impl AnnotationCache {
                         let Some(cached) = limits.lock(&entry) else {
                             continue;
                         };
-                        (!cached.needs_read()).then(|| cached.result())
+                        (!limits.needs_read(&cached)).then(|| cached.result())
                     };
                     if let Some(hit) = cached_hit {
                         if let Some(data) = hit {
@@ -582,7 +597,7 @@ impl AnnotationCache {
             let Some(mut cached) = limits.lock(&entry) else {
                 continue;
             };
-            if cached.needs_read() {
+            if limits.needs_read(&cached) {
                 *cached = Cached::from_read(preview(input, format));
             }
             if let Some(data) = cached.result() {
@@ -626,7 +641,7 @@ impl AnnotationCache {
                 let Some(slot) = limits.lock(entry) else {
                     continue;
                 };
-                if slot.needs_read() {
+                if limits.needs_read(&slot) {
                     members.push((member.name.as_str(), member.format));
                     slots.push((group, slot));
                 } else if let Some(data) = slot.result() {
@@ -687,7 +702,7 @@ impl AnnotationCache {
             if let Err(error) = extraction {
                 // The archive directory itself could not be opened.
                 for (_, mut slot) in slots {
-                    if slot.needs_read() {
+                    if limits.needs_read(&slot) {
                         *slot = Cached::failed(&error);
                     }
                 }
@@ -800,6 +815,69 @@ mod tests {
         assert!(
             !Cached::failed(&sevenz_rust2::Error::ChecksumVerificationFailed.into()).needs_read()
         );
+    }
+
+    #[test]
+    fn decoder_pressure_only_backs_off_best_effort_lists() -> Result<()> {
+        let limits = PagePreviewLimits {
+            best_effort: true,
+            ..Default::default()
+        };
+        let failure = || {
+            Cached::failed(&Failure::DecoderMemory {
+                needed: 256 * 1024,
+                limit: 16 * 1024,
+            })
+        };
+        assert!(!limits.needs_read(&failure()));
+        assert!(limits.needs_read(&Cached::MemoryPressure(Instant::now())));
+        assert!(PagePreviewLimits::default().needs_read(&failure()));
+        assert!(limits.needs_read(&Cached::failed(&Failure::Limit)));
+        let dir = tempfile::tempdir()?;
+        let sources = [Source {
+            kind: None,
+            id: "local".into(),
+            name: "Library".into(),
+            inpx: PathBuf::new(),
+            inpx_file: PathBuf::new(),
+            lib_dir: dir.path().into(),
+            index_dir: None,
+            remote: false,
+            enabled: true,
+        }];
+        let book: Book = serde_json::from_value(json!({
+            "_uid":"1", "folder":"", "file":"sample", "ext":"fb2"
+        }))?;
+        let cache = AnnotationCache::default();
+        let path = dir.path().join("sample.fb2");
+        let write = |text: &str| {
+            fs::write(
+                &path,
+                format!(
+                    "<FictionBook><description><title-info><annotation><p>{text}</p></annotation></title-info></description></FictionBook>"
+                ),
+            )
+        };
+        write("preview")?;
+        let entry = cache.input_entry(&open(&book, &sources)?, "fb2");
+        *entry.lock().unwrap() = failure();
+        let list = || {
+            cache.read_page_limited::<()>(std::slice::from_ref(&book), &sources, &limits, || {
+                panic!("a throttled or cached preview must not take a permit")
+            })
+        };
+        assert!(list()?.is_empty());
+        assert_eq!(
+            cache.read_web("1", Some(&book), &sources)["bookPreview"]["annotation"],
+            "preview"
+        );
+        assert_eq!(list()?["1"].annotation, "preview");
+        *entry.lock().unwrap() = failure();
+        write("new version")?;
+        let updated =
+            cache.read_page_limited(std::slice::from_ref(&book), &sources, &limits, || Ok(()))?;
+        assert_eq!(updated["1"].annotation, "new version");
+        Ok(())
     }
 
     #[test]

@@ -83,7 +83,7 @@ impl ReadDatabase {
     }
 }
 
-/// Only advise on clean, server-owned catalogue files, never on user archives.
+/// Only advise on clean, server-owned cache files, never on user archives.
 /// This hint is optional and may be ignored by the filesystem.
 pub(crate) fn release_cached_pages(_path: &Path) {
     #[cfg(target_os = "linux")]

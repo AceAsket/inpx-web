@@ -126,6 +126,19 @@ impl Stage {
     pub(super) fn persistent(&self) -> bool {
         matches!(self, Self::Disk { .. })
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn release_idle_pages(&self) {
+        // Keep the shared pin while advising the kernel. Do not remove the
+        // prepared FB2 or gzip response, change their LRU age or force a sync.
+        if let Self::Disk { path, pin, .. } = self
+            && pin
+                .metadata()
+                .is_ok_and(|m| same_book(&m, &path.join("book")))
+        {
+            crate::index::release_cached_pages(&path.join("book"));
+            crate::index::release_cached_pages(&path.join("response"));
+        }
+    }
     pub(super) fn hit(&self) {
         if let Self::Disk { pin, owner, .. } = self
             && let Some(reader) = owner.upgrade()
@@ -563,6 +576,25 @@ mod tests {
         stage.gzip(&[1; 32], &mut second, |_| panic!("lost cached response"))?;
         assert_eq!(first, second);
         Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn idle_advice_preserves_reader_files_and_lru_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let books = LocalBooks::default();
+        let path = entry(dir.path(), 'a', 1);
+        let stage = Stage::open(&books.reader_images, &path).unwrap();
+        let book = path.join("book");
+        let before = fs::metadata(&book).unwrap().modified().unwrap();
+        let bytes = fs::read(&book).unwrap();
+        stage.release_idle_pages();
+        assert_eq!(fs::metadata(&book).unwrap().modified().unwrap(), before);
+        assert_eq!(fs::read(&book).unwrap(), bytes);
+        assert_eq!(fs::read(path.join("response")).unwrap(), [0; 128]);
+        fs::remove_file(path.join("response")).unwrap();
+        stage.release_idle_pages();
+        assert!(!path.join("response").exists());
     }
 
     #[test]

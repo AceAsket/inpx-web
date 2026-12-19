@@ -51,13 +51,36 @@ async function connect(base, root = '', cookie) {
     socket.on('message',raw=>{
         const value = JSON.parse(raw);
         if (value.type==='client-event') events.push(value);
-        else if (!value._rok) pending.get(value.requestId)?.(value);
+        else {
+            const request = pending.get(value.requestId);
+            if (!request) return;
+            if (value._rok) request.acknowledged = true;
+            else request.finish(null, value);
+        }
     });
+    const disconnect = error => {
+        for (const request of pending.values()) request.finish(error);
+    };
+    socket.on('error', disconnect);
+    socket.on('close', code => disconnect(new Error('WebSocket closed ('+code+')')));
     const send = (action, fields = {})=>new Promise((resolve,reject)=>{
+        if (socket.readyState !== WebSocket.OPEN) return reject(new Error('WebSocket is not open'));
         const requestId = String(++sequence);
-        const timer = setTimeout(()=>{pending.delete(requestId);reject(new Error('No reply to '+action));},10000);
-        pending.set(requestId,value=>{clearTimeout(timer);pending.delete(requestId);resolve(value);});
-        socket.send(JSON.stringify({action,requestId,csrfToken,...fields}));
+        const payload = JSON.stringify({action,requestId,csrfToken,...fields});
+        const request = {
+            acknowledged: false,
+            finish(error, value) {
+                clearTimeout(timer);
+                pending.delete(requestId);
+                if (error) reject(error);
+                else resolve(value);
+            }
+        };
+        const timer = setTimeout(()=>request.finish(new Error(
+            'No reply to '+action+' (ack='+request.acknowledged+', state='+socket.readyState+')'
+        )),10000);
+        pending.set(requestId,request);
+        socket.send(payload,error=>{if(error)request.finish(error);});
     });
     const config = await send('get-config');
     csrfToken = config.csrfToken;

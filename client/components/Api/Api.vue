@@ -405,6 +405,7 @@ class Api {
 
     async request(params, timeoutSecs = 10, options = {}) {
         let errCount = 0;
+        let retriedSilentRead = false;
         let retryCount = 0;
         const maxRetries = 5;
         while (1) {// eslint-disable-line
@@ -464,6 +465,13 @@ class Api {
                 errCount = 0;
             } catch(e) {
                 if(options.signal?.aborted)throw options.signal.reason || new Error('Запрос отменён');
+                // The socket timed out without receiving any frames. Only
+                // replay known reads, never a change that might have succeeded.
+                if (e.code === 'WS_SILENT' && !retriedSilentRead &&
+                    ['get-book-preview', 'get-book-info', 'get-admin-dashboard', 'bookSearch'].includes(params.action)) {
+                    retriedSilentRead = true;
+                    continue;
+                }
                 errCount++;
                 if (e.message !== 'WebSocket не отвечает' || errCount > 10) {
                     errCount = 0;

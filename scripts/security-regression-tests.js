@@ -53,6 +53,61 @@ async function testWebSocketConnectionReportsFailuresWithoutNativeMessage() {
     }
 }
 
+async function testWebSocketRecoversFromSilentConnectionWithoutCancellingOtherRequests() {
+    const {EventEmitter} = require('events');
+    const WebSocketConnection = require('../server/core/WebSocketConnection');
+    class Socket extends EventEmitter {
+        static OPEN = 1;
+        constructor() {
+            super();
+            this.readyState = Socket.OPEN;
+            queueMicrotask(() => this.emit('open'));
+        }
+        terminate() { this.readyState = 3; }
+        send(raw) {
+            const {requestId, action} = JSON.parse(raw);
+            if (action !== 'no-ack') {
+                queueMicrotask(() => this.emit('message', JSON.stringify({requestId, _rok:1})));
+            }
+        }
+    }
+    class Connection extends WebSocketConnection {
+        periodicClean() {}
+    }
+    const connection = new Connection('ws://fixture.invalid');
+    connection.WebSocket = Socket;
+    try {
+        const id = await connection.send({action:'get-book-preview'});
+        const first = connection.ws;
+        const lost = assert.rejects(connection.message(id, 1), {code:'WS_SILENT'});
+        connection.expireMessages(Date.now() + 2000);
+        await lost;
+        assert(!connection.isOpen);
+        const current = await connection.send({action:'get-admin-dashboard'});
+        const fresh = connection.ws;
+        assert.notEqual(fresh, first);
+        const answer = connection.message(current, 60);
+        first.emit('close');
+        first.emit('message', JSON.stringify({requestId:current, stale:true}));
+        const slow = assert.rejects(connection.message(45, 1), /ожидания/);
+        connection.expireMessages(Date.now() + 2000);
+        await slow;
+        assert(connection.isOpen);
+        fresh.emit('message', JSON.stringify({requestId:current, ok:true}));
+        assert.deepEqual(await answer, {requestId:current, ok:true});
+        const missing = assert.rejects(connection.send({action:'no-ack'}, 1), {code:'WS_SILENT'});
+        await new Promise(resolve => setImmediate(resolve));
+        connection.expireMessages(Date.now() + 2000);
+        await missing;
+        assert(!connection.isOpen);
+        const next = await connection.send({action:'bookSearch'});
+        const interrupted = assert.rejects(connection.message(next, 60), /WebSocket/);
+        connection.ws.emit('close');
+        await interrupted;
+        assert.equal(connection.listeners.length, 0);
+    } finally { connection.close(); }
+}
+
 async function testWebSocketConnectionOpenDoesNotPoisonOnThrowOrAbort() {
     const {EventEmitter} = require('events');
     const WebSocketConnection = require('../server/core/WebSocketConnection');
@@ -659,5 +714,6 @@ module.exports = [testNoIndexHeadersCoverStaticErrorsAndProtectedResponses, test
     testSessionLifetimeAndMalformedCookies, testProfileCredentialChangesRevokeSessions,
     testDownloaderClosesFailedTransfers, testDownloaderVerifiesTlsCertificates, testWebSocketOriginUsesTrustedProxyPairs,
     testWebSocketConnectionReportsFailuresWithoutNativeMessage,
+    testWebSocketRecoversFromSilentConnectionWithoutCancellingOtherRequests,
     testWebSocketConnectionOpenDoesNotPoisonOnThrowOrAbort,
     testLoginRateReservesAttemptsDuringCredentialVerification, testLibraryAccessChallengesExpireAndPromoteOnlyOnUse];

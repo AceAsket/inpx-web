@@ -57,6 +57,19 @@ pub(crate) struct ReaderImages {
 impl ReaderImages {
     pub(crate) fn release_idle(&self) {
         let entries = std::mem::take(&mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()));
+        // Only touch this reader's bounded set of recent files. Release the
+        // entries lock first and skip copies still held by an active request.
+        #[cfg(target_os = "linux")]
+        if crate::book_archive::is_low_memory_mode() {
+            for mut manifest in entries {
+                if let Some(manifest) = Arc::get_mut(&mut manifest)
+                    && let Some(stage) = manifest.staged.as_mut().and_then(Arc::get_mut)
+                {
+                    stage.release_idle_pages();
+                }
+            }
+            return;
+        }
         drop(entries);
     }
 

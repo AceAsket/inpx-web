@@ -18,6 +18,7 @@ class WebSocketConnection {
         this.listeners = [];
         this.observers = new Set();
         this.messageQueue = [];
+        this.received = 0;
         this.messageLifeTime = messageLifeTimeSecs*1000;
         this.openTimeout = openTimeoutSecs*1000;
         this.requestId = 0;
@@ -154,15 +155,18 @@ class WebSocketConnection {
             openTimer.unref?.();
 
             const onopen = () => {
+                if (this.ws !== socket) return;
                 finishResolve(socket);
                 this.notify('open', socket);
             };
 
             const onmessage = (data) => {
+                if (this.ws !== socket) return;
                 try {
                     if (isBrowser)
                         data = data.data;
                     const mes = JSON.parse(data);
+                    this.received++;
                     if (mes?.type === 'client-event' && !mes.requestId) {
                         this.notify('event', mes, socket);
                         return;
@@ -175,11 +179,9 @@ class WebSocketConnection {
                 }
             };
 
-            let disconnected = false;
             const onDisconnect = (event) => {
-                if (this.ws && this.ws !== socket) return;
-                if (disconnected) return;
-                disconnected = true;
+                if (this.ws !== socket) return;
+                this.ws = null;
                 const message = event?.message || 'Соединение с библиотекой по WebSocket не установлено или прервалось.';
                 this.emit(message, true);
                 this.notify('close', socket);
@@ -212,18 +214,23 @@ class WebSocketConnection {
         return new Promise((resolve, reject) => {
             const listener = {
                 regTime: Date.now(),
+                socket: this.ws,
+                received: this.received,
                 requestId,
                 timeout: timeoutSecs*1000,
                 onMessage: (mes) => {
                     if (mes._progress) {
                         listener.regTime = Date.now();
+                        listener.received = this.received;
                         try {onProgress?.(mes.progress);} catch (_) { /* Ignore observers detached from their view. */ }
                         return false;
                     }
                     resolve(mes);
                 },
-                onError: (mes) => {
-                    reject(new Error(mes));
+                onError: (mes, code) => {
+                    const error = new Error(mes);
+                    if (code) error.code = code;
+                    reject(error);
                 }
             };
             this.listeners.push(listener);
@@ -233,18 +240,18 @@ class WebSocketConnection {
     }
 
     async send(req, timeoutSecs = 4) {
-        await this._open();
-        if (this.isOpen) {
+        const socket = await this._open();
+        if (socket === this.ws && this.isOpen) {
             this.requestId = (this.requestId < 1000000 ? this.requestId + 1 : 1);
             const requestId = this.requestId;//реентерабельность!!!
 
-            this.ws.send(JSON.stringify(Object.assign({requestId}, req)));
+            socket.send(JSON.stringify(Object.assign({requestId}, req)));
 
             let resp = {};
             try {
                 resp = await this.message(requestId, timeoutSecs);
             } catch(e) {
-                if (!this.isOpen) this.terminate();
+                if (e.code === 'WS_SILENT') throw e;
                 throw new Error('WebSocket не отвечает');
             }
 
@@ -266,6 +273,8 @@ class WebSocketConnection {
         this._openPromise = null;
         this.connecting = false;
         if (ws) {
+            this.emit('Соединение с библиотекой по WebSocket прервалось.', true);
+            this.notify('close', ws);
             try {
                 if (isBrowser) {
                     ws.close();
@@ -281,21 +290,25 @@ class WebSocketConnection {
         this.terminate();
     }
 
+    expireMessages(now) {
+        const expired = this.listeners.filter(item => now - item.regTime >= item.timeout);
+        if (!expired.length) return;
+        this.listeners = this.listeners.filter(item => now - item.regTime < item.timeout);
+        // A slow request must not close a connection that is still delivering
+        // messages, or interrupt another operation with a longer deadline.
+        const silent = this.ws && !this.listeners.length && expired.some(item =>
+            item.socket === this.ws && item.received === this.received);
+        for (const item of expired) {
+            item.onError('Время ожидания ответа истекло', silent ? 'WS_SILENT' : undefined);
+        }
+        if (silent) this.terminate();
+    }
+
     async periodicClean() {
         while (!this.closed) {
             try {
                 const now = Date.now();
-                //чистка listeners
-                let newListeners = [];
-                for (const listener of this.listeners) {
-                    if (now - listener.regTime < listener.timeout) {
-                        newListeners.push(listener);
-                    } else {
-                        if (listener.onError)
-                            listener.onError('Время ожидания ответа истекло');
-                    }
-                }
-                this.listeners = newListeners;
+                this.expireMessages(now);
 
                 //чистка messageQueue
                 let newMessageQueue = [];
