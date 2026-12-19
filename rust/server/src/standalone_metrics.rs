@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -27,12 +26,61 @@ pub(super) mod process;
 
 const MAX_FILES: usize = 20_000;
 const MAX_PROFILES: usize = 512;
+const SIZE_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct DiskUsage {
+    database: u64,
+    books: u64,
+    covers: u64,
+    cover_count: usize,
+}
+
+// Only directory totals are sampled. Process, activity and readiness
+// counters must remain live even for a burst of consecutive scrapes.
+#[derive(Default)]
+struct DiskSample(Mutex<Option<(Instant, u64, DiskUsage)>>);
+
+impl DiskSample {
+    fn get(&self, generation: u64, scan: impl FnOnce() -> DiskUsage) -> DiskUsage {
+        let mut sample = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, previous, sizes)) = *sample
+            && previous == generation
+            && at.elapsed() < SIZE_INTERVAL
+        {
+            return sizes;
+        }
+        let sizes = scan();
+        *sample = Some((Instant::now(), generation, sizes));
+        sizes
+    }
+}
+
+#[test]
+fn disk_sample_expires_and_tracks_catalogue_replacements() {
+    let sample = DiskSample::default();
+    let data = |books| DiskUsage {
+        database: 1,
+        books,
+        covers: 2,
+        cover_count: 3,
+    };
+    assert_eq!(sample.get(1, || data(4)).books, 4);
+    assert_eq!(
+        sample.get(1, || panic!("duplicate directory walk")).books,
+        4
+    );
+    assert_eq!(sample.get(2, || data(5)).books, 5);
+    sample.0.lock().unwrap().as_mut().unwrap().0 -= SIZE_INTERVAL;
+    assert_eq!(sample.get(2, || data(6)).books, 6);
+}
 
 pub(super) struct Monitor {
     data: PathBuf,
     disabled_sources: usize,
     pub(super) activity: Option<Arc<Activity>>,
     collection: Collection,
+    sizes: DiskSample,
 }
 
 // Only overlapping scrapes share a snapshot. The blocking task owns the
@@ -297,6 +345,7 @@ impl Monitor {
                 }
             },
             collection: Collection::default(),
+            sizes: DiskSample::default(),
         })
     }
 
@@ -357,14 +406,17 @@ impl Monitor {
         let status = state.index.snapshot();
         let stats = &status["stats"];
         let n = |name: &str| stats[name].as_f64().unwrap_or(0.0);
-        let measure = |root: &Path| directory_diagnostics::measure(root, MAX_FILES, |_| true);
-        let cover = |name: &OsStr| name.to_string_lossy().ends_with(".reader-cover");
-        let db = measure(&self.data.join("db"));
-        let books =
-            directory_diagnostics::measure_downloads(state.downloads.cache(), MAX_FILES, |name| {
-                !cover(name)
-            });
-        let covers = directory_diagnostics::measure(state.downloads.cache(), MAX_FILES, cover);
+        let sizes = self.sizes.get(state.index.generation(), || {
+            let db = directory_diagnostics::measure(&self.data.join("db"), MAX_FILES, |_| true);
+            let (books, covers) =
+                directory_diagnostics::measure_book_caches(state.downloads.cache(), MAX_FILES);
+            DiskUsage {
+                database: db.size,
+                books: books.size,
+                covers: covers.size,
+                cover_count: covers.files,
+            }
+        });
         let mut output = String::new();
         family(
             &mut output,
@@ -454,12 +506,12 @@ impl Monitor {
             (
                 "db_size_bytes",
                 "Search database directory size in bytes.",
-                db.size,
+                sizes.database,
             ),
             (
                 "book_cache_size_bytes",
                 "Prepared book cache size in bytes.",
-                books.size,
+                sizes.books,
             ),
             (
                 "book_cache_limit_bytes",
@@ -469,7 +521,7 @@ impl Monitor {
             (
                 "cover_cache_size_bytes",
                 "Cover cache size in bytes.",
-                covers.size,
+                sizes.covers,
             ),
             (
                 "cover_cache_limit_bytes",
@@ -479,7 +531,7 @@ impl Monitor {
             (
                 "cover_cache_files",
                 "Cover cache file count.",
-                covers.files as u64,
+                sizes.cover_count as u64,
             ),
         ] {
             gauge(&mut output, name, help, data);

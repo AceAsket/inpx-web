@@ -770,6 +770,10 @@ impl Settings {
                     );
                 }
                 if fields.keys().any(|key| cache_key(key)) {
+                    state.downloads.local_books.previews.set_epub_directory(
+                        (super::admin_cache::book_size(&current) > 0.0)
+                            .then(|| state.downloads.cache()),
+                    );
                     state.admin_cache.changed.notify_one();
                 }
                 if let Some(access) = access {

@@ -175,6 +175,30 @@ impl Stage {
         })
     }
 
+    /// Keep the validated descriptor open at the first compressed byte. A
+    /// concurrent replacement of the path must not change the body or length.
+    pub(in crate::reader_document) fn cached_gzip(&self, key: &[u8]) -> Option<(File, u64)> {
+        let Self::Disk { owner, .. } = self else {
+            return None;
+        };
+        if owner.upgrade()?.policy.limit() == 0 {
+            return None;
+        }
+        let target = self.path().join("response");
+        if !target.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut file = File::open(target).ok()?;
+        let mut prefix = [0; 32];
+        file.read_exact(&mut prefix).ok()?;
+        let len = file
+            .metadata()
+            .ok()?
+            .len()
+            .checked_sub(prefix.len() as u64)?;
+        (key == prefix && len > 0).then_some((file, len))
+    }
+
     pub(in crate::reader_document) fn gzip(
         &self,
         key: &[u8],
@@ -192,14 +216,9 @@ impl Stage {
             return build(output);
         }
         let target = self.path().join("response");
-        if target.symlink_metadata().is_ok_and(|m| m.is_file())
-            && let Ok(mut file) = File::open(&target)
-        {
-            let mut prefix = [0; 32];
-            if file.read_exact(&mut prefix).is_ok() && prefix == key {
-                io::copy(&mut file, output)?;
-                return Ok(());
-            }
+        if let Some((mut file, _)) = self.cached_gzip(key) {
+            io::copy(&mut file, output)?;
+            return Ok(());
         }
         // A second client must neither wait on the first client's socket
         // nor write another full copy of the same payload.
@@ -567,6 +586,13 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(first, vec![7; 2049 * 64]);
+        assert!(stage.cached_gzip(&[2; 32]).is_none());
+        let (mut file, len) = stage.cached_gzip(&[1; 32]).unwrap();
+        assert_eq!(len, first.len() as u64);
+        let mut payload = Vec::new();
+        file.read_to_end(&mut payload)?;
+        assert_eq!(payload, first);
+        drop(file);
         let failed = stage.gzip(&[2; 32], &mut io::sink(), |out| {
             out.write_all(b"partial")?;
             Err(io::ErrorKind::BrokenPipe.into())

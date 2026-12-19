@@ -1515,7 +1515,14 @@ impl SevenZip {
                         LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner())
                     };
                     LARGE_USED.set(true);
-                    let available = budget::available_kib();
+                    let mut available = budget::available_kib();
+                    if ppmd && !optional && available < LARGE_DECODER_KIB {
+                        // The same worker may still own free pages from a book
+                        // or a previous decoder. Recheck the real headroom after
+                        // returning them, without dipping into the safety reserve.
+                        crate::standalone_catalogue::collect_unused_memory();
+                        available = budget::available_kib();
+                    }
                     // A list may touch at most the ordinary preview budget,
                     // even if the host can fit an entire 256 MiB model.
                     let cap = if optional {

@@ -14,6 +14,7 @@ use crate::library_sources::Source;
 use crate::{book_source, fb2_prepare};
 
 mod cache;
+mod epub_cache;
 pub use cache::{AnnotationCache, MissingCover, OpdsPreview, PagePreviewLimits};
 
 pub(crate) const EPUB_BYTES: u64 = 32 * 1024 * 1024;
@@ -54,7 +55,7 @@ fn web_response(
 
 pub fn read(uid: &str, book: Option<&Book>, sources: &[Source]) -> Value {
     web_response(uid, book, sources, |input, ext| {
-        preview(input, ext).map(|preview| preview.data)
+        preview(input, ext, None).map(|preview| preview.data)
     })
 }
 
@@ -74,11 +75,15 @@ fn open(book: &Book, sources: &[Source]) -> Result<book_source::Input, Failure> 
     )?)
 }
 
-fn preview(input: book_source::Input, ext: &str) -> Result<Preview, Failure> {
+fn preview(
+    input: book_source::Input,
+    ext: &str,
+    cache: Option<&AnnotationCache>,
+) -> Result<Preview, Failure> {
     if let Some(member) = input.member {
         if ext == "epub" {
             let file = preview_epub(&input.path, input.file, &member)?;
-            return member_preview(ext, PreviewMember::Epub(file));
+            return member_preview(ext, PreviewMember::Epub(file), cache);
         }
         return read_member(&input.path, input.file, &member, |_, reader| {
             fb2(BufReader::with_capacity(FB2_FIRST_READ, reader))
@@ -96,18 +101,21 @@ fn preview(input: book_source::Input, ext: &str) -> Result<Preview, Failure> {
     )?))
 }
 
-fn member_preview(ext: &str, member: PreviewMember<'_>) -> Result<Preview, Failure> {
-    let data = match member {
-        PreviewMember::Epub(file) => book_metadata::read_epub(BufReader::new(file), false)?,
+fn member_preview(
+    ext: &str,
+    member: PreviewMember<'_>,
+    cache: Option<&AnnotationCache>,
+) -> Result<Preview, Failure> {
+    match member {
+        PreviewMember::Epub(file) => epub_cache::read(BufReader::new(file), cache),
         PreviewMember::Stream(_, reader) if ext == "fb2" => {
-            return fb2(BufReader::with_capacity(FB2_FIRST_READ, reader));
+            fb2(BufReader::with_capacity(FB2_FIRST_READ, reader))
         }
         PreviewMember::Stream(size, reader) => {
             let bytes = book_metadata::bounded(size, EPUB_BYTES, reader)?;
-            book_metadata::read_epub(std::io::Cursor::new(bytes), false)?
+            epub_cache::read(std::io::Cursor::new(bytes), cache)
         }
-    };
-    Ok(epub_preview(data))
+    }
 }
 
 fn epub_preview(data: Value) -> Preview {
@@ -173,8 +181,12 @@ fn preview_stops_early_but_reads_past_a_false_closing_tag() {
             "x".repeat(65536)
         );
         let mut reader = std::io::Cursor::new(book.as_bytes());
-        let preview =
-            member_preview("fb2", PreviewMember::Stream(book.len() as u64, &mut reader)).unwrap();
+        let preview = member_preview(
+            "fb2",
+            PreviewMember::Stream(book.len() as u64, &mut reader),
+            None,
+        )
+        .unwrap();
         assert_eq!(preview.data["annotation"], "Полный текст");
         assert_eq!(reader.position(), if padding == 0 { 2048 } else { 16384 });
     }

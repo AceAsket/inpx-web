@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -153,11 +153,16 @@ pub(super) async fn serve(
                 return;
             }
         };
+        let cached = gzip.then(|| value.cached_reader_gzip()).flatten();
+        let length = cached.as_ref().map(|(_, len)| *len);
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        if ready.send(Ok(rx)).is_err() {
+        if ready.send(Ok((rx, length))).is_err() {
             return;
         }
-        let result = write_json(tx.clone(), &value, gzip);
+        let result = match cached {
+            Some((file, len)) => send_cached(&tx, file, len),
+            None => write_json(tx.clone(), &value, gzip),
+        };
         drop(value);
         if inpx_catalog::book_archive::is_low_memory_mode() {
             inpx_catalog::standalone_catalogue::collect_unused_memory();
@@ -168,7 +173,7 @@ pub(super) async fn serve(
             let _ = tx.blocking_send(Err(Box::new(error)));
         }
     });
-    let rx = match prepared.await {
+    let (rx, length) = match prepared.await {
         Ok(Ok(rx)) => rx,
         Ok(Err((status, message))) => return json_error(status, &message),
         Err(_) => {
@@ -184,6 +189,11 @@ pub(super) async fn serve(
         .header(header::VARY, "Accept-Encoding")
         .body(ChannelBody { rx }.boxed_unsync())
         .expect("valid reader book response");
+    if let Some(len) = length {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, len.into());
+    }
     if gzip {
         response
             .headers_mut()
@@ -332,6 +342,27 @@ impl Write for ChannelWriter {
     }
 }
 
+// Read straight into the bounded HTTP frames instead of copying each
+// cached block through the serializer's staging buffer.
+fn send_cached(
+    tx: &mpsc::Sender<Result<Frame<Bytes>, BodyError>>,
+    mut file: impl Read,
+    mut left: u64,
+) -> io::Result<()> {
+    while left != 0 {
+        if tx.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let n = left.min(CHUNK_BYTES as u64) as usize;
+        let mut chunk = vec![0; n];
+        file.read_exact(&mut chunk)?;
+        tx.blocking_send(Ok(Frame::data(Bytes::from(chunk))))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        left -= n as u64;
+    }
+    Ok(())
+}
+
 fn write_json(
     tx: mpsc::Sender<Result<Frame<Bytes>, BodyError>>,
     value: &BookInfoResponse,
@@ -365,6 +396,27 @@ mod tests {
             let _ = write_json(tx, &response, gzip);
         });
         ChannelBody { rx }.boxed_unsync()
+    }
+
+    #[test]
+    fn cached_response_stops_on_disconnect_and_reports_short_reads() {
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let payload = vec![42; CHUNK_BYTES + 3];
+        super::send_cached(&tx, payload.as_slice(), payload.len() as u64).unwrap();
+        for n in [CHUNK_BYTES, 3] {
+            let chunk = rx.try_recv().unwrap().unwrap().into_data().unwrap();
+            assert_eq!(chunk.len(), n);
+            assert!(chunk.iter().all(|&b| b == 42));
+        }
+        assert_eq!(
+            super::send_cached(&tx, io::empty(), 1).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        drop(rx);
+        assert_eq!(
+            super::send_cached(&tx, io::empty(), 1).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     fn sample_payload() -> Value {

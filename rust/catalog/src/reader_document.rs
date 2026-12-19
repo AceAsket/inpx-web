@@ -183,8 +183,28 @@ impl BookInfoResponse {
         }
     }
 
-    /// Called only after authorization and metadata overrides. Cache the
-    /// exact wire variant under a digest of every dynamic response field.
+    fn gzip_key(&self) -> std::io::Result<[u8; 32]> {
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            "reader-gzip-v1",
+            &self.content_version,
+            &self.book,
+            &self.cover,
+            &self.annotation_meta,
+            &self.contents,
+            &self.gallery_count,
+            &self.lazy_images,
+        ))?)
+        .into())
+    }
+
+    /// Call only after authorization and metadata overrides, just like write_reader.
+    pub fn cached_reader_gzip(&self) -> Option<(std::fs::File, u64)> {
+        self.streamed
+            .as_ref()?
+            .0
+            .cached_gzip(&self.gzip_key().ok()?)
+    }
+
     pub fn write_reader(&self, out: &mut impl Write, gzip: bool) -> std::io::Result<()> {
         if !gzip {
             serde_json::to_writer(out, self)?;
@@ -200,17 +220,7 @@ impl BookInfoResponse {
             Ok(())
         };
         if let Some(stream) = &self.streamed {
-            let key = Sha256::digest(serde_json::to_vec(&(
-                "reader-gzip-v1",
-                &self.content_version,
-                &self.book,
-                &self.cover,
-                &self.annotation_meta,
-                &self.contents,
-                &self.gallery_count,
-                &self.lazy_images,
-            ))?);
-            stream.0.gzip(&key, out, build)
+            stream.0.gzip(&self.gzip_key()?, out, build)
         } else {
             build(out)
         }

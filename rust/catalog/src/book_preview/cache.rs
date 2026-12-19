@@ -242,9 +242,15 @@ impl Cached {
 #[derive(Default)]
 pub struct AnnotationCache {
     entries: Mutex<VecDeque<(Key, Entry)>>,
+    pub(super) epub_directory: Mutex<Option<PathBuf>>,
 }
 
 impl AnnotationCache {
+    /// Share the download cache's size limit and cleanup policy.
+    pub fn set_epub_directory(&self, directory: Option<&std::path::Path>) {
+        *self.epub_directory.lock().expect("EPUB preview directory") = directory.map(PathBuf::from);
+    }
+
     pub(crate) fn release_idle(&self) {
         if let Ok(mut entries) = self.entries.try_lock() {
             entries.retain(|(_, entry)| Arc::strong_count(entry) > 1);
@@ -294,7 +300,7 @@ impl AnnotationCache {
             if !cached.needs_read() {
                 return Ok(super::response("unavailable", ""));
             }
-            match preview(input, format) {
+            match preview(input, format, Some(self)) {
                 Ok(value) => {
                     let data = value.data.clone();
                     *cached = Cached::from_read(Ok(value));
@@ -458,7 +464,7 @@ impl AnnotationCache {
         // Only readers of this particular book wait for its first extraction.
         let mut cached = entry.lock().expect("cached annotation");
         if cached.needs_read() {
-            *cached = Cached::from_read(preview(input, format));
+            *cached = Cached::from_read(preview(input, format, Some(self)));
         }
         Ok(cached.result())
     }
@@ -688,7 +694,7 @@ impl AnnotationCache {
                 continue;
             };
             if limits.needs_read(&cached) {
-                *cached = Cached::from_read(preview(input, format));
+                *cached = Cached::from_read(preview(input, format, Some(self)));
             }
             if let Some(data) = cached.result() {
                 emit(uid, data);
@@ -758,9 +764,11 @@ impl AnnotationCache {
                     |i, reader| {
                         let (group, slot) = &mut slots[i];
                         **slot = match reader {
-                            Ok(member) => {
-                                Cached::from_read(super::member_preview(members[i].1, member))
-                            }
+                            Ok(member) => Cached::from_read(super::member_preview(
+                                members[i].1,
+                                member,
+                                Some(self),
+                            )),
                             Err(error) if error.decoder_busy() => {
                                 work.busy_decoder
                                     .extend(group.iter().map(|(book, _)| book.uid));
