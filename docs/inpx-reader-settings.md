@@ -232,7 +232,8 @@
 
 | Форма | Команда и поля |
 | --- | --- |
-| Общий OPDS | `update-admin-opds` с `opds` — `enabled`, `pageEntries`, `listAnnotations`, `listAnnotationsTimeoutMs`, `root`, `user`, `password`, `compatibility` (`standard` или `tolino`), `feedsFile`. Учитывать `compatibilityLocked` и `feedsFileLocked`, сами флаги не отправлять |
+| Общий OPDS | `update-admin-opds` с `opds` — `enabled`, `pageEntries`, `listAnnotations`, `listAnnotationsTimeoutMs`, `signedCovers`, `signedCoversTtlSeconds`, `root`, `user`, `password`, `compatibility` (`standard` или `tolino`), `feedsFile`. Читать флаги `compatibilityLocked`, `feedsFileLocked`, `signedCoversLocked` и `signedCoversTtlLocked` из `adminOpds` или из `opds` в ответе. Сами флаги и заблокированные поля не отправлять |
+| [Подписанные ссылки на обложки](./opds-signed-covers.md) | `signedCovers` по умолчанию `false`. Срок `signedCoversTtlSeconds` — целое число от 1 до 604800 секунд, по умолчанию 86400. При выключенной подписи блокировать ввод срока с сохранением значения. `signedCoversLocked` блокирует только переключатель, `signedCoversTtlLocked` — только срок. Изменения применяются без перезапуска |
 | Переходы между страницами в виде папок | `pageEntries` по умолчанию `false`. Если включить, все клиенты OPDS 1.2 получат дополнительные папки для перехода. Стандартные ссылки сохраняются. На OPDS 2 не влияет. |
 | Ожидание аннотаций OPDS | `listAnnotationsTimeoutMs` — целое число от 100 до 30000 мс, по умолчанию 4000. В интерфейсе показывать секунды (0,1–30) на всю страницу OPDS 1.2. Если выключены OPDS или `listAnnotations`, блокировать поле с сохранением значения. Применяется без перезапуска |
 | Отправка книг | `update-admin-integrations` с `integrations`. Telegram и почта сохраняются вместе. В ответе — `integrations`. При ошибке сохранения проверку не запускать |

@@ -25,14 +25,21 @@ impl SignedCovers {
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(data)?;
                 let mut bytes = vec![0; 32];
                 getrandom::fill(&mut bytes).map_err(|_| "Не удалось создать ключ обложек OPDS")?;
                 // Publish only the complete key. NamedTempFile is private (0600 on Unix).
                 let mut staged = tempfile::NamedTempFile::new_in(data)?;
                 staged.write_all(&bytes)?;
                 staged.as_file().sync_all()?;
-                staged.persist_noclobber(path)?;
-                bytes
+                match staged.persist_noclobber(&path) {
+                    Ok(_) => bytes,
+                    // A concurrent first open published its key before us.
+                    Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                        fs::read(&path)?
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
             Err(error) => return Err(error.into()),
         };
@@ -94,6 +101,35 @@ impl SignedCovers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_covers_create_missing_data_directory_and_share_one_key() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("new").join("data");
+        let barrier = std::sync::Barrier::new(4);
+        let queries = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let signer = SignedCovers::open(&data, 60).unwrap();
+                        let mut query = String::from("uid=book");
+                        signer.append(&mut query, "book", "");
+                        query
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let reopened = SignedCovers::open(&data, 60).unwrap();
+        for query in queries {
+            assert!(reopened.verify(&query).is_some());
+        }
+        assert_eq!(fs::read_dir(data).unwrap().count(), 1);
+    }
 
     #[test]
     fn signed_cover_binds_uid_profile_and_expiry_across_restarts() {

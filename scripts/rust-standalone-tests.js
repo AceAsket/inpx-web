@@ -113,6 +113,36 @@ async function start(binary,args,environmentOverrides,readinessHeaders,host='127
     }
 }
 
+async function verifySignedCoverStartup(binary, root) {
+    const library = join(root, 'library'), web = join(root, 'web.json');
+    await createFixture(library);
+    await bundle(web);
+    for (const mode of ['env', 'config', 'portable']) {
+        const portable = mode === 'portable';
+        const data = join(root, mode, portable ? '.inpx-web' : 'data');
+        const program = portable ? join(root, mode, process.platform === 'win32' ? 'inpx-web.exe' : 'inpx-web') : binary;
+        const args = ['--standalone', '--host=127.0.0.1', '--lib-dir='+library, '--web-bundle='+web, '--admin-password=fixture-admin'];
+        if (portable) {
+            await fs.mkdir(dirname(program));
+            await fs.copyFile(binary, program);
+            args.push('--portable');
+        } else {
+            args.push('--data-dir='+data);
+        }
+        if (mode === 'config') {
+            const config = join(root, 'external.json');
+            await fs.writeFile(config, JSON.stringify({opds:{signedCovers:true}}));
+            args.push('--config='+config);
+        }
+        await assert.rejects(fs.stat(data), {code:'ENOENT'});
+        const server = await start(program, args, mode === 'config' ? {} : {INPX_OPDS_SIGNED_COVERS:'true'});
+        try {
+            assert.equal((await fs.stat(join(data, 'opds-cover-secret'))).size, 32);
+        } finally { await server.stop(); }
+        console.log('ok signed OPDS covers on first startup with missing data directory:', mode);
+    }
+}
+
 async function wsClient(url, cookie, headers) {
     const socket = new WebSocket(url.replace(/^http/,'ws')+'/reader/ws',{
         headers:{origin:url,...headers,...(cookie ? {cookie} : {})},
@@ -5055,6 +5085,7 @@ async function verifyUploadAndShareLinks(binary, root) {
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        await verifySignedCoverStartup(binary,join(root,'signed-cover-startup'));
         await require('./rust-portable-tests').verifyPortable(binary,await fs.realpath(root),{start,bundle});
         await verifyUploadAndShareLinks(binary,join(root,'upload-share'));
         await verifyProfileGenreFilters(binary,join(root,'genre-filters'));
