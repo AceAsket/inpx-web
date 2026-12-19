@@ -141,6 +141,7 @@ pub(crate) enum ServiceAccess {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServiceRoute {
     Other,
+    OpdsCover,
     Health,
     Metrics,
     Metadata,
@@ -894,7 +895,9 @@ impl Policy {
                 return Ok(deny(Denial::UntrustedPeer));
             }
             let user = read_header(headers, self.proxy_header.as_ref().ok_or(Forward)?)?;
-            if user.trim().is_empty() {
+            // Only the dedicated cover handler can consume a signed URL.
+            // Keep the trusted peer requirement even without a proxy identity.
+            if user.trim().is_empty() && route != Some(ServiceRoute::OpdsCover) {
                 return Ok(deny(Denial::MissingProxyUser));
             }
         }

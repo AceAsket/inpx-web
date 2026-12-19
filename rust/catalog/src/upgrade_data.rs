@@ -16,6 +16,7 @@ const DATABASES: &[&str] = &["db", "db.previous", "web-access"];
 const DATABASE_LOCKS: &[&str] = &["__lock", "__softlock", "__softlockcheck", "__inpx_lock"];
 const EXTRA_STATE: &[&str] = &[
     "session-secret",
+    "opds-cover-secret",
     "reader-backgrounds",
     JOURNAL,
     "public",

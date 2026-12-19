@@ -1,6 +1,7 @@
 mod atom;
 pub(crate) mod html;
 pub(crate) mod response;
+pub(crate) mod signed_covers;
 pub(crate) mod standalone;
 mod urls;
 mod xml;
@@ -48,6 +49,8 @@ struct Context {
     mobi: bool,
     preference: String,
     fallback_cover: Option<bool>,
+    #[serde(skip)]
+    signed_covers: Option<std::sync::Arc<signed_covers::SignedCovers>>,
 }
 
 #[derive(Deserialize)]
@@ -221,11 +224,15 @@ impl Context {
     }
 
     fn cover_link(&self, uid: &str) -> Link {
-        Link::new(
-            self.asset_href(format!("{}/cover/by-uid?uid={uid}", self.static_root)),
-            IMAGE,
-            "image/jpeg",
-        )
+        let mut href = self.asset_href(format!(
+            "{}/cover/by-uid?uid={}",
+            self.static_root,
+            urls::component(uid)
+        ));
+        if let Some(signer) = &self.signed_covers {
+            signer.append(&mut href, uid, &self.scope);
+        }
+        Link::new(href, IMAGE, "image/jpeg")
     }
 
     fn contributor(&self, field: &str, name: String, position: Option<f64>) -> Contributor {
@@ -421,7 +428,7 @@ fn publication(entry: Entry, context: &Context) -> Publication {
             }
         }
         if images.is_empty() && !book.missing_cover && context.fallback_cover.unwrap_or(true) {
-            let mut cover = context.cover_link(&uid);
+            let mut cover = context.cover_link(&entry.uid);
             cover.rel = None;
             images.push(cover);
         }

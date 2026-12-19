@@ -16,7 +16,7 @@ use super::{
     admin_cache::Cache,
     delivery::{self, Channels, Delivery},
 };
-use crate::opds::standalone::Opds;
+use crate::opds::{signed_covers::SignedCovers, standalone::Opds};
 use crate::request_access::{BrowserConnection, LIVE_FIELDS, split_proxy_cidrs};
 use crate::standalone_access::LiveOpds;
 
@@ -299,7 +299,11 @@ impl Settings {
                 feeds,
             )
         });
-        LiveOpds::new(route, opds)
+        let (enabled, ttl) = signed_cover_settings(opds)?;
+        let signed_covers = (enabled && route.is_some())
+            .then(|| SignedCovers::open(&self.data, ttl))
+            .transpose()?;
+        LiveOpds::new(route, opds, signed_covers)
     }
 
     pub(super) fn dispatch(
@@ -1004,11 +1008,46 @@ fn list_annotations_timeout_ms(opds: &Value) -> Result<u64> {
         })
 }
 
+const SIGNED_COVERS_ENV: &str = "INPX_OPDS_SIGNED_COVERS";
+const COVER_TTL_ENV: &str = "INPX_OPDS_SIGNED_COVERS_TTL_SECONDS";
+const DEFAULT_COVER_TTL: u64 = 86_400;
+const COVER_TTL_RANGE: std::ops::RangeInclusive<u64> = 1..=604_800;
+
+fn cover_ttl(opds: &Value) -> Result<u64> {
+    match opds.get("signedCoversTtlSeconds") {
+        None => Ok(DEFAULT_COVER_TTL),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| COVER_TTL_RANGE.contains(n))
+            .ok_or_else(|| "opds.signedCoversTtlSeconds: целое число от 1 до 604800".into()),
+    }
+}
+
+fn signed_cover_settings(opds: &Value) -> Result<(bool, u64)> {
+    let enabled = match std::env::var(SIGNED_COVERS_ENV) {
+        Ok(value) if value == "true" => true,
+        Ok(value) if value == "false" => false,
+        Err(std::env::VarError::NotPresent) => opds_flag(opds, "signedCovers", false)?,
+        _ => return Err(format!("{SIGNED_COVERS_ENV}: true или false").into()),
+    };
+    let ttl = match std::env::var(COVER_TTL_ENV) {
+        Err(std::env::VarError::NotPresent) => cover_ttl(opds)?,
+        value => value
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| COVER_TTL_RANGE.contains(n))
+            .ok_or_else(|| format!("{COVER_TTL_ENV}: целое число от 1 до 604800"))?,
+    };
+    Ok((enabled, ttl))
+}
+
 pub(super) fn opds_view(opds: &Value, placeholder: bool) -> Value {
     let password = !str_value(opds, "password").is_empty();
     let mut result = json!({"enabled":opds["enabled"]!=false,"root":opds["root"].as_str().unwrap_or("/opds"),
         "user":str_value(opds,"user"),"passwordSet":password,"listAnnotations":opds["listAnnotations"]!=false,
         "pageEntries":opds["pageEntries"]==true,
+        "signedCovers":opds["signedCovers"]==true,
+        "signedCoversTtlSeconds":cover_ttl(opds).unwrap_or(DEFAULT_COVER_TTL),
         "listAnnotationsTimeoutMs":list_annotations_timeout_ms(opds).unwrap_or(DEFAULT_LIST_ANNOTATIONS_TIMEOUT_MS)});
     if let Some(mode) = opds.get("compatibility") {
         result["compatibility"] = mode.clone();
@@ -1023,6 +1062,12 @@ pub(super) fn admin_opds(config: &Value) -> Value {
     let compatibility = std::env::var("INPX_OPDS_COMPATIBILITY").ok();
     let feeds = std::env::var("INPX_OPDS_FEEDS_FILE").ok();
     let mut view = opds_view(&config["opds"], true);
+    if let Ok((enabled, ttl)) = signed_cover_settings(&config["opds"]) {
+        view["signedCovers"] = enabled.into();
+        view["signedCoversTtlSeconds"] = ttl.into();
+    }
+    view["signedCoversLocked"] = std::env::var_os(SIGNED_COVERS_ENV).is_some().into();
+    view["signedCoversTtlLocked"] = std::env::var_os(COVER_TTL_ENV).is_some().into();
     view["compatibility"] = compatibility
         .as_deref()
         .unwrap_or(
@@ -1058,13 +1103,27 @@ fn opds_patch(current: &Value, patch: &Value) -> Result<Value> {
     if let Some(enabled) = patch.get("enabled") {
         next["enabled"] = (enabled != false).into();
     }
-    for key in ["listAnnotations", "pageEntries"] {
+    for (key, env) in [
+        ("signedCovers", SIGNED_COVERS_ENV),
+        ("signedCoversTtlSeconds", COVER_TTL_ENV),
+    ] {
+        if patch.get(key).is_some()
+            && std::env::var_os(env).is_some()
+            && current.get(key) != patch.get(key)
+        {
+            return Err(format!("Параметр задан через {env}").into());
+        }
+    }
+    for key in ["listAnnotations", "pageEntries", "signedCovers"] {
         if patch.get(key).is_some() {
             next[key] = opds_flag(patch, key, false)?.into();
         }
     }
     if patch.get("listAnnotationsTimeoutMs").is_some() {
         next["listAnnotationsTimeoutMs"] = list_annotations_timeout_ms(patch)?.into();
+    }
+    if patch.get("signedCoversTtlSeconds").is_some() {
+        next["signedCoversTtlSeconds"] = cover_ttl(patch)?.into();
     }
     if let Some(root) = patch.get("root") {
         let input = root
@@ -1446,6 +1505,29 @@ fn valid_discovery_object(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_covers_default_to_off_and_validate_saved_settings() {
+        let defaults = opds_view(&json!({}), false);
+        assert_eq!(defaults["signedCovers"], false);
+        assert_eq!(defaults["signedCoversTtlSeconds"], 86400);
+        let patch = json!({"signedCovers":true,"signedCoversTtlSeconds":3600});
+        let imported = import(&json!({}), &json!({"settings":{"opds":patch}}), 65536).unwrap();
+        let saved = opds_view(&imported["opds"], false);
+        assert_eq!(saved["signedCovers"], true);
+        assert_eq!(saved["signedCoversTtlSeconds"], 3600);
+        assert!(opds_patch(&json!({}), &json!({"signedCovers":"true"})).is_err());
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(604801),
+            json!("60"),
+            Value::Null,
+        ] {
+            assert!(opds_patch(&json!({}), &json!({"signedCoversTtlSeconds":invalid})).is_err());
+        }
+    }
 
     #[test]
     fn opds_page_entries_are_opt_in_and_survive_import() {

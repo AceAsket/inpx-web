@@ -22,6 +22,7 @@ use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::http::{Body, error};
+use crate::opds::signed_covers::SignedCovers;
 use crate::opds::standalone::Opds;
 use crate::request_access::{Admission, Live, ProfileTransport, trim_js};
 use crate::standalone_browser::{Identity, Sessions};
@@ -58,11 +59,16 @@ pub(crate) struct Access {
 
 pub(crate) struct LiveOpds {
     pub(crate) route: Option<Opds>,
+    pub(crate) signed_covers: Option<Arc<SignedCovers>>,
     shared: Option<SharedPassword>,
 }
 
 impl LiveOpds {
-    pub(crate) fn new(route: Option<Opds>, settings: &Value) -> inpx_catalog::Result<Self> {
+    pub(crate) fn new(
+        route: Option<Opds>,
+        settings: &Value,
+        signed_covers: Option<SignedCovers>,
+    ) -> inpx_catalog::Result<Self> {
         let shared = if route.is_some() {
             SharedPassword::new(
                 settings["user"].as_str().unwrap_or_default(),
@@ -71,7 +77,11 @@ impl LiveOpds {
         } else {
             None
         };
-        Ok(Self { route, shared })
+        Ok(Self {
+            route,
+            shared,
+            signed_covers: signed_covers.map(Arc::new),
+        })
     }
 }
 
@@ -688,6 +698,36 @@ impl Access {
             .find(|profile| profile.id == "default")
             .map(|profile| profile.genre_filter.clone())
             .unwrap_or_default())
+    }
+
+    pub(crate) fn signed_cover_filter(
+        &self,
+        profile: &str,
+        admission: &Admission,
+    ) -> Result<GenreFilter, Rejection> {
+        let transport = self.profile_transport(admission);
+        let profiles = self
+            .profiles
+            .lock()
+            .map_err(|_| Rejection::Unavailable)?
+            .browser_profiles(&self.file)
+            .map_err(report)?;
+        // A shared OPDS login has no personal scope and uses the guest filter.
+        let owner = if profile.is_empty() {
+            "default"
+        } else {
+            profile
+        };
+        profiles
+            .users
+            .into_iter()
+            .find(|user| {
+                user.id == owner
+                    && (profile.is_empty() || user.opds_enabled)
+                    && transport.permits(user.is_admin)
+            })
+            .map(|user| user.genre_filter)
+            .ok_or(Rejection::Blocked)
     }
 
     pub(crate) fn download_genre_filter(&self, grant: &Grant) -> Result<GenreFilter, Rejection> {

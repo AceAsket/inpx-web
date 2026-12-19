@@ -1015,13 +1015,8 @@ impl State {
             return ServiceRoute::Other;
         }
         let path = request.uri().path();
-        if self
-            .access
-            .opds()
-            .route
-            .as_ref()
-            .is_some_and(|opds| opds.matches(path))
-        {
+        let opds = self.access.opds();
+        if opds.route.as_ref().is_some_and(|opds| opds.matches(path)) {
             ServiceRoute::Other
         } else if self.metadata.matches(path) {
             ServiceRoute::Metadata
@@ -1036,6 +1031,8 @@ impl State {
             ServiceRoute::Health
         } else if policy.services.metrics.matches(path) {
             ServiceRoute::Metrics
+        } else if opds.signed_covers.is_some() && self.downloads.signed_cover_request(request) {
+            ServiceRoute::OpdsCover
         } else {
             ServiceRoute::Other
         }
@@ -1194,6 +1191,7 @@ impl State {
             )
         } else {
             match route {
+                ServiceRoute::OpdsCover => self.serve_signed_cover(request, admission).await,
                 ServiceRoute::Metrics => {
                     self.metrics
                         .serve(
@@ -1219,7 +1217,7 @@ impl State {
                 _ => self.serve_http(request, admission).await?,
             }
         };
-        if protected
+        if (protected || route == ServiceRoute::OpdsCover)
             && !websocket
             && !matches!(
                 route,
@@ -1240,6 +1238,46 @@ impl State {
         }
         response.headers_mut().extend(headers);
         Ok(response)
+    }
+
+    async fn serve_signed_cover(
+        self: &Arc<Self>,
+        request: Request<Incoming>,
+        admission: Admission,
+    ) -> Response<Body> {
+        let opds = self.access.opds();
+        let Some(cover) = opds
+            .signed_covers
+            .as_ref()
+            .and_then(|signer| signer.verify(request.uri().query()?))
+        else {
+            return error(StatusCode::FORBIDDEN);
+        };
+        let Some(permit) = self.download_slots.take().await else {
+            return error(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let state = self.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let restriction = state
+                .access
+                .signed_cover_filter(&cover.profile, &admission)?;
+            Ok(state.downloads.cover(
+                &cover.uid,
+                &state.index.catalogue,
+                state.index.generation(),
+                &state.index.sources(),
+                &restriction,
+            ))
+        })
+        .await
+        .unwrap_or(Err(Rejection::Unavailable));
+        match prepared {
+            Ok(prepared) => {
+                standalone_download::respond(prepared, request.into_parts().0.headers, false).await
+            }
+            Err(rejected) => rejected.content_response(request.headers()),
+        }
     }
 
     async fn serve_http(
@@ -1366,6 +1404,14 @@ impl State {
                     reading.as_ref(),
                     &default_restriction,
                     BookExtras {
+                        signed_covers: if grant.authenticated
+                            || admission.protected
+                            || state.access.library.protected()
+                        {
+                            opds_policy.signed_covers.clone()
+                        } else {
+                            None
+                        },
                         biography: &|name| {
                             let _permit = state.resources.acquire(resources::Kind::Archives)?;
                             if let Some(remote) = state.downloads.remote() {

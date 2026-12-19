@@ -514,6 +514,16 @@
                                 <q-input v-model="opdsSettings.root" outlined dense clearable :label="opdsUi.root" />
                                 <q-input v-model="opdsSettings.user" outlined dense clearable :label="opdsUi.user" />
                                 <template v-if="config.adminRuntime">
+                                    <div>
+                                        <q-checkbox v-model="opdsSettings.signedCovers" size="34px" label="Подписывать ссылки на обложки"
+                                            :disable="opdsSettings.signedCoversLocked" />
+                                        <div class="text-caption">Для FBReader и других читалок. Пока ссылка действует, любой, у кого она есть, может открыть обложку без пароля.</div>
+                                        <div v-if="opdsSettings.signedCoversLocked" class="text-caption">INPX_OPDS_SIGNED_COVERS · окружение</div>
+                                    </div>
+                                    <q-input v-model.number="opdsSettings.signedCoversTtlSeconds" outlined dense type="number" min="1" max="604800"
+                                        label="Срок действия ссылки, с" :disable="!opdsSettings.signedCovers || opdsSettings.signedCoversTtlLocked"
+                                        :hint="opdsSettings.signedCoversTtlLocked ? 'INPX_OPDS_SIGNED_COVERS_TTL_SECONDS · окружение' : 'По умолчанию 86 400 с (24 часа).'"
+                                        :error="opdsSettings.signedCovers && !validCoverTtl" error-message="Введите целое число от 1 до 604 800." />
                                     <q-select v-model="opdsSettings.compatibility" :options="opdsModes" outlined dense emit-value map-options
                                         label="Совместимость OPDS" :disable="opdsSettings.compatibilityLocked"
                                         :hint="opdsSettings.compatibilityLocked ? 'INPX_OPDS_COMPATIBILITY · окружение' : undefined" />
@@ -529,7 +539,7 @@
                             </div>
                             <div class="admin-mail-actions">
                                 <q-btn color="primary" dense no-caps icon="la la-save" :loading="opdsSaveLoading"
-                                    :disable="opdsTimeoutEnabled && opdsTimeoutMs === null" @click="saveOpdsSettings">
+                                    :disable="invalidOpdsSettings" @click="saveOpdsSettings">
                                     {{ opdsUi.save }}
                                 </q-btn>
                             </div>
@@ -1205,6 +1215,8 @@ class SettingsDialog {
             enabled: true,
             listAnnotations: true,
             pageEntries: false,
+            signedCovers: false,
+            signedCoversTtlSeconds: 86400,
             root: '/opds',
             user: '',
             password: '',
@@ -1244,6 +1256,16 @@ class SettingsDialog {
 
     get opdsTimeoutEnabled() {
         return this.opdsSettings.enabled && this.opdsSettings.listAnnotations;
+    }
+
+    get validCoverTtl() {
+        const ttl = this.opdsSettings.signedCoversTtlSeconds;
+        return Number.isInteger(ttl) && ttl >= 1 && ttl <= 604800;
+    }
+
+    get invalidOpdsSettings() {
+        return (this.opdsTimeoutEnabled && this.opdsTimeoutMs === null) ||
+            (this.opdsSettings.signedCovers && !this.validCoverTtl);
     }
 
     get opdsTimeoutMs() {
@@ -2280,13 +2302,17 @@ class SettingsDialog {
     }
 
     async saveOpdsSettings() {
-        if (!this.canEditExternalDiscovery || (this.opdsTimeoutEnabled && this.opdsTimeoutMs === null))
+        if (!this.canEditExternalDiscovery || this.invalidOpdsSettings)
             return false;
 
         this.opdsSaveLoading = true;
         try {
             const {compatibilityLocked, feedsFileLocked} = this.opdsSettings;
             const opds = {...this.opdsSettings};
+            if (opds.signedCoversLocked || !this.config.adminRuntime) delete opds.signedCovers;
+            if (opds.signedCoversTtlLocked || !this.config.adminRuntime || !this.validCoverTtl) delete opds.signedCoversTtlSeconds;
+            delete opds.signedCoversLocked;
+            delete opds.signedCoversTtlLocked;
             if (this.opdsTimeoutMs !== null) opds.listAnnotationsTimeoutMs = this.opdsTimeoutMs;
             delete opds.compatibilityLocked;
             delete opds.feedsFileLocked;

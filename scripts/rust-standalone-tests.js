@@ -71,6 +71,8 @@ async function bundle(file) {
 
 function environment() {
     const env = {...process.env};
+    delete env.INPX_OPDS_SIGNED_COVERS;
+    delete env.INPX_OPDS_SIGNED_COVERS_TTL_SECONDS;
     for (const name of Object.keys(env))
         if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|APP_CONNECTION_URL|READER_CACHE_MIB|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*|TTS_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
             delete env[name];
@@ -1073,9 +1075,11 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         return payload;
     };
 
-    const regular = await start(binary,args);
+    const regular = await start(binary,args,{INPX_OPDS_SIGNED_COVERS:'true'});
     try {
         await check(regular,jsonRoot,200);
+        const anonymous = await (await check(regular,detail,200)).json();
+        assert(!new URL(anonymous.images[0].href,regular.url).searchParams.has('sig'));
         await check(regular,jsonRoot+'?user=missing',404);
         await check(regular,jsonRoot+'?user=blocked-fixture',404);
         await check(regular,feed,401);
@@ -1223,9 +1227,15 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
     } finally { await restricted.stop(); }
 
     await writeSettings({opds:{...settings.opds,user:'shared-reader',password:'shared:fixture'},loginRateLimitMaxAttempts:3});
-    const shared = await start(binary,args);
+    const shared = await start(binary,args,{INPX_OPDS_SIGNED_COVERS:'true'});
     try {
         const sharedHeaders = basic('shared-reader','shared:fixture');
+        const card = await (await check(shared,detail,200,{headers:sharedHeaders})).json();
+        const sharedCover = new URL(card.images[0].href,shared.url);
+        assert(sharedCover.searchParams.has('sig') && !sharedCover.searchParams.has('user'));
+        const lifetime = Number(sharedCover.searchParams.get('exp')) - Math.floor(Date.now()/1000);
+        assert(lifetime > 86340 && lifetime <= 86400);
+        await check(shared,card.images[0].href,200);
         const unpadded = basic('shared-reader','shared:fixture');
         unpadded.authorization = unpadded.authorization.replace(/=+$/,'');
         assert.match((await readJson(config)).opds.password,/^enc:v1:/);
@@ -1333,6 +1343,8 @@ async function verify(binary, root) {
         assert.match(card.headers.get('content-type'),/^application\/opds-publication\+json/);
         const publication = await card.json();
         assert.equal(publication.metadata.title,'Packaged smoke book');
+        assert(!new URL(publication.images[0].href,first.url).searchParams.has('sig'));
+        await assert.rejects(fs.stat(join(data,'opds-cover-secret')),{code:'ENOENT'});
         await verifySocket(first.url,result.rows[0]._uid);
         listId = await verifyShelves(first.url,result.rows[0]._uid,result.rows[1]._uid);
         await verifyDownloads(first.url,publication,root,archived,loose,result.rows[1]._uid,looseBytes);
@@ -1516,8 +1528,10 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
         } finally { ws.close(); }
     } finally { await gated.stop(); }
 
-    const bound = await start(binary,args,{...env,INPX_REQUIRE_AUTH:'false',INPX_PROXY_BIND_PROFILE:'true',
-        INPX_AUTH_EXEMPT_HEALTH:'true'});
+    const boundEnv = {...env,INPX_REQUIRE_AUTH:'false',INPX_PROXY_BIND_PROFILE:'true',
+        INPX_AUTH_EXEMPT_HEALTH:'true',INPX_OPDS_SIGNED_COVERS:'true',INPX_OPDS_SIGNED_COVERS_TTL_SECONDS:'3600'};
+    let signedCover;
+    const bound = await start(binary,args,boundEnv);
     try {
         await check(bound,'/ready/',200);
         for (const path of ['/reader/','/reader/'+app+'/chunk.js','/catalogue/v2','/reader/kosync/healthcheck','/reader/book/by-uid?uid='+uid])
@@ -1555,7 +1569,34 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
             await check(bound,'/catalogue/v2',403,{headers:{...alice,'X-Verified-User':'blocked'}});
             const reference = new URL(detail,bound.url);
             const book = await (await check(bound,reference.pathname+reference.search,200,{headers:alice})).json();
+            signedCover = book.images[0].href;
+            const image = new URL(signedCover,bound.url);
+            assert.equal(image.pathname,'/reader/cover/by-uid');
+            assert.equal(image.searchParams.get('user'),aliceId);
+            assert.equal(image.searchParams.get('uid'),uid);
+            assert(image.searchParams.has('sig'));
+            const remaining = Number(image.searchParams.get('exp')) - Math.floor(Date.now()/1000);
+            assert(remaining > 3540 && remaining <= 3600);
+            // FBReader uses a separate image client without cookies or proxy credentials.
+            const picture = await check(bound,signedCover,200,{headers:{'User-Agent':'Dalvik/2.1.0'}});
+            assert.equal(picture.headers.get('cache-control'),'private, no-store');
+            assert.equal(picture.headers.get('content-type'),'image/png');
+            assert.deepEqual((await bytes(picture)).subarray(0,4),Buffer.from([137,80,78,71]));
+            await check(bound,image.pathname+'?'+new URLSearchParams({uid,user:aliceId}),401);
+            for (const [key,value] of [['uid','other'],['user','admin'],['user',null],['sig','invalid'],['exp','1'],['sig',null]]) {
+                const altered = new URL(image);
+                if (value===null) altered.searchParams.delete(key);
+                else altered.searchParams.set(key,value);
+                await check(bound,altered.pathname+altered.search,403);
+            }
+            await check(bound,signedCover+'&uid=other',403);
+            await check(bound,signedCover,401,{method:'HEAD'});
+            await check(bound,signedCover,401,{method:'POST'});
+            await check(bound,image.pathname+'/'+image.search,401);
+            await check(bound,'/catalogue/v2/book'+image.search,401);
+            await check(bound,'/reader/book/by-uid'+image.search,401);
             const href = book.links.find(link=>link.type==='application/fb2+xml').href;
+            assert(!new URL(href,bound.url).searchParams.has('sig'));
             const file = await check(bound,href,200,{headers:alice});
             assert.match(await file.text(),/FictionBook/);
             await check(bound,href,401);
@@ -1571,6 +1612,7 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
             const owner = profiles.users.find(profile=>profile.id===aliceId);
             owner.blocked = true;
             await replaceProfiles();
+            await check(bound,signedCover,403);
             assert.equal((await ws.request({action:'get-config'})).error,'Профиль недоступен');
             await check(bound,'/catalogue/v2',403,{headers:alice});
             delete owner.blocked;
@@ -1582,6 +1624,10 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
             await check(bound,'/catalogue/v2',401,{headers:alice});
         } finally { ws.close(); }
     } finally { await bound.stop(); }
+    const restarted = await start(binary,args,boundEnv);
+    try { await check(restarted,signedCover,200); } finally { await restarted.stop(); }
+    const disabled = await start(binary,args,{...boundEnv,INPX_OPDS_SIGNED_COVERS:'false'});
+    try { await check(disabled,signedCover,401); } finally { await disabled.stop(); }
     console.log('ok standalone trusted proxy, HTTPS origin and cookie, SSO profile scope, OPDS, downloads, block and mandatory OTP');
 }
 
@@ -4494,6 +4540,9 @@ async function verifyProfileGenreFilters(binary, root) {
         };
         const invalidTimeout = await adminClient.send('update-admin-opds', {...adminAuth, opds: {listAnnotationsTimeoutMs: 30001}});
         assert.ok(invalidTimeout.error);
+        const enable = await adminClient.send('update-admin-opds', {...adminAuth, opds: {signedCovers: true, signedCoversTtlSeconds: 1800}});
+        assert.equal(enable.opds?.signedCovers, true, enable.error);
+        assert.equal(enable.opds.signedCoversTtlSeconds, 1800);
         for (const listAnnotations of [false, true]) {
             const opds = listAnnotations ? {listAnnotations} : {listAnnotations, listAnnotationsTimeoutMs: 1250};
             opds.pageEntries = !listAnnotations;
@@ -4506,6 +4555,13 @@ async function verifyProfileGenreFilters(binary, root) {
             assert.equal(stored.listAnnotations, listAnnotations);
             assert.equal(stored.listAnnotationsTimeoutMs, 1250);
             const feed = await readAtom(searchPathAtom);
+            const pictures = feed.$$array('feed/entry').flatMap(entry => entry.$$array('/link'))
+                .map(link => link.attrs()).filter(link => link.rel?.startsWith('http://opds-spec.org/image'));
+            assert.equal(pictures.length, 2);
+            assert.equal(pictures[0].href, pictures[1].href);
+            const signed = new URL(require('he').decode(pictures[0].href), server.url);
+            assert(signed.searchParams.has('sig'));
+            assert.equal((await fetch(signed)).status, 200);
             const alternates = feed.$$array('feed/entry').flatMap(entry => entry.$$array('/link'))
                 .map(link => link.attrs()).filter(link => link.rel === 'alternate')
                 .map(link => new URL(require('he').decode(link.href), server.url));
@@ -4570,6 +4626,8 @@ async function verifyProfileGenreFilters(binary, root) {
             assert.equal((await received.arrayBuffer()).byteLength,32);
             const imageUrl=new URL(cover.href,server.url);
             assert.equal(imageUrl.searchParams.get('user'),kidId);
+            assert(imageUrl.searchParams.has('sig'));
+            assert.equal((await fetch(imageUrl)).status,200);
             const image=await fetch(imageUrl,{headers:kidOpdsAuth});
             assert.equal(image.status,200);
             assert.equal(image.headers.get('content-type'),'image/png');
@@ -4622,12 +4680,21 @@ async function verifyProfileGenreFilters(binary, root) {
         const teenSearch = await teenClient.send('bookSearch', {query: {del: '0'}, ...teenAuth});
         assert.deepEqual(teenSearch.found.map(book => book.title).sort(), ['Книга звёзд', 'Книга сказок']);
 
+        const denyChild = await adminClient.send('set-user-genre-filter', {
+            targetUserId: kidId, genreFilter: {mode: 'allow', genres: ['sf'], child: true}, ...adminAuth,
+        });
+        assert(!denyChild.error, denyChild.error);
+        assert.equal((await fetch(server.url+publication.images[0].href)).status, 403);
         const cleared = await adminClient.send('set-user-genre-filter', {
             targetUserId: kidId,
             genreFilter: {mode: 'none', genres: [], child: false},
             ...adminAuth,
         });
         assert(!cleared.error, cleared.error);
+        assert.equal((await fetch(server.url+publication.images[0].href)).status, 200);
+        const disable = await adminClient.send('update-admin-opds', {...adminAuth, opds: {signedCovers: false}});
+        assert.equal(disable.opds?.signedCovers, false, disable.error);
+        assert.equal((await fetch(server.url+publication.images[0].href)).status, 401);
         const kidAfterClear = await kidClient.send('bookSearch', {query: {del: '0'}, ...kidAuth});
         assert.equal(kidAfterClear.found.length, 3);
 

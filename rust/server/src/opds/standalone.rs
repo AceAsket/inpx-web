@@ -88,6 +88,7 @@ type Previews = HashMap<String, OpdsPreview>;
 type FinishList = Box<dyn FnOnce(Previews, &dyn Fn(&str) -> bool) -> Result<Response<Body>> + Send>;
 
 pub(crate) struct BookExtras<'a> {
+    pub signed_covers: Option<std::sync::Arc<super::signed_covers::SignedCovers>>,
     pub biography: &'a dyn Fn(&str) -> Result<String>,
     pub detail: &'a dyn Fn(Value) -> Result<Previews>,
     pub missing_cover: &'a dyn Fn(&str) -> bool,
@@ -304,7 +305,7 @@ impl Opds {
             page_entries: !json && self.page_entries,
             headers: request.headers(),
             head: *request.method() == Method::HEAD,
-            private: grant.private(),
+            private: grant.private() || extras.signed_covers.is_some(),
             profile: grant.scope.as_ref(),
             restriction,
         };
@@ -508,6 +509,7 @@ impl Opds {
                 .map(|profile| profile.preferred_format.clone())
                 .unwrap_or_default(),
             fallback_cover: None,
+            signed_covers: extras.signed_covers,
         };
         if !page.json {
             for entry in &mut feed.entries {
@@ -1126,7 +1128,15 @@ fn render_atom(
             let uid = urls::component(&book.uid);
             links.extend(acquisition(&context, &uid, &edition.extension));
             if !edition.missing_cover {
-                links.push(context.cover_link(&uid));
+                let cover = context.cover_link(&book.uid);
+                if context.signed_covers.is_some() {
+                    links.push(Link::new(
+                        cover.href.clone(),
+                        "http://opds-spec.org/image/thumbnail",
+                        "image/jpeg",
+                    ));
+                }
+                links.push(cover);
             }
             if !edition.series.is_empty() {
                 let mut line = format!("Серия: {}", edition.series);

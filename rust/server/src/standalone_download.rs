@@ -740,6 +740,15 @@ impl Downloads {
         Ok(Some(cached.reader_file(&self.cache, &book.ext)?))
     }
 
+    pub(crate) fn signed_cover_request(&self, request: &Request<Incoming>) -> bool {
+        request.method() == hyper::Method::GET
+            && request.uri().path() == self.cover_root
+            && request.uri().query().is_some_and(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(key, _)| matches!(key.as_ref(), "sig" | "exp"))
+            })
+    }
+
     pub(crate) fn cover_request(&self, request: &Request<Incoming>) -> Option<String> {
         (request.uri().path().trim_end_matches('/') == self.cover_root).then(|| {
             url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
