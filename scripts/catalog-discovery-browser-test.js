@@ -354,7 +354,9 @@ async function fixture(directory) {
         assert.equal(await input.getAttribute('aria-label'),'Серия');
         assert.deepEqual(await page.locator('.catalog-search-panel__extra .catalog-text-field__input input').evaluateAll(nodes=>nodes.map(node=>node.value)),['Туман','Туман']);
         await page.goto(base+'/#/books?lang=ru');
-        await input.fill('Те'); await input.press('Enter');
+        // Hash navigation can finish while the previous "Серия" field is still mounted.
+        const titleInput = page.locator('.catalog-search-panel__main input[aria-label="Название книги"]');
+        await titleInput.fill('Те'); await titleInput.press('Enter');
         await page.waitForURL(url => new URLSearchParams(url.hash.split('?')[1]).get('title') === '*Те');
         await pause(600);
         assert.equal(suggestionRequests.get('Те') || 0, 0, 'Two characters still allow ordinary Enter search but never request suggestions');
