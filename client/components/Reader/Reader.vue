@@ -7150,10 +7150,14 @@ class Reader {
                 const title = (titleNode && titleNode.count) ? getNodeText(titleNode) : '';
                 if (title)
                     result.push({title, level});
+                if (result.length >= 200)
+                    return;
 
                 const childSections = section.$$array('/section');
                 if (childSections.length)
                     walk(childSections, level + 1);
+                if (result.length >= 200)
+                    return;
             }
         };
 
@@ -7164,9 +7168,11 @@ class Reader {
                 continue;
 
             walk(body.$$array('/section'));
+            if (result.length >= 200)
+                break;
         }
 
-        return result.slice(0, 200);
+        return result;
     }
 
     escapeCssId(id = '') {
@@ -7684,6 +7690,7 @@ class Reader {
         this.documentSearchText?.usePlainText(root);
         this.indexReaderPageFootnotes(root);
 
+        const firstId = element => element.id || (element.childElementCount && element.querySelector('[id]')?.id) || '';
         const flattenNode = (node, sectionBreak = false, noteAnchor = '') => {
             if (!node)
                 return;
@@ -7715,7 +7722,7 @@ class Reader {
                         element.dataset.readerNoteAnchor = targetAnchor;
                     pushUnit(element.outerHTML, {
                         breakBefore: sectionBreak,
-                        sectionId: containerSectionId || (element.querySelector('[id]') || {}).id || '',
+                        sectionId: containerSectionId,
                     });
                     return;
                 }
@@ -7723,7 +7730,7 @@ class Reader {
                 let first = true;
                 for (const child of children) {
                     const sectionId = (child.nodeType === Node.ELEMENT_NODE
-                        ? (child.id || ((child.querySelector && child.querySelector('[id]')) || {}).id || (first ? containerSectionId : '') || '')
+                        ? (firstId(child) || (first ? containerSectionId : ''))
                         : '');
                     const firstGeneratedUnitIndex = units.length;
                     flattenNode(child, (sectionBreak && first), first ? targetAnchor : '');
@@ -7736,7 +7743,7 @@ class Reader {
                 return;
             }
 
-            const sectionId = element.id || ((element.querySelector && element.querySelector('[id]')) || {}).id || '';
+            const sectionId = firstId(element);
             const breakBefore = sectionBreak;
             if (targetAnchor)
                 element.dataset.readerNoteAnchor = targetAnchor;
@@ -8450,14 +8457,14 @@ class Reader {
 
     decodeReaderText(value = '') {
         const source = String(value || '');
-        if (!source)
-            return '';
-
-        return he.decode(source, {isAttributeValue: false});
+        return source.includes('&') ? he.decode(source, {isAttributeValue: false}) : source;
     }
 
     escapeHtml(value = '') {
-        return this.decodeReaderText(value)
+        const text = this.decodeReaderText(value);
+        if (!/[&<>"']/.test(text))
+            return text;
+        return text
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
@@ -8505,7 +8512,7 @@ class Reader {
                 continue;
 
             const name = String(raw[1] || '').toLowerCase();
-            const attrs = Object.fromEntries(raw[2] || []);
+            const attrs = raw[2]?.length ? Object.fromEntries(raw[2]) : {};
             const children = raw[3] || [];
 
             if (name === 'strong') {
@@ -8591,7 +8598,7 @@ class Reader {
                 continue;
 
             const name = String(raw[1] || '').toLowerCase();
-            const attrs = Object.fromEntries(raw[2] || []);
+            const attrs = raw[2]?.length ? Object.fromEntries(raw[2]) : {};
             const children = raw[3] || [];
 
             if (name === 'section') {
@@ -8658,15 +8665,21 @@ class Reader {
     createReaderNotesAnchorId(parser) {
         const baseId = 'reader-book-notes';
         const usedIds = new Set();
-        parser.eachDeepSelf((node) => {
-            if (node.type !== 1)
-                return;
-
-            const attrs = node.attrs();
-            const nodeId = attrs && (attrs.get('id') || attrs.get('xml:id') || attrs.get('l:id') || attrs.get('name'));
-            if (nodeId)
-                usedIds.add(String(nodeId).trim());
-        });
+        // Avoid allocating an XML wrapper for every paragraph and text node.
+        const collect = nodes => {
+            for (const raw of nodes) {
+                if (raw[0] !== 1)
+                    continue;
+                if (raw[2]?.length) {
+                    const id = this.resolveReaderNodeId(Object.fromEntries(raw[2]));
+                    if (id.startsWith(baseId))
+                        usedIds.add(id);
+                }
+                if (raw[3]?.length)
+                    collect(raw[3]);
+            }
+        };
+        collect(parser.rawNodes);
 
         let anchorId = baseId;
         let suffix = 2;
@@ -8680,8 +8693,7 @@ class Reader {
     buildReaderHtml(parser, imageMap = this.extractImageMap(parser)) {
         const parts = [];
         const state = {sectionIndex: 0};
-        const notesAnchorId = this.createReaderNotesAnchorId(parser);
-        let notesAnchorAdded = false;
+        let notesAnchorId = '';
 
         for (const body of parser.$$array('/body')) {
             const attrs = (body.attrs() || {});
@@ -8698,16 +8710,19 @@ class Reader {
                 if (!String(html || '').trim())
                     continue;
 
-                const anchorAttribute = notesAnchorAdded ? '' : ` id="${this.escapeHtml(notesAnchorId)}"`;
+                let anchorAttribute = '';
+                if (!notesAnchorId) {
+                    notesAnchorId = this.createReaderNotesAnchorId(parser);
+                    anchorAttribute = ` id="${this.escapeHtml(notesAnchorId)}"`;
+                }
                 parts.push(`<section class="reader-notes"><h2${anchorAttribute}>Примечания</h2>${html}</section>`);
-                notesAnchorAdded = true;
             } else {
                 const commentsAttr = bodyName === 'comments' ? ' data-reader-comments' : '';
                 parts.push(`<section class="reader-section"${commentsAttr}>${html}</section>`);
             }
         }
 
-        this.readerNotesAnchorId = notesAnchorAdded ? notesAnchorId : '';
+        this.readerNotesAnchorId = notesAnchorId;
         return parts.join('\n');
     }
 

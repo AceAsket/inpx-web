@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use hyper::{Response, StatusCode};
 use inpx_catalog::{Result, directory_diagnostics};
 use serde_json::Value;
 use sha2::Sha256;
-use tokio::sync::Semaphore;
+use tokio::sync::watch;
 
 use super::{State, VERSION, admin_cache, env, send_bytes};
 use crate::http::{Body, BodyError};
@@ -32,7 +32,53 @@ pub(super) struct Monitor {
     data: PathBuf,
     disabled_sources: usize,
     pub(super) activity: Option<Arc<Activity>>,
-    slot: Arc<Semaphore>,
+    collection: Collection,
+}
+
+// Only overlapping scrapes share a snapshot. The blocking task owns the
+// sender, so dropping even the first request cannot launch a second scan.
+#[derive(Default)]
+struct Collection(Mutex<Weak<watch::Sender<Option<Bytes>>>>);
+
+impl Collection {
+    fn subscribe(
+        &self,
+        collect: impl FnOnce() -> String + Send + 'static,
+    ) -> watch::Receiver<Option<Bytes>> {
+        let mut current = self.0.lock().expect("metrics collection");
+        if let Some(active) = current.upgrade() {
+            return active.subscribe();
+        }
+        let (sender, receiver) = watch::channel(None);
+        let sender = Arc::new(sender);
+        *current = Arc::downgrade(&sender);
+        tokio::task::spawn_blocking(move || {
+            sender.send_replace(Some(Bytes::from(collect())));
+        });
+        receiver
+    }
+}
+
+#[tokio::test]
+async fn overlapping_scrapes_share_only_the_active_collection() {
+    let collection = Collection::default();
+    let (release, wait) = std::sync::mpsc::channel();
+    let first = collection.subscribe(move || {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        "snapshot".into()
+    });
+    drop(first);
+    let mut second = collection.subscribe(|| panic!("duplicate scan"));
+    let mut third = collection.subscribe(|| panic!("duplicate scan"));
+    release.send(()).unwrap();
+    for receiver in [&mut second, &mut third] {
+        let value = receiver.wait_for(Option::is_some).await.unwrap();
+        assert_eq!(value.as_deref(), Some(&b"snapshot"[..]));
+    }
+    assert!(second.changed().await.is_err());
+    let mut fresh = collection.subscribe(|| "fresh".into());
+    let value = fresh.wait_for(Option::is_some).await.unwrap();
+    assert_eq!(value.as_deref(), Some(&b"fresh"[..]));
 }
 
 #[derive(Clone)]
@@ -250,7 +296,7 @@ impl Monitor {
                     None
                 }
             },
-            slot: Arc::new(Semaphore::new(1)),
+            collection: Collection::default(),
         })
     }
 
@@ -287,26 +333,19 @@ impl Monitor {
             || (!endpoint.token_required && !local_authorized)
         {
             (StatusCode::UNAUTHORIZED, "Metrics token required")
-        } else if let Ok(permit) = self.slot.clone().try_acquire_owned() {
+        } else {
             let state = state.clone();
-            if let Ok(document) = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                state.metrics.document(&state)
-            })
-            .await
-            {
+            let mut receiver = self
+                .collection
+                .subscribe(move || state.metrics.document(&state));
+            if let Ok(document) = receiver.wait_for(Option::is_some).await {
                 return send_bytes(
-                    document.into_bytes(),
+                    document.as_ref().unwrap().clone(),
                     "text/plain; version=0.0.4; charset=utf-8",
                     head,
                 );
             }
             (StatusCode::SERVICE_UNAVAILABLE, "Metrics unavailable")
-        } else {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Metrics collection in progress",
-            )
         };
         let mut response = send_bytes(text.as_bytes().to_vec(), "text/plain; charset=utf-8", head);
         *response.status_mut() = status;

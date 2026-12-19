@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::{Book, Failure, Preview, Source, open, preview, preview_format, publication_year};
 use crate::Result;
-use crate::book_source::{Folder, Input, member_name};
+use crate::book_source::{Folder, Input, PageFolders, member_name};
 use crate::file_stamp::{FileStamp, stamp};
 
 // Each annotation already has a 6000 UTF-16 code unit limit in the parser.
@@ -107,6 +107,48 @@ enum Cached {
 }
 
 type Entry = Arc<Mutex<Cached>>;
+
+struct PageWork<'a> {
+    scan_left: Option<u64>,
+    folders: PageFolders,
+    busy_decoder: HashSet<&'a str>,
+    in_flight: Vec<(&'a str, Entry)>,
+}
+
+impl PageWork<'_> {
+    // Busy entries belong to another request. Collect its results without
+    // holding any archive permits or delaying the other hits on this page.
+    fn wait(&mut self, limits: &PagePreviewLimits<'_>, emit: &mut impl FnMut(&str, OpdsPreview)) {
+        let Some(deadline) = limits.deadline else {
+            return;
+        };
+        while !limits.stopped() {
+            self.in_flight
+                .retain(|(uid, entry)| match entry.try_lock() {
+                    Ok(cached) => {
+                        if let Some(data) = cached.result() {
+                            emit(uid, data);
+                        }
+                        false
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => true,
+                    Err(_) => false,
+                });
+            if self.busy_decoder.is_empty() {
+                if self.in_flight.is_empty() {
+                    break;
+                }
+            } else if crate::book_archive::decoder_available() {
+                break;
+            }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            );
+        }
+    }
+}
 
 struct Member<'a> {
     uid: &'a str,
@@ -464,6 +506,51 @@ impl AnnotationCache {
         try_spare: impl Fn() -> Option<P>,
         mut emit: impl FnMut(&str, OpdsPreview),
     ) -> Result<()> {
+        let permits = (acquire, try_spare);
+        let mut work = PageWork {
+            scan_left: limits.solid_scan_limit,
+            folders: PageFolders::new(books.iter().map(|book| book.folder.as_str())),
+            busy_decoder: HashSet::new(),
+            in_flight: Vec::new(),
+        };
+        self.visit_pass(
+            books.iter(),
+            sources,
+            limits,
+            &permits,
+            &mut emit,
+            &mut work,
+        )?;
+        work.wait(limits, &mut emit);
+        if !work.busy_decoder.is_empty() && limits.deadline.is_some() && !limits.stopped() {
+            // Retry only entries skipped before decoding, once. Both passes
+            // share the original deadline and the remaining solid scan budget.
+            let retry = std::mem::take(&mut work.busy_decoder);
+            self.visit_pass(
+                books
+                    .iter()
+                    .filter(|book| retry.contains(book.uid.as_str())),
+                sources,
+                limits,
+                &permits,
+                &mut emit,
+                &mut work,
+            )?;
+            work.busy_decoder.clear();
+            work.wait(limits, &mut emit);
+        }
+        Ok(())
+    }
+
+    fn visit_pass<'a, P>(
+        &self,
+        books: impl Iterator<Item = &'a Book>,
+        sources: &[Source],
+        limits: &PagePreviewLimits<'_>,
+        (acquire, try_spare): &(impl Fn() -> Result<P>, impl Fn() -> Option<P>),
+        emit: &mut impl FnMut(&str, OpdsPreview),
+        work: &mut PageWork<'a>,
+    ) -> Result<()> {
         // A caller may explicitly request warm hits only. During an active
         // request stop even metadata lookups when the client or deadline wins.
         let cache_only = limits.stopped();
@@ -518,7 +605,7 @@ impl AnnotationCache {
             if expired() {
                 return Ok(());
             }
-            let Ok(folder) = Folder::resolve(root, name) else {
+            let Ok(folder) = Folder::resolve_with_page(root, name, Some(&mut work.folders)) else {
                 continue;
             };
             if folder.archived {
@@ -547,6 +634,7 @@ impl AnnotationCache {
                         })
                         .unwrap_or_default();
                     let Some(cached) = limits.lock(&entry) else {
+                        work.in_flight.push((member.uid, entry.clone()));
                         continue;
                     };
                     if limits.needs_read(&cached) {
@@ -567,6 +655,7 @@ impl AnnotationCache {
                     let entry = self.input_entry(&input, member.format);
                     let cached_hit = {
                         let Some(cached) = limits.lock(&entry) else {
+                            work.in_flight.push((member.uid, entry.clone()));
                             continue;
                         };
                         (!limits.needs_read(&cached)).then(|| cached.result())
@@ -595,6 +684,7 @@ impl AnnotationCache {
                 break;
             }
             let Some(mut cached) = limits.lock(&entry) else {
+                work.in_flight.push((uid, entry.clone()));
                 continue;
             };
             if limits.needs_read(&cached) {
@@ -604,7 +694,6 @@ impl AnnotationCache {
                 emit(uid, data);
             }
         }
-        let mut scan_limit = limits.solid_scan_limit;
         let stopped = || limits.stopped();
         let mut pending: Vec<_> = archives
             .into_iter()
@@ -639,6 +728,8 @@ impl AnnotationCache {
             for group in reads.chunk_by(|a, b| Arc::ptr_eq(&a.1, &b.1)) {
                 let (member, entry) = &group[0];
                 let Some(slot) = limits.lock(entry) else {
+                    work.in_flight
+                        .extend(group.iter().map(|(book, entry)| (book.uid, entry.clone())));
                     continue;
                 };
                 if limits.needs_read(&slot) {
@@ -662,13 +753,18 @@ impl AnnotationCache {
                     file,
                     header,
                     &members,
-                    scan_limit.as_mut(),
+                    work.scan_left.as_mut(),
                     &stopped,
                     |i, reader| {
                         let (group, slot) = &mut slots[i];
                         **slot = match reader {
                             Ok(member) => {
                                 Cached::from_read(super::member_preview(members[i].1, member))
+                            }
+                            Err(error) if error.decoder_busy() => {
+                                work.busy_decoder
+                                    .extend(group.iter().map(|(book, _)| book.uid));
+                                Cached::Pending
                             }
                             Err(error) => Cached::failed(error),
                         };
@@ -1006,6 +1102,34 @@ mod tests {
         drop(reader);
         assert_eq!(busy.len(), 1);
         assert_eq!(busy["u2"].annotation, "Text 2");
+
+        // A refresh should pick up an overlapping preview once the first
+        // owner finishes, without spending another archive slot on book 2.
+        let warm = cache.input_entry(&open(&books[1], &sources)?, "fb2");
+        let (ready, held) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let overlapping = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _guard = warm.lock().unwrap();
+                ready.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+            held.recv().unwrap();
+            cache.read_page_limited::<()>(
+                &books,
+                &sources,
+                &PagePreviewLimits {
+                    deadline: Some(Instant::now() + Duration::from_secs(2)),
+                    best_effort: true,
+                    ..Default::default()
+                },
+                || {
+                    release.send(()).unwrap();
+                    Err("busy".into())
+                },
+            )
+        })?;
+        assert_eq!(overlapping, busy);
 
         // Subsequent normal read still reads the previously skipped books cleanly.
         let full = cache.read_page(&books, &sources, || Ok(()))?;

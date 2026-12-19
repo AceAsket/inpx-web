@@ -399,6 +399,14 @@ async function testFb2ContentsExcludeNotesBodies() {
     const readerContentsMethod = readerSource.slice(readerContentsStart, readerContentsEnd).trim();
     const ReaderContents = new Function(`return class ReaderContents {${readerContentsMethod}}`)();
     assert.deepStrictEqual(new ReaderContents().extractReaderContents(parser), expectedContents);
+
+    const longBook = new Fb2Parser();
+    const chapters = Array.from({length: 205}, (_, i) => `<section><title><p>${i}</p></title></section>`).join('');
+    longBook.fromString(`<FictionBook><body><section><title><p>Main</p></title>${chapters}</section></body>
+        <body><section><title><p>More</p></title></section></body></FictionBook>`, {lowerCase: true});
+    const contents = new ReaderContents().extractReaderContents(longBook);
+    assert.strictEqual(contents.length, 200);
+    assert.deepStrictEqual(contents[199], {title: '198', level: 1});
 }
 
 async function testReaderAnnotationStaysOutsideReadingFlow() {
@@ -497,15 +505,19 @@ async function testReaderBookNotesMenuAndReturnLayout() {
     const anchorMethodEnd = readerSource.indexOf('    buildReaderHtml(', anchorMethodStart);
     assert.ok(anchorMethodStart >= 0 && anchorMethodEnd > anchorMethodStart);
     const anchorMethod = readerSource.slice(anchorMethodStart, anchorMethodEnd).trim();
-    const NotesAnchor = new Function(`return class NotesAnchor {${anchorMethod}}`)();
+    const nodeIdMethod = readerSource.slice(readerSource.indexOf('    resolveReaderNodeId('), readerSource.indexOf('    readerNodeIdAttribute('));
+    const NotesAnchor = new Function(`return class NotesAnchor {${nodeIdMethod} ${anchorMethod}}`)();
     const anchorHelper = new NotesAnchor();
     const anchorId = anchorHelper.createReaderNotesAnchorId({
-        eachDeepSelf(callback) {
-            callback({type: 1, attrs: () => new Map([['id', 'reader-book-notes']])});
-            callback({type: 1, attrs: () => new Map([['xml:id', 'reader-book-notes-2']])});
-        },
+        rawNodes: [[1, 'body', [], [
+            [1, 'section', [['id', 'reader-book-notes']], [
+                [1, 'p', [['xml:id', ' reader-book-notes-2 ']], [[2, 'reader-book-notes-5']]],
+            ]],
+            [1, 'section', [['l:id', 'reader-book-notes-3']], []],
+            [1, 'a', [['name', 'reader-book-notes-4']], []],
+        ]]],
     });
-    assert.strictEqual(anchorId, 'reader-book-notes-3');
+    assert.strictEqual(anchorId, 'reader-book-notes-5');
 
     const builderMethodStart = readerSource.indexOf('    buildReaderHtml(');
     const builderMethodEnd = readerSource.indexOf('    createFb2Parser(source = \'\') {', builderMethodStart);
@@ -540,7 +552,7 @@ async function testReaderBookNotesMenuAndReturnLayout() {
 
     const emptyNotesBuilder = new NotesBuilder();
     emptyNotesBuilder.extractImageMap = () => new Map();
-    emptyNotesBuilder.createReaderNotesAnchorId = () => 'reader-book-notes';
+    emptyNotesBuilder.createReaderNotesAnchorId = () => assert.fail('Empty notes must not scan the document');
     emptyNotesBuilder.escapeHtml = value => value;
     emptyNotesBuilder.renderBlockNodes = () => '   ';
     const emptyNotesHtml = emptyNotesBuilder.buildReaderHtml({

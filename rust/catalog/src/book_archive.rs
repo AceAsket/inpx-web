@@ -48,6 +48,10 @@ fn try_decoder_permit(lock: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
     }
 }
 
+pub(crate) fn decoder_available() -> bool {
+    try_decoder_permit(&LARGE_DECODER).is_some()
+}
+
 static LOW_MEMORY_MODE: AtomicBool = AtomicBool::new(false);
 // Exercise the real fallback with the tiny PPMd fixture, without changing
 // other tests' thresholds or allocating hundreds of MiB in CI.
@@ -110,6 +114,11 @@ impl std::fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 impl Failure {
+    pub(crate) fn decoder_busy(&self) -> bool {
+        matches!(self, Self::Other(error)
+            if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock))
+    }
+
     fn message(&self) -> (&'static str, String) {
         match self {
             Self::DecoderMemory { needed, limit } => (
@@ -1497,7 +1506,9 @@ impl SevenZip {
                             return Ok(());
                         }
                         let Some(permit) = try_decoder_permit(&LARGE_DECODER) else {
-                            return Ok(());
+                            // Let the page defer just the affected members. Do not
+                            // wait here with the archive permit and book locks held.
+                            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
                         };
                         permit
                     } else {
@@ -1686,7 +1697,9 @@ mod tests {
             &members,
             Some(&mut budget),
             &|| false,
-            |_, _| panic!("a list must skip a busy decoder"),
+            |_, result| {
+                assert!(result.is_err_and(Failure::decoder_busy));
+            },
         )
         .unwrap();
         drop(busy);
@@ -1703,6 +1716,9 @@ mod tests {
                 Some(&mut budget),
                 &|| false,
                 |_, result| {
+                    if result.as_ref().is_err_and(|e| e.decoder_busy()) {
+                        return;
+                    }
                     result.unwrap();
                     listed = true;
                 },
@@ -1788,6 +1804,29 @@ mod tests {
             BLOCK_LIMIT_KIB.set(32);
             let cache = AnnotationCache::default();
             if page {
+                // Simulate a competing decoder until the first archive
+                // permit is dropped. A retry while holding it would stall.
+                let busy = std::cell::Cell::new(Some(
+                    LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner()),
+                ));
+                let attempts = std::cell::Cell::new(0);
+                cache
+                    .read_page_limited(
+                        &books,
+                        &sources,
+                        &crate::book_preview::PagePreviewLimits {
+                            deadline: Some(std::time::Instant::now() + Duration::from_secs(5)),
+                            solid_scan_limit: Some(65536),
+                            best_effort: true,
+                            ..Default::default()
+                        },
+                        || {
+                            attempts.set(attempts.get() + 1);
+                            Ok(busy.take())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(attempts.get(), 2);
                 cache.read_page(&books, &sources, || Ok(())).unwrap();
                 // Both books lack a description. A second page must hit the cache.
                 cache

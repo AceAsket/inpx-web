@@ -709,10 +709,17 @@ async fn list_previews(
 ) -> HashMap<String, OpdsPreview> {
     // Slow network filesystems can outlive the response. Bound those workers
     // separately so an optional annotation cannot block catalogue navigation.
-    let Ok(permit) = workers.clone().try_acquire_owned() else {
+    let deadline = Instant::now() + budget;
+    if cancelled.load(Ordering::Relaxed) {
+        return HashMap::new();
+    }
+    // Let a finishing page hand its worker to the next page. Queue time
+    // counts against the same deadline as extraction.
+    let Ok(Ok(permit)) =
+        tokio::time::timeout_at(deadline.into(), workers.clone().acquire_owned()).await
+    else {
         return HashMap::new();
     };
-    let deadline = Instant::now() + budget;
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = cancelled.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
@@ -772,7 +779,7 @@ async fn list_deadline_returns_partial_results_while_decoder_is_busy() {
     assert_eq!(workers.available_permits(), 0);
     let skipped = list_previews(
         &workers,
-        Duration::from_secs(4),
+        Duration::from_millis(30),
         Arc::new(AtomicBool::new(false)),
         |_, emit| {
             emit(
@@ -789,6 +796,31 @@ async fn list_deadline_returns_partial_results_while_decoder_is_busy() {
     let _ = release.send(());
     assert_eq!(result.unwrap(), HashMap::from([("warm".into(), expected)]));
     assert!(stop.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn list_reuses_worker_released_within_page_budget() {
+    let workers = Arc::new(Semaphore::new(1));
+    let permit = workers.clone().acquire_owned().await.unwrap();
+    let (page, ()) = tokio::join!(
+        list_previews(
+            &workers,
+            Duration::from_secs(2),
+            Arc::new(AtomicBool::new(false)),
+            |_, emit| emit(
+                "book",
+                OpdsPreview {
+                    annotation: "ready".into(),
+                    published_year: None
+                }
+            ),
+        ),
+        async {
+            tokio::task::yield_now().await;
+            drop(permit);
+        },
+    );
+    assert_eq!(page["book"].annotation, "ready");
 }
 
 async fn handle_lease_loss(state: &Arc<State>, reason: &str) -> Box<dyn std::error::Error> {
@@ -1715,16 +1747,13 @@ impl State {
     }
 }
 
-fn send_bytes(bytes: Vec<u8>, media_type: &'static str, head: bool) -> Response<Body> {
+fn send_bytes(bytes: impl Into<Bytes>, media_type: &'static str, head: bool) -> Response<Body> {
+    let bytes = bytes.into();
     Response::builder()
         .header(header::CONTENT_TYPE, media_type)
         .header(header::CONTENT_LENGTH, bytes.len())
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-robots-tag", "noindex, nofollow")
-        .body(body(if head {
-            Bytes::new()
-        } else {
-            Bytes::from(bytes)
-        }))
+        .body(body(if head { Bytes::new() } else { bytes }))
         .expect("HTTP response")
 }
