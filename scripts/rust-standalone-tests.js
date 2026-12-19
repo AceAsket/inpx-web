@@ -1807,7 +1807,6 @@ async function verifyServiceRoutes(binary, root) {
         await check(server,metrics,401,{headers:{...proxy,'X-Inpx-Request-Access':'0:http:metrics'}});
         await check(server,metrics,401,{headers:absHeaders});
         await check(server,metrics+'?token='+metricsToken,401,{headers:{Authorization:'Bearer wrong'}});
-        assert.equal((await check(server,metrics+'?token[]='+metricsToken,200)).headers.get('cache-control'),'no-store');
         await check(server,'/reader/',401,{headers:metricsHeaders});
         await check(server,'/catalogue/v2',401,{headers:absHeaders});
         await check(server,abs+'/search?query=Packaged',401,{headers:metricsHeaders});
@@ -1865,6 +1864,14 @@ async function verifyServiceRoutes(binary, root) {
             await bytes(await check(server,link+'/raw',206,{headers:{...get,Range:'bytes=0-4'}}));
             await check(server,link+'/raw',200,{method:'HEAD',headers:get});
             await bytes(await check(server,link+'/raw',200,{headers:get}));
+            // The first successful scrape samples disk sizes for up to 30 s.
+            // Populate both caches first, then verify that downloads still update live.
+            const first = await check(server,metrics+'?token[]='+metricsToken,200);
+            assert.equal(first.headers.get('cache-control'),'no-store');
+            const initial = await first.text();
+            assert.match(initial,/^inpx_web_book_cache_size_bytes [1-9][0-9]*$/m);
+            assert.match(initial,/^inpx_web_cover_cache_files 2$/m);
+            assert.match(initial,/^inpx_web_book_downloads_total\{profile="[a-f0-9]{12}"\} 1$/m);
             await bytes(await check(server,link+'/raw',206,{headers:{...get,Range:'bytes=0-'}}));
             const scrape = await check(server,metrics,200,{headers:metricsHeaders});
             assert.equal(scrape.headers.get('content-type'),'text/plain; version=0.0.4; charset=utf-8');
