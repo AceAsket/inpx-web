@@ -44,8 +44,8 @@ impl MissingCover {
         if input.path != self.book.0 || stamp(&input.file).ok().as_ref() != Some(&self.book.1) {
             return false;
         }
-        crate::book_source::cover_inputs(&self.library, &self.folder, &self.file).is_ok_and(
-            |inputs| {
+        crate::book_source::cover_inputs_for_book(&self.library, &self.folder, &self.file, &input)
+            .is_ok_and(|inputs| {
                 inputs.len() == self.covers.len()
                     && inputs
                         .iter()
@@ -53,8 +53,7 @@ impl MissingCover {
                         .all(|(input, (path, version))| {
                             input.path == *path && stamp(&input.file).ok().as_ref() == Some(version)
                         })
-            },
-        )
+            })
     }
 }
 
@@ -364,7 +363,7 @@ impl AnnotationCache {
         let version = stamp(&input.file).ok()?;
         let key = Key {
             path: input.path.clone(),
-            member: input.member,
+            member: input.member.clone(),
             version: version.clone(),
             format: "fb2",
         };
@@ -383,8 +382,13 @@ impl AnnotationCache {
             return None;
         }
         let mut covers = Vec::new();
-        for sidecar in
-            crate::book_source::cover_inputs(&source.lib_dir, &book.folder, &book.file).ok()?
+        for sidecar in crate::book_source::cover_inputs_for_book(
+            &source.lib_dir,
+            &book.folder,
+            &book.file,
+            &input,
+        )
+        .ok()?
         {
             let stamp = stamp(&sidecar.file).ok()?;
             if crate::book_archive::input_directory(&sidecar.path, sidecar.file)
@@ -726,10 +730,10 @@ impl AnnotationCache {
                 reads.iter().any(|(member, _)| member.format == "epub")
             });
         }
-        let mut archives = pending.into_iter().peekable();
-        let mut prepared = None;
+        let mut archives = pending.into_iter();
+        let mut prepared = VecDeque::new();
         while let Some((path, (file, _, mut reads))) = archives.next() {
-            let header = prepared.take();
+            let header = prepared.pop_front().flatten();
             if stopped() {
                 break;
             }
@@ -764,9 +768,8 @@ impl AnnotationCache {
             if members.is_empty() {
                 continue;
             }
-            // Only overlap the next directory with this extraction. Decode
-            // members serially to share one solid scan budget and never lose
-            // a PPMd annotation to another decoder on the same page.
+            // Only directories may overlap. Decode members serially to share
+            // the scan budget and avoid contention for the PPMd decoder.
             let extract = || {
                 crate::book_archive::visit_preview_members_limited(
                     &path,
@@ -799,20 +802,31 @@ impl AnnotationCache {
                     },
                 )
             };
-            let extraction = if !stopped()
-                && !crate::book_archive::is_low_memory_mode()
-                && let Some((next, (source, _, _))) = archives.peek()
-                && next
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
-                && let Some(_spare) = try_spare()
-            {
+            let extraction = if prepared.is_empty() && !crate::book_archive::is_low_memory_mode() {
                 std::thread::scope(|scope| {
-                    let pending = std::thread::Builder::new().spawn_scoped(scope, || {
-                        crate::book_archive::SevenZip::preview_header(source)
-                    });
+                    // Bound both memory and outstanding I/O. Stop at the first
+                    // gap so a header always belongs to the very next file.
+                    let mut jobs = Vec::new();
+                    for (next, (source, _, _)) in archives.as_slice().iter().take(2) {
+                        if stopped()
+                            || !next
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+                        {
+                            break;
+                        }
+                        let Some(spare) = try_spare() else { break };
+                        let Ok(task) = std::thread::Builder::new().spawn_scoped(scope, || {
+                            crate::book_archive::SevenZip::preview_header(source)
+                        }) else {
+                            break;
+                        };
+                        jobs.push((spare, task));
+                    }
                     let result = extract();
-                    prepared = pending.ok().and_then(|task| task.join().ok()).flatten();
+                    for (_spare, task) in jobs {
+                        prepared.push_back(task.join().ok().flatten());
+                    }
                     result
                 })
             } else {

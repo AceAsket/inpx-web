@@ -13242,9 +13242,9 @@ export default vueComponent(Reader);
     text-align: center;
     text-wrap: balance;
     white-space: normal;
-    overflow-wrap: anywhere;
+    overflow-wrap: normal;
     word-break: normal;
-    hyphens: auto;
+    hyphens: none;
 }
 
 .reader-mobile-btn.is-active {
@@ -14311,16 +14311,19 @@ export default vueComponent(Reader);
         grid-template-columns: repeat(3, minmax(0, 1fr));
     }
 
-    .reader-mobile-bar--with-contents {
-        grid-template-columns: repeat(4, minmax(0, 1fr));
-    }
-
+    /* Reserve room for whole words before distributing the remaining space. */
+    .reader-mobile-bar--with-contents,
     .reader-mobile-bar--tts {
-        grid-template-columns: repeat(4, minmax(0, 1fr));
+        grid-template-columns: repeat(4, minmax(min-content, 1fr));
     }
 
     .reader-mobile-bar--tts.reader-mobile-bar--with-contents {
-        grid-template-columns: repeat(5, minmax(0, 1fr));
+        grid-template-columns: repeat(5, minmax(min-content, 1fr));
+        gap: clamp(2px, 5vw - 14px, 6px);
+    }
+
+    .reader-mobile-bar--tts.reader-mobile-bar--with-contents .reader-mobile-btn {
+        padding-inline: clamp(1px, 4vw - 12px, 4px);
     }
 
     .reader-mobile-btn {

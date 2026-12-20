@@ -29,8 +29,9 @@ pub(crate) struct Folder {
 
 // INPX often names .zip files while the library actually contains .7z.
 // Share the case-insensitive fallback scan across a single page. Retain
-// only requested names, never file handles, resolved paths or stamps.
+// only requested names and the canonical library root for this page.
 pub(crate) struct PageFolders {
+    root: Option<(PathBuf, PathBuf)>,
     parent: Option<PathBuf>,
     names: HashMap<String, Option<std::ffi::OsString>>,
 }
@@ -61,12 +62,24 @@ fn page_uses_local_archive_names_without_reusing_file_paths_between_libraries() 
 impl PageFolders {
     pub(crate) fn new<'a>(folders: impl Iterator<Item = &'a str>) -> Self {
         Self {
+            root: None,
             parent: None,
             names: folders
                 .filter_map(|s| Path::new(s).file_name()?.to_str())
                 .map(|s| (s.to_lowercase(), None))
                 .collect(),
         }
+    }
+
+    fn canonical_root(&mut self, library: &Path) -> io::Result<PathBuf> {
+        if let Some((source, root)) = &self.root
+            && source == library
+        {
+            return Ok(root.clone());
+        }
+        let root = library.canonicalize()?;
+        self.root = Some((library.to_owned(), root.clone()));
+        Ok(root)
     }
 
     fn lookup(&mut self, parent: &Path, name: &str) -> io::Result<Option<PathBuf>> {
@@ -89,10 +102,13 @@ impl Folder {
     pub(crate) fn resolve_with_page(
         library: &Path,
         folder: &str,
-        page: Option<&mut PageFolders>,
+        mut page: Option<&mut PageFolders>,
     ) -> io::Result<Self> {
         let folder = relative(folder)?;
-        let root = library.canonicalize()?;
+        let root = match page.as_deref_mut() {
+            Some(page) => page.canonical_root(library)?,
+            None => library.canonicalize()?,
+        };
         let path = archive_location(&root, &folder, page)?.ok_or_else(|| {
             io::Error::new(ErrorKind::NotFound, "Book folder or archive not found")
         })?;
@@ -154,6 +170,19 @@ pub(crate) fn cover_inputs(library: &Path, folder: &str, file: &str) -> io::Resu
     }
     let root = library.canonicalize()?;
     let archive = archive_location(&root, &folder, None)?.unwrap_or_else(|| root.join(folder));
+    asset_inputs(&root, &archive, file, "covers")
+}
+
+pub(crate) fn cover_inputs_for_book(
+    library: &Path,
+    folder: &str,
+    file: &str,
+    book: &Input,
+) -> io::Result<Vec<Input>> {
+    if folder.is_empty() {
+        return Ok(vec![]);
+    }
+    let (root, archive) = asset_location(library, folder, book)?;
     asset_inputs(&root, &archive, file, "covers")
 }
 
@@ -290,10 +319,14 @@ fn existing_for_page(
     let Some((parent, name)) = candidate.parent().zip(candidate.file_name()) else {
         return Ok(None);
     };
-    let parent = match parent.canonicalize() {
-        Ok(parent) => within(root, parent)?,
-        Err(error) if recoverable(&error) => return Ok(None),
-        Err(error) => return Err(error),
+    let parent = if parent == root {
+        root.to_owned()
+    } else {
+        match parent.canonicalize() {
+            Ok(parent) => within(root, parent)?,
+            Err(error) if recoverable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        }
     };
     let name = name.to_string_lossy().to_lowercase();
     if let Some(page) = page

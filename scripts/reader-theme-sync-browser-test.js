@@ -85,6 +85,28 @@ async function browserClient(browser, url, errors, checkGuest = false) {
     return state;
 }
 
+async function checkMobileToolbar(page, buttons) {
+    const bar = page.locator('.reader-mobile-bar--with-contents');
+    for (const width of [390, 360, 320]) {
+        await page.setViewportSize({width, height:844});
+        await bar.waitFor();
+        await page.evaluate(() => document.fonts.ready);
+        const layout = await bar.evaluate(el => {
+            const labels = [...el.querySelectorAll('.reader-mobile-btn .block')];
+            const contents = labels.find(label => label.textContent === 'Содержание');
+            const text = document.createRange();
+            text.selectNodeContents(contents);
+            return {
+                buttons:labels.length,
+                lines:text.getClientRects().length,
+                clipped:labels.filter(label => label.scrollWidth > label.clientWidth + 1).map(label => label.textContent),
+                fits:el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth + 1
+            };
+        });
+        assert.deepEqual(layout,{buttons,lines:1,clipped:[],fits:true},'Reader toolbar with ' + buttons + ' buttons at ' + width + ' px');
+    }
+}
+
 async function check(browser, base, mobile, errors) {
     const identity = await signIn(mobile);
     const send = (action, data) => mobile.send(action, {...identity, ...data});
@@ -118,6 +140,15 @@ async function check(browser, base, mobile, errors) {
         return style.backgroundColor === expected && style.color !== expected;
     }), 'Footnote must use the current light surface, not the dark fallback');
     await note.getByRole('button',{name:'Закрыть примечание'}).click();
+    await checkMobileToolbar(a.page, 5);
+    const silent = await browser.newPage({storageState:await a.page.context().storageState(), serviceWorkers:'block'});
+    silent.setDefaultTimeout(10000);
+    await silent.addInitScript(() => { delete window.SpeechSynthesisUtterance; });
+    await silent.goto(a.page.url());
+    await checkMobileToolbar(silent, 4);
+    await silent.close();
+    console.log('Mobile reader toolbar fits 320, 360 and 390 px with and without speech');
+    await a.page.setViewportSize({width:1440,height:940});
     await a.page.locator('.reader-toolbar .la-sliders-h').first().click();
     await b.page.getByRole('button',{name:'Настройки библиотеки',exact:true}).click();
     await b.page.getByText('Оформление и интерфейс',{exact:true}).first().click();

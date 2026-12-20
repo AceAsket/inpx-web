@@ -11,6 +11,72 @@ use inpx_catalog::library_sources::Source;
 use serde_json::json;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+#[test]
+fn list_prefetch_keeps_each_header_with_its_archive_and_survives_a_bad_neighbor() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    // Independent 7z archives, each containing <name>.fb2 with <annotation><p>name</p>.
+    let one = STANDARD.decode(concat!(
+        "N3q8ryccAAQFuJRwTQAAAAAAAABKAAAAAAAAACYDxiTgAHEARV0AHhGJJjPZvDvmec7rTBC/hUZX5HwU",
+        "5d1ovSCzhtsidD5+RhO83Ljva6n+vjC0fkZDgNXgouQQ/mvY8HRTXTvvp1XuU8kAAAEEBgABCU0ABwsB",
+        "AAEhIQEADHIACAoBgjyYZwAABQEZDAAAAAAAAAAAAAAAABERAG8AbgBlAC4AZgBiADIAAAAVBgEAIAAAAAAA"
+    ))?;
+    let two = STANDARD.decode(concat!(
+        "N3q8ryccAAQpNhfcTgAAAAAAAABKAAAAAAAAACQX/bngAHEARl0AHhGJJjPZvDvmec7rTBC/hUZX5HwU",
+        "5d1ovSCzhtsidD5+RhO83Ljva6n+vjC0fj1rI/KcS8Apa2xWxDL66Mcs4R1Eb4QNAAABBAYAAQlOAAcL",
+        "AQABISEBAAxyAAgKASxZlBcAAAUBGQwAAAAAAAAAAAAAAAAREQB0AHcAbwAuAGYAYgAyAAAAFQYBACAAAAAAAA=="
+    ))?;
+    let dir = tempfile::tempdir()?;
+    let sources = [Source {
+        kind: None,
+        id: "local".into(),
+        name: "Library".into(),
+        lib_dir: dir.path().to_owned(),
+        inpx: Default::default(),
+        inpx_file: Default::default(),
+        index_dir: None,
+        remote: false,
+        enabled: true,
+    }];
+    let mut books = Vec::new();
+    for (i, name) in ["one", "two", "bad", "one", "two", "one"]
+        .iter()
+        .enumerate()
+    {
+        let bytes: &[u8] = match *name {
+            "one" => &one,
+            "two" => &two,
+            _ => b"bad",
+        };
+        std::fs::write(dir.path().join(format!("{i}.7z")), bytes)?;
+        books.push(serde_json::from_value::<Book>(json!({
+            "_uid":i.to_string(), "file":name, "ext":"fb2", "folder":format!("{i}.zip")
+        }))?);
+    }
+    for spare in [false, true] {
+        let cache = AnnotationCache::default();
+        let mut found = std::collections::HashMap::new();
+        cache.visit_page_with_prefetch(
+            &books,
+            &sources,
+            &PagePreviewLimits {
+                best_effort: true,
+                solid_scan_limit: Some(0),
+                ..Default::default()
+            },
+            || Ok(()),
+            || spare.then_some(()),
+            |uid, value| {
+                found.insert(uid.to_owned(), value);
+            },
+        )?;
+        assert_eq!(found.len(), 5);
+        for book in books.iter().filter(|b| b.file != "bad") {
+            assert_eq!(found[&book.uid].annotation, book.file);
+        }
+    }
+    Ok(())
+}
+
 fn create_archive(root: &Path, text: &str) -> Result<()> {
     let mut zip = ZipWriter::new(File::create(root.join("books.zip"))?);
     let options = SimpleFileOptions::default();
