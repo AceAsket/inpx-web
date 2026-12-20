@@ -483,7 +483,7 @@ fn append_annotation(node: &Node, output: &mut String) {
     }
 }
 
-fn clean_plain(value: &str) -> String {
+pub(crate) fn clean_plain(value: &str) -> String {
     static BREAKS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)<\s*(?:/p|br\s*/?)\s*>").unwrap());
     static MARKUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());

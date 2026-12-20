@@ -16,16 +16,27 @@ class AuthorPage extends BasePage {
         const view = req.query.view || (Object.hasOwn(req.query, key) ? 'standalone' : '');
         const result = {title:this.escape(name), entry:[]};
         if (!books.length) return result;
-        const nav = (title, args, content) => {
-            const link = this.navLink({req, href:'/author', query:{author:query.author, genre:query.genre, ...args}});
-            return this.makeEntry({id:link['*ATTRS'].href, title, link, ...(content ? {content} : {})});
+        const nav = (title, args) => {
+            const options = {req, href:'/author', query:{author:query.author, genre:query.genre, ...args}};
+            const link = args.view === 'about' ? this.acqLink(options) : this.navLink(options);
+            return this.makeEntry({id:link['*ATTRS'].href, title, link});
         };
         if (view === 'about') {
             const {authorInfo} = await this.webWorker.getAuthorInfo('', name);
-            const text = this.escape(String(authorInfo?.text || '').trim().slice(0, 128000) || 'Сведения об авторе отсутствуют');
+            const biography = String(authorInfo?.text || '').trim().slice(0, 128000);
+            const text = this.escape(biography || 'Сведения об авторе отсутствуют');
             result.title = this.escape(name + ' — Об авторе');
             result.subtitle = text;
-            result.entry.push(nav('К книгам автора', {}, {'*ATTRS':{type:'text'}, '*TEXT':text}));
+            if (biography) {
+                const href = this.scopedHref(this.opdsRoot + '/author', req, {
+                    author:query.author, genre:query.genre, view:'about', format:'fb2',
+                });
+                const link = this.makeLink({href, rel:'http://opds-spec.org/acquisition', type:'application/fb2+xml'});
+                result.entry.push(this.makeEntry({id:link['*ATTRS'].href, title:'Биография · ' + name, link}));
+            }
+            result.entry.push(nav('К книгам автора', {}));
+            const content = {'*ATTRS':{type:'text'}, '*TEXT':text};
+            Object.assign(result.entry[0], {content, summary:content});
             return result;
         }
         const byTitle = (a, b) => (a.title || '').localeCompare(b.title || '', 'ru') || (a.ext || '').localeCompare(b.ext || '');
@@ -86,7 +97,7 @@ class AuthorPage extends BasePage {
         return seriesBooks;
     }
 
-    async body(req) {
+    async body(req, res) {
         const result = {};
 
         const query = {
@@ -149,7 +160,17 @@ class AuthorPage extends BasePage {
             }
         } else if (query.author && query.author[0] == '=') {
             const {books = []} = await this.webWorker.getAuthorBookList(0, query.author.slice(1), {}, restriction);
-            return this.makeBody(await this.authorView(req, query, this.filterBooks(books, query)), req);
+            const view = await this.authorView(req, query, this.filterBooks(books, query));
+            if (req.query.view === 'about' && req.query.format === 'fb2') {
+                if (!view.entry.some(e => e.link['*ATTRS'].type === 'application/fb2+xml'))
+                    throw Object.assign(new Error('Биография не найдена'), {status:404});
+                res.set('Content-Type', 'application/fb2+xml');
+                const paragraphs = view.subtitle.split(/\r?\n/).filter(s => s.trim()).map(s => `<p>${s}</p>`).join('');
+                return '<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+                    + '<description><title-info><genre>nonf_biography</genre><author><nickname>INPX Web</nickname></author>'
+                    + `<book-title>${view.title}</book-title><lang>ru</lang></title-info></description><body><section>${paragraphs}</section></body></FictionBook>`;
+            }
+            return this.makeBody(view, req);
         } else {
             if (query.depth == 1 && !query.genre && !query.others) {
                 entry.push(

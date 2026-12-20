@@ -120,10 +120,16 @@ pub(super) fn visit<R: BufRead>(
             Event::Start(_) if depth >= 128 => return Err(Failure::Limit.into()),
             Event::Start(_) => depth += 1,
             Event::GeneralRef(reference) => {
-                payload(b"&");
-                let name: &str = reference.as_ref();
-                payload(name.as_bytes());
-                payload(b";");
+                // FB2 exporters also wrap base64 with numeric XML line breaks.
+                // CDATA above must stay literal. Never expand named entities.
+                if let Ok(Some(ch)) = reference.resolve_char_ref() {
+                    payload(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                } else {
+                    payload(b"&");
+                    let name: &str = reference.as_ref();
+                    payload(name.as_bytes());
+                    payload(b";");
+                }
             }
             Event::Eof => return Err(Failure::Unsupported.into()),
             _ => {}
@@ -183,6 +189,17 @@ mod tests {
                 .text_chunks(&mut |s| header.push_str(s));
             assert_eq!(header, "AABBCCDD");
             assert!(doc.root.child("body").is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_xml_line_breaks_in_embedded_images() -> Result<()> {
+        let xml = "<FictionBook><binary id='x'>QU&#xd;&#xa;JD&#13;&#10;RA==</binary></FictionBook>";
+        for n in 1..16 {
+            let input = BufReader::with_capacity(n, xml.as_bytes());
+            assert!(matches!(scan_binary(input, Some("x"), 4)?,
+                CoverScan::Found(Some(bytes)) if bytes == b"ABCD"));
         }
         Ok(())
     }

@@ -30,6 +30,7 @@ const NAV: &str = "application/atom+xml;profile=opds-catalog;kind=navigation";
 const ACQ_FEED: &str = "application/atom+xml;profile=opds-catalog;kind=acquisition";
 const ATOM_ENTRY: &str = "application/atom+xml;type=entry;profile=opds-catalog";
 const SEARCH: &str = "application/opensearchdescription+xml";
+const BIOGRAPHY_TYPE: &str = "application/fb2+xml";
 const UNKNOWN_BOOK: &str = "Без названия";
 const GZIP_MIN_BYTES: usize = 1024;
 const PREVIEW_PAGE_SIZE: usize = 20;
@@ -463,19 +464,53 @@ impl Opds {
         };
         drop(guard);
         // Archive reads must happen after releasing the catalogue lock.
+        let biography_file =
+            route == "/author" && page.text("view") == "about" && page.text("format") == "fb2";
         if feed.id == "author-about" && !feed.navigation.is_empty() {
             let name = page.text("author").strip_prefix('=').unwrap_or_default();
             let text = (extras.biography)(name)?;
             feed.description = Some(if text.trim().is_empty() {
+                if biography_file {
+                    return Ok(None);
+                }
                 "Сведения об авторе отсутствуют".into()
             } else {
-                text.chars().take(128_000).collect()
+                let text: String = text.chars().take(128_000).collect();
+                if biography_file {
+                    return page
+                        .finish(biography_fb2(&feed.title, &text), BIOGRAPHY_TYPE)
+                        .map(Some);
+                }
+                // Some readers only show the title of a navigation folder. Give
+                // them a readable document, separate from the return link.
+                let mut link = Link::new(
+                    page.href(
+                        "/author",
+                        &[
+                            ("author", page.text("author")),
+                            ("genre", page.text("genre")),
+                            ("view", "about"),
+                            ("format", "fb2"),
+                        ],
+                    ),
+                    super::ACQUISITION,
+                    BIOGRAPHY_TYPE,
+                );
+                link.title = Some(format!("Биография · {name}"));
+                feed.navigation.insert(0, link);
+                text
             });
+        } else if biography_file {
+            return Ok(None);
         }
         if let Some(book) = detail {
             feed.annotate((extras.detail)(book)?);
         }
-        let content_type = if is_book { ACQ_FEED } else { NAV };
+        let content_type = if is_book || feed.id == "author-about" {
+            ACQ_FEED
+        } else {
+            NAV
+        };
         feed.links.extend([
             Link::new(page.scope_url(&page.uri.to_string()), "self", content_type),
             Link::new(page.scope_url(page.root), "start", NAV),
@@ -743,7 +778,9 @@ fn author(catalogue: &Catalogue, page: &Page<'_>, name: &str) -> Result<Feed> {
                     .push(link(&format!("{title} ({count})"), view));
             }
         }
-        feed.navigation.push(link("Об авторе", "about"));
+        let mut about = link("Об авторе", "about");
+        about.mime = Some(ACQ_FEED.into());
+        feed.navigation.push(about);
         return Ok(feed);
     }
     if page.json && current > listing.total.div_ceil(size) {
@@ -1070,6 +1107,21 @@ fn xml_text(text: &str) -> String {
     text.replace('&', "&amp;")
 }
 
+fn biography_fb2(title: &str, text: &str) -> Vec<u8> {
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><genre>nonf_biography</genre><author><nickname>INPX Web</nickname></author><book-title>"#,
+    );
+    super::xml::escape(&mut xml, &xml_text(title), false);
+    xml.push_str("</book-title><lang>ru</lang></title-info></description><body><section>");
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        xml.push_str("<p>");
+        super::xml::escape(&mut xml, &xml_text(line), false);
+        xml.push_str("</p>");
+    }
+    xml.push_str("</section></body></FictionBook>");
+    xml.into_bytes()
+}
+
 fn xml_link(link: Link) -> Value {
     let mut attributes = json!({"href":xml_text(&link.href)});
     for (key, value) in [
@@ -1099,7 +1151,9 @@ fn render_atom(
     if let Some(text) = &feed.description
         && let Some(item) = entries.first_mut()
     {
-        item["content"] = json!({"*ATTRS":{"type":"text"}, "*TEXT":xml_text(text)});
+        let description = json!({"*ATTRS":{"type":"text"}, "*TEXT":xml_text(text)});
+        item["summary"] = description.clone();
+        item["content"] = description;
     }
     for book in feed.entries {
         let mut content: Vec<_> = book

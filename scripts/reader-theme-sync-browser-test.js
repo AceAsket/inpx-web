@@ -21,7 +21,9 @@ async function fixtures(dir) {
     await zip(archive, entries);
     await fs.writeFile(join(dir, 'web.json'), JSON.stringify({data: (await fs.readFile(archive)).toString('base64')}));
     const fb2 = '<FictionBook><description><title-info><book-title>'+title+'</book-title><lang>ru</lang></title-info></description>'+
-        '<body><section><title><p>Начало</p></title>'+'<p>Длинный текст для проверки позиции чтения.</p>'.repeat(400)+'</section></body></FictionBook>';
+        '<body><section><title><p>Начало</p></title><p>Сноска <a type="note" href="#n1">[1]</a></p>'+
+        '<p>Длинный текст для проверки позиции чтения.</p>'.repeat(400)+'</section></body>'+
+        '<body name="notes"><section id="n1"><title><p>1</p></title><p>Текст примечания</p></section></body></FictionBook>';
     const row = ['Тестов,Автор:','sf:',title,'',0,1,Buffer.byteLength(fb2),1,0,'fb2','2026-11-17','ru',0,''].join('\x04');
     await zip(join(dir,'books.inpx'), [['collection.info','Синхронизация\n'],['books.inp',row+'\n']]);
     await zip(join(dir,'books.zip'), [['1.fb2',fb2]]);
@@ -103,6 +105,19 @@ async function check(browser, base, mobile, errors) {
     const [a,b] = await Promise.all([browserClient(browser,url,errors,true),browserClient(browser,url,errors)]);
     await a.page.goto(url+'#/reader?bookUid='+encodeURIComponent(uid));
     await a.page.locator('.reader-page.reader-theme-sepia .reader-scroll').waitFor();
+    await a.page.locator('.reader-scroll a[data-reader-target="n1"]').first().click();
+    const note = a.page.getByRole('dialog',{name:'Примечание'});
+    await note.getByText('Текст примечания',{exact:true}).waitFor();
+    assert(await note.evaluate(el => {
+        const style = getComputedStyle(el);
+        const sample = document.createElement('span');
+        sample.style.backgroundColor = 'var(--reader-surface)';
+        el.append(sample);
+        const expected = getComputedStyle(sample).backgroundColor;
+        sample.remove();
+        return style.backgroundColor === expected && style.color !== expected;
+    }), 'Footnote must use the current light surface, not the dark fallback');
+    await note.getByRole('button',{name:'Закрыть примечание'}).click();
     await a.page.locator('.reader-toolbar .la-sliders-h').first().click();
     await b.page.getByRole('button',{name:'Настройки библиотеки',exact:true}).click();
     await b.page.getByText('Оформление и интерфейс',{exact:true}).first().click();

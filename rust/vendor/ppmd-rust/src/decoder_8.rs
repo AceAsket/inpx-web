@@ -1,6 +1,7 @@
 use std::io::Read;
 
 use crate::{
+    decoder_7::{BudgetExceeded, BUDGET},
     internal::ppmd8::{PPMd8, RangeDecoder},
     Error, RestoreMethod, PPMD8_MAX_MEM_SIZE, PPMD8_MAX_ORDER, PPMD8_MIN_MEM_SIZE, PPMD8_MIN_ORDER,
     SYM_END,
@@ -29,7 +30,18 @@ impl<R: Read> Ppmd8Decoder<R> {
             return Err(Error::InvalidParameter);
         }
 
-        let ppmd = PPMd8::new_decoder(reader, order, mem_size, restore_method)?;
+        let budget = BUDGET.get().0;
+        if budget < 4096 {
+            BUDGET.set((budget, true));
+            return Err(Error::MemoryAllocation);
+        }
+        let mut ppmd =
+            PPMd8::new_decoder(reader, order, mem_size, restore_method).inspect_err(|err| {
+                if matches!(err, Error::MemoryAllocation) {
+                    BUDGET.set((budget, true));
+                }
+            })?;
+        ppmd.set_budget(budget);
 
         Ok(Self {
             ppmd,
@@ -70,7 +82,15 @@ impl<R: Read> Read for Ppmd8Decoder<R> {
         let mut decoded = 0;
 
         for byte in buf.iter_mut() {
-            match self.ppmd.decode_symbol() {
+            let symbol = self.ppmd.decode_symbol();
+            if self.ppmd.budget_exceeded {
+                BUDGET.set((BUDGET.get().0, true));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    BudgetExceeded,
+                ));
+            }
+            match symbol {
                 Ok(symbol) => sym = symbol,
                 Err(err) => {
                     if err.kind() == std::io::ErrorKind::UnexpectedEof {

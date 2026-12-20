@@ -160,7 +160,7 @@ impl Cached {
     fn needs_read(&self) -> bool {
         match self {
             Self::Pending | Self::MemoryPressure(_) => true,
-            Self::Ready(_) => false,
+            Self::Ready(value) => value.sidecar.as_ref().is_some_and(|s| !s.current()),
             Self::RetryAfter(until) => Instant::now() >= *until,
         }
     }
@@ -294,19 +294,33 @@ impl AnnotationCache {
         super::web_response(uid, book, sources, |input, format| {
             let entry = self.input_entry(&input, format);
             let mut cached = entry.lock().expect("cached annotation");
-            if let Cached::Ready(value) = &*cached {
+            if let Cached::Ready(value) = &*cached
+                && value.sidecar.as_ref().is_none_or(|s| {
+                    s.retry_after.is_some_and(|until| Instant::now() < until) && s.current()
+                })
+            {
                 return Ok(value.data.clone());
             }
-            if !cached.needs_read() {
+            if !matches!(*cached, Cached::Ready(_)) && !cached.needs_read() {
                 return Ok(super::response("unavailable", ""));
             }
             match preview(input, format, Some(self)) {
-                Ok(value) => {
+                Ok(mut value) => {
+                    if let Some(aux) = &mut value.sidecar {
+                        aux.retry_after = Some(Instant::now() + MEMORY_RETRY_DELAY);
+                    }
                     let data = value.data.clone();
                     *cached = Cached::from_read(Ok(value));
                     Ok(data)
                 }
                 Err(error) => {
+                    if let Cached::Ready(value) = &mut *cached
+                        && let Some(aux) = &mut value.sidecar
+                        && aux.current()
+                    {
+                        aux.retry_after = Some(Instant::now() + MEMORY_RETRY_DELAY);
+                        return Ok(value.data.clone());
+                    }
                     *cached = Cached::failed(&error);
                     Err(error)
                 }
@@ -768,6 +782,7 @@ impl AnnotationCache {
                                 members[i].1,
                                 member,
                                 Some(self),
+                                Some((&path, members[i].0, limits.best_effort)),
                             )),
                             Err(error) if error.decoder_busy() => {
                                 work.busy_decoder

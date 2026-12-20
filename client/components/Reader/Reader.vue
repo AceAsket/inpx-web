@@ -1989,7 +1989,6 @@ class Reader {
     previewPageTurned = false;
     pendingStreamPage = null;
     error = '';
-    bookInfo = null;
     title = '';
     authorLine = '';
     seriesLine = '';
@@ -8979,22 +8978,17 @@ class Reader {
 
         if (this.isStandaloneMode) {
                 const source = (this.standaloneSource || {});
-                this.bookInfo = {
-                    book: Object.assign({}, source.book || {}, {
-                        title: source.title || (source.book && source.book.title) || '',
-                        author: source.author || (source.book && source.book.author) || '',
-                        series: source.series || (source.book && source.book.series) || '',
-                        serno: source.serno || (source.book && source.book.serno) || 0,
-                    }),
-                    fb2: source.fb2 || '',
-                    cover: source.cover || '',
-                    contents: Array.isArray(source.contents) ? source.contents : [],
-                };
+                const book = Object.assign({}, source.book || {}, {
+                    title: source.title || source.book?.title || '',
+                    author: source.author || source.book?.author || '',
+                    series: source.series || source.book?.series || '',
+                    serno: source.serno || source.book?.serno || 0,
+                });
 
                 await this.applyReaderDocumentSource({
-                    book: this.bookInfo.book || {},
-                    fb2: this.bookInfo.fb2 || '',
-                    cover: this.bookInfo.cover || '',
+                    book,
+                    fb2: source.fb2 || '',
+                    cover: source.cover || '',
                     stateResponse: (source.stateResponse || {}),
                 });
             } else {
@@ -9015,8 +9009,9 @@ class Reader {
                 if (loadJobId !== this.readerLoadJobId) return;
                 const stateResponse = (stateResponseRaw || {preferences: {}, progress: {}});
 
-                this.bookInfo = (bookResponse ? bookResponse.bookInfo : null);
-                const info = (this.bookInfo || {});
+                // The FB2 tree is only needed to build the reader HTML. Keeping it
+                // in Vue state proxies every paragraph and retains both copies.
+                const info = bookResponse?.bookInfo || {};
                 if (!info.fb2)
                     throw new Error('Для этой книги недоступна подготовка текста для чтения.');
 
@@ -11381,6 +11376,7 @@ export default vueComponent(Reader);
 <style scoped>
 .reader-page {
     --q-primary: var(--reader-accent);
+    --reader-panel: var(--reader-surface);
     position: relative;
     display: flex;
     flex-direction: column;

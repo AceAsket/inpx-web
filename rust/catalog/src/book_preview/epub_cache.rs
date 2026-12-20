@@ -12,17 +12,46 @@ const MAX_RECORD: u64 = 32 * 1024;
 pub(super) fn read(
     mut input: impl BufRead + Seek,
     cache: Option<&AnnotationCache>,
+    source: Option<(&Path, &str, bool)>,
 ) -> Result<Preview, Failure> {
-    let directory = if input.fill_buf()?.starts_with(b"7z\xbc\xaf\x27\x1c") {
-        cache.and_then(|c| c.epub_directory.lock().ok()?.clone())
-    } else {
-        None
-    };
-    let Some(directory) = directory.filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
-    else {
+    if !input.fill_buf()?.starts_with(b"7z\xbc\xaf\x27\x1c") {
         return book_metadata::read_epub(input, false).map(epub_preview);
+    }
+    let path = cache
+        .and_then(|c| c.epub_directory.lock().ok()?.clone())
+        .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        .map(|dir| cache_path(&mut input, &dir))
+        .transpose()?;
+    if let Some(preview) = path.as_deref().and_then(lookup) {
+        return Ok(preview);
+    }
+    // A list needs the annotation now. Explicit web previews still request
+    // the full OPF (year, subjects) if their memory budget permits it.
+    let fallback = || source.and_then(|(archive, member, _)| super::sidecar::read(archive, member));
+    let list = source.is_some_and(|(_, _, list)| list);
+    if list && let Some(preview) = fallback() {
+        return Ok(preview);
+    }
+    let preview = match book_metadata::read_epub(input, false) {
+        Ok(data) => epub_preview(data),
+        Err(e @ Failure::DecoderMemory { .. }) if !list => return fallback().ok_or(e),
+        Err(e) => return Err(e),
     };
+    if let Some(path) = path
+        && preview.data["annotation"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    {
+        // Never publish an auxiliary annotation under the book's content hash.
+        let _ = publish(&path, &preview);
+    }
+    Ok(preview)
+}
 
+fn cache_path(
+    input: &mut (impl BufRead + Seek),
+    directory: &Path,
+) -> std::io::Result<std::path::PathBuf> {
     let mut digest = Sha256::new();
     loop {
         let bytes = input.fill_buf()?;
@@ -33,20 +62,8 @@ pub(super) fn read(
         digest.update(bytes);
         input.consume(count);
     }
-    let path = directory.join(format!("{:x}.epub-preview-v1", digest.finalize()));
-    if let Some(preview) = lookup(&path) {
-        return Ok(preview);
-    }
     input.rewind()?;
-    let preview = epub_preview(book_metadata::read_epub(input, false)?);
-    if preview.data["annotation"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty())
-    {
-        // Full or read-only caches must not suppress a successful preview.
-        let _ = publish(&path, &preview);
-    }
-    Ok(preview)
+    Ok(directory.join(format!("{:x}.epub-preview-v1", digest.finalize())))
 }
 
 fn lookup(path: &Path) -> Option<Preview> {
@@ -70,6 +87,7 @@ fn lookup(path: &Path) -> Option<Preview> {
     }
     Some(Preview {
         data,
+        sidecar: None,
         no_cover: false,
     })
 }
@@ -98,12 +116,19 @@ fn nested_preview_is_portable_and_requires_exact_content() -> crate::Result<()> 
     publish(&path, &expected)?;
     let cache = AnnotationCache::default();
     cache.set_epub_directory(Some(dir.path()));
-    let hit = read(Cursor::new(input), Some(&cache)).unwrap();
+    let hit = read(Cursor::new(input), Some(&cache), None).unwrap();
     assert_eq!(hit.data, expected.data);
     assert!(!hit.no_cover);
-    assert!(read(Cursor::new(b"7z\xbc\xaf\x27\x1cchanged"), Some(&cache)).is_err());
+    assert!(
+        read(
+            Cursor::new(b"7z\xbc\xaf\x27\x1cchanged"),
+            Some(&cache),
+            None
+        )
+        .is_err()
+    );
     cache.set_epub_directory(None);
-    assert!(read(Cursor::new(input), Some(&cache)).is_err());
+    assert!(read(Cursor::new(input), Some(&cache), None).is_err());
     std::fs::write(&path, [7; 40])?;
     assert!(lookup(&path).is_none());
     std::fs::write(&path, b"partial")?;

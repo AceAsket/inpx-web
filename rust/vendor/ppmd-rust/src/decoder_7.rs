@@ -8,12 +8,12 @@ use crate::{
 // The archive adapter constructs its decoder internally and can erase I/O
 // errors. Keep the scope on its decoding thread, including nested calls.
 thread_local! {
-    static BUDGET: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((u64::MAX, false)) };
+    pub(crate) static BUDGET: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((u64::MAX, false)) };
 }
 
-/// Run a synchronous 7z decode with a bounded PPMd7 working set, reporting
+/// Run a synchronous 7z or ZIP decode with a bounded PPMd working set, reporting
 /// exhaustion independently of the archive library's error translation.
-pub fn with_ppmd7_budget<T>(bytes: u64, run: impl FnOnce() -> T) -> (T, bool) {
+pub fn with_ppmd_budget<T>(bytes: u64, run: impl FnOnce() -> T) -> (T, bool) {
     struct Restore((u64, bool));
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -28,10 +28,10 @@ pub fn with_ppmd7_budget<T>(bytes: u64, run: impl FnOnce() -> T) -> (T, bool) {
 }
 
 #[derive(Debug)]
-struct BudgetExceeded;
+pub(crate) struct BudgetExceeded;
 impl std::fmt::Display for BudgetExceeded {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("PPMd7 working set limit")
+        out.write_str("PPMd working set limit")
     }
 }
 impl std::error::Error for BudgetExceeded {}

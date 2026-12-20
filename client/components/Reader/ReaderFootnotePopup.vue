@@ -99,8 +99,14 @@ export default {
 .reader-footnote-popup__body {
     padding: 12px 14px;
     overflow-y: auto;
-    font-size: 0.92em;
+    font-size: 1rem;
     line-height: 1.55;
+}
+
+.reader-footnote-popup__body :deep(.reader-section-heading) {
+    margin: 0 0 0.35em;
+    font: inherit;
+    font-weight: 700;
 }
 
 .reader-footnote-popup__body :deep(p) {

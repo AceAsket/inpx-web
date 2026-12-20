@@ -203,11 +203,11 @@ async function testAuthorViewsAreIndependentAndLazy() {
     const value = fixture();
     const page = value.pages.get('author');
     let previews = 0, biographies = 0;
-    page.webWorker.getBookPreview = async () => {
+    page.webWorker.getBookPreview = async() => {
         previews++;
         return {bookPreview:{annotation:'Описание книги'}};
     };
-    page.webWorker.getAuthorInfo = async () => {
+    page.webWorker.getAuthorInfo = async() => {
         biographies++;
         return {authorInfo:{text:'Текст & биография'}};
     };
@@ -248,6 +248,19 @@ async function testAuthorViewsAreIndependentAndLazy() {
     const bio = readXml(await read({view:'about'}));
     assert.equal(he.decode(bio.text('feed/entry/content')), 'Текст & биография');
     assert.equal(biographies, 1);
+    const [document, back] = bio.$$array('feed/entry');
+    assert.equal(he.decode(document.text('/summary')), 'Текст & биография');
+    assert.equal(back.text('/title'), 'К книгам автора');
+    const download = document.attrs('/link');
+    assert.equal(download.type, 'application/fb2+xml');
+    assert.equal(download.rel, 'http://opds-spec.org/acquisition');
+    const fileArgs = Object.fromEntries(new URL(he.decode(download.href), 'http://localhost').searchParams);
+    assert.equal(fileArgs.user, args.user);
+    assert.equal(fileArgs.genre, args.genre);
+    const fb2 = await page.body(value.request('author', fileArgs), {
+        set(key, type) {assert.equal(key, 'Content-Type'); assert.equal(type, 'application/fb2+xml');},
+    });
+    assert.match(fb2, /<p>Текст &amp; биография<\/p>/);
     page.config.opdsVersion = 2;
     const series = await read({view:'series'});
     assert.equal(series.navigation.length, 100);
@@ -346,8 +359,8 @@ async function testPageLinksInSearchAndReviews() {
     const base = value.pages.get('series');
     const search = Object.assign(Object.create(require('../server/core/opds/SearchPage').prototype), base, {id:'search'});
     const reviews = Object.assign(Object.create(require('../server/core/opds/BookExtrasPage').prototype), base, {id:'book-reviews', kind:'reviews'});
-    base.webWorker.bookSearch = async () => ({found:[value.book], totalFound:41});
-    base.webWorker.getBookReviews = async () => Array.from({length:41}, () => ({text:'Отзыв'}));
+    base.webWorker.bookSearch = async() => ({found:[value.book], totalFound:41});
+    base.webWorker.getBookReviews = async() => Array.from({length:41}, () => ({text:'Отзыв'}));
     for (const [page, name, args] of [[search, 'search', {type:'title', term:'A & B', genre:'sf'}], [reviews, 'book/reviews', {uid:'one'}]]) {
         for (const enabled of [false, true]) {
             page.config.opds.pageEntries = enabled;
@@ -370,13 +383,13 @@ async function testSearchEscapingAndNavigationScope() {
     const value = fixture({book:{author:'Smith & Sons', series:'A < B'}});
     const page = Object.assign(Object.create(SearchPage.prototype), value.pages.get('series'), {id:'search'});
     page.config.opds.listAnnotations = false;
-    page.webWorker.bookSearch = async () => ({found:[value.book], totalFound:1});
+    page.webWorker.bookSearch = async() => ({found:[value.book], totalFound:1});
     const result = await page.body(value.request('search', {type:'title', term:'book'}));
     assert(result.includes('Smith &amp; Sons'));
     assert(result.includes('A &lt; B'));
     for (const type of ['author','series']) {
         let offset;
-        page.webWorker.search = async (field, query) => {
+        page.webWorker.search = async(field, query) => {
             offset = query.offset;
             return {found:[{id:'one',[field]:'Example',bookCount:1}],totalFound:1};
         };

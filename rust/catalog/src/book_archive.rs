@@ -289,10 +289,28 @@ pub(crate) fn low_memory_temp_dir() -> Option<PathBuf> {
 // The inner EPUB decoder can allocate the full 256 MiB model. Call only after
 // the outer archive has been extracted and before opening any sidecars.
 pub(crate) fn with_large_decoder<T>(read: impl FnOnce(usize) -> Result<T>) -> Result<T> {
+    bounded_decoder(false, read)
+}
+
+fn bounded_decoder<T, E: From<Failure>>(
+    optional: bool,
+    read: impl FnOnce(usize) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
     let result = {
-        let _guard = LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner());
-        let cap = budget::available_kib();
-        let (result, exhausted) = ppmd_rust::with_ppmd7_budget(cap as u64 * 1024, || read(cap));
+        let _guard = if optional {
+            try_decoder_permit(&LARGE_DECODER)
+                .ok_or_else(|| Failure::from(io::Error::from(io::ErrorKind::WouldBlock)))?
+        } else {
+            LARGE_DECODER.lock().unwrap_or_else(|e| e.into_inner())
+        };
+        let mut cap = budget::available_kib();
+        if optional {
+            cap = cap.min(initial_seven_zip_memory_kib());
+        } else if cap < LARGE_DECODER_KIB {
+            crate::standalone_catalogue::collect_unused_memory();
+            cap = budget::available_kib();
+        }
+        let (result, exhausted) = ppmd_rust::with_ppmd_budget(cap as u64 * 1024, || read(cap));
         if exhausted {
             Err(Failure::DecoderMemory {
                 needed: LARGE_DECODER_KIB,
@@ -485,10 +503,21 @@ fn visit_members(
             }
             let legacy = legacy_zip_name(name);
             let mut read = |key: &str| {
-                directory.read(key, legacy.as_deref(), |size, reader| {
-                    visit(i, Ok(PreviewMember::Stream(size, reader)));
+                // Release any outer ZIP PPMd permit before decoding a nested EPUB.
+                let optional = solid_scan_left.is_some();
+                if kind == "epub" {
+                    let file =
+                        directory.read_mode(key, legacy.as_deref(), optional, |size, reader| {
+                            stage_epub(size, reader, crate::book_preview::EPUB_BYTES as usize)
+                        })?;
+                    visit(i, Ok(PreviewMember::Epub(file)));
                     Ok(())
-                })
+                } else {
+                    directory.read_mode(key, legacy.as_deref(), optional, |size, reader| {
+                        visit(i, Ok(PreviewMember::Stream(size, reader)));
+                        Ok(())
+                    })
+                }
             };
             let result = match read(name) {
                 Err(Failure::Missing) if kind == "image" && name.contains('/') => {
@@ -525,10 +554,19 @@ fn visit_members(
         let memory = if targets.len() == 1 { 1024 * 1024 } else { 0 };
         let mut epubs = Vec::new();
         let mut block_left = MAX_SOLID_SCAN;
-        let optional = solid_scan_left.is_some();
+        let preview_cap = solid_scan_left.is_some().then(|| {
+            // PPMd order 32 in FLibrary's annotation index needs more than
+            // 16 MiB even for a 240 KiB XML file. Only allow this for the
+            // single, bounded auxiliary member, never for a list of books.
+            if matches!(members, [(_, "annotation")]) {
+                initial_seven_zip_memory_kib().max(32 * 1024)
+            } else {
+                initial_seven_zip_memory_kib()
+            }
+        });
         let remaining = solid_scan_left.as_deref_mut().unwrap_or(&mut block_left);
         // A corrupt block should not hide annotations in independent blocks.
-        let result = seven.visit_block(source, block, optional, |index, entry, reader, _| {
+        let result = seven.visit_block(source, block, preview_cap, |index, entry, reader, _| {
             if should_stop() {
                 return Ok(false);
             }
@@ -1176,9 +1214,15 @@ impl<R: Read + Seek> Directory<R> {
                 break;
             }
             let legacy = legacy_zip_name(&member.name);
-            if let Ok(numbers) = self.read(&member.name, legacy.as_deref(), |size, reader| {
-                member.format.isbn_numbers(size, reader, limit)
-            }) {
+            let numbers = if member.format == Format::Epub {
+                self.metadata(&member.name, legacy.as_deref(), member.format, limit, true)
+                    .and_then(|v| serde_json::from_value(v).map_err(|e| Failure::Other(e.into())))
+            } else {
+                self.read(&member.name, legacy.as_deref(), |size, reader| {
+                    member.format.isbn_numbers(size, reader, limit)
+                })
+            };
+            if let Ok(numbers) = numbers {
                 found(member.row, numbers);
             }
         }
@@ -1210,17 +1254,41 @@ impl<R: Read + Seek> Directory<R> {
         &mut self,
         name: &str,
         legacy_name: Option<&str>,
+        process: impl FnMut(u64, &mut dyn Read) -> Extraction<T>,
+    ) -> Extraction<T> {
+        self.read_mode(name, legacy_name, false, process)
+    }
+
+    fn read_mode<T>(
+        &mut self,
+        name: &str,
+        legacy_name: Option<&str>,
+        optional: bool,
         mut process: impl FnMut(u64, &mut dyn Read) -> Extraction<T>,
     ) -> Extraction<T> {
         match self {
             Self::Zip(archive, decoded) => {
                 let index = zip_member_index(archive, decoded, name, legacy_name)
                     .ok_or(Failure::Missing)?;
-                let mut file = archive.by_index(index)?;
-                if file.is_dir() || file.is_symlink() {
-                    return Err(Failure::InvalidType);
+                let ppmd =
+                    archive.by_index_data(index)?.compression() == zip::CompressionMethod::PPMD;
+                let mut read = || {
+                    let mut file = archive.by_index(index)?;
+                    if file.is_dir() || file.is_symlink() {
+                        return Err(Failure::InvalidType);
+                    }
+                    process(file.size(), &mut file)
+                };
+                // Method 98 constructs a PPMd8 model inside by_index. Ordinary
+                // Deflate archives don't need a permit or a memory snapshot.
+                if ppmd {
+                    bounded_decoder(optional, |_| {
+                        LARGE_USED.set(true);
+                        read()
+                    })
+                } else {
+                    read()
                 }
-                process(file.size(), &mut file)
             }
             Self::SevenZip(source, archive) => archive.read(source, name, process),
         }
@@ -1317,7 +1385,7 @@ impl SevenZip {
                 break;
             }
             let mut epubs = Vec::new();
-            let _ = self.visit_block(source, *block, false, |index, entry, reader, large| {
+            let _ = self.visit_block(source, *block, None, |index, entry, reader, large| {
                 if cancelled() {
                     return Ok(false);
                 }
@@ -1439,7 +1507,7 @@ impl SevenZip {
         self.visit_block(
             source,
             block,
-            false,
+            None,
             |position, candidate, reader, _large| {
                 if position != index {
                     scanned = scanned.saturating_add(candidate.size);
@@ -1463,7 +1531,7 @@ impl SevenZip {
         &self,
         source: &mut (impl Read + Seek),
         block: usize,
-        optional: bool,
+        preview_cap: Option<usize>,
         mut visit: impl FnMut(
             usize,
             &sevenz_rust2::ArchiveEntry,
@@ -1491,7 +1559,8 @@ impl SevenZip {
                 visit(index, entry, reader, large)
             })
         };
-        let limit = initial_seven_zip_memory_kib();
+        let limit = initial_seven_zip_memory_kib().min(preview_cap.unwrap_or(usize::MAX));
+        let optional = preview_cap.is_some();
         match decode(limit, false) {
             Err(sevenz_rust2::Error::MaxMemLimited { .. }) => {
                 let result = {
@@ -1523,13 +1592,7 @@ impl SevenZip {
                         crate::standalone_catalogue::collect_unused_memory();
                         available = budget::available_kib();
                     }
-                    // A list may touch at most the ordinary preview budget,
-                    // even if the host can fit an entire 256 MiB model.
-                    let cap = if optional {
-                        available.min(limit)
-                    } else {
-                        available
-                    };
+                    let cap = available.min(preview_cap.unwrap_or(available));
                     let header_limit = if ppmd { LARGE_DECODER_KIB } else { cap };
                     let bytes = if cap == LARGE_DECODER_KIB {
                         u64::MAX
@@ -1647,6 +1710,31 @@ mod tests {
         let (created, hit) =
             with_ppmd7_budget(0, || Ppmd7Decoder::new(data.as_slice(), 8, 1 << 20));
         assert!(created.is_err() && hit);
+    }
+
+    #[test]
+    fn zip_ppmd_budget_stops_decode_and_releases_permit() {
+        let data: Vec<u8> = (0u32..40_000)
+            .flat_map(|i| i.wrapping_mul(123456789).to_le_bytes())
+            .collect();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "book.fb2",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::PPMD),
+            )
+            .unwrap();
+        writer.write_all(&data).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let decode = || {
+            let mut dir = Directory::open(Cursor::new(bytes.as_slice()), false).unwrap();
+            dir.read("book.fb2", None, |size, reader| {
+                book_metadata::bounded(size, data.len() as u64, reader)
+            })
+        };
+        let (failure, _) = ppmd_rust::with_ppmd_budget(16 * 1024, decode);
+        assert!(matches!(failure, Err(Failure::DecoderMemory { .. })));
+        assert_eq!(decode().unwrap(), data);
     }
 
     #[test]
@@ -1865,6 +1953,55 @@ mod tests {
     #[test]
     fn nested_epub_opds_preview() {
         check_nested_previews(true);
+    }
+
+    #[test]
+    fn zip_ppmd_releases_permit_before_nested_preview_and_isbn() {
+        let mut source = Directory::open(Cursor::new(nested_epubs()), true).unwrap();
+        let nested = source
+            .read("one.epub", None, |size, input| {
+                book_metadata::bounded(size, 65536, input)
+            })
+            .unwrap();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "one.epub",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::PPMD),
+            )
+            .unwrap();
+        writer.write_all(&nested).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let mut dir = Directory::open(Cursor::new(bytes), false).unwrap();
+        let mut staged = false;
+        visit_members(
+            &mut dir,
+            &[("one.epub", "epub")],
+            None,
+            &|| false,
+            |_, member| {
+                let PreviewMember::Epub(file) = member.unwrap() else {
+                    panic!("nested decoder still live")
+                };
+                let meta = book_metadata::read_epub(BufReader::new(file), false).unwrap();
+                assert_eq!(meta["isbns"], serde_json::json!(["9780306406157"]));
+                staged = true;
+            },
+        )
+        .unwrap();
+        assert!(staged);
+        let mut found = Vec::new();
+        dir.read_zip_isbns(
+            &[IsbnMember {
+                name: "one.epub".into(),
+                row: 0,
+                format: Format::Epub,
+            }],
+            65536,
+            &|| false,
+            &mut |_, values| found.extend(values),
+        );
+        assert_eq!(found, ["9780306406157"]);
     }
 
     #[test]

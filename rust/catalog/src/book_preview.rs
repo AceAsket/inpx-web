@@ -15,6 +15,7 @@ use crate::{book_source, fb2_prepare};
 
 mod cache;
 mod epub_cache;
+mod sidecar;
 pub use cache::{AnnotationCache, MissingCover, OpdsPreview, PagePreviewLimits};
 
 pub(crate) const EPUB_BYTES: u64 = 32 * 1024 * 1024;
@@ -25,6 +26,7 @@ const FB2_FIRST_READ: usize = 2048;
 
 struct Preview {
     data: Value,
+    sidecar: Option<sidecar::Source>,
     // Only a fully parsed FB2 description can rule out an embedded cover.
     no_cover: bool,
 }
@@ -83,7 +85,11 @@ fn preview(
     if let Some(member) = input.member {
         if ext == "epub" {
             let file = preview_epub(&input.path, input.file, &member)?;
-            return member_preview(ext, PreviewMember::Epub(file), cache);
+            return epub_cache::read(
+                BufReader::new(file),
+                cache,
+                Some((&input.path, &member, false)),
+            );
         }
         return read_member(&input.path, input.file, &member, |_, reader| {
             fb2(BufReader::with_capacity(FB2_FIRST_READ, reader))
@@ -105,15 +111,16 @@ fn member_preview(
     ext: &str,
     member: PreviewMember<'_>,
     cache: Option<&AnnotationCache>,
+    source: Option<(&std::path::Path, &str, bool)>,
 ) -> Result<Preview, Failure> {
     match member {
-        PreviewMember::Epub(file) => epub_cache::read(BufReader::new(file), cache),
+        PreviewMember::Epub(file) => epub_cache::read(BufReader::new(file), cache, source),
         PreviewMember::Stream(_, reader) if ext == "fb2" => {
             fb2(BufReader::with_capacity(FB2_FIRST_READ, reader))
         }
         PreviewMember::Stream(size, reader) => {
             let bytes = book_metadata::bounded(size, EPUB_BYTES, reader)?;
-            epub_cache::read(std::io::Cursor::new(bytes), cache)
+            epub_cache::read(std::io::Cursor::new(bytes), cache, None)
         }
     }
 }
@@ -135,6 +142,7 @@ fn epub_preview(data: Value) -> Preview {
     );
     Preview {
         data: result,
+        sidecar: None,
         no_cover: false,
     }
 }
@@ -184,6 +192,7 @@ fn preview_stops_early_but_reads_past_a_false_closing_tag() {
         let preview = member_preview(
             "fb2",
             PreviewMember::Stream(book.len() as u64, &mut reader),
+            None,
             None,
         )
         .unwrap();
@@ -290,6 +299,7 @@ fn parse_fb2(xml: &str) -> (Preview, bool) {
         return (
             Preview {
                 data: response("unavailable", ""),
+                sidecar: None,
                 no_cover: false,
             },
             false,
@@ -310,6 +320,7 @@ fn parse_fb2(xml: &str) -> (Preview, bool) {
     (
         Preview {
             data: result,
+            sidecar: None,
             no_cover: description_closed && !cover_image,
         },
         complete,
