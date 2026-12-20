@@ -1446,7 +1446,8 @@ impl SevenZip {
     }
 
     // Speculative header reads must never contend for LARGE_DECODER with
-    // the current book. On failure the ordinary open seeks back and retries.
+    // the current book. On fallback Archive::read_with_memory_limit seeks
+    // to the start before reading the signature, even on the same handle.
     pub(crate) fn preview_header(file: &File) -> Option<Self> {
         let password = Password::empty();
         let archive = Archive::read_with_memory_limit(
@@ -1831,6 +1832,51 @@ mod tests {
         .unwrap();
         BLOCK_LIMIT_KIB.set(old_limit);
         assert!(read);
+    }
+
+    #[test]
+    fn preview_retries_a_large_7z_header_on_the_same_file() -> crate::Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        // Two small FB2 files. Only the encoded header declares a 24 MiB
+        // LZMA dictionary, above the 16 MiB speculative limit.
+        let archive = STANDARD.decode(concat!(
+            "N3q8ryccAATX1P207wAAAAAAAAAhAAAAAAAAANMZvNbgAHMASF0AHhGJJjPZvDvmec9to3EqFkDfLoTPW1",
+            "56hzN+Db6/Lm5zhyfweQPZwGOKqNiGGETkHemCDuXmtJn9GWvbxEqYWQkCD7SguuEAAOAAcQBFXQAeEYkm",
+            "M9m8O+Z5z22jcSoWQN8uhM9bXnqHM34Nvr8ubnOHJ/B5A9nAY4qo2IYYR23zHFMGQNm5yhq4MgGWq1qe7V",
+            "d/L6AAAACBMweuMZy2iAf4hb54MfIctD/tUY3+FzzQhJqrp5szp0kBA0ZmDMw3jYGLmUSIKXnBvhuTxoTF",
+            "Ivkycj40CS2/1T4eQIQr56VSopN8E3ngABcGgJ0BCVIABwsBAAEjAwEBBV0AAIABDGIKAbSwrf8AAA=="
+        ))?;
+        assert!(matches!(
+            Archive::read_with_memory_limit(
+                &mut Cursor::new(&archive),
+                &Password::empty(),
+                LOW_MEMORY_SEVEN_ZIP_KIB
+            ),
+            Err(sevenz_rust2::Error::MaxMemLimited { .. })
+        ));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("books.7Z");
+        fs::write(&path, archive)?;
+        let mut file = File::open(&path)?;
+        let prepared = SevenZip::preview_header(&file);
+        assert!(prepared.is_none());
+        assert!(file.stream_position()? > 0);
+        let mut xml = String::new();
+        visit_preview_members_limited(
+            &path,
+            file,
+            prepared,
+            &[("two.fb2", "fb2")],
+            Some(&mut 0),
+            &|| false,
+            |_, result| {
+                if let Ok(PreviewMember::Stream(_, reader)) = result {
+                    reader.read_to_string(&mut xml).unwrap();
+                }
+            },
+        )?;
+        assert!(xml.contains("<annotation><p>two</p></annotation>"));
+        Ok(())
     }
 
     #[test]

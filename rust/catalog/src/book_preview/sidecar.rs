@@ -30,7 +30,11 @@ impl Source {
 pub(super) fn read(archive: &Path, member: &str) -> Option<Preview> {
     let root = archive.parent()?;
     let folder = archive.file_name()?.to_str()?;
-    if !folder.ends_with(".7z") || !member.ends_with(".epub") {
+    // Only the format check ignores case. Keep exact archive and member
+    // names for both the 7z lookup and the XML match below.
+    if !archive.extension()?.eq_ignore_ascii_case("7z")
+        || !Path::new(member).extension()?.eq_ignore_ascii_case("epub")
+    {
         return None;
     }
     let path = root.join("etc/annotations.7z");
@@ -107,6 +111,27 @@ fn extract(xml: &[u8], folder: &str, member: &str) -> Option<String> {
             return None;
         }
     }
+}
+
+#[test]
+fn uppercase_extensions_keep_exact_sidecar_names() -> crate::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    // A real annotations.7z with one XML entry named Books.7Z.
+    let data = STANDARD.decode(concat!(
+        "N3q8ryccAARxf8x8SgAAAAAAAAA+AAAAAAAAAEzxX/w8Zm9sZGVyIG5hbWU9IkJvb2tzLjdaIj48",
+        "ZmlsZSBuYW1lPSIxMjMuRVBVQiI+RnJvbSBzaWRlY2FyPC9maWxlPjwvZm9sZGVyPgEEBgABCUoA",
+        "BwsBAAEBAAxKAAgKAbUge3gAAAUBERMAQgBvAG8AawBzAC4ANwBaAAAAGQAVBgEAIAAAAAAA"
+    ))?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    std::fs::create_dir(root.join("etc"))?;
+    std::fs::write(root.join("etc/annotations.7z"), data)?;
+    let archive = root.join("Books.7Z");
+    let preview = read(&archive, "123.EPUB").expect("uppercase sidecar annotation");
+    assert_eq!(preview.data["annotation"], "From sidecar");
+    assert!(read(&archive, "124.EPUB").is_none());
+    assert!(read(&root.join("Other.7Z"), "123.EPUB").is_none());
+    Ok(())
 }
 
 #[test]
