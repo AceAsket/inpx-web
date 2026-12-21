@@ -119,6 +119,14 @@ async function testRustPrepackagingNeedsOnlyTheServerBinary() {
         });
         assert.equal(await fs.readFile(path.join(output, 'inpx-web'), 'utf8'), 'standalone server');
         assert.deepEqual((await fs.readdir(path.join(output, 'bin'))).sort(), ['LICENSE.quickjs', 'public.json']);
+        const readme = await fs.readFile(path.join(output, 'readme.html'), 'utf8');
+        const ids = [...readme.matchAll(/<h[1-6] id="([^"]+)"/g)].map(match => match[1]);
+        assert(ids.includes('оглавление'));
+        assert.equal(new Set(ids).size, ids.length, 'Duplicate README heading IDs');
+        for (const [, fragment] of readme.matchAll(/href="#([^"]+)"/g))
+            assert(ids.includes(decodeURIComponent(fragment)), 'Missing README target: ' + fragment);
+        const {repository, version} = require('../package.json');
+        assert(readme.includes(`href="https://github.com/${repository}/blob/v${version}/docs/openwrt.md"`));
     });
 }
 

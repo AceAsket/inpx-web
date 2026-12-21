@@ -3,6 +3,7 @@ const path = require('path');
 const yazl = require('yazl');
 
 const MarkdownIt = require('markdown-it');
+const {repository, version} = require('../package.json');
 const {fileName: authStateFile} = require('../server/core/RustAuthState');
 const {executableNames, rustProgramEntry, isWindows, experimentalTargets} = require('./release-archive');
 
@@ -126,10 +127,36 @@ async function build() {
     }
 
     // Добавляем README в релиз.
-    let readme = await fs.readFile(path.resolve(__dirname, '../README.md'), 'utf-8');
+    const readme = await fs.readFile(path.resolve(__dirname, '../README.md'), 'utf-8');
     const converter = new MarkdownIt({html: true, linkify: true});
+    // Match the GitHub anchors used by the README's plain-text headings.
+    converter.renderer.rules.heading_open = (tokens, i, options, env, renderer) => {
+        const id = tokens[i + 1].content.toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu, '').replace(/ /g, '-');
+        tokens[i].attrSet('id', id);
+        return renderer.renderToken(tokens, i, options);
+    };
+    // The release ZIP contains readme.html, but not the documentation tree.
+    converter.renderer.rules.link_open = (tokens, i, options, env, renderer) => {
+        const href = tokens[i].attrGet('href');
+        if (href.startsWith('./')) tokens[i].attrSet('href', `https://github.com/${repository}/blob/v${version}/${href.slice(2)}`);
+        return renderer.renderToken(tokens, i, options);
+    };
     const rendered = converter.render(readme);
-    const document = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>INPX Web</title></head><body>${rendered}</body></html>\n`;
+    const document = `<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>INPX Web</title>
+<style>
+body { max-width: 64rem; margin: auto; padding: 1rem; font: 1rem/1.55 system-ui, sans-serif; overflow-wrap: anywhere; }
+img { max-width: 100%; height: auto; }
+table, pre { display: block; overflow-x: auto; }
+th, td { padding: .3rem .6rem; text-align: left; }
+#оглавление + ul { list-style: none; padding: 0; }
+#оглавление + ul li { margin-block: .6rem; }
+#оглавление + ul a { display: inline-block; max-width: 100%; }
+</style>
+</head><body>${rendered}</body></html>\n`;
     await fs.writeFile(`${outDir}/readme.html`, document);
 
     const zipFile = `${tmpDir}/public.zip`;
