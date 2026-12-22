@@ -50,6 +50,50 @@ fn names(
 }
 
 #[test]
+fn editions_follow_profile_and_exclude_other_volumes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sources = [source(
+        root.path(),
+        "main",
+        concat!(
+            "Лев:|sf:|Мир и время|Том|1|1|100|11|0|fb2|2024-01-01|ru|4|лес\n",
+            "Лев:|det:|Мир и время|Том|1|2|200|12|0|epub|2023-01-01|en|2|\n",
+            "Лев:|sf:|Мир и время|Том|2|3|300|13|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:Анна:|sf:|Мир и время|Том|1|4|400|14|0|pdf|2024-01-01|ru|4|\n",
+        ),
+    )?];
+    let cat = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
+    let all = cat.browser_books(json!({"del":0}).as_object().unwrap())?;
+    let hidden = cat.browser_books(json!({"del":0,"hideCopies":true}).as_object().unwrap())?;
+    assert_eq!(
+        hidden["totalFound"], 3,
+        "different volumes and co-authors stay visible"
+    );
+    let get = |id: &str| {
+        all["found"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["libid"] == id)
+            .unwrap()["_uid"]
+            .as_str()
+            .unwrap()
+    };
+    let sf = GenreFilter::from_input(&json!({"mode":"allow","genres":["sf"]}), false)?;
+    let editions = cat.editions(get("11"), &GenreFilter::none())?;
+    assert_eq!(editions["items"].as_array().unwrap().len(), 2, "{editions}");
+    assert_eq!(
+        cat.editions(get("11"), &sf)?["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(cat.editions(get("12"), &sf).is_err());
+    Ok(())
+}
+
+#[test]
 fn indexed_counts_pages_and_title_books_match_record_checks() -> Result<()> {
     let root = tempfile::tempdir()?;
     let sources = [

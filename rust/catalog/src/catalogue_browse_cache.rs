@@ -14,9 +14,9 @@ use crate::lookup_discovery::SelectedBooks;
 use crate::standalone_catalogue::Catalogue;
 
 // The version covers ranking, physical copy selection, directory responses, and binary layout.
-pub(crate) const FILE: &str = "browser-catalogue-v2.bin";
+pub(crate) const FILE: &str = "browser-catalogue-v3.bin";
 const LEGACY_FILE: &str = "browser-catalogue-v1.cache";
-const MAGIC: &[u8; 4] = b"BCV2";
+const MAGIC: &[u8; 4] = b"BCV3";
 const HEADER_LEN: u64 = 4 + 32 + 32 + 8;
 
 #[derive(Default, Deserialize, Serialize)]
@@ -663,6 +663,7 @@ impl PreparedBrowse {
         file.as_file().sync_all()?;
         file.persist(directory.join(FILE))?;
         let _ = std::fs::remove_file(directory.join(LEGACY_FILE));
+        let _ = std::fs::remove_file(directory.join("browser-catalogue-v2.bin"));
         Ok(())
     }
 }
@@ -683,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v1_cache_without_v2_is_a_quiet_miss() -> Result<()> {
+    fn legacy_cache_without_current_version_is_a_quiet_miss() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let json = serde_json::to_vec(&browse_fixture())?;
         let mut bytes = Sha256::digest(&json).to_vec();

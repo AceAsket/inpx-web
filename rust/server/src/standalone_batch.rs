@@ -15,7 +15,8 @@ use super::{State, delivery::Queue};
 use crate::http::{Body, error};
 use crate::request_access::Admission;
 use crate::standalone_access::BrowserProfileRequest;
-use crate::standalone_download::{self, Prepared, load_book};
+use crate::standalone_download::{self, Prepared, load_row};
+use std::io::{BufWriter, Write};
 
 const LIFE: Duration = Duration::from_secs(15 * 60);
 const FULL: &str = "Кэш пакетных ZIP заполнен. Повторите через 15 минут.";
@@ -28,6 +29,7 @@ pub(super) struct Downloads {
 }
 
 struct Ticket {
+    inpx: bool,
     workspace: Option<tempfile::TempDir>,
     owner: String,
     path: PathBuf,
@@ -125,14 +127,25 @@ impl Downloads {
         std::fs::create_dir_all(directory)?;
         let token = super::delivery::random_id()?;
         let path = directory.join(format!("batch-{token}.zip"));
-        let mut archive = Batch::open(path.clone(), limits, output_budget)?;
+        let inpx = selection["inpx"] == true;
+        let staging = inpx.then(|| tempfile::tempdir_in(directory)).transpose()?;
+        let mut lines = staging
+            .as_ref()
+            .map(|dir| std::fs::File::create_new(dir.path().join("books.inp")).map(BufWriter::new))
+            .transpose()?;
+        let inner = staging
+            .as_ref()
+            .map_or_else(|| path.clone(), |dir| dir.path().join("books.zip"));
+        let mut archive = Batch::open(inner, limits, output_budget)?;
+        let mut index_bytes = 0u64;
         let mut names = HashSet::new();
         task.progress("Подготовка ZIP", 0, uids.len());
         notify(0, uids.len());
         for (index, uid) in uids.iter().enumerate() {
             let mut add = || -> Result<()> {
-                let book =
-                    load_book(&state.index.catalogue, uid)?.ok_or("Книга не найдена в каталоге")?;
+                let row =
+                    load_row(&state.index.catalogue, uid)?.ok_or("Книга не найдена в каталоге")?;
+                let book: inpx_catalog::book_delivery::Book = serde_json::from_value(row.clone())?;
                 if !restriction.allows_book_genres(&book.genre) {
                     return Err(RESTRICTED_BOOK_ERROR.into());
                 }
@@ -140,6 +153,21 @@ impl Downloads {
                     .downloads
                     .raw_book(&book, &state.index.sources())
                     .map_err(super::delivery::book_error)?;
+                if let Some(lines) = &mut lines {
+                    let stem = (index + 1).to_string();
+                    let name = format!(
+                        "{stem}.{}",
+                        book.extension().ok_or("Неверный формат книги")?
+                    );
+                    let line = book_batch::shelf_line(&row, &stem, file.metadata()?.len())?;
+                    index_bytes += line.len() as u64;
+                    if index_bytes > 512 << 20 {
+                        return Err("Индекс полки превышает 512 МиБ".into());
+                    }
+                    archive.add_file(&file, name)?;
+                    lines.write_all(line.as_bytes())?;
+                    return Ok(());
+                }
                 let name =
                     book_batch::entry_name(&book, &state.downloads.template(), index, &mut names)?;
                 archive.add_file(&file, name)
@@ -153,8 +181,15 @@ impl Downloads {
             task.progress("Подготовка ZIP", index + 1, uids.len());
             notify(index + 1, uids.len());
         }
-        let bytes = archive.finish()?;
+        let bytes = if let (Some(dir), Some(mut lines)) = (&staging, lines) {
+            lines.flush()?;
+            drop(lines);
+            archive.finish_shelf(path.clone(), &dir.path().join("books.inp"), output_budget)?
+        } else {
+            archive.finish()?
+        };
         let ticket = Arc::new(Ticket {
+            inpx,
             workspace,
             owner: owner.into(),
             path,
@@ -236,7 +271,11 @@ impl Downloads {
         );
         headers.insert(
             header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment; filename=\"books.zip\""),
+            HeaderValue::from_static(if ticket.inpx {
+                "attachment; filename=\"shelf.inpx.zip\""
+            } else {
+                "attachment; filename=\"books.zip\""
+            }),
         );
         headers.insert(
             header::CACHE_CONTROL,

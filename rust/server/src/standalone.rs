@@ -77,6 +77,8 @@ mod reader_http;
 pub(crate) mod remote;
 #[path = "standalone_resources.rs"]
 pub(crate) mod resources;
+#[path = "standalone_reviews.rs"]
+mod reviews;
 #[path = "standalone_runtime.rs"]
 mod runtime;
 #[path = "standalone_settings.rs"]

@@ -774,6 +774,35 @@ impl Catalogue {
         Ok(plan)
     }
 
+    pub fn editions(&self, uid: &str, restriction: &GenreFilter) -> Result<Value> {
+        let current = self
+            .browser_book(uid)?
+            .filter(|b| restriction.allows_book_value(b))
+            .ok_or("Книга недоступна")?;
+        let title = current["title"].as_str().unwrap_or_default().trim();
+        let author = current["author"].as_str().unwrap_or_default().trim();
+        if title.is_empty() || author.is_empty() {
+            return Ok(json!({"items":[]}));
+        }
+        let query = json!({"title":format!("={title}"), "del":0, "limit":1000});
+        let (rows, total) = self.browser_book_page(query.as_object().unwrap(), restriction)?;
+        let key = crate::catalog_query::merged_key(
+            current.as_object().ok_or("Некорректная запись книги")?,
+        );
+        let items: Vec<_> = rows
+            .into_iter()
+            .filter(|row| crate::catalog_query::merged_key(row) == key)
+            .map(|row| {
+                json!({
+                    "uid":row["_uid"], "ext":row["ext"], "lang":row["lang"], "size":row["size"],
+                    "source":row.get("sourceName").or_else(||row.get("sourceId")),
+                    "date":row["date"], "series":row["series"], "libid":row["libid"]
+                })
+            })
+            .collect();
+        Ok(json!({"items":items, "limited":total>1000}))
+    }
+
     pub fn browser_books(&self, query: &Map<String, Value>) -> Result<Value> {
         self.browser_books_restricted(query, &GenreFilter::none())
     }

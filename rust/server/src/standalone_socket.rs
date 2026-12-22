@@ -513,6 +513,26 @@ impl Socket {
                     .author(state, text(&request, "author"), id)
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
+            "get-editions" => {
+                let result = {
+                    let catalogue = state.index.catalogue.read().expect("open catalogue");
+                    catalogue
+                        .as_ref()
+                        .ok_or_else(|| "Каталог недоступен".into())
+                        .and_then(|cat| cat.editions(text(&request, "bookUid"), &restriction))
+                };
+                match result {
+                    Ok(items) => state
+                        .access
+                        .with_profile(profile_request, |store, owner, stamp| {
+                            store.edition_progress(owner, stamp, &items)
+                        })
+                        .unwrap_or(items),
+                    Err(e) => fault(&e.to_string()),
+                }
+            }
+            "external-reviews" => super::reviews::lookup(state, &request, &restriction)
+                .unwrap_or_else(|e| fault(&e.to_string())),
             "get-book-reviews" => state
                 .exchange
                 .reviews(state, text(&request, "bookUid"), &restriction)

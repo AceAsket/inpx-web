@@ -228,6 +228,20 @@ impl ReaderState {
         self.request_with_book(owner, expected, uid, patch, None)
     }
 
+    pub fn edition_progress(&self, owner: &str, stamp: &str, editions: &Value) -> Result<Value> {
+        let snapshot = self.snapshot(stamp)?;
+        let user = transfer::user(&snapshot.data, owner)?;
+        let mut result = editions.clone();
+        for book in result["items"].as_array_mut().into_iter().flatten() {
+            if let Some(uid) = book["uid"].as_str()
+                && let Some(percent) = user["readerProgress"][uid]["percent"].as_f64()
+            {
+                book["percent"] = percent.into();
+            }
+        }
+        Ok(result)
+    }
+
     pub fn request_with_book(
         &self,
         owner: &str,

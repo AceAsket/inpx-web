@@ -1847,7 +1847,9 @@
             @note="openNoteForSelection"
             @copy="copyCurrentSelection"
             @bookmark="bookmarkCurrentSelection"
+            @lookup="openSelectionLookup"
         />
+        <SelectionLookup v-if="selectionLookup" :lookup="selectionLookup" @close="selectionLookup = null" @jump="jumpToMention" />
 
         <ReaderFootnotePopup
             ref="footnote"
@@ -1873,6 +1875,8 @@ import he from 'he';
 import ReaderAudio from './ReaderAudio.vue';
 import ReaderBrowserSpeech from './ReaderBrowserSpeech.vue';
 import ReaderSelectionToolbar from './ReaderSelectionToolbar.vue';
+import SelectionLookup from './SelectionLookup.vue';
+import {earlierMentions} from './selectionLookup';
 import ReaderFootnotePopup from './ReaderFootnotePopup.vue';
 import {goalClock} from './readingGoalClock';
 import readerPreferencesStorage from './readerPreferencesStorage';
@@ -1886,6 +1890,7 @@ import * as readerSpeechUtils from './readerSpeechUtils';
 import {
     HIGHLIGHT_COLORS,
     applyHighlightsToHtml,
+    collectHighlightTextMap,
     isReaderHighlight,
     computePagedHighlightBaseOffsets,
     extractHighlightPlainText,
@@ -1930,6 +1935,7 @@ const componentOptions = {
         ReaderAudio,
         ReaderBrowserSpeech,
         ReaderSelectionToolbar,
+        SelectionLookup,
         ReaderFootnotePopup,
     },
     watch: {
@@ -2068,6 +2074,7 @@ class Reader {
         length: 0,
     };
     bookmarkColorFilter = '';
+    selectionLookup = null;
     selectionToolbar = {
         visible: false,
         x: 0,
@@ -9430,7 +9437,7 @@ class Reader {
     }
 
     handleGlobalKeydown(event) {
-        if (!event)
+        if (!event || this.selectionLookup)
             return;
 
         const target = event.target;
@@ -10215,6 +10222,40 @@ class Reader {
             textOffset: anchor.textOffset,
             length: anchor.length,
         };
+    }
+
+    openSelectionLookup(mode) {
+        const {text, textOffset} = this.selectionToolbar;
+        this.clearBrowserSelection();
+        if (!text) return;
+        const lookup = {mode, text, items:[], bookUid:this.bookUid};
+        if (mode === 'mentions') {
+            try {
+                const content = this.isPagedMode ? this.getPagedHighlightState().docText
+                    : collectHighlightTextMap(this.$refs.readerHtml).text;
+                lookup.items = earlierMentions(content, text, textOffset);
+            } catch (e) { lookup.error = e.message; }
+        }
+        this.selectionLookup = lookup;
+    }
+
+    jumpToMention(textOffset) {
+        const current = this.selectionLookup;
+        this.selectionLookup = null;
+        if (current?.bookUid !== this.bookUid) return;
+        const point = this.captureReaderNoteReturnPoint();
+        if (this.isPagedMode) {
+            this.jumpToBookmark({textOffset});
+        } else {
+            const target = collectHighlightTextMap(this.$refs.readerHtml).charMap[textOffset];
+            if (!target) return;
+            const range = document.createRange();
+            range.setStart(target.node, target.rawIndex);
+            range.setEnd(target.node, target.rawIndex + 1);
+            const scroller = this.$refs.scroller;
+            scroller.scrollTop += range.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientHeight / 3;
+        }
+        this.readerNoteReturnPoint = point;
     }
 
     clearBrowserSelection() {

@@ -239,7 +239,7 @@ impl<R: Read + Seek> Archive<R> {
                 if row.last() == Some(&b'\r') {
                     row.pop();
                 }
-                let mut record = record::parse(&String::from_utf8_lossy(&row), &columns, &folder);
+                let mut record = record::parse(&decode_line(&row), &columns, &folder);
                 if self.libid_from_file
                     && let Some(file) = record.get("file")
                 {
@@ -251,6 +251,23 @@ impl<R: Read + Seek> Archive<R> {
         }
         Ok(count)
     }
+}
+
+fn decode_line(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.into();
+    }
+    // Avoid reinterpreting a truncated UTF-8 character as a Russian title.
+    if bytes
+        .windows(2)
+        .any(|pair| pair.iter().all(|b| matches!(b, 0xc0..=0xff | 0xa8 | 0xb8)))
+        && !matches!(bytes, [.., 0xf0..=0xf4, 0x80..=0xbf, 0x80..=0xbf])
+    {
+        return encoding_rs::WINDOWS_1251
+            .decode_without_bom_handling(bytes)
+            .0;
+    }
+    String::from_utf8_lossy(bytes)
 }
 
 fn read_info<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> String {
@@ -265,7 +282,5 @@ fn read_info<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> String {
     if entry.take(MAX_INFO + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_INFO {
         return String::new();
     }
-    String::from_utf8_lossy(&bytes)
-        .trim_matches(js_whitespace)
-        .into()
+    decode_line(&bytes).trim_matches(js_whitespace).into()
 }

@@ -47,6 +47,7 @@
                         >
                             <q-tab v-if="fb2.length || detailsLoading" name="fb2" label="Сведения FB2" />
                             <q-tab name="inpx" label="Данные книги" />
+                            <q-tab v-if="bookUid" name="editions" label="Издания" />
                             <q-tab v-if="contents.length" name="contents" label="Содержание" />
                             <q-tab v-if="hasAuthorTab" name="author" :label="authorTabLabel" />
                             <q-tab name="reviews" label="Отзывы и оценки" />
@@ -81,7 +82,9 @@
                             </section>
                         </template>
 
+                        <BookSources v-else-if="selectedTab === 'editions' && bookUid" :key="bookUid" :uid="bookUid" editions @open="openEdition" />
                         <template v-else-if="selectedTab == 'reviews'">
+                            <BookSources v-if="bookUid" :key="bookUid" :uid="bookUid" />
                             <div class="reviews-block q-pa-sm" aria-live="polite" :aria-busy="reviewsLoading">
                                 <div v-if="reviewsLoading" class="column q-gutter-sm">
                                     <LoadingState v-if="!reviewsProgress.length" label="Загружаем отзывы и оценки" detail="Проверяем материалы библиотеки." />
@@ -90,7 +93,7 @@
                                 <div v-else-if="reviewsError" role="alert">{{ reviewsError }} <q-btn flat no-caps label="Повторить" @click="loadReviews" /></div>
                                 <template v-else>
                                     <p v-if="libraryRating">Оценка читателей: {{ libraryRating.value.toFixed(2) }}/5 · голосов: {{ libraryRating.count }}</p>
-                                    <p v-if="!reviews.length">Отзывов пока нет.</p>
+                                    <p v-if="!reviews.length">В библиотеке пока нет отзывов.</p>
                                     <div v-for="(review, index) in reviews" :key="index" class="review-card q-mb-md">
                                         <div class="review-head"><div class="review-author">{{ review.name }}</div><div v-if="review.time" class="review-time">{{ review.time }}</div></div>
                                         <div class="review-text">{{ review.text }}</div>
@@ -275,6 +278,7 @@ import vueComponent from '../../vueComponent.js';
 import DialogSurface from '../../share/DialogSurface.vue';
 import BookImageDialog from '../../share/BookImageDialog.vue';
 import BookCover from '../../Library/BookCover.vue';
+import BookSources from './BookSources.vue';
 import {ebookReaderUrl} from '../../Library/libraryModel';
 import LoadingState from '../../share/LoadingState.vue';
 import Fb2Parser from '../../../../server/core/fb2/Fb2Parser';
@@ -285,6 +289,7 @@ const _ = {cloneDeep};
 
 const componentOptions = {
     components: {
+        BookSources,
         BookImageDialog,
         DialogSurface,
         BookCover,
@@ -1033,6 +1038,11 @@ class BookInfoDialog {
 
         this.coverError = true;
         this.coverSrc = '';
+    }
+
+    openEdition(bookUid) {
+        if (!this.embedded) this.dialogVisible = false;
+        this.$router.push({path:'/book', query:{bookUid}});
     }
 
     emitNavigate(type, value) {

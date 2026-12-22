@@ -245,38 +245,31 @@ impl Filter {
     }
 }
 
-pub(crate) fn title_copy_key(title: &str, author: &str) -> Option<String> {
+pub(crate) fn title_copy_key(title: &str, author: &str, volume: f64) -> Option<String> {
     let title = normalize_key(title);
     if title.is_empty() {
         return None;
     }
     let author = normalize_key(author);
-    let mut key = String::with_capacity(author.len() + title.len() + "copy-title:".len());
-    key.push_str("copy");
-    let mut separator = ':';
-    for name in author.split([';', ',', '\n']) {
-        let mut parts = name.split(js_whitespace).filter(|part| !part.is_empty());
-        if let Some(first) = parts.next() {
-            key.push(separator);
-            key.push_str(first);
-            if let Some(last) = parts.next() {
-                key.push(' ');
-                key.push_str(last);
-            }
-            separator = '|';
-        }
+    if author.is_empty() {
+        return None;
     }
-    if separator == ':' {
-        key.push_str("-title");
-    }
-    key.push(separator);
-    key.push_str(&title);
-    Some(key)
+    // Include all coauthors and the volume. Length-prefix the author to keep
+    // punctuation in author and title data from changing group boundaries.
+    Some(format!("copy:{volume}:{}:{author}{title}", author.len()))
 }
 
 pub(crate) fn merged_key(row: &Record) -> String {
-    if let Some(key) = title_copy_key(field(row, "title"), field(row, "author")) {
+    let volume = row.get("serno").and_then(Value::as_f64).unwrap_or_default();
+    if let Some(key) = title_copy_key(field(row, "title"), field(row, "author"), volume) {
         return key;
+    }
+    if let Some(uid) = row
+        .get("_uid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("uid:{uid}");
     }
     let libid = field(row, "libid");
     let file = field(row, "file");
@@ -297,10 +290,12 @@ pub(crate) fn merged_key_from_record(record: &[u8]) -> crate::Result<String> {
         title: Cow<'a, str>,
         #[serde(default, borrow)]
         author: Cow<'a, str>,
+        #[serde(default)]
+        serno: f64,
     }
 
     if let Ok(names) = serde_json::from_slice::<Names>(record)
-        && let Some(key) = title_copy_key(&names.title, &names.author)
+        && let Some(key) = title_copy_key(&names.title, &names.author, names.serno)
     {
         return Ok(key);
     }

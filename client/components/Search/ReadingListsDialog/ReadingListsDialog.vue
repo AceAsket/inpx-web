@@ -17,6 +17,8 @@
         </template>
 
         <div class="dialog-box">
+            <q-btn outline no-caps dense class="q-mb-sm" icon="la la-book-reader" label="Подборки и история чтения" @click="collectionVisible = true" />
+            <CollectionImport v-if="collectionVisible" @close="collectionVisible = false" @saved="onCollectionSaved" />
             <input
                 ref="importInput"
                 type="file"
@@ -112,6 +114,7 @@
 
                     <div class="list-actions">
                         <q-btn outline dense no-caps padding="6px 12px" icon="la la-download" label="ZIP" :loading="batchListId === item.id" :disable="!!batchListId" @click="downloadList(item)" />
+                        <q-btn outline dense no-caps padding="6px 12px" label="INPX" title="Скачать полку как библиотеку с архивом книг" :disable="!!batchListId" @click="downloadList(item, true)" />
                         <q-btn
                             flat
                             dense
@@ -219,12 +222,14 @@ import {readable} from '../../Library/libraryModel.js';
 
 import Dialog from '../../share/Dialog.vue';
 import ShareLinkDialog from '../../Library/ShareLinkDialog.vue';
+import CollectionImport from './CollectionImport.vue';
 
 const componentOptions = {
     emits: ['update:modelValue', 'shelves-changed'],
     components: {
         Dialog,
         ShareLinkDialog,
+        CollectionImport,
     },
     watch: {
         modelValue(newValue) {
@@ -253,6 +258,7 @@ class ReadingListsDialog {
     loading = false;
     lists = [];
     batchListId = '';
+    collectionVisible = false;
     newListName = '';
     newListVisibility = 'private';
     expandedLists = {};
@@ -434,9 +440,9 @@ class ReadingListsDialog {
         }
     }
 
-    async downloadList(item) {
+    async downloadList(item, inpx = false) {
         this.batchListId = item.id;
-        try { await this.api.downloadBatch({listId: item.id}); }
+        try { await this.api.downloadBatch({listId: item.id, inpx}); }
         catch (error) { this.$root.stdDialog.alert(error.message, 'Ошибка'); }
         finally { this.batchListId = ''; }
     }
@@ -678,6 +684,12 @@ class ReadingListsDialog {
 
         input.value = '';
         input.click();
+    }
+
+    async onCollectionSaved(result) {
+        this.$emit('shelves-changed');
+        await this.loadLists();
+        this.$root.notify.success(`Добавлено полок: ${result.importedLists}, записей: ${result.importedBooks}`);
     }
 
     async onImportSelected(event) {

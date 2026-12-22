@@ -20,7 +20,7 @@ const readJson = async file=>JSON.parse(await fs.readFile(file,'utf8'));
 const bytes = async response=>Buffer.from(await response.arrayBuffer());
 
 function checkedBrowseCache(content) {
-    assert.equal(content.toString('ascii', 0, 4), 'BCV2');
+    assert.equal(content.toString('ascii', 0, 4), 'BCV3');
     const isbnOffset = Number(content.readBigUInt64LE(68));
     assert(isbnOffset > 76 && isbnOffset < content.length);
     const sha = bytes => createHash('sha256').update(bytes).digest();
@@ -1919,7 +1919,7 @@ async function verifyIndexRefresh(binary, root) {
     const archive = join(library,'smoke.inpx');
     const filter = join(root,'filter.json');
     const metadata = ()=>readJson(join(data,'db','catalogue.json'));
-    const cache = join(data,'db','browser-catalogue-v2.bin');
+    const cache = join(data,'db','browser-catalogue-v3.bin');
     async function prepared() {
         const content = await fs.readFile(cache);
         const snapshot = checkedBrowseCache(content);
@@ -2162,7 +2162,7 @@ async function verifyTwoLibraries(binary, root) {
     await bundle(web);
     const args = ['--standalone', '--host=127.0.0.1', '--data-dir=' + join(root, 'data'),
         '--config=' + join(root, 'config.json'), '--web-bundle=' + web, '--admin-password=' + libraries.password];
-    const cache = join(root, 'data', 'db', 'browser-catalogue-v2.bin');
+    const cache = join(root, 'data', 'db', 'browser-catalogue-v3.bin');
     const legacyCache = join(root, 'data', 'db', 'browser-catalogue-v1.cache');
     for (const phase of ['index', 'restart', 'upgrade', 'repair']) {
         if (phase === 'upgrade') {
@@ -2191,7 +2191,7 @@ async function verifyTwoLibraries(binary, root) {
 
 async function verifyLanguageCatalogue(binary, root) {
     const library = join(root,'library'), config = join(root,'config.json'), web = join(root,'web.json');
-    const data = join(root,'data'), cache = join(data,'db','browser-catalogue-v2.bin');
+    const data = join(root,'data'), cache = join(data,'db','browser-catalogue-v3.bin');
     await createFixture(library);
     await bundle(web);
     const archive = join(library,'smoke.inpx');

@@ -388,7 +388,11 @@ impl Exchange {
     }
 }
 
-fn allowed_book(state: &State, uid: &str, restriction: &GenreFilter) -> Result<Option<Book>> {
+pub(super) fn allowed_book(
+    state: &State,
+    uid: &str,
+    restriction: &GenreFilter,
+) -> Result<Option<Book>> {
     let book = load_book(&state.index.catalogue, uid)?;
     if book
         .as_ref()

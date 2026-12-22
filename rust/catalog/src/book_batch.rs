@@ -175,6 +175,78 @@ impl Batch {
         self.published = true;
         Ok(bytes)
     }
+
+    /// Assemble a portable shelf after the inner archive has been finalized.
+    pub fn finish_shelf(self, path: PathBuf, lines: &Path, budget: u64) -> Result<u64> {
+        let books = self.path.clone();
+        let limits = self.limits;
+        self.finish()?;
+        let index = books.with_extension("inpx");
+        let mut zip = ZipWriter::new(File::create_new(&index)?);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, value) in [
+            ("version.info", "1.0"),
+            ("collection.info", "Полка INPX Web"),
+            (
+                "structure.info",
+                "AUTHOR;GENRE;TITLE;SERIES;SERNO;FILE;SIZE;LIBID;DEL;EXT;DATE;LANG;LIBRATE;KEYWORDS;FOLDER",
+            ),
+        ] {
+            zip.start_file(name, options)?;
+            zip.write_all(value.as_bytes())?;
+        }
+        zip.start_file("books.inp", options)?;
+        io::copy(&mut File::open(lines)?, &mut zip)?;
+        zip.finish()?;
+        let mut bundle = Self::open(
+            path,
+            BatchLimits {
+                input_bytes: limits.output_bytes,
+                ..limits
+            },
+            budget,
+        )?;
+        bundle.add_file(&books, "books.zip".into())?;
+        bundle.add_file(&index, "shelf.inpx".into())?;
+        bundle.finish()
+    }
+}
+
+pub fn shelf_line(book: &serde_json::Value, stem: &str, size: u64) -> Result<String> {
+    let field = |key: &str| match &book[key] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    let author = field("author")
+        .split(',')
+        .map(|a| a.trim().replace(' ', ","))
+        .collect::<Vec<_>>()
+        .join(":");
+    let mut line = [
+        author,
+        field("genre").replace(',', ":"),
+        field("title"),
+        field("series"),
+        field("serno"),
+        stem.into(),
+        size.to_string(),
+        field("libid"),
+        "0".into(),
+        field("ext"),
+        field("date"),
+        field("lang"),
+        field("librate"),
+        field("keywords"),
+        "books.zip".into(),
+    ]
+    .map(|v| v.replace(['\r', '\n', '\x04', '\0'], " "))
+    .join("\x04");
+    line.push_str("\r\n");
+    if line.len() > 1024 * 1024 {
+        return Err("Слишком длинная запись INPX".into());
+    }
+    Ok(line)
 }
 
 pub fn entry_name(
@@ -332,6 +404,46 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shelf_reopens_with_index_and_exact_book_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("input");
+        fs::write(&source, b"book")?;
+        let path = dir.path().join("shelf.zip");
+        let lines = dir.path().join("books.inp");
+        let meta = serde_json::json!({"author":"Иванов Иван,Петров Пётр", "genre":"sf,det",
+            "title":"Река\x04 и море\n", "lang":"ru", "ext":"fb2", "libid":"101"});
+        fs::write(&lines, shelf_line(&meta, "1", 4)?)?;
+        let mut archive = Batch::open(dir.path().join("books.zip"), BatchLimits::STANDARD, 65536)?;
+        archive.add_file(&source, "1.fb2".into())?;
+        archive.finish_shelf(path.clone(), &lines, 65536)?;
+        let mut bundle = zip::ZipArchive::new(File::open(path)?)?;
+        let mut read = |name: &str| -> Result<_> {
+            let mut out = Vec::new();
+            bundle.by_name(name)?.read_to_end(&mut out)?;
+            Ok(io::Cursor::new(out))
+        };
+        let mut index = inpx_reader::Archive::open(read("shelf.inpx")?)?;
+        let mut books = zip::ZipArchive::new(read("books.zip")?)?;
+        let count = index.records(|row| {
+            assert_eq!(row["author"], meta["author"]);
+            assert_eq!(row["genre"], meta["genre"]);
+            assert_eq!(row["folder"], "books.zip");
+            assert_eq!(row["lang"], "ru");
+            let name = format!(
+                "{}.{}",
+                row["file"].as_str().unwrap(),
+                row["ext"].as_str().unwrap()
+            );
+            let mut content = String::new();
+            books.by_name(&name).unwrap().read_to_string(&mut content)?;
+            assert_eq!(content, "book");
+            Ok(())
+        })?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
 
     #[test]
     fn archive_limits_follow_the_selected_profile() -> Result<()> {

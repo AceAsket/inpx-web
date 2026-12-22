@@ -1092,7 +1092,7 @@ class Api {
     async downloadBatch(selection, onProgress) {
         const result = await this.request({action: 'prepare-batch-download', selection, wantProgress:!!onProgress}, 600, {onProgress});
         const link = document.createElement('a');
-        link.href = result.url; link.download = 'books.zip'; document.body.appendChild(link); link.click(); link.remove();
+        link.href = result.url; link.download = selection.inpx ? 'shelf.inpx.zip' : 'books.zip'; document.body.appendChild(link); link.click(); link.remove();
         return result;
     }
 

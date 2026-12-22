@@ -721,7 +721,7 @@ struct SearchRow<'a> {
 
 impl SearchRow<'_> {
     fn merged_key(&self, record: &[u8]) -> Result<String> {
-        match title_copy_key(&self.title, &self.author) {
+        match title_copy_key(&self.title, &self.author, self.serno) {
             Some(key) => Ok(key),
             None => Ok(merged_key(&serde_json::from_slice(record)?)),
         }

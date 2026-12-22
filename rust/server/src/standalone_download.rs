@@ -1278,7 +1278,10 @@ pub(super) fn load_book(
         .transpose()
 }
 
-fn load_row(catalogue: &RwLock<Option<Catalogue>>, uid: &str) -> CatalogueResult<Option<Value>> {
+pub(super) fn load_row(
+    catalogue: &RwLock<Option<Catalogue>>,
+    uid: &str,
+) -> CatalogueResult<Option<Value>> {
     let catalogue = catalogue.read().expect("open catalogue");
     catalogue
         .as_ref()

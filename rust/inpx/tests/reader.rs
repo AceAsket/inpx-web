@@ -100,6 +100,29 @@ fn keeps_archive_order_custom_fields_and_record_ids() {
 }
 
 #[test]
+fn legacy_cyrillic_and_utf8_produce_the_same_identity() {
+    let line = "Иванов,Иван:\x04sf:\x04Книга для проверки\x04books-2.zip\r\n";
+    let (legacy, _, _) = encoding_rs::WINDOWS_1251.encode(line);
+    let mut archive = Archive::open(index(&[
+        ("structure.info", b"AUTHOR;GENRE;TITLE;FOLDER"),
+        ("a.inp", &legacy),
+        ("b.inp", line.as_bytes()),
+    ]))
+    .unwrap();
+    let mut ids = vec![];
+    archive
+        .records(|row| {
+            assert_eq!(row["title"], "Книга для проверки");
+            assert_eq!(row["author"], "Иванов Иван");
+            assert_eq!(row["folder"], "books-2.zip");
+            ids.push(row["_uid"].clone());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ids[0], ids[1]);
+}
+
+#[test]
 fn falls_back_to_legacy_structure_and_decodes_non_utf8_rows() {
     let mut archive = Archive::open(index(&[(
         "books.inp",

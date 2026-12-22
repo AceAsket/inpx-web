@@ -22,6 +22,12 @@
             />
         </div>
         <span class="reader-selection-divider" aria-hidden="true" />
+        <button type="button" class="reader-selection-btn" title="Упоминания ранее" aria-label="Упоминания ранее" @click="$emit('lookup', 'mentions')">
+            <q-icon name="la la-history" size="18px" /><span>Ранее</span>
+        </button>
+        <button type="button" class="reader-selection-btn" title="Словарь и перевод" aria-label="Словарь и перевод" @click="$emit('lookup', 'dictionary')">
+            <q-icon name="la la-language" size="18px" /><span>Словарь</span>
+        </button>
         <button
             type="button"
             class="reader-selection-btn"
@@ -70,14 +76,14 @@ export default {
             default: 0,
         },
     },
-    emits: ['highlight', 'note', 'copy', 'bookmark'],
+    emits: ['highlight', 'note', 'copy', 'bookmark', 'lookup'],
     computed: {
         colors() {
             return HIGHLIGHT_COLORS;
         },
         toolbarStyle() {
-            const width = 320;
             const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1024;
+            const width = viewportWidth <= 600 ? 340 : 570;
             const left = Math.max(12, Math.min(viewportWidth - width - 12, Math.round(this.x - width / 2)));
             const top = Math.max(12, Math.round(this.y));
             return {
@@ -103,6 +109,7 @@ export default {
     border: 1px solid var(--reader-border, rgba(255, 255, 255, 0.14));
     box-shadow: 0 12px 28px rgba(0, 0, 0, 0.32);
     max-width: calc(100vw - 24px);
+    overflow-x: auto;
     user-select: none;
 }
 
@@ -152,7 +159,10 @@ export default {
     background: rgba(128, 128, 128, 0.22);
 }
 
-@media (max-width: 480px) {
+@media (max-width: 600px) {
+    .reader-selection-toolbar { gap:3px; padding-inline:5px; }
+    .reader-selection-btn { padding:0 5px; }
+    .reader-selection-swatches { gap:3px; flex-shrink:0; }
     .reader-selection-btn span {
         display: none;
     }
