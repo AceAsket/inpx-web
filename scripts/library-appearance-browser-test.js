@@ -513,8 +513,10 @@ if (require.main === module) (async() => {
         await page.getByRole('menuitem', {name: 'Открыть страницу книги', exact: true}).click();
         await page.locator('.catalog-book-details').waitFor();
         await page.getByRole('tab', {name:'Отзывы и оценки', exact:true}).click();
-        await page.getByText('Отзывов пока нет.', {exact:true}).waitFor();
+        const emptyReviews = page.locator('.reviews-block').getByText('В библиотеке пока нет отзывов.', {exact:true});
+        await emptyReviews.waitFor();
         assert.equal(actions.filter(action => action === 'get-book-reviews').length, 1);
+        assert(!actions.includes('external-reviews'), 'Opening reviews must not send the book title to external providers');
         await page.getByRole('tab', {name:'Об авторе', exact:true}).click();
         await page.locator('.author-tab-wrap .loading-state').waitFor();
         assert.equal(await page.locator('.author-tab-wrap .icon-rotate').count(), 0, 'The author uses the shared loading state');
@@ -524,7 +526,9 @@ if (require.main === module) (async() => {
         await screenshot('author-empty-light-1440');
         assert.equal(actions.filter(action => action === 'get-author-info').length, 1);
         await page.getByRole('tab', {name:'Отзывы и оценки', exact:true}).click();
+        await emptyReviews.waitFor();
         assert.equal(actions.filter(action => action === 'get-book-reviews').length, 1, 'Changing tabs reuses current details');
+        assert(!actions.includes('external-reviews'), 'Returning to reviews must not trigger an external lookup');
         await page.goBack(); await page.locator('.current-book').waitFor();
 
         await page.getByRole('link', {name: 'Открыть мой профиль', exact: true}).focus();
