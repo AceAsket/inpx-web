@@ -8,6 +8,7 @@ const trustedDevices = require('./ProfileTrustedDevices');
 const profileAuthPolicy = require('./ProfileAuthPolicy');
 const profileGenreFilter = require('../../shared/ProfileGenreFilter');
 const overviewShelves = require('../../shared/OverviewShelves');
+const uiPreferences = require('../../shared/UiPreferences');
 const bookFormats = require('../../shared/BookFormats');
 const {withFileTransaction} = require('./FilePersistence');
 const progressJournal = require('./ReaderProgressJournal');
@@ -185,7 +186,7 @@ class ReadingListStore {
 
     normalizeReaderTheme(theme) {
         const value = String(theme || '').trim().toLowerCase();
-        return (['light', 'sepia', 'dark', 'eink'].includes(value) ? value : 'dark');
+        return (['light', 'sepia', 'dark', 'oled', 'warm-dark', 'eink'].includes(value) ? value : 'dark');
     }
 
     normalizeReaderRuntimeSettings(value = {}, defaults = {}) {
@@ -197,6 +198,14 @@ class ReadingListStore {
         const fontFamily = String(setting('fontFamily', 'serif')).trim().toLowerCase();
         const contentWidthMode = String(setting('contentWidthMode', 'fixed')).trim().toLowerCase();
         const pagedSpreadMode = String(setting('pagedSpreadMode', 'single')).trim().toLowerCase();
+        const textAlign = String(setting('textAlign', 'justify')).trim().toLowerCase();
+        const clampFloat = (key, fallback, min, max, scale) => {
+            const raw = setting(key, fallback);
+            const parsed = (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') ? NaN : Number(raw);
+            const value = Number.isFinite(parsed) ? parsed : fallback;
+            const rounded = Math.round(Math.max(min, Math.min(max, value)) * scale) / scale;
+            return rounded === 0 ? 0 : rounded;
+        };
         return {
             readMode: (String(setting('readMode', '')).trim().toLowerCase() === 'paged' ? 'paged' : 'scroll'),
             pagedNavigation: (String(setting('pagedNavigation', '')).trim().toLowerCase() === 'wheel' ? 'wheel' : 'tap'),
@@ -217,6 +226,11 @@ class ReadingListStore {
             fontFamily: (['serif', 'sans', 'mono', 'system'].includes(fontFamily) ? fontFamily : 'serif'),
             fontSize: Math.max(14, Math.min(30, parseInt(setting('fontSize', 18), 10) || 18)),
             lineHeight: Math.max(1.15, Math.min(2.2, Number(setting('lineHeight', 1.7)) || 1.7)),
+            textAlign: (textAlign === 'left' ? 'left' : 'justify'),
+            hyphens: (value.hyphens === true),
+            letterSpacing: clampFloat('letterSpacing', 0, -0.04, 0.15, 100),
+            paragraphIndent: clampFloat('paragraphIndent', 0, 0, 3, 10),
+            paragraphSpacing: clampFloat('paragraphSpacing', 0.8, 0, 2, 20),
             textShadow: (setting('textShadow', false) === true),
             contentWidth: Math.max(480, Math.min(2200, parseInt(setting('contentWidth', 1040), 10) || 1040)),
             contentWidthMode: (contentWidthMode === 'viewport' ? 'viewport' : 'fixed'),
@@ -320,6 +334,11 @@ class ReadingListStore {
             fontFamily: 'serif',
             fontSize: 18,
             lineHeight: 1.7,
+            textAlign: 'justify',
+            hyphens: false,
+            letterSpacing: 0,
+            paragraphIndent: 0,
+            paragraphSpacing: 0.8,
             textShadow: false,
             contentWidth: 1040,
             contentWidthMode: 'fixed',
@@ -358,6 +377,11 @@ class ReadingListStore {
             fontFamily: 'serif',
             fontSize: 19,
             lineHeight: 1.8,
+            textAlign: 'justify',
+            hyphens: false,
+            letterSpacing: 0,
+            paragraphIndent: 0,
+            paragraphSpacing: 0.8,
             textShadow: false,
             contentWidth: 920,
             contentWidthMode: 'fixed',
@@ -387,6 +411,7 @@ class ReadingListStore {
         return {
             readerPreferencesVersion,
             theme: this.normalizeReaderTheme(preferences.theme),
+            followAppTheme: preferences.followAppTheme === true,
             ...this.normalizeReaderRuntimeSettings(preferences, defaults),
             showPageFootnotes: preferences.showPageFootnotes !== false,
             regularProfile: this.normalizeReaderDeviceSettings(preferences.regularProfile || {}, defaults),
@@ -542,9 +567,38 @@ class ReadingListStore {
                 generation: Math.max(0, parseInt(row.generation, 10) || 0),
                 revision: Math.max(0, parseInt(row.revision, 10) || 0),
                 ...(row.relinkedTo ? {relinkedTo: this.normalizeBookUid(row.relinkedTo)} : {}),
+                ...this.extractSavedBookMeta(row),
             };
         }
         return result;
+    }
+
+    extractSavedBookMeta(row = {}, fallback = {}) {
+        const pick = (key, max, lower = false) => {
+            const raw = String((row && row[key]) || (fallback && fallback[key]) || '').trim().slice(0, max);
+            return lower ? raw.toLowerCase() : raw;
+        };
+        const out = {};
+        const bookTitle = pick('bookTitle', 240);
+        const bookAuthor = pick('bookAuthor', 240);
+        const bookSeries = pick('bookSeries', 180);
+        const bookExt = pick('bookExt', 24, true);
+        if (bookTitle) out.bookTitle = bookTitle;
+        if (bookAuthor) out.bookAuthor = bookAuthor;
+        if (bookSeries) out.bookSeries = bookSeries;
+        if (bookExt) out.bookExt = bookExt;
+        return out;
+    }
+
+    bookMetaSnapshot(book = null) {
+        if (!book || typeof book !== 'object')
+            return {};
+        return this.extractSavedBookMeta({
+            bookTitle: book.title,
+            bookAuthor: book.author,
+            bookSeries: book.series,
+            bookExt: book.ext,
+        });
     }
 
     normalizeAudioProgress(value = {}) {
@@ -590,16 +644,33 @@ class ReadingListStore {
                 continue;
 
             const seenIds = new Set();
+            const highlightColors = new Set(['yellow', 'green', 'blue', 'pink', 'purple']);
             result[normalizedBookUid] = rows
-                .map((row) => ({
-                    id: String(row && row.id ? row.id : '').trim() || this.makeId(),
-                    sectionId: String(row && row.sectionId ? row.sectionId : '').trim(),
-                    title: this.normalizeName(row && row.title ? row.title : '') || 'Закладка',
-                    excerpt: this.normalizeName(row && row.excerpt ? row.excerpt : ''),
-                    note: this.normalizeName(row && row.note ? row.note : ''),
-                    percent: Number.isFinite(Number(row && row.percent)) ? Math.max(0, Math.min(1, Number(row.percent))) : 0,
-                    createdAt: String(row && row.createdAt ? row.createdAt : '').trim() || this.nowIso(),
-                }))
+                .map((row) => {
+                    const normalized = {
+                        id: String(row && row.id ? row.id : '').trim() || this.makeId(),
+                        sectionId: String(row && row.sectionId ? row.sectionId : '').trim(),
+                        title: this.normalizeName(row && row.title ? row.title : '') || 'Закладка',
+                        excerpt: this.normalizeName(row && row.excerpt ? row.excerpt : ''),
+                        note: this.normalizeName(row && row.note ? row.note : ''),
+                        percent: Number.isFinite(Number(row && row.percent)) ? Math.max(0, Math.min(1, Number(row.percent))) : 0,
+                        createdAt: String(row && row.createdAt ? row.createdAt : '').trim() || this.nowIso(),
+                    };
+                    const color = String(row && row.color ? row.color : '').trim().toLowerCase();
+                    if (highlightColors.has(color))
+                        normalized.color = color;
+                    const textOffset = row && row.textOffset !== undefined && row.textOffset !== null && row.textOffset !== ''
+                        ? Math.round(Number(row.textOffset))
+                        : -1;
+                    if (Number.isFinite(textOffset) && textOffset >= 0 && textOffset <= 100000000)
+                        normalized.textOffset = textOffset;
+                    const length = row && row.length !== undefined && row.length !== null && row.length !== ''
+                        ? Math.round(Number(row.length))
+                        : 0;
+                    if (Number.isFinite(length) && length >= 1 && length <= 2000)
+                        normalized.length = length;
+                    return normalized;
+                })
                 .filter((item) => {
                     if (!item.id || seenIds.has(item.id))
                         return false;
@@ -687,6 +758,7 @@ class ReadingListStore {
                 entry = {
                     bookUid: this.normalizeBookUid(row.bookUid || row.uid || row.id),
                     read: !!row.read,
+                    ...this.extractSavedBookMeta(row),
                 };
             }
 
@@ -734,6 +806,7 @@ class ReadingListStore {
         normalized.telegramAsZip = normalized.telegramAsZip === true;
         normalized.opdsEnabled = (normalized.opdsEnabled !== false);
         normalized.overviewShelfLayout = overviewShelves.normalize(normalized.overviewShelfLayout);
+        normalized.uiPreferences = uiPreferences.normalize(normalized.uiPreferences);
         normalized.personalRecommendationsEnabled = normalized.personalRecommendationsEnabled !== false;
         normalized.opdsAuthEnabled = (normalized.opdsAuthEnabled === true);
         const appPasswordHash = String(normalized.opdsAppPasswordHash || '');
@@ -1220,7 +1293,17 @@ class ReadingListStore {
         const profile = users.find(item => item.id === userId);
         if (!profile) return null;
         const {id, name, login, passwordHash} = profile;
-        return {id, name, login, passwordHash, otpEnabled:!!profile.profileTotp, blocked:profile.blocked === true};
+        const isAdmin = !!profile.isAdmin;
+        return {
+            id,
+            name,
+            login,
+            passwordHash,
+            isAdmin,
+            otpEnabled: !!profile.profileTotp,
+            blocked: profile.blocked === true,
+            genreFilter: profileGenreFilter.normalizeFilter(profile.genreFilter, {isAdmin}),
+        };
     }
 
     async getProfileCredentials(value, byLogin = false) {
@@ -1719,6 +1802,58 @@ class ReadingListStore {
         };
     }
 
+    async recordAdminNotification(title) {
+        const data = await this.load();
+        const event = {id:'security:'+crypto.randomUUID(), kind:'security',title,at:this.nowIso()};
+        for (const user of data.users.filter(user => user.isAdmin && !user.blocked)) {
+            const state = user.notificationInbox ||= {};
+            state.events = [event,...(state.events || [])].slice(0,100);
+        }
+        await this.save(data);
+    }
+
+    async recordNotification(owner, event) {
+        const data = await this.load();
+        const user = data.users.find(u => u.id === owner && !u.blocked && !(u.id === 'default' && !u.isAdmin && !u.login && !u.passwordHash));
+        if (!user) return;
+        const inbox = user.notificationInbox ||= {};
+        inbox.events = [{...event, at:this.nowIso()}, ...(inbox.events || []).filter(row => row.id !== event.id)].slice(0,100);
+        await this.save(data);
+    }
+
+    async notifications(owner, request, signals, authorize) {
+        const authorized = await authorize();
+        const data = await this.load();
+        const user = data.users.find(u => u.id === owner && !u.blocked);
+        if (!user || authorized.id !== owner) throw Error('need_profile_login');
+        const admin = !!authorized.isAdmin && !!user.isAdmin;
+        const operation = request.action === 'get-notifications' ? 'list' : request.operation;
+        const payload = request.payload || {};
+        const recipients = admin ? data.users.filter(u => !u.blocked && !(u.id === 'default' && !u.isAdmin && !u.login && !u.passwordHash)) : [];
+        if (operation === 'announce') {
+            if (!admin) throw Error('Требуются права администратора');
+            const body = typeof payload.body === 'string' && payload.body.trim();
+            if (!body || body.length > 1000) throw Error('Введите сообщение до 1000 символов');
+            const targets = recipients.filter(u => payload.recipient === '*' || u.id === payload.recipient);
+            if (!targets.length) throw Error('Получатель не найден');
+            const event = {id:'announcement:'+crypto.randomUUID(),kind:'announcement',title:'Сообщение администратора', body,at:this.nowIso()};
+            for (const target of targets) {
+                const state = target.notificationInbox ||= {};
+                state.events = [event,...(state.events || [])].slice(0,100);
+            }
+        } else if (!['list','settings','seen'].includes(operation)) throw Error('Неизвестное действие с уведомлениями');
+        const {state,view} = require('../../shared/NotificationInbox')({
+            stored:user.notificationInbox, earned:user.readingGoals?.earned, badges:require('../../shared/reading-goals.json').badges,
+            signals,admin,summary:request.summary === true,operation:operation === 'announce' ? 'list' : operation,payload
+        });
+        if (operation !== 'list') {
+            user.notificationInbox = state;
+            await this.save(data);
+        }
+        if (admin && !request.summary) view.recipients = recipients.map(({id,name}) => ({id,name}));
+        return view;
+    }
+
     async getLibraryFollows(userId) {
         const user = (await this.loadSnapshot()).users.find(row => row.id === userId);
         if (!user) throw new Error('need_profile_login');
@@ -1771,6 +1906,20 @@ class ReadingListStore {
         target.updatedAt = this.nowIso();
         await this.save(data);
         return target.libraryFollows;
+    }
+
+    async updateUiPreferences(userId, patch, initialize) {
+        const data = await this.load();
+        const target = data.users.find(item => item.id === userId);
+        if (!target) throw new Error('Пользователь не найден');
+        const current = target.uiPreferences || {};
+        if (initialize && Object.keys(current).length) return current;
+        const changes = uiPreferences.normalize(patch);
+        if (!Object.keys(changes).some(key => changes[key] !== current[key])) return current;
+        target.uiPreferences = {...current, ...changes};
+        target.updatedAt = this.nowIso();
+        await this.save(data);
+        return target.uiPreferences;
     }
 
     async updateReaderPreferences(userId = '', patch = {}) {
@@ -2040,6 +2189,7 @@ class ReadingListStore {
             hidden,
             generation,
             revision: revision + 1,
+            ...this.extractSavedBookMeta(patch, current),
         };
         const updatedAt = this.nowIso();
         const line = Buffer.from(JSON.stringify([target.id, normalizedBookUid, progress, updatedAt]) + '\n');
@@ -2066,7 +2216,91 @@ class ReadingListStore {
         return {...progress};
     }
 
-    async relinkReaderBook(userId, bookUid, replacementBookUid, baseRevision) {
+    relinkReadingGoals(user, sourceUid, targetUid) {
+        const goals = user && user.readingGoals;
+        if (!goals || typeof goals !== 'object')
+            return;
+        const replaceArray = arr => {
+            if (!Array.isArray(arr) || !arr.includes(sourceUid))
+                return;
+            const seen = new Set();
+            const next = [];
+            for (const uid of arr) {
+                const value = uid === sourceUid ? targetUid : uid;
+                if (!seen.has(value)) {
+                    seen.add(value);
+                    next.push(value);
+                }
+            }
+            arr.splice(0, arr.length, ...next);
+        };
+        if (goals.history && typeof goals.history === 'object' && Object.hasOwn(goals.history, sourceUid)) {
+            const src = goals.history[sourceUid];
+            delete goals.history[sourceUid];
+            if (src && typeof src === 'object') {
+                const dst = (goals.history[targetUid] && typeof goals.history[targetUid] === 'object')
+                    ? goals.history[targetUid] : (goals.history[targetUid] = {});
+                if (Number.isFinite(Number(src.first))) {
+                    const prev = Number(dst.first);
+                    dst.first = Number.isFinite(prev) && prev > 0 ? Math.min(prev, Number(src.first)) : Number(src.first);
+                }
+                for (const key of ['reread', 'reopened', 'again', 'chapter', 'yearChecked']) {
+                    if (Number.isFinite(Number(src[key]))) {
+                        const prev = Number(dst[key]);
+                        dst[key] = Number.isFinite(prev) ? Math.max(prev, Number(src[key])) : Number(src[key]);
+                    }
+                }
+                if (!dst.publicationYear && src.publicationYear)
+                    dst.publicationYear = src.publicationYear;
+            }
+        }
+        if (goals.activity && typeof goals.activity === 'object' && Object.hasOwn(goals.activity, sourceUid)) {
+            const src = goals.activity[sourceUid];
+            delete goals.activity[sourceUid];
+            if (src && typeof src === 'object') {
+                const dst = (goals.activity[targetUid] && typeof goals.activity[targetUid] === 'object')
+                    ? goals.activity[targetUid] : (goals.activity[targetUid] = {});
+                for (const mode of ['text', 'audio']) {
+                    if (!Array.isArray(src[mode])) continue;
+                    const pairs = [...(Array.isArray(dst[mode]) ? dst[mode] : []), ...src[mode]]
+                        .filter(pair => Array.isArray(pair) && pair.length >= 2)
+                        .map(([s, e]) => [Number(s), Number(e)])
+                        .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e))
+                        .sort((a, b) => a[0] - b[0]);
+                    const merged = [];
+                    for (const [s, e] of pairs) {
+                        if (merged.length && s <= merged[merged.length - 1][1])
+                            merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+                        else
+                            merged.push([s, e]);
+                    }
+                    dst[mode] = merged;
+                }
+            }
+        }
+        if (goals.waiting && typeof goals.waiting === 'object' && Object.hasOwn(goals.waiting, sourceUid)) {
+            const src = goals.waiting[sourceUid];
+            delete goals.waiting[sourceUid];
+            if (!Object.hasOwn(goals.waiting, targetUid))
+                goals.waiting[targetUid] = src;
+        }
+        if (goals.goals && typeof goals.goals === 'object') {
+            for (const goal of Object.values(goals.goals)) {
+                if (!goal || typeof goal !== 'object') continue;
+                replaceArray(goal.books);
+                if (goal.choice === sourceUid)
+                    goal.choice = targetUid;
+            }
+        }
+        if (goals.earned && typeof goals.earned === 'object') {
+            for (const badge of Object.values(goals.earned)) {
+                if (badge && typeof badge === 'object')
+                    replaceArray(badge.books);
+            }
+        }
+    }
+
+    async relinkReaderBook(userId, bookUid, replacementBookUid, baseRevision, targetBook = null) {
         return await this.withProgressMutation(async() => {
             const data = await this.load();
             const user = this.findProgressUser(data.users, userId);
@@ -2074,21 +2308,78 @@ class ReadingListStore {
             const targetUid = this.normalizeBookUid(replacementBookUid);
             if (!sourceUid || !targetUid || sourceUid === targetUid)
                 throw new Error('Выберите другую книгу');
+            const targetMeta = this.bookMetaSnapshot(targetBook);
+            const onManualShelf = (data.lists || []).some(list =>
+                list.userId === user.id && !list.filters
+                && this.normalizeEntries(list.books).some(entry => entry.bookUid === sourceUid)
+            );
             const source = user.readerProgress[sourceUid];
-            if (!source || source.relinkedTo || Number(baseRevision) !== (Number(source.revision) || 0))
+            if (source) {
+                if (source.relinkedTo || Number(baseRevision) !== (Number(source.revision) || 0))
+                    throw new Error('Прогресс изменился. Обновите список и повторите выбор книги');
+                if (user.readerProgress[targetUid] || (user.readerBookmarks[targetUid] || []).length)
+                    throw new Error('У выбранной книги уже есть прогресс или закладки. Перенос отменён');
+            } else if (!onManualShelf || (Number(baseRevision) || 0) !== 0) {
                 throw new Error('Прогресс изменился. Обновите список и повторите выбор книги');
-            if (user.readerProgress[targetUid] || (user.readerBookmarks[targetUid] || []).length)
-                throw new Error('У выбранной книги уже есть прогресс или закладки. Перенос отменён');
+            }
             const updatedAt = this.nowIso();
-            const progress = {...source, sectionId: '', pageIndex: 0, textOffset: -1,
-                hidden: false, updatedAt, revision: 1,
-                generation: Math.max(0, Number(user.readerProgressGeneration) || 0)};
-            user.readerProgress[targetUid] = progress;
-            user.readerBookmarks[targetUid] = (user.readerBookmarks[sourceUid] || [])
-                .map(bookmark => ({...bookmark, sectionId: ''}));
-            // Keep the original position and notes; stale devices cannot revive this entry.
-            user.readerProgress[sourceUid] = {...source, hidden: true, relinkedTo: targetUid,
-                updatedAt, revision: (Number(source.revision) || 0) + 1};
+            let progress = null;
+            if (source) {
+                progress = {...source, ...targetMeta, sectionId: '', pageIndex: 0, textOffset: -1,
+                    hidden: false, updatedAt, revision: 1,
+                    generation: Math.max(0, Number(user.readerProgressGeneration) || 0)};
+                user.readerProgress[targetUid] = progress;
+                user.readerBookmarks[targetUid] = (user.readerBookmarks[sourceUid] || [])
+                    .map(bookmark => {
+                        const copy = {...bookmark, sectionId: ''};
+                        delete copy.textOffset;
+                        return copy;
+                    });
+                // Keep the original position and notes; stale devices cannot revive this entry.
+                user.readerProgress[sourceUid] = {...source, hidden: true, relinkedTo: targetUid,
+                    updatedAt, revision: (Number(source.revision) || 0) + 1};
+            }
+            if (user.audioProgress && typeof user.audioProgress === 'object') {
+                const prefix = `${sourceUid}:`;
+                for (const key of Object.keys(user.audioProgress)) {
+                    if (!key.startsWith(prefix)) continue;
+                    const entry = user.audioProgress[key];
+                    delete user.audioProgress[key];
+                    const nextKey = `${targetUid}:${key.slice(prefix.length)}`;
+                    if (!Object.hasOwn(user.audioProgress, nextKey))
+                        user.audioProgress[nextKey] = entry;
+                }
+            }
+            this.relinkReadingGoals(user, sourceUid, targetUid);
+            for (const list of (data.lists || [])) {
+                if (list.userId !== user.id || list.filters) continue;
+                const listEntries = this.normalizeEntries(list.books);
+                if (!listEntries.some(entry => entry.bookUid === sourceUid)) continue;
+                const hasTarget = listEntries.some(entry => entry.bookUid === targetUid);
+                const sourceRead = listEntries.find(entry => entry.bookUid === sourceUid)?.read === true;
+                const nextEntries = [];
+                for (const entry of listEntries) {
+                    if (entry.bookUid === sourceUid) {
+                        if (!hasTarget) {
+                            nextEntries.push({
+                                bookUid: targetUid,
+                                read: entry.read,
+                                ...(Object.keys(targetMeta).length ? targetMeta : this.extractSavedBookMeta(entry)),
+                            });
+                        }
+                    } else if (entry.bookUid === targetUid) {
+                        nextEntries.push({
+                            ...entry,
+                            read: entry.read || sourceRead,
+                            ...this.extractSavedBookMeta(targetMeta, entry),
+                        });
+                    } else {
+                        nextEntries.push(entry);
+                    }
+                }
+                list.books = nextEntries;
+                list.updatedAt = updatedAt;
+            }
             user.updatedAt = updatedAt;
             await this.save(data);
             return {bookUid: targetUid, progress};
@@ -2172,10 +2463,52 @@ class ReadingListStore {
             excerpt: this.normalizeName(bookmark.excerpt || ''),
             note: this.normalizeName(bookmark.note || ''),
             percent: Number.isFinite(Number(bookmark.percent)) ? Math.max(0, Math.min(1, Number(bookmark.percent))) : 0,
+            color: bookmark.color,
+            textOffset: bookmark.textOffset,
+            length: bookmark.length,
             createdAt: this.nowIso(),
         });
 
         target.readerBookmarks[normalizedBookUid] = this.normalizeReaderBookmarks({[normalizedBookUid]: current})[normalizedBookUid] || [];
+        target.updatedAt = this.nowIso();
+        await this.save(data);
+        return target.readerBookmarks[normalizedBookUid];
+    }
+
+    async updateReaderBookmark(userId = '', bookUid = '', bookmarkId = '', patch = {}) {
+        const {data, user} = await this.resolveUser(userId);
+        const target = data.users.find((item) => item.id === user.id);
+        if (!target)
+            throw new Error('Пользователь не найден');
+
+        const normalizedBookUid = this.normalizeBookUid(bookUid);
+        if (!normalizedBookUid)
+            throw new Error('bookUid is empty');
+
+        const normalizedBookmarkId = String(bookmarkId || '').trim();
+        if (!normalizedBookmarkId)
+            throw new Error('bookmarkId is empty');
+
+        if (!patch || typeof(patch) !== 'object' || Array.isArray(patch))
+            throw new Error('Некорректные данные закладки');
+
+        const current = Array.isArray(target.readerBookmarks && target.readerBookmarks[normalizedBookUid])
+            ? target.readerBookmarks[normalizedBookUid].map(item => ({...item}))
+            : [];
+        const index = current.findIndex((item) => item.id === normalizedBookmarkId);
+        if (index < 0)
+            throw new Error('Закладка не найдена');
+
+        const updated = {...current[index]};
+        for (const key of ['title', 'note', 'color', 'excerpt']) {
+            if (utilsHasProp(patch, key))
+                updated[key] = patch[key];
+        }
+        current[index] = updated;
+
+        target.readerBookmarks = Object.assign({}, target.readerBookmarks, {
+            [normalizedBookUid]: this.normalizeReaderBookmarks({[normalizedBookUid]: current})[normalizedBookUid] || [],
+        });
         target.updatedAt = this.nowIso();
         await this.save(data);
         return target.readerBookmarks[normalizedBookUid];
@@ -2405,7 +2738,7 @@ class ReadingListStore {
         return this.normalizeEntries(entries).find((item) => item.bookUid === bookUid) || null;
     }
 
-    async setBookMembership(userId = '', listId, bookUid, enabled) {
+    async setBookMembership(userId = '', listId, bookUid, enabled, book = null) {
         const {data, user} = await this.resolveUser(userId, {strict: true});
         const item = data.lists.find((row) => row.id === listId && row.userId === user.id);
         if (!item)
@@ -2421,7 +2754,7 @@ class ReadingListStore {
 
         if (enabled) {
             if (!existing)
-                item.books.push({bookUid: normalizedBookUid, read: false});
+                item.books.push({bookUid: normalizedBookUid, read: false, ...this.bookMetaSnapshot(book)});
         } else {
             item.books = item.books.filter((row) => row.bookUid !== normalizedBookUid);
         }
@@ -2486,7 +2819,12 @@ class ReadingListStore {
         const generation = Math.max(0, parseInt(target.readerProgressGeneration, 10) || 0);
         for (const bookUid of normalizedBookUids) {
             if (read) {
-                const revision = (Number(target.readerProgress[bookUid]?.revision) || 0) + 1;
+                const existing = target.readerProgress[bookUid];
+                const revision = (Number(existing?.revision) || 0) + 1;
+                const meta = this.extractSavedBookMeta(
+                    options.metaByUid?.[bookUid],
+                    existing
+                );
                 target.readerProgress[bookUid] = {
                     percent: 1,
                     sectionId: '',
@@ -2494,6 +2832,7 @@ class ReadingListStore {
                     hidden: false,
                     generation,
                     revision,
+                    ...meta,
                 };
             } else {
                 delete target.readerProgress[bookUid];
@@ -2580,6 +2919,7 @@ class ReadingListStore {
                 telegramAsZip: user.telegramAsZip === true,
                 opdsEnabled: user.opdsEnabled,
                 overviewShelfLayout: overviewShelves.normalize(user.overviewShelfLayout),
+                uiPreferences: uiPreferences.normalize(user.uiPreferences),
                 personalRecommendationsEnabled: user.personalRecommendationsEnabled !== false,
                 opdsAuthEnabled: user.opdsAuthEnabled,
                 readerPreferences: await this.assets.inlinePreferences(user.id, this.normalizeReaderPreferences(user.readerPreferences)),
@@ -2638,6 +2978,8 @@ class ReadingListStore {
                 target.opdsEnabled = (incomingUser.opdsEnabled !== false);
             if (utilsHasProp(incomingUser, 'overviewShelfLayout'))
                 target.overviewShelfLayout = overviewShelves.normalize(incomingUser.overviewShelfLayout);
+            if (utilsHasProp(incomingUser, 'uiPreferences'))
+                target.uiPreferences = uiPreferences.normalize(incomingUser.uiPreferences);
             if (utilsHasProp(incomingUser, 'personalRecommendationsEnabled'))
                 target.personalRecommendationsEnabled = incomingUser.personalRecommendationsEnabled !== false;
             if (utilsHasProp(incomingUser, 'opdsAuthEnabled'))

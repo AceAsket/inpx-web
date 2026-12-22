@@ -29,6 +29,7 @@ async function fixture(task) {
             opdsFeedsFile:path.join(dir, 'feeds.json'), librarySources:[{id:'own', name:'Own', type:'folder', libDir}]};
         await fs.writeJson(config.opdsFeedsFile, document(definition()));
         const db = new (require('jembadb').JembaDb)(); await db.lock({dbPath:path.join(dataDir, 'db'), create:true});
+        db.wwCache = {};
         let searcher;
         try {
             await new (require('../server/core/DbCreator'))(config).run(db, () => {}); await db.openAll();
@@ -175,7 +176,7 @@ async function testCatalogShelvesInvalidateOnDefinitionIndexAndDateChanges() {
 async function testCatalogShelfHttpAuthPaginationAndHotReload() {
     await fixture(async({worker, config}) => {
         const express = require('express'), Security = require('../server/core/Security'), ProfileAccess = require('../server/core/ProfileAccess');
-        Object.assign(config, {allowAnonymousAccess:false, opds:{enabled:true, user:'catalog', password:'catalog-fixture'}});
+        Object.assign(config, {allowAnonymousAccess:false, opds:{enabled:true, listAnnotations:false, user:'catalog', password:'catalog-fixture'}});
         worker.readingListStore = new (require('../server/core/ReadingListStore'))({...config, adminPassword:'fixture-admin'});
         const security = new Security(config); await security.init();
         const app = express(), page = makePage(worker);
@@ -195,13 +196,20 @@ async function testCatalogShelfHttpAuthPaginationAndHotReload() {
             assert.strictEqual((await request({id:'../profiles'})).status, 404);
             assert.strictEqual((await request({user:'missing'})).status, 404);
             const user = await worker.readingListStore.createUser({name:'Reader', opdsEnabled:true});
-            let response = await request({user:user.id}); assert.strictEqual(response.status, 200);
+            let response = await request({user:user.id}); assert.strictEqual(response.status, 200, response.ok ? '' : await response.text());
             const feed = xml(await response.text());
             const links = feed.$$array('feed/link').map(link => link.attrs());
             const next = new URL(he.decode(links.find(link => link.rel === 'next').href), base);
             assert.strictEqual(next.searchParams.get('user'), user.id); assert.strictEqual(next.searchParams.get('page'), '2');
+            const reader = xml(await (await fetch(next, {headers:{...auth, 'user-agent':'AlReaderX/1.33'}})).text());
+            assert.equal(reader.$$array('feed/entry').length, 20);
+            assert.deepEqual(reader.$$array('feed/link').map(l=>l.attrs().rel).filter(r=>r==='previous'||r==='next'), ['previous','next']);
+            config.opds.pageEntries = true;
+            const legacy = xml(await (await fetch(next, {headers:auth})).text());
+            assert.equal(legacy.$$array('feed/entry').length, 22);
+            config.opds.pageEntries = false;
             response = await fetch(next, {headers:auth}); assert.strictEqual(response.status, 200);
-            assert.strictEqual(xml(await response.text()).$$array('feed/entry').filter(entry => !['previous', 'next', 'groups'].includes(entry.text('/id'))).length, 11);
+            assert.strictEqual(xml(await response.text()).$$array('feed/entry').filter(entry => !['previous', 'next', 'groups'].includes(entry.text('/id'))).length, 20);
             const body = await (await request({})).text(); assert(!body.includes('Не прочитано'), 'Shared catalog does not publish personal reading state');
             await fs.writeJson(config.opdsFeedsFile, document(definition({grouping:'authors'})));
             const groups = xml(await (await request({user:user.id})).text()).$$array('feed/entry');
@@ -212,7 +220,7 @@ async function testCatalogShelfHttpAuthPaginationAndHotReload() {
             const follow = new URL(he.decode(groupNext.href), base);
             assert.strictEqual(follow.searchParams.get('group'), groupUrl.searchParams.get('group'));
             assert.strictEqual(follow.searchParams.get('user'), user.id);
-            assert.strictEqual(xml(await (await fetch(follow, {headers:auth})).text()).$$array('feed/entry').filter(entry => !['previous', 'next', 'groups'].includes(entry.text('/id'))).length, 11);
+            assert.strictEqual(xml(await (await fetch(follow, {headers:auth})).text()).$$array('feed/entry').filter(entry => !['previous', 'next', 'groups'].includes(entry.text('/id'))).length, 20);
             await fs.writeJson(config.opdsFeedsFile, document());
             assert.strictEqual((await request({})).status, 404, 'Removed definitions cannot use old selections');
         } finally {server.closeAllConnections(); await new Promise(resolve => server.close(resolve));}

@@ -44,7 +44,7 @@ async function verify(url, state, reindex) {
     const client = await connect(url, '/reader');
     try {
         const auth = await signIn(client, 'admin', password);
-        const send = async (action, fields) => {
+        const send = async(action, fields) => {
             const reply = await client.send(action, {...auth, ...fields});
             assert.equal(reply.error, undefined, action + ': ' + reply.error);
             return reply;
@@ -53,7 +53,7 @@ async function verify(url, state, reindex) {
             const search = query => send('bookSearch', {query});
             const isbnJob = await client.send('start-isbn-index', auth);
             assert.ok(['running', 'ready'].includes(isbnJob.state), isbnJob.error);
-            await waitFor(async () => (await send('get-background-tasks')).isbnIndex,
+            await waitFor(async() => (await send('get-background-tasks')).isbnIndex,
                 index => index.state === 'ready', 'Two-source ISBN index did not finish');
             const pages = await Promise.all([0, 1].map(offset => search({del:'0', limit:1, offset})));
             assert.deepEqual(pages.map(page => page.totalFound), [2, 2]);
@@ -77,14 +77,39 @@ async function verify(url, state, reindex) {
                 book.uid = row._uid;
                 assert.deepEqual((await search({isbn:book.isbn})).found.map(item=>item._uid), [book.uid]);
                 const fields = {bookUid:book.uid};
+                const {bookInfo:card} = await send('get-book-info', {...fields, card:true, lazyExtras:true});
+                assert.equal(card.galleryCount, 1);
+                assert.equal(card.cover, '');
+                const description = new Fb2Parser(card.fb2);
+                assert.equal(description.bookInfo().titleInfo.bookTitle, book.title);
+                assert.equal(description.$$array('/body').length, 0);
+                assert.equal(description.$$array('/binary').length, 0);
+                const gallery = await send('get-book-gallery', fields);
+                assert.deepEqual(gallery.images.map(image => image.id), ['figure']);
+                assert.deepEqual(Buffer.from(gallery.images[0].data, 'base64'), book.illustration);
+                const endpoint = url + '/reader/reader-book?uid=' + encodeURIComponent(book.uid);
+                const headers = {cookie:client.cookie, 'x-inpx-profile-token':auth.profileAccessToken, 'x-inpx-user-id':auth.userId};
+                const lazy = await fetch(endpoint + '&images=lazy', {headers});
+                assert.equal(lazy.status, 200);
+                const {bookInfo:reader} = await lazy.json();
+                assert.deepEqual(reader.lazyImages, [{id:'figure',width:192,height:192}]);
+                const parsed = new Fb2Parser(reader.fb2);
+                assert.equal(parsed.$$array('/body').length, 1);
+                assert.equal(parsed.$$array('/binary').length, 0);
+                const imageUrl = endpoint + '&version=' + encodeURIComponent(reader.contentVersion) + '&image=';
+                const image = await fetch(imageUrl + '0', {headers});
+                assert.equal(image.status, 200);
+                assert.equal(image.headers.get('content-type'), 'image/png');
+                assert.deepEqual(Buffer.from(await image.arrayBuffer()), book.illustration);
+                assert.equal((await fetch(imageUrl + '1', {headers})).status, 404);
+                assert.equal((await fetch(imageUrl + 'figure', {headers})).status, 400);
+                assert.equal((await fetch(endpoint + '&version=stale&image=0', {headers})).status, 404);
                 const {bookInfo} = await send('get-book-info', {...fields, readerOnly:true});
+                assert.equal(bookInfo.lazyImages, undefined);
                 assert.equal(new Fb2Parser(bookInfo.fb2).bookInfo().titleInfo.bookTitle, book.title);
                 const cover = await fetch(url + bookInfo.cover);
                 assert.equal(cover.status, 200);
                 assert.deepEqual(Buffer.from(await cover.arrayBuffer()), book.cover);
-                const gallery = await send('get-book-gallery', fields);
-                assert.deepEqual(gallery.images.map(image => image.id), ['figure']);
-                assert.deepEqual(Buffer.from(gallery.images[0].data, 'base64'), book.illustration);
                 const {link} = await send('get-book-link', fields);
                 const download = await fetch(url + link + '/raw');
                 assert.equal(download.status, 200);
@@ -115,7 +140,7 @@ async function verify(url, state, reindex) {
                 ['collection.info', south.id], ['structure.info', structure], ['version.inf', '20261101'],
                 ['books.inp', row.join('\x04') + '\n'],
             ]);
-            const status = async () => (await fetch(url + '/api/index-status')).json();
+            const status = async() => (await fetch(url + '/api/index-status')).json();
             const before = (await status()).indexUpdate.updatedAt;
             assert.equal((await send('admin-reindex')).started, true);
             await waitFor(status, result => result.ready && !result.updating && result.indexUpdate.updatedAt !== before,

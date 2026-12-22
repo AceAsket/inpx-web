@@ -78,6 +78,7 @@ async function testIncompleteStandaloneConverterBundlesAreRejected() {
             if (target.startsWith('linux')) files.push('bin/djxl', 'bin/djxl-licenses/LICENSE.jpeg-xl');
             if (target === 'win') files.push('bin/7za.exe', 'bin/djxl.exe', 'bin/dwebp.exe', 'vcruntime140.dll', 'bin/vcruntime140.dll');
             for (const name of files) await fs.outputFile(path.join(source, name), 'payload');
+            if (target === 'win') await fs.outputFile(path.join(source,'start-portable.cmd'),'"%~dps0inpx-web.exe" --portable %*\r\n');
             await createReleaseArchive(source, archive, target);
             await checkArchivePermissions(archive, target, true, true);
 
@@ -118,8 +119,68 @@ async function testRustPrepackagingNeedsOnlyTheServerBinary() {
         });
         assert.equal(await fs.readFile(path.join(output, 'inpx-web'), 'utf8'), 'standalone server');
         assert.deepEqual((await fs.readdir(path.join(output, 'bin'))).sort(), ['LICENSE.quickjs', 'public.json']);
+        const readme = await fs.readFile(path.join(output, 'readme.html'), 'utf8');
+        const ids = [...readme.matchAll(/<h[1-6] id="([^"]+)"/g)].map(match => match[1]);
+        assert(ids.includes('оглавление'));
+        assert.equal(new Set(ids).size, ids.length, 'Duplicate README heading IDs');
+        for (const [, fragment] of readme.matchAll(/href="#([^"]+)"/g))
+            assert(ids.includes(decodeURIComponent(fragment)), 'Missing README target: ' + fragment);
+        const {repository, version} = require('../package.json');
+        assert(readme.includes(`href="https://github.com/${repository}/blob/v${version}/docs/openwrt.md"`));
+    });
+}
+
+async function testPortableAndX86Archives() {
+    await temporary(async dir => {
+        const dist = path.join(dir,'dist'), server = path.join(dir,'server');
+        await fs.outputFile(path.join(dist,'tmp/public/index.html'),'<html></html>');
+        const elf = Buffer.alloc(52);
+        elf.set([0x7f,0x45,0x4c,0x46,1,1]);
+        elf.writeUInt16LE(3,18);
+        const pe = Buffer.alloc(128);
+        pe.write('MZ');
+        pe.writeUInt32LE(64,0x3c);
+        pe.write('PE',64);
+        pe.writeUInt16LE(0x14c,68);
+        pe.writeUInt16LE(0x10b,88);
+        const options = {windowsHide:true, env:{...process.env,INPX_BUILD_DIST_DIR:dist,INPX_RUST_SERVER_BINARY:server}};
+        for (const target of ['win','linux-x86-sse2','win-x86-sse2']) {
+            const source = path.join(dist,target);
+            const label = target === 'win' ? 'win' : target + '-experimental';
+            const archive = path.join(dist,'release',`inpx-web-${require('../package.json').version}-${label}.zip`);
+            await fs.outputFile(server,target === 'linux-x86-sse2' ? elf : pe);
+            execFileSync(process.execPath,[path.resolve(__dirname,'../build/prepkg.js'),target,'--rust'],options);
+            execFileSync(process.execPath,[path.resolve(__dirname,'../build/release.js'),target,'--application-only'],options);
+            await checkArchivePermissions(archive,target,false,true);
+            assert(!await fs.pathExists(path.join(source,'start-portable.bat')));
+            if (target === 'win') continue;
+            await assert.rejects(checkArchivePermissions(archive,target,true,true),/licenses/);
+            const linux = target === 'linux-x86-sse2';
+            const header = linux ? elf : pe;
+            const programs = executableNames(target);
+            for (const file of programs.slice(1)) await fs.outputFile(path.join(source,file),header);
+            for (const file of ['LICENSE.fb2cng','fb2cng-source.txt','LICENSE.kindling','LICENSE.mupdf',
+                'mupdf-source.txt','mupdf-third-party.rst','mupdf-licenses/example/LICENSE'])
+                await fs.outputFile(path.join(source,'bin',file),'notice');
+            execFileSync(process.execPath,[path.resolve(__dirname,'../build/release.js'),target],options);
+            await checkArchivePermissions(archive,target,true,true);
+
+            const host = Buffer.from(header);
+            if (linux) host[4] = 2;
+            else {
+                host.writeUInt16LE(0x8664,68);
+                host.writeUInt16LE(0x20b,88);
+            }
+            for (const name of programs) {
+                await fs.writeFile(path.join(source,name),host);
+                await createReleaseArchive(source,archive,target);
+                await assert.rejects(checkArchivePermissions(archive,target,true,true),err=>
+                    err.message.includes(name) && err.message.includes(linux ? 'ELF32' : 'I386'));
+                await fs.writeFile(path.join(source,name),header);
+            }
+        }
     });
 }
 
 module.exports = [testReleaseZipPreservesExecutablesAfterNativeExtraction,testReleaseZipRejectsMissingOrNonExecutablePayload,
-    testIncompleteStandaloneConverterBundlesAreRejected, testRustPrepackagingNeedsOnlyTheServerBinary];
+    testIncompleteStandaloneConverterBundlesAreRejected, testRustPrepackagingNeedsOnlyTheServerBinary, testPortableAndX86Archives];

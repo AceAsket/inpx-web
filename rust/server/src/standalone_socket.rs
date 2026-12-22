@@ -34,7 +34,6 @@ use crate::standalone_access::{
     profile_scope,
 };
 use crate::standalone_library::Admission as LibraryAdmission;
-use inpx_catalog::book_preview;
 use inpx_catalog::genre_filter::{GenreFilter, GenreFilterMode, RESTRICTED_BOOK_ERROR};
 use inpx_catalog::reader_state::shared_discovery;
 use inpx_catalog::reader_state::{apply_metadata_override, apply_search_metadata};
@@ -159,7 +158,7 @@ impl Socket {
         web_config.extend(json!({
             "name":NAME,"version":VERSION,"branch":"production","dbVersion":"15",
             "rootPathStatic":root,"freeAccess":free_access,
-            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","overviewPinnedShelves","overviewShelfLayout","overviewRecommendations","separateExternalDiscovery","catalogSuggest","adminDashboard","adminBackupHttpUpload","readerBookHttp"]},
+            "clientApi":{"version":1,"features":["resumeSession","readerEvents","readingGoals","mobileHome","cancelAudio","bookSearchFormats","libraryFollowNews","notificationInbox","overviewPinnedShelves","overviewShelfLayout","uiPreferences","overviewRecommendations","separateExternalDiscovery","catalogSuggest","catalogRandomBook","adminDashboard","adminBackupHttpUpload","adminBookUploadHttp","shareLinks","readerBookHttp","readerLazyImages"]},
             "libraryProtocol":{"version":1,"features":["metadata","ratings"]},
             "opdsRoot":config["opds"]["root"].as_str().unwrap_or("/opds"),
             "extendedSearch":config["extendedSearch"]!=false,
@@ -361,6 +360,7 @@ impl Socket {
                 | "forget-hidden-book"
                 | "clear-reader-progress"
                 | "update-reader-preferences"
+                | "update-ui-preferences"
                 | "subscribe-client-events"
                 | "profile-totp-enrollment"
                 | "profile-totp"
@@ -376,8 +376,10 @@ impl Socket {
                 | "delete-user-profile"
                 | "import-reading-lists"
                 | "add-reader-bookmark"
+                | "update-reader-bookmark"
                 | "delete-reader-bookmark"
                 | "change-library-follow"
+                | "change-notifications"
                 | "update-discovery-preferences"
                 | "record-discovery-events"
                 | "reading-goals"
@@ -387,6 +389,8 @@ impl Socket {
                 | "cancel-isbn-index"
                 | "admin-reindex"
                 | "kosync-settings"
+                | "create-share-link"
+                | "revoke-share-link"
         ) || shelf_mutation(&action);
         if is_mutation
             && !state
@@ -446,7 +450,29 @@ impl Socket {
             .unwrap_or_default();
         let response = match action.as_str() {
             "test" => json!({"message":format!("{NAME} project is awesome")}),
-            "get-config" => self.config(state, &access, requested, connection_access, &request),
+            "get-config" => {
+                let config = self.config(state, &access, requested, connection_access, &request);
+                // Another device can publish a profile between authorization and reading
+                // its details. Refresh the whole authorization snapshot before retrying.
+                if config["profileAuthorized"] == true
+                    && config["currentUserProfile"]["uiPreferences"].is_null()
+                    && state.access.profile_changed(&access)
+                {
+                    match state
+                        .access
+                        .browser(browser, profile_request.token, admission)
+                    {
+                        Ok(fresh) => {
+                            self.config(state, &fresh, requested, connection_access, &request)
+                        }
+                        Err(Rejection::Blocked) => fault(BLOCKED_PROFILE),
+                        Err(_) => fault("need_profile_login"),
+                    }
+                } else {
+                    config
+                }
+            }
+            "get-app-connection" => super::app_connection::options(state, connection_access),
             "get-worker-state" => worker_state(state, &access, text(&request, "workerId")),
             "get-user-profiles" => profiles(&access, requested),
             "subscribe-client-events" => {
@@ -618,12 +644,12 @@ impl Socket {
             "get-background-tasks" => {
                 let owner = match state
                     .access
-                    .with_personal_profile(profile_request, |_, owner, _| Ok(owner.into()))
+                    .with_personal_profile(profile_request, |_, owner, _| Ok(owner.to_owned()))
                 {
                     Ok(owner) => owner,
                     Err(error) => return fault(&error.to_string()),
                 };
-                super::tasks::snapshot(state, owner.as_str().unwrap_or_default(), admin)
+                super::tasks::snapshot(state, &owner, admin)
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
             "get-discovery-shelves" => self
@@ -659,6 +685,44 @@ impl Socket {
                 };
                 read().unwrap_or_else(|failure| fault(&failure.to_string()))
             }
+            "catalog-random-book" => {
+                let read = || {
+                    let reading = state.access.catalogue_reading(&access, permitted_scope)?;
+                    let catalogue = state.index.catalogue.read().expect("open catalogue");
+                    let catalogue = catalogue
+                        .as_ref()
+                        .ok_or("Каталог недоступен. Перезапустите сервер.")?;
+                    catalogue.browser_random_book_restricted(
+                        &request["options"],
+                        &reading,
+                        &restriction,
+                    )
+                };
+                read().unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
+            "list-share-links" => {
+                let include_all = admin && request["all"] == true;
+                state
+                    .access
+                    .with_personal_profile(profile_request, |_, owner, _| {
+                        state.share.list(owner, admin, include_all, &self.root)
+                    })
+                    .unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
+            "create-share-link" => state
+                .access
+                .with_personal_profile(profile_request, |store, owner, stamp| {
+                    state
+                        .share
+                        .create(state, store, owner, stamp, &restriction, &request)
+                })
+                .unwrap_or_else(|failure| fault(&failure.to_string())),
+            "revoke-share-link" => state
+                .access
+                .with_personal_profile(profile_request, |_, owner, _| {
+                    state.share.revoke(owner, admin, text(&request, "linkId"))
+                })
+                .unwrap_or_else(|failure| fault(&failure.to_string())),
             "admin-reindex" => {
                 let Some(profile) = access.users.iter().find(|profile| {
                     access.owner.as_deref() == Some(profile.id.as_str())
@@ -777,10 +841,19 @@ impl Socket {
                 let default_patch = json!({});
                 let patch = (action == "update-reader-progress")
                     .then(|| request.get("progress").unwrap_or(&default_patch));
+                let uid = text(&request, "bookUid");
+                let book = if patch.is_some() && !uid.trim().is_empty() {
+                    let catalogue = state.index.catalogue.read().expect("open catalogue");
+                    catalogue
+                        .as_ref()
+                        .and_then(|cat| cat.browser_book(uid.trim()).ok().flatten())
+                } else {
+                    None
+                };
                 state
                     .access
                     .with_profile(profile_request, |store, owner, stamp| {
-                        store.request(owner, stamp, text(&request, "bookUid"), patch)
+                        store.request_with_book(owner, stamp, uid, patch, book.as_ref())
                     })
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
@@ -842,6 +915,14 @@ impl Socket {
                 }
                 let title = truncate(text(&request, "title").trim(), 200);
                 let author = truncate(text(&request, "author").trim(), 200);
+                let requested_ext = text(&request, "ext").trim().to_lowercase();
+                let ext_filter = if requested_ext.is_empty() {
+                    "fb2,epub"
+                } else if requested_ext == "fb2" || requested_ext == "epub" {
+                    requested_ext.as_str()
+                } else {
+                    return fault("Выберите формат FB2 или EPUB");
+                };
                 if title.is_empty() && author.is_empty() {
                     return fault("Укажите название или автора");
                 }
@@ -849,7 +930,7 @@ impl Socket {
                     state,
                     "bookSearch",
                     &json!({
-                        "query":{"title":title,"author":author,"ext":"fb2","del":"0","limit":20,"offset":0}
+                        "query":{"title":title,"author":author,"ext":ext_filter,"del":"0","limit":20,"offset":0}
                     }),
                     &restriction,
                 )
@@ -867,15 +948,23 @@ impl Socket {
                         return Err("Исходная книга доступна. Перенос не требуется".into());
                     }
                     let Some(row) = catalogue.browser_book(target)? else {
-                        return Err("Выберите доступную книгу в формате FB2".into());
+                        return Err("Выберите доступную книгу в формате FB2 или EPUB".into());
                     };
                     if !restriction.allows_book_value(&row) {
                         return Err(RESTRICTED_BOOK_ERROR.into());
                     }
-                    if !text(&row, "ext").eq_ignore_ascii_case("fb2") {
-                        return Err("Выберите доступную книгу в формате FB2".into());
+                    let ext = text(&row, "ext");
+                    if !ext.eq_ignore_ascii_case("fb2") && !ext.eq_ignore_ascii_case("epub") {
+                        return Err("Выберите доступную книгу в формате FB2 или EPUB".into());
                     }
-                    store.relink_progress(owner, stamp, source, target, &request["baseRevision"])
+                    store.relink_progress_with_meta(
+                        owner,
+                        stamp,
+                        source,
+                        target,
+                        &request["baseRevision"],
+                        Some(&row),
+                    )
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
             "delete-reader-progress" | "forget-hidden-book" | "clear-reader-progress" => state
@@ -891,6 +980,25 @@ impl Socket {
                     )
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
+            "update-ui-preferences" => {
+                let save = || {
+                    state
+                        .access
+                        .with_personal_profile(profile_request, |store, owner, stamp| {
+                            store.update_ui_preferences(
+                                owner,
+                                stamp,
+                                &request["preferences"],
+                                request["initialize"] == true,
+                            )
+                        })
+                };
+                let mut result = save();
+                if result.is_err() && state.access.profile_changed(&access) {
+                    result = save();
+                }
+                result.unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
             "update-reader-preferences" | "export-reading-lists" | "import-reading-lists" => state
                 .access
                 .with_profile(profile_request, |store, owner, stamp| {
@@ -912,7 +1020,7 @@ impl Socket {
                     }
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
-            "add-reader-bookmark" | "delete-reader-bookmark" => state
+            "add-reader-bookmark" | "update-reader-bookmark" | "delete-reader-bookmark" => state
                 .access
                 .with_profile(profile_request, |store, owner, stamp| {
                     store.bookmark_request(owner, stamp, &action, &request)
@@ -945,7 +1053,11 @@ impl Socket {
                         candidates
                             .into_iter()
                             .map(|(uid, book)| {
-                                let preview = book_preview::read(&uid, Some(&book), &sources);
+                                let preview = state.downloads.local_books.previews.read_web(
+                                    &uid,
+                                    Some(&book),
+                                    &sources,
+                                );
                                 let year = preview["bookPreview"]["publishedYear"].clone();
                                 (uid, year)
                             })
@@ -966,6 +1078,30 @@ impl Socket {
                             catalogue.as_deref().and_then(Option::as_ref),
                             &fetched_years,
                         )
+                    })
+                    .unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
+            "get-notifications" | "change-notifications" => {
+                let signals = if admin {
+                    state.admin_notices()
+                } else {
+                    Vec::new()
+                };
+                state
+                    .access
+                    .with_personal_profile(profile_request, |store, owner, stamp| {
+                        store.prepare_notifications(owner, stamp, admin, &request, signals)
+                    })
+                    .and_then(|task| task.render())
+                    .and_then(|(reply, update)| {
+                        if let Some(change) = update {
+                            state
+                                .access
+                                .with_personal_profile(profile_request, |store, owner, stamp| {
+                                    change.commit(store, owner, stamp)
+                                })?;
+                        }
+                        Ok(reply)
                     })
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
@@ -998,18 +1134,32 @@ impl Socket {
                 if uid.is_empty() || uid.encode_utf16().count() > 1024 {
                     return fault("Invalid book UID");
                 }
-                let Some(_permit) = self.previews.try_take() else {
+                let Some(_permit) = self.previews.take_for_socket(context.replies) else {
                     return json!({"error":"Preview queue is full","errorCode":"INPX_RESOURCE_IO_QUEUE_FULL"});
                 };
                 let _resource = match state.resources.acquire(super::resources::Kind::Archives) {
                     Ok(permit) => permit,
                     Err(error) => return fault(&error.to_string()),
                 };
+                let generation = state.index.generation();
                 match crate::standalone_download::load_book(&state.index.catalogue, uid) {
                     Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
                         fault(RESTRICTED_BOOK_ERROR)
                     }
-                    Ok(book) => book_preview::read(uid, book.as_ref(), &state.index.sources()),
+                    Ok(book) => {
+                        let sources = state.index.sources();
+                        let preview = state.downloads.local_books.previews.read_web(
+                            uid,
+                            book.as_ref(),
+                            &sources,
+                        );
+                        if let Some(book) = book {
+                            state
+                                .downloads
+                                .check_preview_cover(generation, &book, &sources);
+                        }
+                        preview
+                    }
                     Err(failure) => fault(&failure.to_string()),
                 }
             }
@@ -1033,7 +1183,7 @@ impl Socket {
                         Err(failure) => return fault(&failure.to_string()),
                     }
                 }
-                let Some(_permit) = state.download_slots.try_take() else {
+                let Some(_permit) = state.download_slots.take_for_socket(context.replies) else {
                     return fault("server_busy");
                 };
                 let result = match action.as_str() {
@@ -1075,7 +1225,12 @@ impl Socket {
                         match classify(failure.as_ref()) {
                             DownloadError::Missing => fault("404 Файл не найден"),
                             DownloadError::Unsupported => fault("Неподдерживаемый формат книги"),
-                            DownloadError::DecoderMemory => fault(&failure.to_string()),
+                            DownloadError::DecoderMemory => {
+                                json!({"error":failure.to_string(),"errorCode":"INPX_DECODER_MEMORY"})
+                            }
+                            DownloadError::StorageFull => {
+                                json!({"error":inpx_catalog::book_delivery::STORAGE_FULL,"errorCode":"INPX_STORAGE_FULL"})
+                            }
                             DownloadError::Limit => fault("Файл книги слишком большой"),
                             DownloadError::Internal => {
                                 log::error!(target: "inpx::download", "Не удалось подготовить ссылку на книгу");
@@ -1089,6 +1244,30 @@ impl Socket {
         };
         if permitted_scope {
             state.diagnostics.log_action(state, &action, &response);
+            if admin && response.get("error").is_none() {
+                let title = match action.as_str() {
+                    "update-admin-access" | "set-profile-auth-policy" => {
+                        Some("Изменены правила входа в библиотеку")
+                    }
+                    "reset-user-profile-totp" => {
+                        Some("Администратор сбросил двухфакторную защиту профиля")
+                    }
+                    "set-user-profile-blocked" => Some("Изменена блокировка профиля"),
+                    _ => None,
+                };
+                if let Some(title) = title
+                    && state
+                        .access
+                        .telegram(|s, stamp| s.record_admin_notification(stamp, title))
+                        .is_err()
+                {
+                    super::logging::warn_limited(
+                        "inpx::notifications",
+                        "write-failed",
+                        format_args!("Не удалось сохранить уведомление о доступе"),
+                    );
+                }
+            }
         }
         let event_kind = if action == "update-audio-position" {
             Some("audio")
@@ -1172,6 +1351,7 @@ impl Socket {
                     "adminProfileTotpReset",
                     "adminProfileBlock",
                     "profileGenreFilter",
+                    "appConnection",
                 ]
                 .map(Value::from),
             );
@@ -1221,6 +1401,7 @@ impl Socket {
                     "emailAsZip",
                     "telegramAsZip",
                     "overviewShelfLayout",
+                    "uiPreferences",
                     "readerPreferences",
                 ] {
                     if let Some(value) = details.get(key) {
@@ -1595,6 +1776,7 @@ impl Socket {
 }
 
 struct DispatchContext<'a> {
+    replies: &'a mpsc::Sender<(String, Change)>,
     connection: Option<u64>,
     events_connection: u64,
     batch_progress: &'a dyn Fn(usize, usize),
@@ -1886,7 +2068,7 @@ async fn run(
                             }
                         };
                         let response = state.socket.dispatch(&state, &browser, &connection_access,
-                            DispatchContext {connection, events_connection, batch_progress: &batch_progress, limits}, request, &mut change);
+                            DispatchContext {connection, events_connection, replies: &progress_replies, batch_progress: &batch_progress, limits}, request, &mut change);
                         let delay = response["error"] == "need_access_token";
                         (encode_reply(response, reply_id), delay, change)
                     }).await.unwrap_or_else(|_| (encode_reply(fault("server_busy"), id), false, Change::Unchanged));
@@ -2207,7 +2389,9 @@ fn reader_change(action: &str) -> bool {
                 | "forget-hidden-book"
                 | "clear-reader-progress"
                 | "update-reader-preferences"
+                | "update-ui-preferences"
                 | "add-reader-bookmark"
+                | "update-reader-bookmark"
                 | "delete-reader-bookmark"
                 | "import-reading-lists"
                 | "change-library-follow"

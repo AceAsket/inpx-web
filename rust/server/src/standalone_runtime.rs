@@ -1,4 +1,4 @@
-use inpx_catalog::Result;
+use inpx_catalog::{Result, book_delivery::LocalBooks};
 use serde_json::{Map, Value, json};
 
 use super::State;
@@ -62,14 +62,26 @@ pub(super) const TRANSPORT_KEYS: &[&str] = &[
 ];
 const SECRET_KEYS: &[&str] = &["ttsApiKey", "absToken", "metricsToken"];
 
+fn env_override(name: &str) -> Option<String> {
+    if name == "INPX_APP_CONNECTION_URL" {
+        return super::app_connection::env_url();
+    }
+    if name == "INPX_READER_CACHE_MIB" {
+        return LocalBooks::reader_cache_env_mib().map(|limit| limit.to_string());
+    }
+    std::env::var(name).ok()
+}
+
 const FIELDS: &[(&str, &[&str])] = &[
     ("logLevel", &[]),
     ("logToFile", &[]),
     ("extendedSearch", &[]),
     ("bookReadLink", &[]),
+    ("appConnectionUrl", &["INPX_APP_CONNECTION_URL"]),
     ("uiDefaults", &[]),
     ("inpxFilterFile", &[]),
     ("lowMemoryMode", &["INPX_LOW_MEMORY_MODE"]),
+    ("readerCacheMiB", &["INPX_READER_CACHE_MIB"]),
     ("wsMessageLimitMb", &["INPX_WS_MESSAGE_LIMIT_MB"]),
     ("importLimitMb", &["INPX_IMPORT_LIMIT_MB"]),
     ("backupUploadLimitMb", &["INPX_BACKUP_UPLOAD_LIMIT_MB"]),
@@ -187,7 +199,10 @@ pub(super) fn patch(value: &Value) -> Result<Value> {
         let Some((_, vars)) = FIELDS.iter().find(|(field, _)| *field == key) else {
             return Err(format!("Неизвестная настройка {key}").into());
         };
-        if let Some(variable) = vars.iter().find(|variable| std::env::var(variable).is_ok()) {
+        if let Some(variable) = vars
+            .iter()
+            .find(|variable| env_override(variable).is_some())
+        {
             return Err(format!("Параметр задан через {variable}").into());
         }
         if key == "logLevel"
@@ -207,6 +222,8 @@ pub(super) fn patch(value: &Value) -> Result<Value> {
                 .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
         };
         let checked = match key.as_str() {
+            "readerCacheMiB" => number(0, 65536),
+            "lowMemoryMode" if value.is_null() => Some(Value::Null),
             "conversionEnabled"
             | "logToFile"
             | "extendedSearch"
@@ -311,6 +328,10 @@ pub(super) fn patch(value: &Value) -> Result<Value> {
                     })
                     .map(|_| value.clone())
             }),
+            "appConnectionUrl" => string()
+                .map(str::trim)
+                .filter(|s| s.is_empty() || super::app_connection::valid_url(s))
+                .map(Value::from),
             "ttsUrl" | "absPublicUrl" => string()
                 .filter(|address| {
                     address.is_empty()
@@ -344,7 +365,7 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
         "conversionEnabled":true, "conversionFormats":FORMATS, "mobiEnabled":true,
         "conversionQueueLimit":16, "conversionQueueTimeoutMs":120_000, "conversionTimeoutMs":120_000,
         "bookTitleTemplate":"", "bookFilenameTemplate":"", "onlineReaderEnabled":true,
-        "inpxCheckInterval":60, "jxlDecoder":"native", "coverMemoryMb":64,
+        "inpxCheckInterval":60, "jxlDecoder":"native",
         "resourceTaskTimeoutMs":120_000, "resourceBenchEnabled":true, "resourceBenchTimeoutMs":60_000,
         "ttsEnabled":false, "ttsProvider":"silero", "ttsUrl":"", "ttsModel":"v5_6_ru", "ttsApiKey":"", "ttsVoices":"",
         "fb2cngArgs":[], "fb2cngConfigPath":"", "kosyncEnabled":true,
@@ -356,6 +377,7 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
     settings["logToFile"] = false.into();
     settings["extendedSearch"] = true.into();
     settings["bookReadLink"] = "".into();
+    settings["appConnectionUrl"] = "".into();
     settings["uiDefaults"] = json!({});
     let mut locked = Map::new();
     for (key, vars) in FIELDS {
@@ -364,7 +386,7 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
         }
         if let Some((name, value)) = vars
             .iter()
-            .find_map(|name| std::env::var(name).ok().map(|value| (*name, value)))
+            .find_map(|name| env_override(name).map(|value| (*name, value)))
         {
             locked.insert((*key).into(), name.into());
             settings[*key] = match *key {
@@ -382,22 +404,30 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
                         .map(|item| item.trim().to_ascii_lowercase())
                         .collect::<Vec<_>>()
                 ),
-                _ if settings[*key].is_number() || resource_key(key) => value
-                    .parse::<u64>()
-                    .map_or_else(|_| settings[*key].clone(), Value::from),
+                _ if *key == "readerCacheMiB"
+                    || settings[*key].is_number()
+                    || resource_key(key) =>
+                {
+                    value
+                        .parse::<u64>()
+                        .map_or_else(|_| settings[*key].clone(), Value::from)
+                }
                 _ => value.into(),
             };
         }
     }
     let logging = super::logging::view();
     let active_index = state.index.files();
-    let next_index = state.settings.index_files(config);
+    let policy = state.resources.policy();
+    let next_index = state.settings.index_files(config, policy.selected.id);
     let limits = state.socket.limits();
     settings["wsMessageLimitMb"] = ((limits.message as u64) / MIB).into();
     settings["importLimitMb"] = ((limits.import as u64) / MIB).into();
     settings["backupUploadLimitMb"] = ((limits.backup_upload as u64) / MIB).into();
     settings["backupExpandedLimitMb"] = ((limits.backup_expanded as u64) / MIB).into();
     settings["lowMemoryMode"] = next_index.low_memory.into();
+    settings["coverMemoryMb"] =
+        crate::standalone_download::cover_memory_mb(config, next_index.low_memory).into();
     settings["inpxFilterFile"] = settings["inpxFilterFile"]
         .as_str()
         .unwrap_or_default()
@@ -477,7 +507,7 @@ pub(super) fn view(config: &Value, state: &State) -> Value {
         "indexOptions":{"filter":active_index.filter,"lowMemory":active_index.low_memory,
             "pending":active_index.filter != next_index.filter || active_index.low_memory != next_index.low_memory},
         "djxl":state.downloads.covers.has_djxl(), "ttsActive":state.speech.enabled(), "tools":tools,
-        "limits":state.resources.policy().selected.limits
+        "limits":policy.selected.limits
     })
 }
 

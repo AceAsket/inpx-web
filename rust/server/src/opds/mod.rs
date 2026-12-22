@@ -1,6 +1,7 @@
 mod atom;
 pub(crate) mod html;
 pub(crate) mod response;
+pub(crate) mod signed_covers;
 pub(crate) mod standalone;
 mod urls;
 mod xml;
@@ -25,6 +26,7 @@ pub(crate) struct Model {
     context: Context,
     is_book: bool,
     title: String,
+    description: Option<String>,
     modified: Option<String>,
     links: Vec<Link>,
     navigation: Vec<Link>,
@@ -47,6 +49,8 @@ struct Context {
     mobi: bool,
     preference: String,
     fallback_cover: Option<bool>,
+    #[serde(skip)]
+    signed_covers: Option<std::sync::Arc<signed_covers::SignedCovers>>,
 }
 
 #[derive(Deserialize)]
@@ -77,9 +81,13 @@ struct Description {
 
 #[derive(Deserialize)]
 struct Book {
+    #[serde(skip)]
+    missing_cover: bool,
     extension: String,
     series: String,
     position: Option<f64>,
+    #[serde(skip)]
+    published_year: Option<u16>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -130,6 +138,8 @@ struct Feed {
 #[serde(rename_all = "camelCase")]
 struct FeedMetadata {
     title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     modified: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -214,11 +224,15 @@ impl Context {
     }
 
     fn cover_link(&self, uid: &str) -> Link {
-        Link::new(
-            self.asset_href(format!("{}/cover/by-uid?uid={uid}", self.static_root)),
-            IMAGE,
-            "image/jpeg",
-        )
+        let mut href = self.asset_href(format!(
+            "{}/cover/by-uid?uid={}",
+            self.static_root,
+            urls::component(uid)
+        ));
+        if let Some(signer) = &self.signed_covers {
+            signer.append(&mut href, uid, &self.scope);
+        }
+        Link::new(href, IMAGE, "image/jpeg")
     }
 
     fn contributor(&self, field: &str, name: String, position: Option<f64>) -> Contributor {
@@ -263,6 +277,7 @@ pub(crate) fn render(model: Model) -> Option<Vec<u8>> {
         mut context,
         is_book,
         title,
+        description,
         modified,
         links,
         navigation,
@@ -340,6 +355,7 @@ pub(crate) fn render(model: Model) -> Option<Vec<u8>> {
     serde_json::to_vec(&Feed {
         metadata: FeedMetadata {
             title,
+            description,
             modified,
             number_of_items: (paginated || empty).then_some(total),
             items_per_page: paginated.then_some(PAGE_SIZE),
@@ -411,8 +427,8 @@ fn publication(entry: Entry, context: &Context) -> Publication {
                 links.push(link);
             }
         }
-        if images.is_empty() && context.fallback_cover.unwrap_or(true) {
-            let mut cover = context.cover_link(&uid);
+        if images.is_empty() && !book.missing_cover && context.fallback_cover.unwrap_or(true) {
+            let mut cover = context.cover_link(&entry.uid);
             cover.rel = None;
             images.push(cover);
         }
@@ -468,6 +484,17 @@ fn unique(links: &mut Vec<Link>) {
     }
 }
 
+fn acquisition_path(book_path: &str, encoded_uid: &str) -> String {
+    format!("{book_path}/by-uid?uid={encoded_uid}")
+}
+
+pub(crate) fn original_acquisition(book_path: &str, uid: &str) -> String {
+    format!(
+        "{}&format=raw",
+        acquisition_path(book_path, &urls::component(uid))
+    )
+}
+
 fn acquisition(context: &Context, uid: &str, extension: &str) -> Vec<Link> {
     let preferred = &context.preference;
     let mut offered = vec![extension];
@@ -481,7 +508,7 @@ fn acquisition(context: &Context, uid: &str, extension: &str) -> Vec<Link> {
     if let Some(index) = offered.iter().position(|format| format == preferred) {
         offered[..=index].rotate_right(1);
     }
-    let base = format!("{}/by-uid?uid={uid}", context.book_path);
+    let base = acquisition_path(&context.book_path, uid);
     let mut links = Vec::new();
     for format in offered {
         let title = format.to_uppercase()

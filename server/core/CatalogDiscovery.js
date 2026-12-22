@@ -160,7 +160,7 @@ class CatalogDiscovery {
             const scoped = Object.keys(filters).length > 1 || restricted;
             const searcher = this.worker.dbSearcher;
             let selected = null;
-            const selectBooks = async () => {
+            const selectBooks = async() => {
                 if (scoped && selected === null) selected = (await searcher.selectBookIds(scopedFilters)) || [];
                 return selected;
             };
@@ -322,6 +322,86 @@ class CatalogDiscovery {
         const uids = result.books.filter(book => Number(book.serno) > 0 && Number(book.serno) <= Number(target.serno)).map(book => book._uid);
         if (uids.length > 5000) throw new Error('В серии больше 5000 книг. Выберите меньший диапазон');
         return this.worker.readingListStore.setBooksRead(userId, uids, true);
+    }
+
+    async randomBook(options = {}, user = null, restriction = null) {
+        const filters = model.scope(options.filters);
+        // The random picker accepts a minimum rating and comma-separated formats.
+        // DbSearcher expects individual scores and pipe-separated formats.
+        const minLibrate = Number(options.filters?.librate) || 0;
+        if (minLibrate >= 1) {
+            filters.librate = [1, 2, 3, 4, 5].filter(score => score >= minLibrate).join(',');
+            if (!filters.librate) return {book: null, totalCandidates: 0};
+        }
+        if (filters.ext) filters.ext = filters.ext.replaceAll(',', '|');
+        const date = options.filters?.date;
+        if (typeof date === 'string' && date) {
+            if (date.length > 21 || !/^[\d-]*(?:,[\d-]*)?$/.test(date))
+                throw new Error('Некорректный период поступления');
+            filters.date = date;
+        }
+        const restricted = profileGenreFilter.isActive(restriction);
+        const scopedFilters = restricted ? {...filters, [DbSearcher.profileGenreFilterKey]: restriction} : filters;
+        const db = this.worker.db;
+        const searcher = this.worker.dbSearcher;
+        const hasFilters = Object.keys(filters).length > 1 || restricted;
+        let ids = hasFilters
+            ? ((await searcher.selectBookIds(scopedFilters)) || [])
+            : (await db.catalogueBookIds());
+        ids = Array.isArray(ids) ? ids.slice() : Array.from(ids || []);
+        const totalCandidates = ids.length;
+        if (!totalCandidates)
+            return {book: null, totalCandidates: 0};
+
+        const unreadOnly = options.unreadOnly === true;
+        const excluded = new Set(
+            (Array.isArray(options.excludeUids) ? options.excludeUids : [])
+                .map((uid) => String(uid || '').trim())
+                .filter(Boolean)
+                .slice(0, 100)
+        );
+        const progressMap = (user && user.readerProgress && typeof user.readerProgress === 'object')
+            ? user.readerProgress
+            : null;
+        const crypto = require('node:crypto');
+        let remaining = ids.length;
+        let sampled = 0;
+
+        while (remaining > 0) {
+            const batchLimit = sampled < 96 ? 16 : (sampled < 1024 ? 128 : 512);
+            const batchSize = Math.min(batchLimit, remaining);
+            const batch = [];
+            for (let i = 0; i < batchSize; i += 1) {
+                const pick = crypto.randomInt(remaining);
+                remaining -= 1;
+                const chosen = ids[pick];
+                ids[pick] = ids[remaining];
+                ids[remaining] = chosen;
+                batch.push(chosen);
+            }
+            sampled += batchSize;
+            const rows = db.booksByIds
+                ? await db.booksByIds(batch)
+                : (batch.length ? await db.select({table: 'book', where: `@@id(${db.esc(batch)})`}) : []);
+            for (const row of (rows || [])) {
+                if (!row || row.del || !matchesScope(row, filters, restriction))
+                    continue;
+                if (minLibrate >= 1 && (Number(row.librate) || 0) < minLibrate)
+                    continue;
+                const uid = String(row._uid || '').trim();
+                if (!uid || excluded.has(uid))
+                    continue;
+                const entry = progressMap ? progressMap[uid] : null;
+                if (unreadOnly && entry && (entry.hidden === true || (Number(entry.percent) || 0) >= 0.999))
+                    continue;
+                const {found} = await this.worker.applyMetadataOverridesToSearchResult({found: [row]});
+                const book = found[0] ? {...found[0]} : {...row};
+                if (entry)
+                    book._readerProgress = entry;
+                return {book, totalCandidates};
+            }
+        }
+        return {book: null, totalCandidates};
     }
 }
 

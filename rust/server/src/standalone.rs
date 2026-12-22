@@ -5,6 +5,7 @@ use std::fs::File;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hyper::body::{Bytes, Incoming};
@@ -13,6 +14,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use inpx_catalog::book_preview::{OpdsPreview, PagePreviewLimits};
 use inpx_catalog::opds_access::Resource;
 use inpx_catalog::standalone_catalogue::CatalogueFiles;
 use inpx_catalog::{Result, profile_bootstrap, web_app};
@@ -29,6 +31,8 @@ use crate::standalone_download::{self, Downloads};
 
 #[path = "standalone_admin_cache.rs"]
 mod admin_cache;
+#[path = "standalone_app_connection.rs"]
+mod app_connection;
 #[path = "standalone_backup.rs"]
 mod backup;
 #[path = "standalone_batch.rs"]
@@ -61,6 +65,10 @@ pub(crate) mod metadata;
 pub(crate) mod metrics;
 #[path = "standalone_net.rs"]
 pub(crate) mod net;
+#[path = "standalone_notifications.rs"]
+mod notifications;
+#[path = "standalone_portable.rs"]
+mod portable;
 #[path = "standalone_profile_http.rs"]
 mod profile_http;
 #[path = "standalone_reader_http.rs"]
@@ -73,6 +81,8 @@ pub(crate) mod resources;
 mod runtime;
 #[path = "standalone_settings.rs"]
 mod settings;
+#[path = "standalone_share.rs"]
+mod share;
 #[path = "standalone_smtp.rs"]
 mod smtp;
 #[path = "standalone_socket.rs"]
@@ -87,6 +97,8 @@ mod storage;
 mod tasks;
 #[path = "standalone_telegram.rs"]
 mod telegram;
+#[path = "standalone_upload.rs"]
+mod upload;
 
 const VERSION: &str = env!("INPX_RELEASE_VERSION");
 const NAME: &str = "inpx-web";
@@ -99,9 +111,12 @@ struct State {
     admin_cache: admin_cache::Cache,
     diagnostics: diagnostics::Diagnostics,
     backups: backup::Backups,
+    upload: upload::Uploads,
+    share: share::Shares,
     assets: Assets,
     legacy: legacy_http::Routes,
     opds_slots: Arc<Semaphore>,
+    opds_list_workers: Arc<Semaphore>,
     access: Access,
     socket: socket::Socket,
     events: events::Events,
@@ -117,17 +132,19 @@ struct State {
     exchange: exchange::Exchange,
     isbn_worker_capacity: usize,
     metrics: metrics::Monitor,
+    latest_release: std::sync::RwLock<String>,
     launch: Value,
     lease_lost: tokio::sync::watch::Sender<Option<String>>,
 }
 
 #[derive(Default)]
-struct Args {
+pub(crate) struct Args {
     help: bool,
     version: bool,
     reset: bool,
     reset_admin_network: bool,
     recreate: bool,
+    portable: bool,
     values: HashMap<String, String>,
 }
 
@@ -146,11 +163,12 @@ impl Args {
                 "--reset-admin-password" if value.is_none() => parsed.reset = true,
                 "--reset-admin-network" if value.is_none() => parsed.reset_admin_network = true,
                 "--recreate" if value.is_none() => parsed.recreate = true,
+                "--portable" if value.is_none() => parsed.portable = true,
                 // Accepted for CLI compatibility; Rust evaluates JS record predicates in a sandboxed QuickJS runtime without host access.
                 "--unsafe-filter" if value.is_none() => {}
-                "--host" | "--port" | "--config" | "--data-dir" | "--app-dir" | "--lib-dir"
-                | "--inpx" | "--library-sources" | "--admin-login" | "--admin-password"
-                | "--web-bundle" | "--log-level" => {
+                "--host" | "--port" | "--config" | "--data-dir" | "--app-dir" | "--temp-dir"
+                | "--lib-dir" | "--inpx" | "--library-sources" | "--admin-login"
+                | "--admin-password" | "--web-bundle" | "--log-level" => {
                     let value = value
                         .or_else(|| {
                             args.next()
@@ -158,6 +176,9 @@ impl Args {
                                 .filter(|value| !value.starts_with("--"))
                         })
                         .ok_or_else(|| format!("Missing value for {flag}"))?;
+                    if flag == "--temp-dir" && value.trim().is_empty() {
+                        return Err("Missing value for --temp-dir".into());
+                    }
                     parsed.values.insert(flag.into(), value.into());
                 }
                 _ => return Err(format!("Unsupported standalone option {flag}").into()),
@@ -175,35 +196,107 @@ impl Args {
     }
 }
 
-pub(crate) async fn run(args: &[OsString]) -> Result<()> {
-    let args = Args::parse(args)?;
+// Establish the base for all relative paths before starting any Tokio threads.
+pub(crate) fn prepare(args: &[OsString]) -> Result<Args> {
+    let mut args = Args::parse(args)?;
+    if !args.help && !args.version {
+        let exe = std::env::current_exe()?;
+        let dir = exe.parent().ok_or("Missing executable directory")?;
+        if !args.portable && portable::installed(dir, &args) {
+            // These options selected the default installation relative to the
+            // caller. Do not reinterpret them after changing the working directory.
+            for flag in ["--config", "--data-dir", "--app-dir"] {
+                args.values.remove(flag);
+            }
+            args.portable = true;
+        }
+        if args.portable {
+            std::env::set_current_dir(dir)?;
+        }
+    }
+    Ok(args)
+}
+
+/// Best-effort pre-runtime check of whether standalone startup will run in low-memory mode.
+/// Used only to size the Tokio thread pool before the runtime starts; normal mode keeps defaults.
+pub(crate) fn startup_low_memory(parsed: &Args) -> bool {
+    if let Some(explicit) = env_bool("INPX_LOW_MEMORY_MODE") {
+        return explicit;
+    }
+    if parsed.help || parsed.version {
+        return false;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(exec_dir) = executable.parent() else {
+        return false;
+    };
+    let default_data = parsed
+        .nonempty("--data-dir")
+        .or_else(|| parsed.nonempty("--app-dir"))
+        .map_or_else(|| exec_dir.join(".inpx-web"), PathBuf::from);
+    let file = parsed
+        .nonempty("--config")
+        .map_or_else(|| default_data.join("config.json"), PathBuf::from);
+    let config: Value = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    if let Some(explicit) = config["lowMemoryMode"].as_bool() {
+        return explicit;
+    }
+    let (cpu, memory) = diagnostics::hardware();
+    resources::Policy::new(cpu, memory, &config)
+        .is_ok_and(|policy| settings::low_memory(&config, policy.selected.id))
+}
+
+pub(crate) async fn run(args: Args) -> Result<()> {
     if args.version {
         println!("{NAME} v{VERSION}");
         return Ok(());
     }
     if args.help {
         println!(
-            "{NAME} v{VERSION}\nUsage: inpx-web [--host=<ip>] [--port=<port>] [--data-dir=<dir>]\n\
+            "{NAME} v{VERSION}\nUsage: inpx-web [--host=<ip>] [--port=<port>] [--data-dir=<dir>] [--temp-dir=<dir>]\n\
             [--config=<file>] [--lib-dir=<dir>] [--inpx=<file>] [--library-sources=<sources>] [--web-bundle=<file>]\n\
             [--admin-login=<login>] [--admin-password=<password>] [--reset-admin-password] [--reset-admin-network] [--recreate]\n\
-            [--log-level=<error|warn|info|debug>]"
+            [--log-level=<error|warn|info|debug>] [--portable]\n\
+            --temp-dir  Override tempDir for this run only.\n\
+            --portable  Resolve paths from the executable directory and reuse a moved library index."
         );
         return Ok(());
     }
 
     let executable = std::env::current_exe()?;
     let exec_dir = executable.parent().ok_or("Missing executable directory")?;
+    // prepare() has already set the working directory using the launch path.
+    // Use the long name for new portable configuration and source labels.
+    #[cfg(windows)]
+    let portable_dir = args.portable.then(|| portable::comparison_path(exec_dir));
+    #[cfg(windows)]
+    let exec_dir = portable_dir.as_deref().unwrap_or(exec_dir);
     let default_data = args
         .nonempty("--data-dir")
         .or_else(|| args.nonempty("--app-dir"))
         .map_or_else(|| exec_dir.join(".inpx-web"), PathBuf::from);
+    let default_data = if args.portable {
+        std::path::absolute(default_data)?
+    } else {
+        default_data
+    };
     let file = args
         .nonempty("--config")
         .map_or_else(|| default_data.join("config.json"), PathBuf::from);
+    let load = if args.portable {
+        configuration::load_portable
+    } else {
+        configuration::load
+    };
     let configuration::Loaded::Ready {
         config: saved,
-        needs_save,
-    } = configuration::load(
+        mut needs_save,
+    } = load(
         configuration::Load {
             file: file.clone(),
             default_data_dir: default_data.clone(),
@@ -221,22 +314,44 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         "opds":{"enabled":true,"root":"/opds","user":"","password":""},"inpxCheckInterval":60,
     });
     let fresh = saved.is_none();
+    if fresh {
+        // Persist the installation default separately so a launch variable still wins.
+        config["resourceProfileDefault"] = "auto".into();
+    }
     if let Some(saved) = saved {
         config
             .as_object_mut()
             .expect("application defaults")
             .extend(saved);
     }
+    if args.portable {
+        needs_save |= portable::configure(&mut config, exec_dir, &default_data, &args)?;
+    }
+    let data = if args.portable {
+        default_data
+    } else {
+        text(&config["dataDir"]).map_or(default_data, PathBuf::from)
+    };
     if args.reset_admin_network {
         let fields = config.as_object_mut().expect("application defaults");
         let allowed = fields.remove("adminAllowedCidrs");
         let direct = fields.remove("adminDirectOnly");
         if allowed.is_some() || direct.is_some() {
-            let data = text(&config["dataDir"]).map_or(default_data, PathBuf::from);
             configuration::save(&file, &data, &config)?;
         }
         println!("Ограничения входа администратора по сети в файле настроек сброшены.");
         return Ok(());
+    }
+    if let Some(value) = args
+        .nonempty("--temp-dir")
+        .or_else(|| text(&config["tempDir"]))
+    {
+        let path = match value {
+            concat!("$", "{OS}") => std::env::temp_dir().join(NAME),
+            _ => PathBuf::from(value),
+        };
+        inpx_catalog::scratch::configure(&path)
+            .map_err(|error| format!("tempDir: {}: {error}", path.display()))?;
     }
     let host = args
         .nonempty("--host")
@@ -253,7 +368,6 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         None => u16::try_from(config["server"]["port"].as_u64().unwrap_or(12380))?,
     };
     let prefix = text(&config["server"]["root"]).unwrap_or_default();
-    let data = text(&config["dataDir"]).map_or(default_data, PathBuf::from);
     logging::init(args.get("--log-level"), &config, &data)?;
     let storage_warning = storage::Warning::detect(&data);
     if let Some(warning) = &storage_warning {
@@ -285,6 +399,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
             "inpx":args.nonempty("--inpx").map(str::to_owned).or_else(||env("INPX")),
             "inpxSource":if args.nonempty("--inpx").is_some() { "--inpx" } else { "INPX" },
             "execDir":exec_dir,
+            "portable":args.portable,
         }),
     );
     let metadata = metadata::Routes::new(prefix);
@@ -317,9 +432,10 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         kosync_enabled,
         settings.build_opds(&config, &conversion_formats)?,
         request_access.clone(),
+        policy.login_limit(&config),
         Some(on_lease_lost.clone()),
     )?;
-    if fresh || needs_save {
+    if !args.portable && (fresh || needs_save) {
         configuration::save(&file, &data, &config)?;
     }
     if let Some(remote) = remote.clone() {
@@ -337,8 +453,15 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     }
 
     let sources = settings.sources(&config)?;
-    let index_files = settings.index_files(&config);
-    let read_cache = index::read_cache_bytes(&config, index_files.low_memory, memory);
+    if args.portable && (fresh || needs_save) {
+        configuration::save(&file, &data, &config)?;
+    }
+    let index_files = settings.index_files(&config, policy.selected.id);
+    let compact = index_files.low_memory;
+    resources::configure_memory_pages(compact || policy.selected.id == "balanced");
+    inpx_catalog::book_archive::set_low_memory_temp_dir(compact.then(|| temp_directory(&data)));
+    let read_cache =
+        index::read_cache_bytes(&config, index_files.low_memory, memory, policy.selected.id);
     let index = index::Index::new(
         index_files,
         sources,
@@ -368,11 +491,11 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
     let app_directory: &str = serde_json::from_str(include_str!("../app-directory.json"))?;
     let public_dir = data.join("public");
     if let Some(bundle) = args.get("--web-bundle") {
-        install_bundle(&data, &config, prefix, app_directory, Path::new(bundle))?;
+        install_bundle(&data, prefix, app_directory, Path::new(bundle))?;
     } else {
         let bundle = exec_dir.join("bin").join("public.json");
         if bundle.try_exists()? {
-            install_bundle(&data, &config, prefix, app_directory, &bundle)?;
+            install_bundle(&data, prefix, app_directory, &bundle)?;
         }
     }
     let assets = Assets::load(Some(assets::Config {
@@ -396,10 +519,17 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
             policy.timeout,
         ),
     )?;
+    downloads
+        .local_books
+        .configure_reader_cache(downloads.cache(), config["readerCacheMiB"].as_u64());
+    downloads
+        .local_books
+        .previews
+        .set_epub_directory((admin_cache::book_size(&config) > 0.0).then(|| downloads.cache()));
     let listener = TcpListener::bind((host, port)).await.map_err(|error| {
         format!("Не удалось открыть TCP-слушатель на {host} (порт {port}). {error}")
     })?;
-    downloads.configure_names_and_covers(&config);
+    downloads.configure_names_and_covers(&config, compact);
     let speech = speech::Speech::new(&data, prefix, &config)?;
     let batch = batch::Downloads::new(&data, downloads.root());
     let delivery = delivery::Delivery::new(&data, &config);
@@ -421,9 +551,12 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         admin_cache: admin_cache::Cache::new(),
         diagnostics: diagnostics::Diagnostics::new(&data),
         backups: backup::Backups::new(&data, &file, prefix, socket::TransportLimits::new(&config)),
+        upload: upload::Uploads::new(prefix),
+        share: share::Shares::new(&data, prefix),
         assets,
         legacy: legacy_http::Routes::new(prefix),
         opds_slots: Arc::new(Semaphore::new(8)),
+        opds_list_workers: Arc::new(Semaphore::new(2)),
         access,
         socket,
         events: events::Events::new(),
@@ -432,7 +565,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         batch,
         delivery,
         downloads,
-        download_slots: resources::AdmissionSlots::new(policy.selected.limits.total.max(4)),
+        download_slots: resources::AdmissionSlots::new(policy.selected.limits.total),
         resources,
         kosync: kosync::Routes::new(prefix),
         request_access,
@@ -440,12 +573,14 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         exchange,
         isbn_worker_capacity: isbn::capacity(cpu, memory),
         metrics,
+        latest_release: Default::default(),
         launch: json!({
             "host":host, "address":listener.local_addr()?.to_string(), "prefix":prefix,
-            "dataDir":data, "configFile":file, "dataStorageWarning":storage_warning
+            "dataDir":data, "configFile":file, "dataStorageWarning":storage_warning, "portable":args.portable
         }),
         lease_lost: lease_lost_tx,
     });
+    state.configure_admission(&config, &policy);
     let connections = Arc::new(Semaphore::new(512));
     println!("{NAME} v{VERSION} listening on {}", listener.local_addr()?);
     if let Some(reason) = lease_lost_rx.borrow_and_update().clone() {
@@ -494,6 +629,8 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
         drop(listener);
         return Err(handle_lease_loss(&state, &reason).await);
     }
+    state.speech.attach_notifications(&state);
+    notifications::check_releases(&state, &config);
     delivery::Delivery::start(&state);
     tokio::spawn(admin_cache::Cache::schedule(state.clone()));
     tokio::spawn(diagnostics::Diagnostics::collect_lag(state.clone()));
@@ -506,6 +643,14 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
                 let state = state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     state.downloads.expire_covers();
+                    if state
+                        .index
+                        .release_if_idle(state.resources.selected_profile())
+                    {
+                        state.downloads.local_books.release_idle();
+                        state.downloads.clear_cover_lookup();
+                        inpx_catalog::standalone_catalogue::collect_unused_memory();
+                    }
                     state.batch.cleanup()
                 })
                 .await;
@@ -553,6 +698,133 @@ pub(crate) async fn run(args: &[OsString]) -> Result<()> {
             },
         }
     }
+}
+
+// Keep contention and cover hints short even if the configured list timeout is long.
+const OPDS_LIST_AUX_BUDGET: Duration = Duration::from_millis(250);
+
+// A synchronous filesystem read or decompression cannot always be interrupted.
+// Only the bounded preview worker waits for it. Publish each hit independently.
+async fn list_previews(
+    workers: &Arc<Semaphore>,
+    budget: Duration,
+    cancelled: Arc<AtomicBool>,
+    read: impl FnOnce(&PagePreviewLimits<'_>, &mut dyn FnMut(&str, OpdsPreview)) + Send + 'static,
+) -> HashMap<String, OpdsPreview> {
+    // Slow network filesystems can outlive the response. Bound those workers
+    // separately so an optional annotation cannot block catalogue navigation.
+    let deadline = Instant::now() + budget;
+    if cancelled.load(Ordering::Relaxed) {
+        return HashMap::new();
+    }
+    // Let a finishing page hand its worker to the next page. Queue time
+    // counts against the same deadline as extraction.
+    let Ok(Ok(permit)) =
+        tokio::time::timeout_at(deadline.into(), workers.clone().acquire_owned()).await
+    else {
+        return HashMap::new();
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = cancelled.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return;
+        }
+        let scan_mib = if inpx_catalog::book_archive::is_low_memory_mode() {
+            32
+        } else {
+            64
+        };
+        let limits = PagePreviewLimits {
+            deadline: Some(deadline),
+            solid_scan_limit: Some(scan_mib * 1024 * 1024),
+            cancelled: Some(&stop),
+            best_effort: true,
+        };
+        read(&limits, &mut |uid, value| {
+            let _ = tx.send((uid.to_owned(), value));
+        });
+    });
+    if tokio::time::timeout_at(deadline.into(), &mut worker)
+        .await
+        .is_err()
+    {
+        cancelled.store(true, Ordering::Relaxed);
+        worker.abort();
+    }
+    rx.try_iter().collect()
+}
+
+#[tokio::test]
+async fn list_deadline_returns_partial_results_while_decoder_is_busy() {
+    let workers = Arc::new(Semaphore::new(1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (release, wait) = std::sync::mpsc::channel();
+    let hit = OpdsPreview {
+        annotation: "ready".into(),
+        published_year: None,
+    };
+    let expected = hit.clone();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        list_previews(
+            &workers,
+            Duration::from_millis(100),
+            stop.clone(),
+            move |_, emit| {
+                emit("warm", hit.clone());
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+                emit("late", hit);
+            },
+        ),
+    )
+    .await;
+    assert_eq!(workers.available_permits(), 0);
+    let skipped = list_previews(
+        &workers,
+        Duration::from_millis(30),
+        Arc::new(AtomicBool::new(false)),
+        |_, emit| {
+            emit(
+                "unexpected",
+                OpdsPreview {
+                    annotation: "busy".into(),
+                    published_year: None,
+                },
+            )
+        },
+    )
+    .await;
+    assert!(skipped.is_empty());
+    let _ = release.send(());
+    assert_eq!(result.unwrap(), HashMap::from([("warm".into(), expected)]));
+    assert!(stop.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn list_reuses_worker_released_within_page_budget() {
+    let workers = Arc::new(Semaphore::new(1));
+    let permit = workers.clone().acquire_owned().await.unwrap();
+    let (page, ()) = tokio::join!(
+        list_previews(
+            &workers,
+            Duration::from_secs(2),
+            Arc::new(AtomicBool::new(false)),
+            |_, emit| emit(
+                "book",
+                OpdsPreview {
+                    annotation: "ready".into(),
+                    published_year: None
+                }
+            ),
+        ),
+        async {
+            tokio::task::yield_now().await;
+            drop(permit);
+        },
+    );
+    assert_eq!(page["book"].annotation, "ready");
 }
 
 async fn handle_lease_loss(state: &Arc<State>, reason: &str) -> Box<dyn std::error::Error> {
@@ -656,29 +928,23 @@ fn isbn_limit(config: &Value) -> u64 {
         .max(MIB)
 }
 
-fn install_bundle(
-    data: &Path,
-    config: &Value,
-    prefix: &str,
-    application: &str,
-    bundle: &Path,
-) -> Result<()> {
-    let bundle: Value = serde_json::from_reader(File::open(bundle)?)?;
-    let bundle = bundle["data"]
-        .as_str()
-        .ok_or("Invalid packaged web app bundle")?;
-    let temp_dir = match text(&config["tempDir"]) {
-        Some(concat!("$", "{OS}")) => std::env::temp_dir().join(NAME),
-        Some(path) => PathBuf::from(path),
-        None => data.join("tmp"),
-    };
+fn temp_directory(data: &Path) -> PathBuf {
+    inpx_catalog::scratch::custom().map_or_else(|| data.join("tmp"), Path::to_owned)
+}
+
+fn install_bundle(data: &Path, prefix: &str, application: &str, bundle: &Path) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct WebBundle {
+        data: String,
+    }
+    let bundle: WebBundle = serde_json::from_reader(std::io::BufReader::new(File::open(bundle)?))?;
     web_app::install(web_app::Install {
         public_dir: data.join("public"),
-        temp_dir,
+        temp_dir: temp_directory(data),
         version: VERSION.into(),
         prefix: prefix.into(),
         app_directory: application.into(),
-        bundle: bundle.into(),
+        bundle: bundle.data,
     })
 }
 
@@ -723,6 +989,19 @@ fn fb2_download_enabled(config: &Value) -> bool {
 }
 
 impl State {
+    fn configure_admission(&self, config: &Value, policy: &resources::Policy) {
+        let limits = policy.selected.limits;
+        let compact = settings::low_memory(config, policy.selected.id);
+        self.access
+            .login_slots
+            .resize(policy.login_limit(config), compact);
+        self.socket.previews.resize(limits.reviews, compact);
+        // A reader retains its JSON body until the HTTP response is consumed.
+        // Keep space for a second request even if one client is slow.
+        let downloads = if compact { 2 } else { limits.total.max(4) };
+        self.download_slots.resize(downloads, compact);
+    }
+
     fn validate_metrics_path(&self, path: &str, opds_root: &str) -> Result<()> {
         let prefix = self.launch["prefix"]
             .as_str()
@@ -740,13 +1019,22 @@ impl State {
             || self.metadata.matches(path)
             || self.ebook.matches(path)
             || self.backups.matches(path)
+            || self.upload.matches(path)
+            || self.share.matches(path)
             || self.batch.matches(path)
             || self.speech.matches(path)
             || matches!(path, "/" | "/health" | "/ready" | "/api/index-status")
             || in_route(&opds_path)
-            || ["book", "cover", "api", "reader-background"]
-                .iter()
-                .any(|route| in_route(&format!("{prefix}/{route}")))
+            || [
+                "book",
+                "cover",
+                "api",
+                "reader-background",
+                "s",
+                "admin-upload",
+            ]
+            .iter()
+            .any(|route| in_route(&format!("{prefix}/{route}")))
         {
             return Err("Путь метрик занят другим маршрутом библиотеки".into());
         }
@@ -763,16 +1051,13 @@ impl State {
             return ServiceRoute::Other;
         }
         let path = request.uri().path();
-        if self
-            .access
-            .opds()
-            .route
-            .as_ref()
-            .is_some_and(|opds| opds.matches(path))
-        {
+        let opds = self.access.opds();
+        if opds.route.as_ref().is_some_and(|opds| opds.matches(path)) {
             ServiceRoute::Other
         } else if self.metadata.matches(path) {
             ServiceRoute::Metadata
+        } else if self.share.matches(path) {
+            ServiceRoute::Share
         } else if self.kosync.matches(path) {
             ServiceRoute::Other
         } else if matches!(
@@ -782,6 +1067,8 @@ impl State {
             ServiceRoute::Health
         } else if policy.services.metrics.matches(path) {
             ServiceRoute::Metrics
+        } else if opds.signed_covers.is_some() && self.downloads.signed_cover_request(request) {
+            ServiceRoute::OpdsCover
         } else {
             ServiceRoute::Other
         }
@@ -791,21 +1078,36 @@ impl State {
         self.index.start(force).then(|| {
             let state = self.clone();
             tokio::task::spawn_blocking(move || {
-                state.refresh_index(state.index.sources(), force, state.index.files());
+                let mut files = state.index.files();
+                let config = state.settings.snapshot();
+                files.low_memory =
+                    settings::low_memory(&config, state.resources.policy().selected.id);
+                state.update_read_cache(&config, files.low_memory);
+                state.refresh_index(state.index.sources(), force, files);
             })
         })
+    }
+
+    fn update_read_cache(&self, config: &Value, low_memory: bool) {
+        let (_, memory) = diagnostics::hardware();
+        self.index.set_cache_bytes(index::read_cache_bytes(
+            config,
+            low_memory,
+            memory,
+            self.resources.selected_profile(),
+        ));
     }
 
     fn reindex(self: &Arc<Self>) -> Result<Value> {
         let config = self.settings.snapshot();
         let sources = self.settings.sources(&config)?;
-        let files = self.settings.index_files(&config);
-        let (_, memory) = diagnostics::hardware();
-        self.index
-            .set_cache_bytes(index::read_cache_bytes(&config, files.low_memory, memory));
+        let files = self
+            .settings
+            .index_files(&config, self.resources.policy().selected.id);
         if !self.index.start(true) {
             return Ok(json!({"started":false}));
         }
+        self.update_read_cache(&config, files.low_memory);
         let state = self.clone();
         tokio::task::spawn_blocking(move || state.refresh_index(sources, true, files));
         Ok(json!({"started":true}))
@@ -925,6 +1227,7 @@ impl State {
             )
         } else {
             match route {
+                ServiceRoute::OpdsCover => self.serve_signed_cover(request, admission).await,
                 ServiceRoute::Metrics => {
                     self.metrics
                         .serve(
@@ -942,12 +1245,20 @@ impl State {
                         .serve(self, &policy.services.metadata, &request, &admission)
                         .await
                 }
+                ServiceRoute::Share => {
+                    self.share
+                        .serve(self, request, admission.client, head)
+                        .await
+                }
                 _ => self.serve_http(request, admission).await?,
             }
         };
-        if protected
+        if (protected || route == ServiceRoute::OpdsCover)
             && !websocket
-            && !matches!(route, ServiceRoute::Metadata | ServiceRoute::Metrics)
+            && !matches!(
+                route,
+                ServiceRoute::Metadata | ServiceRoute::Metrics | ServiceRoute::Share
+            )
         {
             standalone_access::private(response.headers_mut());
         }
@@ -958,8 +1269,51 @@ impl State {
         {
             headers.remove(header::CONTENT_SECURITY_POLICY);
         }
+        if response.headers().contains_key(header::REFERRER_POLICY) {
+            headers.remove(header::REFERRER_POLICY);
+        }
         response.headers_mut().extend(headers);
         Ok(response)
+    }
+
+    async fn serve_signed_cover(
+        self: &Arc<Self>,
+        request: Request<Incoming>,
+        admission: Admission,
+    ) -> Response<Body> {
+        let opds = self.access.opds();
+        let Some(cover) = opds
+            .signed_covers
+            .as_ref()
+            .and_then(|signer| signer.verify(request.uri().query()?))
+        else {
+            return error(StatusCode::FORBIDDEN);
+        };
+        let Some(permit) = self.download_slots.take().await else {
+            return error(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let state = self.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let restriction = state
+                .access
+                .signed_cover_filter(&cover.profile, &admission)?;
+            Ok(state.downloads.cover(
+                &cover.uid,
+                &state.index.catalogue,
+                state.index.generation(),
+                &state.index.sources(),
+                &restriction,
+            ))
+        })
+        .await
+        .unwrap_or(Err(Rejection::Unavailable));
+        match prepared {
+            Ok(prepared) => {
+                standalone_download::respond(prepared, request.into_parts().0.headers, false).await
+            }
+            Err(rejected) => rejected.content_response(request.headers()),
+        }
     }
 
     async fn serve_http(
@@ -989,6 +1343,9 @@ impl State {
         }
         if self.ebook.matches(request.uri().path()) {
             return Ok(self.ebook.serve(self, request, admission).await);
+        }
+        if request.method() == Method::POST && self.upload.matches(request.uri().path()) {
+            return Ok(self.upload.serve(self, request, admission).await);
         }
         if request.method() == Method::POST
             && let Some(preview) = self.backups.upload_route(request.uri().path())
@@ -1025,9 +1382,22 @@ impl State {
             let Ok(permit) = self.opds_slots.clone().try_acquire_owned() else {
                 return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
             };
+            use crate::opds::standalone::{BookExtras, Reply};
+            use std::ops::ControlFlow::{Break, Continue};
+            struct CancelOnDrop(Arc<AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(cancelled.clone());
             let state = self.clone();
-            let response = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+            let permit = Arc::new(permit);
+            let request_permit = permit.clone();
+            let detail_cancelled = cancelled.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                let _permit = request_permit;
                 let grant = match state.access.check_with_opds(
                     &request,
                     &admission,
@@ -1035,7 +1405,7 @@ impl State {
                     &opds_policy,
                 ) {
                     Ok(grant) => grant,
-                    Err(rejected) => return rejected.response(),
+                    Err(rejected) => return Break(rejected.response()),
                 };
                 if state.access.library.protected()
                     && !grant.authenticated
@@ -1043,44 +1413,166 @@ impl State {
                         .access
                         .http_library_allowed(request.headers(), admission.cookie_port)
                 {
-                    return Rejection::Unauthorized.response();
+                    return Break(Rejection::Unauthorized.response());
                 }
                 let opds = opds_policy.route.as_ref().expect("OPDS enabled");
                 let reading = if let Some(required) = opds.published_reading(request.uri().path()) {
                     match state.access.published_reading(&grant) {
                         Ok(reading) => Some(reading),
-                        Err(rejected) if required => return rejected.response(),
+                        Err(rejected) if required => return Break(rejected.response()),
                         Err(_) => None,
                     }
                 } else {
                     None
-                };
-                let catalogue = state.index.catalogue.read().expect("open catalogue");
-                let Some(catalogue) = catalogue.as_ref() else {
-                    return error(StatusCode::SERVICE_UNAVAILABLE);
                 };
                 let default_restriction = if grant.scope.is_none() {
                     state.access.profile_genre_filter("default")
                 } else {
                     inpx_catalog::genre_filter::GenreFilter::none()
                 };
+                let catalogue = state.index.catalogue.read().expect("open catalogue");
+                let sources = state.index.sources();
+                let generation = state.index.generation();
                 match opds.serve(
                     &request,
                     catalogue,
                     &grant,
                     reading.as_ref(),
                     &default_restriction,
+                    BookExtras {
+                        signed_covers: if grant.authenticated
+                            || admission.protected
+                            || state.access.library.protected()
+                        {
+                            opds_policy.signed_covers.clone()
+                        } else {
+                            None
+                        },
+                        biography: &|name| {
+                            let _permit = state.resources.acquire(resources::Kind::Archives)?;
+                            if let Some(remote) = state.downloads.remote() {
+                                let info = remote.author(name)?;
+                                return Ok(info["text"].as_str().unwrap_or_default().into());
+                            }
+                            inpx_catalog::library_media::author_biography(name, &sources)
+                        },
+                        missing_cover: &|uid| state.downloads.missing_cover(generation, uid),
+                        detail: &|row| {
+                            let Ok(book) = serde_json::from_value(row) else {
+                                return Ok(HashMap::new());
+                            };
+                            let limits = PagePreviewLimits {
+                                cancelled: Some(&detail_cancelled),
+                                ..Default::default()
+                            };
+                            let result = state.downloads.local_books.previews.read_page_limited(
+                                std::slice::from_ref(&book),
+                                &sources,
+                                &limits,
+                                || {
+                                    let slot = tokio::runtime::Handle::current()
+                                        .block_on(state.socket.previews.take())
+                                        .ok_or(std::io::Error::from(
+                                            std::io::ErrorKind::TimedOut,
+                                        ))?;
+                                    let permit =
+                                        state.resources.acquire(resources::Kind::Archives)?;
+                                    Ok((slot, permit))
+                                },
+                            )?;
+                            state
+                                .downloads
+                                .check_preview_cover(generation, &book, &sources);
+                            Ok(result)
+                        },
+                    },
                 ) {
-                    Ok(response) => response,
+                    Ok(Reply::Ready(response)) => Break(response),
+                    Ok(Reply::List {
+                        timeout,
+                        rows,
+                        finish,
+                    }) => Continue((timeout, rows, finish, sources, generation)),
                     Err(_) => {
                         log::error!(target: "inpx::opds", "Не удалось сформировать выдачу OPDS");
-                        error(StatusCode::INTERNAL_SERVER_ERROR)
+                        Break(error(StatusCode::INTERNAL_SERVER_ERROR))
                     }
                 }
             })
-            .await
-            .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR));
-            return Ok(response);
+            .await;
+            let (timeout, rows, finish, sources, generation) = match prepared {
+                Ok(Break(response)) => return Ok(response),
+                Ok(Continue(page)) => page,
+                Err(_) => return Ok(error(StatusCode::INTERNAL_SERVER_ERROR)),
+            };
+            let state = self.clone();
+            let previews = list_previews(
+                &self.opds_list_workers,
+                timeout,
+                cancelled,
+                move |limits, emit| {
+                    let books: Vec<_> = rows
+                        .into_iter()
+                        .filter_map(|row| serde_json::from_value(row).ok())
+                        .collect();
+                    let _ = state
+                        .downloads
+                        .local_books
+                        .previews
+                        .visit_page_with_prefetch(
+                            &books,
+                            &sources,
+                            limits,
+                            || {
+                                let remaining = limits
+                                    .deadline
+                                    .unwrap()
+                                    .saturating_duration_since(Instant::now());
+                                let slot = tokio::runtime::Handle::current()
+                                    .block_on(tokio::time::timeout(
+                                        remaining.min(OPDS_LIST_AUX_BUDGET),
+                                        state.socket.previews.take(),
+                                    ))
+                                    .ok()
+                                    .flatten()
+                                    .ok_or(std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+                                let archive = state
+                                    .resources
+                                    .try_archive()
+                                    .ok_or(std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
+                                Ok((slot, archive))
+                            },
+                            || {
+                                let slot = state.socket.previews.try_take()?;
+                                Some((slot, state.resources.try_prefetch()?))
+                            },
+                            emit,
+                        );
+                    // Give cover checks up to 250 ms after preview extraction,
+                    // using only the time and slots still available for this page.
+                    let hint_deadline =
+                        (Instant::now() + OPDS_LIST_AUX_BUDGET).min(limits.deadline.unwrap());
+                    if !limits.stopped()
+                        && Instant::now() < hint_deadline
+                        && let Some(_slot) = state.socket.previews.try_take()
+                        && let Some(_permit) = state.resources.try_archive()
+                    {
+                        for book in &books {
+                            if limits.stopped() || Instant::now() >= hint_deadline {
+                                break;
+                            }
+                            state
+                                .downloads
+                                .check_preview_cover(generation, book, &sources);
+                        }
+                    }
+                },
+            )
+            .await;
+            return Ok(finish(previews, &|uid| {
+                self.downloads.cached_missing_cover(generation, uid)
+            })
+            .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR)));
         }
         if self.kosync.matches(request.uri().path()) {
             return Ok(self.kosync.serve(self, request, admission.client).await);
@@ -1140,11 +1632,13 @@ impl State {
                 Err(status) => return Ok(error(status)),
             };
             let download = requested.is_some() && !head;
-            let slots = self.download_slots.clone();
-            let permit = if cover.is_some() {
-                slots.take().await
+            // OPDS acquisitions may arrive while readers occupy every slot.
+            // Queue originals and covers behind readers, keeping conversion
+            // admission fail-fast when the server is saturated.
+            let permit = if requested.as_ref().is_some_and(|r| r.requires_conversion()) {
+                self.download_slots.try_take()
             } else {
-                slots.try_take()
+                self.download_slots.take().await
             };
             let Some(permit) = permit else {
                 return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
@@ -1257,16 +1751,13 @@ impl State {
     }
 }
 
-fn send_bytes(bytes: Vec<u8>, media_type: &'static str, head: bool) -> Response<Body> {
+fn send_bytes(bytes: impl Into<Bytes>, media_type: &'static str, head: bool) -> Response<Body> {
+    let bytes = bytes.into();
     Response::builder()
         .header(header::CONTENT_TYPE, media_type)
         .header(header::CONTENT_LENGTH, bytes.len())
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-robots-tag", "noindex, nofollow")
-        .body(body(if head {
-            Bytes::new()
-        } else {
-            Bytes::from(bytes)
-        }))
+        .body(body(if head { Bytes::new() } else { bytes }))
         .expect("HTTP response")
 }

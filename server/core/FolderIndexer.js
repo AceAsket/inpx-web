@@ -37,8 +37,12 @@ async function inventory(root, signal = runtime.signal()) {
     return sortInventory(files);
 }
 function sortInventory(files) {
-    // The catalogue's order and fingerprint use the server's default locale.
-    return files.sort((a, b) => a.relative.localeCompare(b.relative));
+    // Canonically equivalent filenames can be distinct files. Break locale
+    // ties consistently regardless of the filesystem's enumeration order.
+    return files.sort((a, b) => {
+        if (a.relative === b.relative) return 0;
+        return a.relative.localeCompare(b.relative) || (a.relative < b.relative ? -1 : 1);
+    });
 }
 async function fingerprint(source, onInventory) {
     const files = await inventory(source.libDir);
@@ -91,16 +95,16 @@ class FolderIndexer {
             await onFile({totalFiles:files.length});
         };
         let current = 0;
-        const emit = async (file,record) => {
+        const emit = async(file,record) => {
             chunk.push({...record});
             await onFile({fileName:file.relative, current:++current});
             if (chunk.length >= 1000) {await onRecords(chunk.splice(0)); await new Promise(resolve=>setImmediate(resolve));}
         };
-        const flush = async () => {if (chunk.length) await onRecords(chunk.splice(0));};
+        const flush = async() => {if (chunk.length) await onRecords(chunk.splice(0));};
         const binary = executable('catalog');
         if (binary) {
             const config = {...this.config,resourceSignal:signal};
-            const fallback = async (file,ext) => ext === 'epub'
+            const fallback = async(file,ext) => ext === 'epub'
                 ? indexEpubMetadata(await legacyEpubMetadata(file,config)) : legacyFb2Metadata(file);
             return readFolderRecords(binary,this.source,cacheFile,{signal,timeoutMs:config.resourceTimeoutMs},fallback,onInventory,emit,flush);
         }

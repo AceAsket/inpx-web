@@ -130,6 +130,24 @@ async function verifyProfileCommands(base, options = {}) {
         assert.equal((await asAlice('update-user-profile',{targetUserId:aliceId,profile:{overviewShelfLayout:layout}})).error,undefined);
         assert.deepEqual((await other.send('get-config',otherIdentity)).currentUserProfile.overviewShelfLayout,layout);
         assert.deepEqual((await admin('get-config')).currentUserProfile.overviewShelfLayout,[]);
+        assert(cfg.clientApi.features.includes('uiPreferences'));
+        const changeUi = 'update-ui-preferences';
+        const ui = {uiTheme:'sepia',showGenres:false,langDefault:'ru,en'};
+        assert.equal((await guest.send(changeUi,{userId:aliceId,preferences:ui})).error,'need_profile_login');
+        assert.equal((await asAlice(changeUi,{preferences:ui,csrfToken:''})).error,'bad_csrf_token');
+        assert.equal((await asAlice(changeUi,{userId:bobId,preferences:ui})).error,'need_profile_login');
+        assert.deepEqual((await asAlice(changeUi,{initialize:true,preferences:{...ui,limit:-1,accessToken:'ignore'}})).uiPreferences,ui);
+        assert.deepEqual((await other.send(changeUi,{...otherIdentity,initialize:true,preferences:{uiTheme:'oled'}})).uiPreferences,ui);
+        assert.deepEqual((await other.send(changeUi,{...otherIdentity,preferences:{limit:50}})).uiPreferences,{...ui,limit:50});
+        assert.deepEqual((await asAlice('get-config')).currentUserProfile.uiPreferences,{...ui,limit:50});
+        const [fromPhone,fromDesktop] = await Promise.all([
+            other.send(changeUi,{...otherIdentity,preferences:{uiDensity:'compact'}}),
+            asAlice(changeUi,{preferences:{showDates:true}}),
+        ]);
+        assert(!fromPhone.error && !fromDesktop.error,fromPhone.error || fromDesktop.error);
+        assert.deepEqual((await asAlice('get-config')).currentUserProfile.uiPreferences,
+            {...ui,limit:50,uiDensity:'compact',showDates:true});
+        assert.deepEqual((await admin('get-config')).currentUserProfile.uiPreferences,{});
         assert(!Object.hasOwn(localConfig,'profileAuthPolicy'));
         assert.equal((await asAlice('update-user-profile',{targetUserId:aliceId,profile:{password}})).user?.id,aliceId);
         assert.equal((await local.send('resume-user-profile',localIdentity)).error,'need_profile_login');

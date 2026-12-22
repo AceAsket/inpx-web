@@ -190,6 +190,7 @@
     }
     const notes=[];
     for(const [uid,bookMarks] of Object.entries(marks)) {
+        if(aliases.has(uid))continue;
         const fragments=new Set();
         for(const m of list(bookMarks)) if(m.note && m.excerpt) {
             fragments.add([m.sectionId,m.percent,m.excerpt].join('|'));

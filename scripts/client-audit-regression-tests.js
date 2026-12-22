@@ -278,7 +278,23 @@ async function testIsbnActionFailureResumesTaskPollingWithoutRevivingClosedDialo
     }
 }
 
-module.exports = [testRemovingVoteFilterDoesNotWaitForObsoleteIndexBuild,
+function testLineAwesomeIconsHaveBundledSvg() {
+    const {lineAwesomeIconMapFn} = require('../client/lineAwesomeSvg.js');
+    const missing = new Set();
+    for (const dir of ['client', 'shared']) {
+        const root = path.resolve(__dirname, '..', dir);
+        for (const file of fs.readdirSync(root, {recursive:true})) {
+            if (!/\.(?:vue|js)$/.test(file)) continue;
+            const source = fs.readFileSync(path.join(root, file), 'utf8');
+            for (const [name] of source.matchAll(/\bla[srlb]?\s+la-[\w-]+/g)) {
+                if (!lineAwesomeIconMapFn(name)?.icon) missing.add(name);
+            }
+        }
+    }
+    assert.deepEqual([...missing], [], 'Missing Line Awesome SVGs in client/lineAwesomeSvg.js');
+}
+
+module.exports = [testLineAwesomeIconsHaveBundledSvg, testRemovingVoteFilterDoesNotWaitForObsoleteIndexBuild,
     testVoteWaitCancellationPreservesOtherSearchesAndUnmounts, testCancelledVotePollCannotClearANewerWait,
     testClosedAnchoredAudioCannotRestartAfterLateResponses,
     testReopenedGalleryIgnoresOldSuccessAndFailure, testClosedGalleryDoesNotPublishLateResults,

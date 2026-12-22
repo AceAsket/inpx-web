@@ -5,7 +5,7 @@ pub(crate) fn absolute(path: &Path) -> std::io::Result<PathBuf> {
     std::path::absolute(path)
 }
 
-pub(crate) fn realpath(path: &Path) -> std::io::Result<PathBuf> {
+pub fn realpath(path: &Path) -> std::io::Result<PathBuf> {
     let path = path.canonicalize()?;
     #[cfg(windows)]
     {

@@ -264,7 +264,7 @@ impl Delivery {
             0,
             0,
         );
-        tokio::runtime::Handle::current().block_on(async {
+        let result = tokio::runtime::Handle::current().block_on(async {
             if telegram {
                 channels
                     .telegram
@@ -276,7 +276,13 @@ impl Delivery {
                     .send(&to, &book.author, &book.title, &filename, &path)
                     .await
             }
-        })?;
+        });
+        if result.is_err() {
+            let channel = if telegram { "Telegram" } else { "Email" };
+            state.record_notice(owner_id,json!({"id":format!("delivery:{channel}:{uid}"),"kind":"delivery",
+                "title":format!("Не удалось отправить книгу в {channel}"),"body":book.title,"channel":channel,"bookUid":uid,"format":request["format"]}));
+        }
+        result?;
         Ok(json!({"success":true}))
     }
 }
@@ -341,6 +347,7 @@ pub(super) fn book_error(error: Box<dyn std::error::Error>) -> Box<dyn std::erro
         DownloadError::Limit => "Файл книги слишком большой".into(),
         DownloadError::Unsupported => "Неподдерживаемый формат книги".into(),
         DownloadError::DecoderMemory => error,
+        DownloadError::StorageFull => book_delivery::STORAGE_FULL.into(),
         DownloadError::Internal => {
             if error
                 .to_string()

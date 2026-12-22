@@ -10,6 +10,32 @@ use crate::book_delivery::Book;
 use crate::library_sources::Source;
 use crate::{book_source, fb2_prepare, gzip};
 
+/// Resolve the same archive variants as a real read (e.g. .zip → .7z)
+/// without opening a decoder. A missing folder and a missing member differ.
+pub fn is_seven_zip_folder(library: &std::path::Path, folder: &str) -> io::Result<bool> {
+    let resolved = book_source::Folder::resolve(library, folder)?;
+    Ok(resolved.archived
+        && resolved
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("7z")))
+}
+
+#[test]
+fn sample_folder_resolves_alternate_archives_and_loose_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert_eq!(
+        is_seven_zip_folder(root, "missing.zip").unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    std::fs::write(root.join("books.7z"), []).unwrap();
+    assert!(is_seven_zip_folder(root, "books.zip").unwrap());
+    std::fs::create_dir(root.join("loose.7z")).unwrap();
+    assert!(!is_seven_zip_folder(root, "loose.7z").unwrap());
+}
+
 #[derive(Default)]
 pub struct Reader(AuditArchive);
 

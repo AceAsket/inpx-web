@@ -41,6 +41,7 @@ impl ReaderState {
         let user = transfer::user(&snapshot.data, owner)?;
         let mut profile = public_profile(user);
         profile["overviewShelfLayout"] = transfer::overview_layout(&user["overviewShelfLayout"]);
+        profile["uiPreferences"] = super::ui_preferences::normalize(&user["uiPreferences"]);
         profile["readerPreferences"] = preferences::normalize(&user["readerPreferences"]);
         Ok(profile)
     }

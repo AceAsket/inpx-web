@@ -167,6 +167,7 @@ struct Chapter<'a> {
 #[derive(Default)]
 struct Chapters<'a> {
     queue: Vec<Chapter<'a>>,
+    incomplete: bool,
     queued: HashSet<&'a str>,
     targets: Targets,
     labels: HashMap<String, String>,
@@ -197,6 +198,7 @@ impl<'a> Chapters<'a> {
         package: &'a Package<'_>,
         source: &mut Source<impl Read + Seek>,
         images: &mut Images,
+        allow_incomplete: bool,
     ) -> Result<()> {
         let spine = opf
             .all("spine")
@@ -210,13 +212,22 @@ impl<'a> Chapters<'a> {
                 .ok_or_else(|| invalid("не найден локальный документ главы"))?;
             self.add(package, *index, item.attr("linear") != "no")?;
         }
-        if !self.queue.iter().any(|chapter| chapter.linear) {
+        if !self
+            .queue
+            .iter()
+            .any(|chapter| chapter.linear && source.has(chapter.file))
+        {
             return Err(invalid("в книге нет глав для чтения"));
         }
         let mut cache = TREE_CACHE;
         let mut i = 0;
         while i < self.queue.len() {
             let file = self.queue[i].file;
+            if allow_incomplete && !source.has(file) {
+                self.incomplete = true;
+                i += 1;
+                continue;
+            }
             let (doc, size) = source.document(file, CHAPTER_LIMIT)?;
             let body = body(&doc)?;
             let chapter_id = chapter_id(file);
@@ -348,6 +359,13 @@ fn render_chapter(
     renderer: &mut Renderer<'_>,
     write_title: bool,
 ) -> Result<String> {
+    if !source.has(chapter.file) {
+        return Ok(format!(
+            "<section id=\"{}\"><p><emphasis>В исходном EPUB отсутствует глава ({})</emphasis></p></section>",
+            chapter_id(chapter.file),
+            esc(chapter.file)
+        ));
+    }
     let document = match chapter.document.take() {
         Some(doc) => doc,
         None => source.document(chapter.file, CHAPTER_LIMIT)?.0,
@@ -376,7 +394,13 @@ fn render_chapter(
     Ok(content)
 }
 
-pub(crate) fn convert(reader: impl Read + Seek, writer: impl Write, maximum: u64) -> Result<()> {
+/// Returns true only when an online reading copy contains gap notices.
+pub(crate) fn convert(
+    reader: impl Read + Seek,
+    writer: impl Write,
+    maximum: u64,
+    allow_incomplete: bool,
+) -> Result<bool> {
     let mut source = Source::open(reader)?;
     if String::from_utf8_lossy(&source.read("mimetype", 128)?).trim() != "application/epub+zip" {
         return Err(invalid("неверный mimetype"));
@@ -405,7 +429,7 @@ pub(crate) fn convert(reader: impl Read + Seek, writer: impl Write, maximum: u64
     let package = Package::read(&opf, &package_path, &mut source)?;
     let mut chapters = Chapters::default();
     let mut images = Images::default();
-    chapters.read(&opf, &package, &mut source, &mut images)?;
+    chapters.read(&opf, &package, &mut source, &mut images, allow_incomplete)?;
     let cover = package
         .cover(metadata)
         .map(|file| {
@@ -463,5 +487,5 @@ pub(crate) fn convert(reader: impl Read + Seek, writer: impl Write, maximum: u64
     images.render(&mut source, &mut output)?;
     output.write("</FictionBook>")?;
     output.writer.flush()?;
-    Ok(())
+    Ok(chapters.incomplete)
 }

@@ -7,9 +7,11 @@ use sha2::{Digest, Sha256};
 use super::bookmarks::{normalize_rows, words};
 use super::preferences::{self, clip, integer, text};
 use super::shelves::{
-    entries, items, normalize_filters, opds, owned, pin_ids, shelf_name, truthy, visibility,
+    Entry, entries, items, normalize_filters, opds, owned, pin_ids, shelf_name, truthy, visibility,
 };
-use super::{ReaderState, assign, bounded, discovery, follows, now, number, numeric, string};
+use super::{
+    BookMeta, ReaderState, assign, bounded, discovery, follows, goals, now, number, numeric, string,
+};
 use crate::{Result, crypto_support};
 
 impl ReaderState {
@@ -137,46 +139,154 @@ impl ReaderState {
         target: &str,
         base: &Value,
     ) -> Result<Value> {
+        self.relink_progress_with_meta(owner, stamp, source, target, base, None)
+    }
+
+    pub fn relink_progress_with_meta(
+        &self,
+        owner: &str,
+        stamp: &str,
+        source: &str,
+        target: &str,
+        base: &Value,
+        target_book: Option<&Value>,
+    ) -> Result<Value> {
         let source = bounded(source, 512)?;
         let target = bounded(target, 512)?;
         if source.is_empty() || target.is_empty() || source == target {
             return Err("Выберите другую книгу".into());
         }
         let mut snapshot = self.snapshot(stamp)?;
+        let target_meta = target_book.map(|row| {
+            BookMeta::from_catalogue(row, snapshot.data["metadataOverrides"].get(target))
+        });
+        let on_manual_shelf = items(&snapshot.data["lists"]).iter().any(|list| {
+            owned(list, owner)
+                && !list["filters"].is_object()
+                && entries(list).iter().any(|entry| entry.book_uid == source)
+        });
         let user = user_mut(&mut snapshot.data, owner)?;
-        let old = &user["readerProgress"][source];
+        let old = user["readerProgress"][source].clone();
+        let has_progress = old.is_object();
         let rev = revision(&old["revision"]);
-        if !old.is_object() || truthy(&old["relinkedTo"]) || numeric(base) != Some(rev as f64) {
+        if has_progress {
+            if truthy(&old["relinkedTo"]) || numeric(base) != Some(rev as f64) {
+                return Err("Прогресс изменился. Обновите список и повторите выбор книги".into());
+            }
+        } else if !on_manual_shelf || numeric(base).unwrap_or(0.0) != 0.0 {
             return Err("Прогресс изменился. Обновите список и повторите выбор книги".into());
         }
-        if !user["readerProgress"][target].is_null()
-            || !items(&user["readerBookmarks"][target]).is_empty()
+        let has_bookmarks = !items(&user["readerBookmarks"][source]).is_empty();
+        if (has_progress || has_bookmarks)
+            && (!user["readerProgress"][target].is_null()
+                || !items(&user["readerBookmarks"][target]).is_empty())
         {
             return Err("У выбранной книги уже есть прогресс или закладки. Перенос отменён".into());
         }
         let updated = now();
-        let mut progress = old.clone();
-        progress["sectionId"] = "".into();
-        progress["pageIndex"] = 0.into();
-        progress["textOffset"] = (-1).into();
-        progress["hidden"] = false.into();
-        progress["updatedAt"] = updated.as_str().into();
-        progress["revision"] = 1.into();
-        progress["generation"] = revision(&user["readerProgressGeneration"]).into();
-        let mut original = old.clone();
-        original["hidden"] = true.into();
-        original["relinkedTo"] = target.into();
-        original["updatedAt"] = updated.as_str().into();
-        original["revision"] = rev.saturating_add(1).into();
-        let mut bookmarks = normalize_rows(items(&user["readerBookmarks"][source]), &updated)?;
-        for bookmark in &mut bookmarks {
-            bookmark["sectionId"] = "".into();
+        if has_bookmarks {
+            let mut bookmarks = normalize_rows(items(&user["readerBookmarks"][source]), &updated)?;
+            for bookmark in &mut bookmarks {
+                bookmark["sectionId"] = "".into();
+                if let Some(map) = bookmark.as_object_mut() {
+                    map.remove("textOffset");
+                }
+            }
+            let rows = object(user, "readerBookmarks");
+            rows.remove(source);
+            rows.insert(target.into(), json!(bookmarks));
         }
-        assign(user, source, original, &updated);
-        assign(user, target, progress.clone(), &updated);
-        object(user, "readerBookmarks").insert(target.into(), json!(bookmarks));
+        let reply_progress = if has_progress {
+            let mut progress = old.clone();
+            progress["sectionId"] = "".into();
+            progress["pageIndex"] = 0.into();
+            progress["textOffset"] = (-1).into();
+            progress["hidden"] = false.into();
+            progress["updatedAt"] = updated.as_str().into();
+            progress["revision"] = 1.into();
+            progress["generation"] = revision(&user["readerProgressGeneration"]).into();
+            if let Some(meta) = &target_meta
+                && let Some(map) = progress.as_object_mut()
+            {
+                meta.write_into(map);
+            }
+            let mut original = old.clone();
+            original["hidden"] = true.into();
+            original["relinkedTo"] = target.into();
+            original["updatedAt"] = updated.as_str().into();
+            original["revision"] = rev.saturating_add(1).into();
+            assign(user, source, original, &updated);
+            assign(user, target, progress.clone(), &updated);
+            progress
+        } else {
+            user["updatedAt"] = updated.as_str().into();
+            Value::Null
+        };
+
+        // Migrate audioProgress entries for the relinked book.
+        if let Some(audio) = user["audioProgress"].as_object_mut() {
+            let prefix = format!("{source}:");
+            let moved: Vec<_> = audio
+                .keys()
+                .filter(|key| key.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for old_key in moved {
+                if let Some(entry) = audio.remove(&old_key) {
+                    let suffix = &old_key[prefix.len()..];
+                    let new_key = format!("{target}:{suffix}");
+                    audio.entry(new_key).or_insert(entry);
+                }
+            }
+        }
+
+        // Migrate readingGoals references (history, activity, waiting, goals, earned).
+        goals::relink_book(&mut user["readingGoals"], source, target);
+
+        // Migrate manual shelf entries (deduplicating and preserving read flag).
+        if let Some(lists) = snapshot.data["lists"].as_array_mut() {
+            for list in lists.iter_mut() {
+                if !owned(list, owner) || list["filters"].is_object() {
+                    continue;
+                }
+                let current_entries = entries(list);
+                if !current_entries.iter().any(|entry| entry.book_uid == source) {
+                    continue;
+                }
+                let target_exists = current_entries.iter().any(|entry| entry.book_uid == target);
+                let source_read = current_entries
+                    .iter()
+                    .find(|entry| entry.book_uid == source)
+                    .is_some_and(|entry| entry.read);
+                let mut next_entries = Vec::with_capacity(current_entries.len());
+                for entry in current_entries {
+                    if entry.book_uid == source {
+                        if !target_exists {
+                            let meta = target_meta.clone().unwrap_or_else(|| entry.meta());
+                            next_entries.push(Entry::with_meta(
+                                target.to_owned(),
+                                entry.read,
+                                meta,
+                            ));
+                        }
+                    } else if entry.book_uid == target {
+                        let meta = target_meta.clone().unwrap_or_default().merge(entry.meta());
+                        next_entries.push(Entry::with_meta(
+                            entry.book_uid,
+                            entry.read || source_read,
+                            meta,
+                        ));
+                    } else {
+                        next_entries.push(entry);
+                    }
+                }
+                list["books"] = serde_json::to_value(&next_entries)?;
+                list["updatedAt"] = updated.as_str().into();
+            }
+        }
+
         self.publish(snapshot, stamp)?;
-        Ok(json!({"bookUid":target,"progress":progress}))
+        Ok(json!({"bookUid":target,"progress":reply_progress}))
     }
 
     pub fn export_reading_lists(&self, owner: &str, stamp: &str) -> Result<Value> {
@@ -217,6 +327,7 @@ impl ReaderState {
             "emailAsZip":user["emailAsZip"]==true,"telegramAsZip":user["telegramAsZip"]==true,
             "opdsEnabled":user["opdsEnabled"]!=false,"opdsAuthEnabled":user["opdsAuthEnabled"]==true,
             "overviewShelfLayout":overview_layout(&user["overviewShelfLayout"]),
+            "uiPreferences":super::ui_preferences::normalize(&user["uiPreferences"]),
             "personalRecommendationsEnabled":user["personalRecommendationsEnabled"]!=false,
             "readingGoals":user["readingGoals"],"readerPreferences":preferences,"readerProgress":normalize_progress(&user["readerProgress"]),
             "readerBookmarks":bookmarks,"audioProgress":normalize_audio(&user["audioProgress"]),
@@ -352,7 +463,23 @@ fn import_shelves(
     for incoming in lists {
         let name = shelf_name(&Value::String(words(&incoming["name"])))?;
         let lower = name.to_lowercase();
-        let index = if let Some(&index) = by_name.get(&lower) {
+        let filters = normalize_filters(&incoming["filters"])?;
+        // Manual and smart shelves cannot be merged without hiding data.
+        let mut candidate = name.clone();
+        let mut suffix = 1;
+        while let Some(&index) = by_name.get(&candidate.to_lowercase()) {
+            if existing[index]["filters"].is_object() == filters.is_object() {
+                break;
+            }
+            suffix += 1;
+            let ending = format!(" ({suffix})");
+            candidate = name.clone();
+            while candidate.encode_utf16().count() + ending.len() > 120 {
+                candidate.pop();
+            }
+            candidate.push_str(&ending);
+        }
+        let index = if let Some(&index) = by_name.get(&candidate.to_lowercase()) {
             index
         } else {
             let id = loop {
@@ -362,10 +489,10 @@ fn import_shelves(
                 }
             };
             let index = existing.len();
-            existing.push(json!({"id":id,"userId":owner,"name":name,
+            existing.push(json!({"id":id,"userId":owner,"name":candidate,
                 "visibility":visibility(&incoming["visibility"]),"books":[],
                 "createdAt":timestamp(&incoming["createdAt"], updated)}));
-            by_name.insert(lower.clone(), index);
+            by_name.insert(candidate.to_lowercase(), index);
             summary.lists += 1;
             index
         };
@@ -393,7 +520,7 @@ fn import_shelves(
         })
         .into();
         shelf["books"] = json!(books);
-        shelf["filters"] = normalize_filters(&incoming["filters"])?;
+        shelf["filters"] = filters;
         if let Some(value) = incoming.get("opds") {
             shelf["opds"] = opds(value);
         }
@@ -425,6 +552,9 @@ fn import_settings(user: &mut Value, incoming: &Value) -> Result<()> {
     }
     if let Some(layout) = incoming.get("overviewShelfLayout") {
         user["overviewShelfLayout"] = overview_layout(layout);
+    }
+    if let Some(settings) = incoming.get("uiPreferences") {
+        user["uiPreferences"] = super::ui_preferences::normalize(settings);
     }
     for key in ["opdsEnabled", "personalRecommendationsEnabled"] {
         if let Some(value) = incoming.get(key) {
@@ -507,6 +637,9 @@ fn normalize_progress(value: &Value) -> Map<String, Value> {
             "generation":revision(&row["generation"]),"revision":revision(&row["revision"]),
         });
         if truthy(&row["relinkedTo"]) { normalized["relinkedTo"] = text(&row["relinkedTo"]).trim().into(); }
+        if let Some(map) = normalized.as_object_mut() {
+            BookMeta::from_saved(row).write_into(map);
+        }
         Some((uid.into(),normalized))
     }).collect()
 }
@@ -624,4 +757,46 @@ pub(super) fn user_mut<'a>(data: &'a mut Value, owner: &str) -> Result<&'a mut V
         .flatten()
         .find(|row| row["id"] == owner)
         .ok_or_else(|| "need_profile_login".into())
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn importing_a_manual_shelf_preserves_the_existing_smart_shelf() -> Result<()> {
+        let mut data =
+            json!({"lists":[{"id":"a","userId":"reader","name":"Travel","filters":{"lang":"en"}}]});
+        let incoming = [json!({"name":"Travel","books":["one"]})];
+        let mut counts = ImportCounts::default();
+        for _ in 0..2 {
+            import_shelves(&mut data, "reader", &incoming, "2026-01-01", &mut counts)?;
+        }
+        assert_eq!(data["lists"][0]["filters"]["lang"], "en");
+        assert_eq!(data["lists"][1]["name"], "Travel (2)");
+        assert_eq!(data["lists"][1]["books"][0]["bookUid"], "one");
+        assert_eq!(counts.lists, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn relink_moves_bookmarks_once_even_without_progress() -> Result<()> {
+        for progress in [Value::Null, json!({"revision":0,"percent":0.4})] {
+            let dir = tempfile::tempdir()?;
+            let file = dir.path().join("reading-lists.json");
+            let data = json!({"users":[{"id":"alice","readerProgress":{"old":progress},
+                "readerBookmarks":{"old":[{"id":"n","note":"kept","textOffset":44}]}}],
+                "lists":[{"userId":"alice","name":"A","books":["old"]}]});
+            std::fs::write(&file, data.to_string())?;
+            let state = ReaderState::new(dir.path());
+            let stamp = crate::atomic_file::current_stamp(&file)?.unwrap();
+            state.relink_progress("alice", &stamp, "old", "new", &json!(0))?;
+            let saved: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+            let marks = &saved["users"][0]["readerBookmarks"];
+            assert!(marks.get("old").is_none());
+            assert_eq!(marks["new"][0]["note"], "kept");
+            assert!(marks["new"][0].get("textOffset").is_none());
+        }
+        Ok(())
+    }
 }

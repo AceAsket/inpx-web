@@ -131,12 +131,12 @@ async function testOpdsShelfPagesPreserveGroupsProfilesAndEveryBook() {
     const page = Object.create(Page.prototype);
     const books = Array.from({length:123}, (_, i) => ({_uid:String(i),title:`Книга ${i}`,author:'Автор & Один,Автор Два',series:'Цикл',ext:'fb2'}));
     const list = {name:'Большая полка',opds:{grouping:'authors'}};
-    Object.assign(page,{config:{},opdsRoot:'/opds',id:'shelf',title:'Полка',rootTag:'feed',webWorker:{getReadingList:async() => ({list,books})}});
+    Object.assign(page,{config:{opds:{listAnnotations:false}},opdsRoot:'/opds',id:'shelf',title:'Полка',rootTag:'feed',webWorker:{getReadingList:async() => ({list,books})}});
     const request = query => ({query:{id:'shelf',user:'reader',...query},originalUrl:'/opds/reading-lists/list?id=shelf&user=reader'});
     let result = xml(await page.body(request({})));
     const groups = result.$$array('feed/entry'); assert.strictEqual(groups.length,2);
     const group = 'Автор & Один', found = [];
-    for (let number = 1; number <= 3; number++) {
+    for (let number = 1; number <= Math.ceil(books.length / 20); number++) {
         result = xml(await page.body(request({group,page:number})));
         const entries = result.$$array('feed/entry');
         found.push(...entries.filter(entry => /^\d+$/.test(entry.text('/id'))).map(entry => entry.text('/id')));
@@ -149,7 +149,7 @@ async function testOpdsShelfPagesPreserveGroupsProfilesAndEveryBook() {
     }
     assert.strictEqual(found.length,123); assert.strictEqual(new Set(found).size,123);
     list.opds.grouping = 'books'; result = xml(await page.body(request({})));
-    assert.strictEqual(result.$$array('feed/entry').filter(entry => /^\d+$/.test(entry.text('/id'))).length,50);
+    assert.strictEqual(result.$$array('feed/entry').filter(entry => /^\d+$/.test(entry.text('/id'))).length,20);
 }
 
 async function testOpdsExtrasEscapeMetadataAndKeepPersonalFormatLinks() {
@@ -166,7 +166,10 @@ async function testOpdsExtrasEscapeMetadataAndKeepPersonalFormatLinks() {
         const text = await page.body(request), result = xml(text);
         assert(!text.includes('<script>')); assert(!text.includes('javascript:')); assert(!text.includes('onerror='));
         const entries = result.$$array('feed/entry');
-        if (kind === 'reviews') assert.strictEqual(entries.length,22, '20 reviews, next page and book link');
+        if (kind === 'reviews') {
+            assert.strictEqual(entries.length, 21, '20 reviews and book link');
+            assert(result.$$array('feed/link').some(link => link.attrs().rel === 'next'));
+        }
         const acquisition = entries[0].$$array('/link').map(link => link.attrs()).find(link => link.rel === 'http://opds-spec.org/acquisition');
         assert.strictEqual(acquisition.type,'application/epub+zip'); assert(acquisition.href.includes('format=epub'));
         const back = entries.at(-1).attrs('/link'); assert(back.href.includes('user=reader'));

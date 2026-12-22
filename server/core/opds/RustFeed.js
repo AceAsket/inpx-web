@@ -83,6 +83,7 @@ function prepare(content, req, page, legacy) {
             mobi:conversion.mobiEnabled,
             preference:String(req.opdsUser?.defaultOpdsFormat || ''),
             title:text(content.title || page.title || 'Каталог'),
+            description:content.subtitle ? text(content.subtitle) : undefined,
             modified:content.updated ? text(content.updated) : undefined,
             links:links(content.link || page.baseLinks(req)),navigation,
             total:publications.length,page:selectedPage,

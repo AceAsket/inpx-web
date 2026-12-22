@@ -162,7 +162,7 @@ impl Backup {
     }
 
     pub fn open_upload(&self) -> std::io::Result<File> {
-        tempfile::tempfile_in(&self.data)
+        tempfile::tempfile_in(crate::scratch::directory(&self.data))
     }
 
     pub fn upload_file(&self, mut file: File, payload: &Value) -> Result<Archive> {

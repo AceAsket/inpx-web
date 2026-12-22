@@ -64,12 +64,102 @@ async function checkMobileCatalogFilters(browser, base) {
             return body.scrollTop > 0 && lastField.getBoundingClientRect().bottom <= body.getBoundingClientRect().bottom;
         });
         assert.equal(await card.evaluate(element => element.scrollTop), 0, 'Only the filter fields should scroll');
+        // Stop any residual momentum on a non-interactive target before the first control tap.
+        await card.getByRole('heading', {name: 'Фильтры поиска'}).tap();
         await card.getByRole('checkbox', {name: 'Скрывать повторные издания'}).tap();
+        await card.getByRole('checkbox', {name: 'Скрывать повторные издания', checked: true}).waitFor();
         await apply.tap();
         await page.waitForURL(url => new URLSearchParams(url.hash.split('?')[1]).has('hideCopies'));
     } finally {
         await page.close();
     }
+}
+
+async function checkCatalogLanguagePersistence(browser, base) {
+    const context = await browser.newContext();
+    const catalog = base + '/#/books';
+    let page = await context.newPage();
+    const filters = () => page.locator('.catalog-filters-dialog');
+    const check = code => page.getByRole('checkbox', {name: code, exact: true});
+    async function openLanguages(expected) {
+        await page.getByRole('button', {name: /^Фильтры/}).click();
+        await filters().getByLabel('Языки', {exact: true}).click();
+        for (const code of ['RU', 'EN', 'EL']) {
+            await check(code).waitFor();
+            assert.equal(await check(code).isChecked(), expected.includes(code), code + ' at ' + page.url());
+        }
+    }
+    async function finish(button) {
+        await page.getByRole('button', {name: 'OK', exact: true}).click();
+        await filters().getByRole('button', {name: button, exact: true}).click();
+        await filters().waitFor({state: 'hidden'});
+    }
+    try {
+        await page.goto(catalog);
+        await openLanguages([]);
+        await check('RU').click();
+        await finish('Применить');
+        await page.locator('.catalog-search-panel__chips').getByText('Язык: ru', {exact: true}).waitFor();
+        await page.reload();
+        await openLanguages(['RU']);
+        await check('EN').click();
+        await finish('Отмена');
+
+        await page.close();
+        page = await context.newPage();
+        await page.goto(catalog);
+        await openLanguages(['RU']);
+        await check('EN').click();
+        await finish('Применить');
+
+        // Opening someone else's link and applying another filter is a temporary language override.
+        await page.goto(catalog + '?lang=el');
+        await openLanguages(['EL']);
+        await page.getByRole('button', {name: 'OK', exact: true}).click();
+        await filters().getByRole('checkbox', {name: 'Скрывать повторные издания'}).click();
+        await filters().getByRole('button', {name: 'Применить', exact: true}).click();
+        await page.waitForURL(url => new URLSearchParams(url.hash.split('?')[1]).has('hideCopies'));
+        await page.goto(catalog + '?lang=');
+        await openLanguages([]);
+        await finish('Отмена');
+        await page.goto(catalog);
+        await openLanguages(['RU', 'EN']);
+        await finish('Отмена');
+        await page.getByRole('button', {name: 'Сбросить фильтры', exact: true}).click();
+        await page.close();
+        page = await context.newPage();
+        await page.goto(catalog);
+        await openLanguages([]);
+    } finally {await context.close();}
+}
+
+async function checkRandomBook(page, base) {
+    await page.goto(base + '/#/books?lang=el&ext=fb2&genre=prose');
+    await page.locator('.library-shell__random-btn').click();
+    const dialog = page.locator('[data-dialog-kind="random-book"]');
+    const title = dialog.locator('.random-book__title');
+    const choose = async(label, value) => {
+        await dialog.locator('.q-select').filter({hasText: label}).click();
+        await page.getByRole('option', {name: value, exact: true}).click();
+    };
+    assert.equal(await title.innerText(), 'Ελληνικό');
+    await choose('Оценка', 'Только 5 ★');
+    await dialog.getByText(/Подходящих книг не найдено/).waitFor();
+    await choose('Оценка', 'От 4 ★');
+    await choose('Поступление', 'За 7 дней');
+    await dialog.getByText(/Добавлена /).waitFor();
+    assert.equal(await title.innerText(), 'Ελληνικό');
+    await dialog.getByRole('button', {name:'Сбросить'}).click();
+    await dialog.locator('.random-book__pool').filter({hasText:/\d{3}/}).waitFor();
+    const previous = await title.innerText();
+    await dialog.getByRole('button', {name:'Другую книгу'}).click();
+    await page.waitForFunction(text => document.querySelector('.random-book__title')?.innerText !== text, previous);
+    await page.setViewportSize({width:320,height:568});
+    for (const selector of ['.dialog-body', '.dialog-footer']) {
+        assert(await dialog.locator(selector).evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    }
+    await dialog.getByRole('button', {name:'Закрыть окно'}).click();
+    assert.equal(new URLSearchParams(page.url().split('?').pop()).get('lang'), 'el');
 }
 
 async function fixture(directory) {
@@ -122,6 +212,7 @@ async function fixture(directory) {
         assert(!await fs.pathExists(path.join(dataDir, 'db/catalog_lookup')), 'Startup must not build an unused suggestions index');
         browser = await chromium.launch({headless: true, executablePath: process.env.INPX_CHROMIUM_PATH || undefined});
         await checkMobileCatalogFilters(browser, base);
+        await checkCatalogLanguagePersistence(browser, base);
         const page = await browser.newPage({viewport: {width: 1440, height: 1000}}), errors = [];
         page.setDefaultTimeout(15000); page.setDefaultNavigationTimeout(15000);
         let externalFixture = false;
@@ -263,7 +354,9 @@ async function fixture(directory) {
         assert.equal(await input.getAttribute('aria-label'),'Серия');
         assert.deepEqual(await page.locator('.catalog-search-panel__extra .catalog-text-field__input input').evaluateAll(nodes=>nodes.map(node=>node.value)),['Туман','Туман']);
         await page.goto(base+'/#/books?lang=ru');
-        await input.fill('Те'); await input.press('Enter');
+        // Hash navigation can finish while the previous "Серия" field is still mounted.
+        const titleInput = page.locator('.catalog-search-panel__main input[aria-label="Название книги"]');
+        await titleInput.fill('Те'); await titleInput.press('Enter');
         await page.waitForURL(url => new URLSearchParams(url.hash.split('?')[1]).get('title') === '*Те');
         await pause(600);
         assert.equal(suggestionRequests.get('Те') || 0, 0, 'Two characters still allow ordinary Enter search but never request suggestions');
@@ -444,11 +537,12 @@ async function fixture(directory) {
         assert.equal(await page.locator('.catalog-book-grid .book-tile').count(), 2);
         await page.getByRole('link', {name:'Авторы', exact:true}).click();
         assert.equal(new URLSearchParams(page.url().split('?')[1]).get('lang'), 'ru', 'Alphabet navigation retains the scope');
-        await page.goto(base + '/#/authors?lang=ru');
+        await page.goto(base + '/#/authors?lang=RU');
         const language = page.locator('.catalog-index-filters .q-select').first();
         await language.click();
         const languageMenu = page.getByRole('listbox');
         await languageMenu.getByRole('option',{name:'EL',exact:true}).waitFor();
+        assert.equal(await languageMenu.getByRole('option', {name:'RU', exact:true}).getAttribute('aria-selected'), 'true');
         assert.deepEqual((await languageMenu.getByRole('option').allTextContents()).map(label=>label.trim()), ['RU','EN','Все языки','EL']);
         await page.keyboard.press('Escape');
         const letters = page.locator('.catalog-page[aria-busy="false"] .catalog-alphabet strong');
@@ -479,6 +573,8 @@ async function fixture(directory) {
         await page.getByText('Интерактивный бот выключен.', {exact: false}).waitFor();
         await page.setViewportSize({width: 1440, height: 1000});
         await page.getByRole('button', {name: 'Настройки библиотеки', exact: true}).click();
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Обслуживание',exact:true}).click();
         const backupHeading = page.locator('.admin-collapse-head').filter({hasText: /Бэкап|Резерв/}).first();
         await backupHeading.click();
         const panel = page.locator('.backup-panel'); await panel.getByRole('heading', {name: 'Защита и расписание'}).waitFor();
@@ -581,7 +677,6 @@ async function fixture(directory) {
             await page.setViewportSize({width:1440,height:1000});
             await page.goto(base+'/#/profile');
             await page.getByRole('button',{name:/^Профили и личные настройки/}).click();
-            await page.locator('.profile-card--current').getByRole('button',{name:'Настройки',exact:true}).click();
             const preference=page.getByRole('switch',{name:'Персональные рекомендации',exact:true});
             await preference.waitFor();assert.equal(await preference.getAttribute('aria-checked'),String(!enabled));
             await preference.click();const replies=profilePreferenceReplies.length;
@@ -590,11 +685,11 @@ async function fixture(directory) {
             assert(profilePreferenceReplies.slice(replies).includes(enabled),'The saved profile preference is returned by the server');
             await page.reload();
             await page.getByRole('button',{name:/^Профили и личные настройки/}).click();
-            await page.locator('.profile-card--current').getByRole('button',{name:'Настройки',exact:true}).click();
             await preference.waitFor();assert.equal(await preference.getAttribute('aria-checked'),String(enabled));
             await preference.scrollIntoViewIfNeeded();await screenshot('profile-recommendations-'+enabled+'-1440');
             await page.getByRole('button',{name:'Закрыть',exact:true}).click();
         }
+        await checkRandomBook(page, base);
         assert.deepEqual(errors, []);
         assert.deepEqual(invalidBookRequests, [], 'Deactivated book pages must not reload with an empty UID');
         assert.deepEqual(inactiveReaderRequests, [], 'A cached reader must not prepare documents while another page is active');

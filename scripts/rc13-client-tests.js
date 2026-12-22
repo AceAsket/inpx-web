@@ -150,10 +150,15 @@ async function testRc13ReaderPreferencesMigrateImagesOnceAndRestoreOfflineByProf
 async function testRc13ReaderAcceptsCanonicalBackgroundWithoutPersistingAccessToken() {
     const Type = loadClient(path.join(clientRoot, 'components/Reader/Reader.vue')).default, reader = new Type();
     const image = 'data:image/png;base64,AAAA', url = '/reader-background/alice/' + 'b'.repeat(64) + '.png';
-    reader.$store = {state: {settings: {currentUserId: 'alice', profileAccessToken: 'private-token'}, config: {}}};
+    reader.$store = {state: {settings: {currentUserId: 'alice', profileAccessToken: 'private-token'},
+        config: {profileAuthorized: true, currentUserProfile: {id: 'alice'}}}};
     reader.preferences = {...reader.preferences, backgroundImage: image};
     const writes = []; reader.writeStoredReaderPreferences = async() => {writes.push({...reader.preferences});};
-    reader.$root = {api: {updateReaderPreferences: async submitted => {assert.equal(submitted.backgroundImage, image);return {preferences: {...submitted, backgroundImage: url}};}}};
+    reader.$root = {api: {updateReaderPreferences: async(submitted, options) => {
+        assert.equal(options.userId, 'alice');
+        assert.equal(submitted.backgroundImage, image);
+        return {preferences: {...submitted, backgroundImage: url}};
+    }}};
     await reader.persistPreferences();
     assert.equal(reader.preferences.backgroundImage, url); assert.equal(reader.localReaderBackground.data, image);
     assert.equal(writes.length, 2); assert.equal(writes[1].backgroundImage, url);
@@ -187,6 +192,63 @@ async function testRc13ReaderAcceptsCanonicalBackgroundWithoutPersistingAccessTo
     let alerts = 0; reader.$root.stdDialog = {alert: () => alerts++};
     reader.handleReaderBackgroundUpload({target: {files: [{type: 'image/svg+xml', size: 10}], value: 'chosen'}});
     assert.equal(alerts, 1, 'New uploads accept only the raster formats supported by the asset route');
+}
+
+async function testReaderFollowsAppPaletteUntilManualSelection() {
+    const Type = loadClient(path.join(clientRoot, 'components/Reader/Reader.vue')).default;
+    const {UI_THEMES, resolveThemeTokens} = require('../shared/UiThemes');
+    const reader = new Type();
+    reader.$route = {query: {}, params: {}};
+    const settings = {readerFollowAppTheme: true, uiAccent: '#ffee00'};
+    reader.$store = {state: {settings, config: {}}, commit: (key, patch) => {
+        assert.equal(key, 'setSettings');
+        Object.assign(settings, patch);
+    }};
+    reader.savePreferencesDebounced = () => {};
+    reader.preferences.theme = 'eink';
+    for (const {id} of UI_THEMES) {
+        settings.uiTheme = id;
+        for (const dark of [false, true]) {
+            reader.$q = {dark: {isActive: dark}};
+            const {palette} = resolveThemeTokens(id, dark, settings.uiAccent);
+            assert.equal(reader.isDarkReaderTheme, dark);
+            for (const style of [reader.readerThemeStyle, reader.readerDialogStyle]) {
+                assert.equal(style['--reader-bg'], palette.bg);
+                assert.equal(style['--reader-text'], palette.text);
+                assert.equal(style['--reader-accent'], palette.primary);
+            }
+        }
+    }
+    settings.uiTheme = 'sepia';
+    assert.equal(reader.effectiveReaderTheme, 'warm-dark');
+    await reader.setFollowAppTheme(false);
+    assert.equal(reader.effectiveReaderTheme, 'eink');
+    await reader.setFollowAppTheme(true);
+    await reader.setTheme('oled');
+    assert.equal(reader.readerFollowAppTheme, false);
+    assert.equal(reader.effectiveReaderTheme, 'oled');
+    assert.equal(reader.readerDialogStyle['--reader-bg'], '#000000');
+}
+
+async function testReaderThemeStaysLocalWithoutAnAuthorizedProfile() {
+    const Type = loadClient(path.join(clientRoot, 'components/Reader/Reader.vue')).default;
+    for (const [authorized, anonymous] of [[false, false], [true, true], [true, false]]) {
+        const reader = new Type();
+        const settings = {currentUserId: 'alice', readerFollowAppTheme: true};
+        const config = {profileAuthorized: authorized, currentUserProfile: {id: 'alice', anonymousProfile: anonymous}};
+        reader.$store = {state: {settings, config}};
+        reader.preferences.followAppTheme = false;
+        const personal = authorized && !anonymous;
+        assert.equal(reader.readerFollowAppTheme, !personal);
+        reader.$root = {api: {updateReaderPreferences: () => assert.fail('Unexpected profile write')}};
+        let writes = 0;
+        reader.writeStoredReaderPreferences = async() => {
+            writes++;
+            if (personal) settings.currentUserId = 'bob';
+        };
+        await reader.persistPreferences();
+        assert.equal(writes, 1);
+    }
 }
 
 async function testRc13VuexPersistencePurgesConfigAndIgnoresConfigMutations() {
@@ -260,7 +322,8 @@ async function testRc13ServiceWorkerBoundsEntriesAndPayloadBytes() {
     assert(bytes <= 16 * 1024 * 1024); assert(worker.entries.size <= 96);
 }
 
-module.exports = [testRc13KeywordFiltersApplyToRestoredGroupBooks, testRc13CatalogCacheEnforcesBudgetAndLinearStartupCleanup,
+module.exports = [testReaderFollowsAppPaletteUntilManualSelection, testReaderThemeStaysLocalWithoutAnAuthorizedProfile,
+    testRc13KeywordFiltersApplyToRestoredGroupBooks, testRc13CatalogCacheEnforcesBudgetAndLinearStartupCleanup,
     testRc13CacheQuotaFailuresPreserveServerResultsAndAuthorKeyScope, testRc13ReaderProgressIsScopedAcrossFreshInstancesAndClears,
     testRc13ReaderPreferencesMigrateImagesOnceAndRestoreOfflineByProfile, testRc13ReaderAcceptsCanonicalBackgroundWithoutPersistingAccessToken,
     testRc13VuexPersistencePurgesConfigAndIgnoresConfigMutations, testRc13ServiceWorkerBypassesDynamicPrivateAndRangeRequests,

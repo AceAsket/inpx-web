@@ -4,7 +4,7 @@ use std::path::Path;
 
 // Match Node's bigint stat on the opened file so an atomic replacement
 // cannot accidentally inherit an old journal offset.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     pub inode: u64,
     pub len: u64,

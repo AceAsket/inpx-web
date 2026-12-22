@@ -38,7 +38,13 @@ function summarizeRow(row,criteria,engine) {
         if(probe.status==='fail'){attention=true;result.notes.push(`Внутренний отклик p95: ${number(probe.value)} мс; критерий — меньше ${number(probe.maximum)} мс.`);}
         if(lag.status==='fail'){attention=true;result.notes.push(`Задержка таймера ${engine} p95: ${number(lag.value)} мс; критерий — меньше ${number(lag.maximum)} мс.`);}
         if(memory.status==='fail'){attention=true;result.notes.push(`Пиковая доля памяти: ${number(memory.value*100)}%; критерий — меньше ${number(memory.maximum*100)}%.`);}
-        if([probe,lag,memory].some(item=>item.status==='unknown')){insufficient=true;result.notes.push('Не все показатели отклика и запаса памяти измерены.');}
+        if(probe.status==='unknown'||lag.status==='unknown'){insufficient=true;result.notes.push('Нет полного замера отклика каталога и задержки таймера.');}
+        if(memory.status==='unknown'){
+            insufficient=true;
+            result.notes.push(engine==='Rust'&&row.memoryScope==='process'
+                ?'Без доступного лимита контейнера сервер измеряет только память своего процесса.'
+                :'Не удалось оценить запас памяти.');
+        }
     }
     if(row.otherWork===true){insufficient=true;result.notes.push('Во время замеров наблюдались другие задачи сервера; результат предварительный.');}
     result.status=attention?'attention':insufficient?'insufficient':'pass';
@@ -54,9 +60,17 @@ function summarizeReport(input) {
     const engine=report.engine==='rust'?'Rust':'Node.js';
     const rows=source.map(row=>summarizeRow(row&&typeof row==='object'?row:{},criteria,engine));
     const notes=[];
+    if(rows.length>1){
+        const common=rows[0].notes.filter(note=>rows.every(row=>row.notes.includes(note)));
+        if(common.length){
+            for(const row of rows)row.notes=row.notes.filter(note=>!common.includes(note));
+            notes.push(...common);
+        }
+    }
     if(mode==='custom')notes.push('Проверен один набор своих значений. Сравнение профилей не выполнялось; действующие настройки не менялись.');
     else if(mode==='profile')notes.push('Проверен один выбранный профиль. Для выбора между профилями запустите их сравнение; действующие настройки не менялись.');
-    else if(mode==='compare')notes.push('Сравнение использует медиану повторных проходов; время второго прохода показано отдельно.');
+    else if(report.warmupRounds)notes.push('Показана медиана измеренных проходов. Файловый кэш системы и сетевого хранилища сохраняется.');
+    else if(mode==='compare')notes.push('Для сравнения берём медиану повторных проходов без первого запуска.');
     else notes.push('Режим проверки не сохранён; сравнение профилей не подтверждено.');
     let status=rows.length&&rows.every(row=>row.status==='failed')?'failed'
         :rows.some(row=>['attention','failed'].includes(row.status))?'attention'
@@ -65,7 +79,7 @@ function summarizeReport(input) {
     if(legacy){notes.push('Это отчёт прежнего формата. Повторите проверку для оценки по актуальным критериям.');status='insufficient';}
     if(report.stale){notes.push('Окружение или источник изменились; сохранённые результаты относятся к прежним условиям.');status='insufficient';}
     if(report.confidence==='partial'){
-        notes.push('Охват ресурсов или нагрузок неполный либо наблюдалась другая работа; вывод предварительный.');
+        if(!report.samples)notes.push('Данных для окончательной рекомендации недостаточно.');
         if(status==='pass')status='insufficient';
     }
     if(mode==='compare'&&source.length<2){notes.push('Нет результатов хотя бы двух наборов для сравнения.');if(status==='pass')status='insufficient';}

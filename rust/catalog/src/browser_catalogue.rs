@@ -44,11 +44,62 @@ struct FacetSearch<'a> {
     source_exact: bool,
 }
 
+impl FacetSearch<'_> {
+    // Above SHORT_LIST all terms have been intersected. Matches from shorter
+    // roots still need to be verified against the original text.
+    fn can_use_postings(&self) -> bool {
+        self.source_exact
+            && self.comparisons.iter().all(|(field, name)| {
+                // Author labels also include individual co-authors.
+                matches!(field.as_str(), "title" | "series")
+                    && !name.matches("")
+                    && !name.matches("?")
+            })
+            && self.filters.iter().all(|filter| {
+                matches!(filter, Filter::Terms { field, .. }
+                    if matches!(field.as_str(), "author" | "title" | "series"))
+            })
+    }
+}
+
+enum NameScope<'a> {
+    All,
+    Active(Cow<'a, SelectedBooks>),
+    Filtered(SelectedBooks),
+    Checked(HashMap<u32, bool>),
+}
+
+impl NameScope<'_> {
+    fn contains(&self, id: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active(active) => active.contains(id),
+            Self::Filtered(selected) => selected.contains(id),
+            Self::Checked(matches) => matches.contains_key(&id),
+        }
+    }
+
+    fn counts(&self, ids: &[[u8; 4]], active: usize) -> (usize, usize) {
+        match self {
+            Self::All => (active, ids.len().saturating_sub(active)),
+            Self::Active(_) => (active, 0),
+            Self::Filtered(selected) => (
+                ids.iter()
+                    .filter(|id| selected.contains(u32::from_le_bytes(**id)))
+                    .count(),
+                0,
+            ),
+            Self::Checked(matching) => count_matching(ids, matching),
+        }
+    }
+}
+
 // Order belongs to one published catalogue. A cell shares an in-flight search
 // across pages without holding the cache mutex while reading the store.
 pub(crate) type SearchOrders = VecDeque<(String, Arc<OnceCell<Arc<Vec<u32>>>>)>;
 const DIRECT_ROW_LIMIT: usize = 65_536;
 const PREPARED_ORDER_MIN: usize = 4_096;
+const SHORT_LIST: usize = 1_024;
 
 impl Search {
     fn with_restriction(
@@ -144,8 +195,11 @@ impl Search {
                     })
                 }
                 "title" | "author" | "series" | "keywords" if !expression && text != "?" => {
-                    let mut terms = Vec::new();
+                    let mut terms: Vec<[String; 2]> = Vec::new();
                     words(text, |word, root| terms.push([word.into(), root.into()]));
+                    // Prefer a selective prefix before reading postings for short words.
+                    // Every term is still checked against each remaining record.
+                    terms.sort_by_key(|pair| std::cmp::Reverse(pair[1].len()));
                     filters.push(Filter::Terms {
                         field: key.clone(),
                         terms,
@@ -241,9 +295,16 @@ impl Catalogue {
         })
     }
 
-    fn search_candidates(&self, search: &Search) -> Result<Option<Vec<u32>>> {
+    fn search_candidates(
+        &self,
+        search: &Search,
+        mut ambiguous: Option<&mut HashSet<u32>>,
+    ) -> Result<Option<Vec<u32>>> {
         let mut candidates = self.extra_candidates(search)?;
-        if candidates.as_ref().is_some_and(|ids| ids.len() <= 1024) {
+        if candidates
+            .as_ref()
+            .is_some_and(|ids| ids.len() <= SHORT_LIST)
+        {
             let mut ids: Vec<_> = candidates
                 .take()
                 .expect("selected candidates")
@@ -261,7 +322,7 @@ impl Catalogue {
                 slot @ None => slot.insert(books),
             };
             // Rechecking a short list is cheaper than reading more posting lists.
-            selected.len() <= 1024
+            selected.len() <= SHORT_LIST
         };
         'indexed: {
             for (field, query) in &search.comparisons {
@@ -272,17 +333,10 @@ impl Catalogue {
                     // Empty values share a marker, and the series index omits it.
                     continue;
                 }
-                let prefix = match query {
-                    NameQuery::Exact(value) | NameQuery::Prefix(value) => {
-                        std::slice::from_ref(value)
-                    }
-                    _ => &[],
-                };
-                let prefixes: Vec<_> = prefix.iter().map(String::as_str).collect();
                 let books = self.lookup.browser_candidates(
                     &self.lookup_generation,
                     table,
-                    &prefixes,
+                    query.prefix().as_slice(),
                     |label| query.matches(label),
                 )?;
                 if narrow(books) {
@@ -297,7 +351,7 @@ impl Catalogue {
                     return Ok(Some(Vec::new()));
                 }
                 let keywords = (field == "keywords")
-                    .then(|| self.prepared_browse.as_ref()?.keywords.as_ref())
+                    .then(|| self.prepared_browse()?.keywords.as_ref())
                     .flatten();
                 if keywords.is_none() && name_table(field).is_err() {
                     continue;
@@ -316,12 +370,30 @@ impl Catalogue {
                     let prefixes: Vec<_> = std::iter::once(prefix.as_str())
                         .chain(shorter.iter().map(String::as_str))
                         .collect();
-                    let books = self.lookup.browser_candidates(
+                    let mut books = HashSet::new();
+                    self.lookup.visit_name_candidates(
                         &self.lookup_generation,
                         Table::Word,
                         &prefixes,
                         |label| {
                             label.starts_with(&prefix) || shorter.iter().any(|root| root == label)
+                        },
+                        |_, label, _, _, ids| {
+                            let rows = ids.iter().copied().map(u32::from_le_bytes);
+                            if !label.starts_with(&prefix)
+                                && let Some(check) = ambiguous.as_deref_mut()
+                            {
+                                // Keep the side list bounded. Overflow falls back to
+                                // the ordinary full record checks below.
+                                for id in rows.clone() {
+                                    if check.len() > SHORT_LIST {
+                                        break;
+                                    }
+                                    check.insert(id);
+                                }
+                            }
+                            books.extend(rows);
+                            Ok(())
                         },
                     )?;
                     if narrow(books) {
@@ -339,14 +411,14 @@ impl Catalogue {
     }
 
     pub fn browser_book(&self, uid: &str) -> Result<Option<Value>> {
-        self.check_lease()?;
         Ok(self.browser_books_by_uid([uid])?.pop())
     }
 
-    pub(crate) fn browser_books_by_uid<'a>(
+    pub fn browser_books_by_uid<'a>(
         &self,
         uids: impl IntoIterator<Item = &'a str>,
     ) -> Result<Vec<Value>> {
+        self.check_lease()?;
         let uids: Vec<_> = uids.into_iter().collect();
         let StoreResponse::Rows(rows) = self.store.query(serde_json::from_value(json!({
             "op":"uids","uids":uids,"generation":self.generation,
@@ -401,7 +473,7 @@ impl Catalogue {
         {
             return None;
         }
-        let prepared = self.prepared_browse.as_ref()?;
+        let prepared = self.prepared_browse()?;
         let [(field, query)] = search.comparisons.as_slice() else {
             return search
                 .comparisons
@@ -436,10 +508,11 @@ impl Catalogue {
 
     fn ordered_books(&self, query: &Map<String, Value>, search: &Search) -> Result<Arc<Vec<u32>>> {
         let compute = || {
-            let mut candidates = self.search_candidates(search)?;
+            let mut ambiguous = HashSet::new();
+            let mut candidates = self.search_candidates(search, Some(&mut ambiguous))?;
             let mut plan = self.facet_search(
                 search,
-                candidates.as_ref().is_none_or(|ids| ids.len() > 1024),
+                candidates.as_ref().is_none_or(|ids| ids.len() > SHORT_LIST),
             )?;
             let check_record = !plan.filters.is_empty() || !plan.comparisons.is_empty();
             let size = plan.selected.as_ref().map_or(0, SelectedBooks::len);
@@ -449,8 +522,7 @@ impl Catalogue {
                 && !check_record
                 && plan.source_exact
                 && let Some(order) = self
-                    .prepared_browse
-                    .as_ref()
+                    .prepared_browse()
                     .and_then(|browse| browse.facet_order.as_ref())
             {
                 return Ok(Arc::new(
@@ -465,6 +537,42 @@ impl Catalogue {
                     selection.extend_ids(&mut ids);
                     ids.sort_unstable();
                     candidates = Some(ids);
+                }
+            }
+            if let Some(ids) = &mut candidates
+                && ids.len() > SHORT_LIST
+                && ambiguous.len() <= SHORT_LIST
+                && plan.can_use_postings()
+                && let Some(order) = self.prepared_browse().and_then(|b| b.facet_order.as_ref())
+            {
+                if !ambiguous.is_empty() {
+                    let check: Vec<_> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| ambiguous.contains(id))
+                        .collect();
+                    self.store
+                        .visit_search_rows(&self.generation, Some(&check), |id, bytes| {
+                            let row = serde_json::from_slice(bytes)?;
+                            if plan.filters.iter().all(|filter| filter.matches(&row)) {
+                                ambiguous.remove(&id);
+                            }
+                            Ok(())
+                        })?;
+                    ids.retain(|id| !ambiguous.contains(id));
+                }
+                let selected = SelectedBooks::from_postings(vec![ids], None);
+                // A query without del=0 may include deleted records. The prepared
+                // order covers active rows only, so prove coverage or fall back.
+                if plan.active_only
+                    || order
+                        .rows
+                        .iter()
+                        .filter(|&&id| selected.contains(id))
+                        .count()
+                        == ids.len()
+                {
+                    return Ok(Arc::new(order.select(Some(selected), search.hide_copies)));
                 }
             }
             self.store
@@ -522,7 +630,27 @@ impl Catalogue {
             orders.truncate(6);
             cell
         };
-        cell.get_or_try_init(compute).cloned()
+        if let Some(order) = cell.get() {
+            return Ok(order.clone());
+        }
+        let order = cell.get_or_try_init(compute)?.clone();
+        // Do not hold the LRU lock while computing or waiting for another search.
+        let mut orders = self
+            .search_orders
+            .lock()
+            .map_err(|_| "Search cache unavailable")?;
+        let mut remaining = self.store.budget.search;
+        orders.retain(|(_, slot)| {
+            let bytes = slot
+                .get()
+                .map_or(0, |ids| ids.capacity() * size_of::<u32>());
+            if bytes > remaining {
+                return false;
+            }
+            remaining -= bytes;
+            true
+        });
+        Ok(order)
     }
 
     fn facet_search<'a>(&self, search: &'a Search, indexed: bool) -> Result<FacetSearch<'a>> {
@@ -634,7 +762,7 @@ impl Catalogue {
                 // Source IDs are case-sensitive. Older catalogues can share a
                 // lowercased facet label or the empty label across sources.
                 plan.source_exact = source != "?"
-                    && self.prepared_browse.as_ref().is_some_and(|browse| {
+                    && self.prepared_browse().is_some_and(|browse| {
                         browse
                             .active
                             .by_source
@@ -655,6 +783,15 @@ impl Catalogue {
         query: &Map<String, Value>,
         restriction: &GenreFilter,
     ) -> Result<Value> {
+        let (found, total) = self.browser_book_page(query, restriction)?;
+        Ok(json!({"found":found,"totalFound":total}))
+    }
+
+    pub(crate) fn browser_book_page(
+        &self,
+        query: &Map<String, Value>,
+        restriction: &GenreFilter,
+    ) -> Result<(Vec<Record>, usize)> {
         self.check_lease()?;
         let search = Search::with_restriction(query, "", restriction)?;
         let ordered;
@@ -673,7 +810,7 @@ impl Catalogue {
             .copied()
             .collect();
         let found = self.store.catalogue_rows(&self.generation, page)?;
-        Ok(json!({"found":found,"totalFound":total}))
+        Ok((found, total))
     }
 
     pub fn browser_browse(&self, options: &Value) -> Result<Value> {
@@ -703,7 +840,7 @@ impl Catalogue {
         let selected = self.browse_selection(&options["filters"], restriction)?;
         if prefix.is_empty()
             && selected.is_none()
-            && let Some(prepared) = &self.prepared_browse
+            && let Some(prepared) = self.prepared_browse()
         {
             return Ok(if table == Table::Author {
                 &prepared.authors
@@ -854,6 +991,151 @@ impl Catalogue {
         )
     }
 
+    pub fn browser_random_book_restricted(
+        &self,
+        options: &Value,
+        reading: &CatalogueReading,
+        restriction: &GenreFilter,
+    ) -> Result<Value> {
+        self.check_lease()?;
+        let filters = options
+            .get("filters")
+            .filter(|value| value.is_object())
+            .unwrap_or(&Value::Null);
+        let mut selected = match self.browse_selection(filters, restriction)? {
+            Some(selection) => Cow::Owned(selection),
+            None => self.store.opds_books(&[])?,
+        };
+        // Narrow the pool before sampling, including when a rare rating has no matches.
+        let min_librate = filters
+            .get("librate")
+            .map(query_number)
+            .filter(|&n| n >= 1.0)
+            .unwrap_or(0.0);
+        if min_librate >= 1.0 {
+            selected = Cow::Owned(self.store.select_facet(
+                Facet::Librate,
+                Some(&selected),
+                |label| matches!(label, Label::Number(rate) if *rate as f64 >= min_librate),
+            )?);
+        }
+        let mut check_date = None;
+        if let Some(date) = filters
+            .get("date")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let (from, to) = date.split_once(',').unwrap_or((date, ""));
+            let range = Filter::Date {
+                from: from.into(),
+                to: to.into(),
+            };
+            if date.len() > 21 || range.browser_facet().is_none() {
+                return Err("Некорректный период поступления".into());
+            }
+            selected = Cow::Owned(self.store.select_facet(
+                Facet::Date,
+                Some(&selected),
+                |label| {
+                    !matches!(label, Label::Text(value) if value == "?")
+                        && range.matches_browser_facet(label)
+                },
+            )?);
+            if matches!(range.browser_facet(), Some((_, false))) {
+                check_date = Some(range);
+            }
+        }
+        let mut candidates = selected.to_vec();
+        let total_candidates = candidates.len();
+        if candidates.is_empty() {
+            return Ok(json!({"book": Value::Null, "totalCandidates": 0}));
+        }
+        let unread_only = options["unreadOnly"] == true;
+        let excluded: HashSet<&str> = options["excludeUids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty())
+            .take(100)
+            .collect();
+        let seed_bytes = crate::crypto_support::random::<8>()?;
+        let mut rng = u64::from_le_bytes(seed_bytes);
+        if rng == 0 {
+            rng = 0x9e37_79b9_7f4a_7c15;
+        }
+        let mut next_u64 = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let progress_for = |uid: &str| {
+            reading
+                .progress
+                .as_ref()
+                .and_then(|entries| entries.get(uid))
+        };
+        let mut remaining = candidates.len();
+        let mut sampled = 0usize;
+        while remaining > 0 {
+            let batch_limit = if sampled < 96 {
+                16
+            } else if sampled < 1024 {
+                128
+            } else {
+                1024
+            };
+            let batch_size = batch_limit.min(remaining);
+            let mut batch = Vec::with_capacity(batch_size);
+            for _ in 0..batch_size {
+                let pick = (next_u64() as usize) % remaining;
+                remaining -= 1;
+                candidates.swap(pick, remaining);
+                batch.push(candidates[remaining]);
+            }
+            sampled += batch_size;
+            for mut book in self.store.catalogue_rows(&self.generation, batch)? {
+                if number(&book, "del") != 0
+                    || check_date
+                        .as_ref()
+                        .is_some_and(|range| !range.matches(&book))
+                {
+                    continue;
+                }
+                let uid = field(&book, "_uid").to_owned();
+                if uid.is_empty() || excluded.contains(uid.as_str()) {
+                    continue;
+                }
+                let progress = progress_for(&uid);
+                if unread_only
+                    && progress.is_some_and(|entry| {
+                        entry["hidden"] == true || query_number(&entry["percent"]) >= 0.999
+                    })
+                {
+                    continue;
+                }
+                if let Some(override_) = reading.overrides[uid.trim()].as_object() {
+                    for key in ["title", "author", "series", "serno"] {
+                        if let Some(value) = override_.get(key) {
+                            book.insert(key.into(), value.clone());
+                        }
+                    }
+                    book.insert("metadataOverridden".into(), true.into());
+                }
+                if let Some(progress) = progress {
+                    book.insert("_readerProgress".into(), progress.clone());
+                }
+                return Ok(json!({
+                    "book": Value::Object(book),
+                    "totalCandidates": total_candidates
+                }));
+            }
+        }
+        Ok(json!({"book": Value::Null, "totalCandidates": total_candidates}))
+    }
+
     fn entity_candidates(&self, table: Table, original: &str, name: &str) -> Result<HashSet<u32>> {
         let select = |value: &str| {
             let key = lower(value);
@@ -967,7 +1249,7 @@ impl Catalogue {
             ("genre", Facet::Genre, &[','][..]),
             ("sourceId", Facet::Source, &[][..]),
         ] {
-            let Some(value) = filters.get(field) else {
+            let Some(value) = filters.get(field).filter(|v| !v.is_null()) else {
                 continue;
             };
             let value = value
@@ -989,7 +1271,6 @@ impl Catalogue {
                         return false;
                     };
                     match facet {
-                        Facet::Source => label == value.trim_matches(js_whitespace),
                         Facet::Genre => values
                             .iter()
                             .any(|value| value == label.trim_matches(js_whitespace)),
@@ -1015,33 +1296,20 @@ impl Catalogue {
         let table = name_table(field)?;
         let term = NameQuery::parse(query.get(field).and_then(Value::as_str).unwrap_or_default())?;
         let search = Search::with_restriction(query, field, restriction)?;
-        let non_deleted = (search.source.is_empty()
-            && search.ratings.is_none()
-            && search.isbn.is_none()
-            && search.only_active_filter())
-        .then(|| self.store.opds_books(&[]))
-        .transpose()?;
-        let matching = (non_deleted.is_none() && search.constrained())
-            .then(|| self.matching(&search, table, &term))
-            .transpose()?;
+        let scope = self.name_scope(&search, table, &term)?;
         let mut found = Vec::new();
         let mut book_groups = Vec::new();
         let mut count = 0;
         self.lookup.visit_names(
             &self.lookup_generation,
             table,
+            term.prefix(),
             |key| term.matches(key),
             |id, _, name, active, ids| {
                 if name.is_empty() {
                     return Ok(());
                 }
-                let (book_count, deleted) = if let Some(matching) = &matching {
-                    count_matching(ids, matching)
-                } else if non_deleted.is_some() {
-                    (active as usize, 0)
-                } else {
-                    (active as usize, ids.len().saturating_sub(active as usize))
-                };
+                let (book_count, deleted) = scope.counts(ids, active as usize);
                 if book_count == 0 && deleted == 0 {
                     return Ok(());
                 }
@@ -1054,14 +1322,7 @@ impl Catalogue {
                             .iter()
                             .copied()
                             .map(u32::from_le_bytes)
-                            .filter(|id| {
-                                matching
-                                    .as_ref()
-                                    .is_none_or(|selected| selected.contains_key(id))
-                                    && non_deleted
-                                        .as_ref()
-                                        .is_none_or(|selected| selected.contains(*id))
-                            })
+                            .filter(|id| scope.contains(*id))
                             .collect();
                         book_groups.push(ids);
                     }
@@ -1076,24 +1337,58 @@ impl Catalogue {
         Ok(json!({"found":found,"totalFound":count}))
     }
 
+    fn name_scope(&self, search: &Search, table: Table, term: &NameQuery) -> Result<NameScope<'_>> {
+        if !search.constrained() {
+            return Ok(NameScope::All);
+        }
+        if search.ratings.is_none() && search.isbn.is_none() {
+            if search.source.is_empty() && search.only_active_filter() {
+                return Ok(NameScope::Active(self.store.opds_books(&[])?));
+            }
+            // Only use posting counts when every condition is exact. In particular,
+            // case-folded source IDs and ambiguous empty labels may need the record.
+            if search.filters.iter().all(|f| match f {
+                // The facet stores both an absent genre and a literal "?" as "?".
+                Filter::ProfileGenre(profile) => !profile.contains_genre("?"),
+                _ => f.browser_facet().is_some(),
+            }) && search
+                .comparisons
+                .iter()
+                .all(|(field, _)| matches!(field.as_str(), "lang" | "ext"))
+            {
+                let plan = self.facet_search(search, true)?;
+                if plan.active_only
+                    && plan.source_exact
+                    && plan.filters.is_empty()
+                    && plan.comparisons.is_empty()
+                    && let Some(selected) = plan.selected
+                    && let Some(filtered) =
+                        self.store
+                            .try_select_facet(Facet::Del, Some(&selected), |label| {
+                                label == &Label::Number(0)
+                            })?
+                {
+                    return Ok(NameScope::Filtered(filtered));
+                }
+            }
+        }
+        Ok(NameScope::Checked(self.matching(search, table, term)?))
+    }
+
     fn matching(
         &self,
         search: &Search,
         table: Table,
         term: &NameQuery,
     ) -> Result<HashMap<u32, bool>> {
-        let mut candidates = self.search_candidates(search)?;
+        let mut candidates = self.search_candidates(search, None)?;
         if candidates.is_none() && !term.matches("") {
             // Use the group's postings when metadata filters alone would scan the catalogue.
-            let prefix = match term {
-                NameQuery::Exact(name) | NameQuery::Prefix(name) => Some(name.as_str()),
-                _ => None,
-            };
             let mut ids = Vec::new();
             self.lookup.visit_name_candidates(
                 &self.lookup_generation,
                 table,
-                prefix.as_slice(),
+                term.prefix().as_slice(),
                 |key| term.matches(key),
                 |_, _, _, _, books| {
                     ids.extend(books.iter().copied().map(u32::from_le_bytes));
@@ -1169,6 +1464,7 @@ impl Catalogue {
         self.lookup.visit_names(
             &self.lookup_generation,
             Table::Series,
+            None,
             |key| label_counts.contains_key(key),
             |id, key, name, active, ids| {
                 let (book_count, book_del_count) = if restriction.is_active() {
@@ -1220,7 +1516,7 @@ impl Catalogue {
 
     pub fn browser_facets(&self) -> Result<(Vec<String>, Vec<String>)> {
         self.check_lease()?;
-        if let Some(prepared) = &self.prepared_browse {
+        if let Some(prepared) = self.prepared_browse() {
             return Ok(prepared.facets.clone());
         }
         Ok((
@@ -1266,4 +1562,72 @@ fn name_table(field: &str) -> Result<Table> {
         "title" => Ok(Table::Title),
         _ => Err(format!("Unknown value for param 'from': {field}").into()),
     }
+}
+
+#[test]
+fn random_dates_and_filtered_manual_shelves() -> Result<()> {
+    use crate::library_sources::{Kind, Source};
+    use crate::reader_state::ReaderState;
+    use crate::standalone_catalogue::CatalogueFiles;
+    use std::{fs, io::Write};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let inpx = root.join("books.inpx");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&inpx)?);
+    zip.start_file("books.inp", zip::write::SimpleFileOptions::default())?;
+    let lines = "Name:|sf:|Dated|||1|100|11|0|fb2|2026-01-03|ru|4|\nName:|det:|Undated|||2|100|12|0|fb2||ru|4|\n";
+    zip.write_all(lines.replace('|', "\x04").as_bytes())?;
+    zip.finish()?;
+    let source = Source {
+        kind: Some(Kind::Inpx),
+        id: "main".into(),
+        name: "Main".into(),
+        inpx_file: inpx.clone(),
+        inpx,
+        lib_dir: root.to_owned(),
+        index_dir: None,
+        remote: false,
+        enabled: true,
+    };
+    let catalogue = CatalogueFiles {
+        data: root.join("data"),
+        filter: root.join("absent.json"),
+        low_memory: true,
+    }
+    .open_or_create(&[source], |_| Ok(()))?;
+    let reading = CatalogueReading {
+        progress: None,
+        overrides: Value::Null,
+    };
+    let pick = |filters: Value| {
+        catalogue.browser_random_book_restricted(
+            &json!({"filters":filters}),
+            &reading,
+            &GenreFilter::none(),
+        )
+    };
+    let row = pick(json!({"sourceId":"MAIN","lang":null,"date":"2026-01-01"}))?;
+    assert_eq!(row["totalCandidates"], 1);
+    assert_eq!(row["book"]["title"], "Dated");
+    let allowed = &row["book"]["_uid"];
+    let other = pick(json!({"genre":"det"}))?;
+    let denied = &other["book"]["_uid"];
+    assert!(denied.is_string());
+    let file = root.join("reading-lists.json");
+    fs::write(
+        &file,
+        json!({"users":[{"id":"alice","genreFilter":{"mode":"allow","genres":["sf"]}}],
+        "lists":[{"name":"Shelf","id":"a","userId":"alice","books":[denied,allowed]}]})
+        .to_string(),
+    )?;
+    let state = ReaderState::new(root);
+    let stamp = crate::atomic_file::current_stamp(&file)?.unwrap();
+    assert_eq!(
+        state.batch_shelf("alice", &stamp, "a", &catalogue)?,
+        json!([allowed])
+    );
+    let page = state.telegram_shelf_page("alice", &stamp, "a", 0, 1, &catalogue)?;
+    assert_eq!(page["rows"][0]["_uid"], *allowed);
+    assert_eq!(page["more"], false);
+    Ok(())
 }

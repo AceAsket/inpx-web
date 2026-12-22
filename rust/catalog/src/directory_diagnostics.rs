@@ -135,6 +135,20 @@ fn size(directory: &Directory) -> Size {
 }
 
 pub fn measure(root: &Path, max_files: usize, include: impl Fn(&OsStr) -> bool) -> Size {
+    measure_filtered(root, max_files, include, false)
+}
+
+// Downloads and the separately managed FB2 reader share a parent directory.
+pub fn measure_downloads(root: &Path, max_files: usize, include: impl Fn(&OsStr) -> bool) -> Size {
+    measure_filtered(root, max_files, include, true)
+}
+
+fn measure_filtered(
+    root: &Path,
+    max_files: usize,
+    include: impl Fn(&OsStr) -> bool,
+    downloads: bool,
+) -> Size {
     let mut result = Size {
         exists: root.exists(),
         ..Size::default()
@@ -142,9 +156,56 @@ pub fn measure(root: &Path, max_files: usize, include: impl Fn(&OsStr) -> bool) 
     if !result.exists {
         return result;
     }
+    walk_files(root, downloads, |name, bytes| {
+        if include(name) {
+            result.add(bytes, max_files);
+        }
+        result.truncated
+    });
+    result
+}
+
+impl Size {
+    fn add(&mut self, bytes: u64, max_files: usize) {
+        if !self.truncated {
+            self.files += 1;
+            self.size = self.size.saturating_add(bytes);
+            self.truncated = self.files >= max_files;
+        }
+    }
+}
+
+/// Count both classes in one traversal, with independent file limits.
+pub fn measure_book_caches(root: &Path, max_files: usize) -> (Size, Size) {
+    let exists = root.exists();
+    let mut books = Size {
+        exists,
+        ..Size::default()
+    };
+    let mut covers = Size {
+        exists,
+        ..Size::default()
+    };
+    if exists {
+        walk_files(root, true, |name, bytes| {
+            if name.to_string_lossy().ends_with(".reader-cover") {
+                covers.add(bytes, max_files);
+            } else {
+                books.add(bytes, max_files);
+            }
+            books.truncated && covers.truncated
+        });
+    }
+    (books, covers)
+}
+
+fn walk_files(root: &Path, downloads: bool, mut stop_after: impl FnMut(&OsStr, u64) -> bool) {
     let mut directories = vec![root.to_path_buf()];
     while let Some(dir) = directories.pop() {
         let stop = visit_dir(&dir, |name, entry| {
+            if downloads && dir == root && name == "reader-fb2-v1" {
+                return ControlFlow::Continue(());
+            }
             // Node builds file paths from names decoded as UTF-8. Preserve that
             // lookup for old Unix directories with non-UTF-8 names.
             let lossy_name = name.to_str().is_none();
@@ -162,16 +223,8 @@ pub fn measure(root: &Path, max_files: usize, include: impl Fn(&OsStr) -> bool) 
                 if !follow || !links_to_ancestor(root, &dir, &child) {
                     directories.push(child);
                 }
-            } else {
-                if !include(name) {
-                    return ControlFlow::Continue(());
-                }
-                result.files += 1;
-                result.size = result.size.saturating_add(metadata.len());
-                if result.files >= max_files {
-                    result.truncated = true;
-                    return ControlFlow::Break(());
-                }
+            } else if stop_after(name, metadata.len()) {
+                return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         });
@@ -179,7 +232,23 @@ pub fn measure(root: &Path, max_files: usize, include: impl Fn(&OsStr) -> bool) 
             break;
         }
     }
-    result
+}
+
+#[test]
+fn cache_sizes_have_independent_limits_and_skip_reader_files() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir(root.join("reader-fb2-v1"))?;
+    fs::write(root.join("reader-fb2-v1/book"), [0; 20])?;
+    fs::create_dir(root.join("more"))?;
+    fs::write(root.join("one"), [0; 3])?;
+    fs::write(root.join("two"), [0; 3])?;
+    fs::write(root.join("more/one.reader-cover"), [0; 7])?;
+    let (books, covers) = measure_book_caches(root, 2);
+    assert_eq!((books.files, books.size, books.truncated), (2, 6, true));
+    assert_eq!((covers.files, covers.size, covers.truncated), (1, 7, false));
+    assert_eq!(measure_book_caches(root, 10).0.size, 6);
+    Ok(())
 }
 
 fn listed_metadata(entry: &DirEntry) -> io::Result<(Metadata, bool)> {

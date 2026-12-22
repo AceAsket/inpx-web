@@ -7,7 +7,7 @@ use inpx_catalog::Result;
 use inpx_catalog::catalogue_lock::OnLost;
 use inpx_catalog::isbn_store::IsbnIndex;
 use inpx_catalog::library_sources::Source;
-use inpx_catalog::standalone_catalogue::{Catalogue, CatalogueFiles};
+use inpx_catalog::standalone_catalogue::{Catalogue, CatalogueFiles, IdlePolicy};
 use serde_json::{Value, json};
 
 use super::VERSION;
@@ -16,7 +16,12 @@ const IDLE: u8 = 0;
 const CHECKING: u8 = 1;
 const UPDATING: u8 = 2;
 
-pub(super) fn read_cache_bytes(config: &Value, low_memory: bool, memory: Option<u64>) -> usize {
+pub(super) fn read_cache_bytes(
+    config: &Value,
+    low_memory: bool,
+    memory: Option<u64>,
+    profile: &str,
+) -> usize {
     let budget_mb = std::env::var("INPX_DB_CACHE_BUDGET_MB")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -28,7 +33,39 @@ pub(super) fn read_cache_bytes(config: &Value, low_memory: bool, memory: Option<
             })
         })
         .filter(|&mb| mb > 0);
-    BookStore::recommended_read_cache_bytes(low_memory, budget_mb, memory)
+    cache_budget(profile, low_memory, budget_mb, memory)
+}
+
+fn cache_budget(
+    profile: &str,
+    low_memory: bool,
+    explicit_mb: Option<u64>,
+    memory: Option<u64>,
+) -> usize {
+    let automatic = BookStore::recommended_read_cache_bytes(low_memory, explicit_mb, memory);
+    if profile == "balanced" && explicit_mb.is_none() {
+        automatic.min(64 * 1024 * 1024)
+    } else {
+        automatic
+    }
+}
+
+#[test]
+fn balanced_caps_only_the_automatic_large_cache() {
+    const MIB: usize = 1024 * 1024;
+    let large = Some(8 * 1024 * 1024 * 1024);
+    assert_eq!(cache_budget("balanced", false, None, large), 64 * MIB);
+    assert_eq!(cache_budget("balanced", false, Some(96), large), 96 * MIB);
+    assert_eq!(cache_budget("balanced", false, Some(24), large), 24 * MIB);
+    assert_eq!(cache_budget("performance", false, None, large), 96 * MIB);
+    assert_eq!(
+        cache_budget("balanced", false, None, Some(512 * 1024 * 1024)),
+        16 * MIB
+    );
+    assert_eq!(
+        cache_budget("balanced", true, None, large),
+        BookStore::recommended_read_cache_bytes(true, None, large)
+    );
 }
 
 pub(super) struct Index {
@@ -78,7 +115,26 @@ impl Index {
         self.cache_bytes.store(cache_bytes, Ordering::Release);
     }
 
-    fn cache_bytes(&self) -> usize {
+    pub(super) fn release_if_idle(&self, profile: &str) -> bool {
+        let policy = if self.files.read().expect("catalogue options").low_memory {
+            IdlePolicy::LowMemory
+        } else if profile == "balanced" {
+            IdlePolicy::Balanced
+        } else {
+            IdlePolicy::KeepWarm
+        };
+        if self.job.load(Ordering::Acquire) == IDLE
+            && let Ok(mut guard) = self.catalogue.try_write()
+            && let Some(catalogue) = guard.as_mut()
+            && catalogue.release_if_idle(policy)
+        {
+            log::debug!(target:"inpx::index", "Released idle catalogue caches");
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn cache_bytes(&self) -> usize {
         self.cache_bytes.load(Ordering::Acquire)
     }
 
@@ -298,6 +354,7 @@ impl Index {
             status["updating"] = false.into();
         }
         status["error"] = message.into();
+        status["failedAt"] = inpx_catalog::access_runtime::now_ms().into();
         self.job.store(IDLE, Ordering::Release);
     }
     fn rebuild(
@@ -314,7 +371,7 @@ impl Index {
             let current = current
                 .as_ref()
                 .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-            current.check_lease()?;
+            current.check_maintenance_lease()?;
             (
                 current.generation.clone(),
                 current.inpx_hash.clone(),
@@ -325,7 +382,7 @@ impl Index {
             if self.isbn.has_saved() {
                 let active = self.catalogue.read().expect("open catalogue");
                 if let Some(catalogue) = active.as_ref() {
-                    catalogue.check_lease()?;
+                    catalogue.check_maintenance_lease()?;
                     catalogue.refresh_isbn_signature(&sources)?;
                 }
             }
@@ -362,7 +419,7 @@ impl Index {
         let isbn_revision = self
             .isbn
             .has_saved()
-            .then(|| stage.isbn_revision(&sources))
+            .then(|| stage.isbn_revision(&sources, &files.data))
             .flatten();
         drop(store);
         self.progress(json!({"job":"publish","jobStep":3,"progress":0,"jobMessage":"Переключение поискового индекса"}));

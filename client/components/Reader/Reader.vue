@@ -205,12 +205,22 @@
 
                             <div class="reader-control-field">
                                 <div class="reader-control-label">{{ uiText.controlsTheme }}</div>
-                                <div class="reader-theme-switch">
-                                    <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'dark'}" @click="setTheme('dark')">{{ uiText.themeDark }}</q-btn>
-                                    <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'sepia'}" @click="setTheme('sepia')">{{ uiText.themeSepia }}</q-btn>
-                                    <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'light'}" @click="setTheme('light')">{{ uiText.themeLight }}</q-btn>
-                                    <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'eink'}" @click="setTheme('eink')">{{ uiText.themeEink }}</q-btn>
+                                <div class="reader-theme-switch reader-theme-switch--themes">
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'dark'}" @click="setTheme('dark')">{{ uiText.themeDark }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'oled'}" @click="setTheme('oled')">{{ uiText.themeOled }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'warm-dark'}" @click="setTheme('warm-dark')">{{ uiText.themeWarmDark }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'sepia'}" @click="setTheme('sepia')">{{ uiText.themeSepia }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'light'}" @click="setTheme('light')">{{ uiText.themeLight }}</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'eink'}" @click="setTheme('eink')">{{ uiText.themeEink }}</q-btn>
                                 </div>
+                                <q-toggle
+                                    :model-value="readerFollowAppTheme"
+                                    dense
+                                    size="sm"
+                                    class="reader-follow-theme-toggle"
+                                    :label="uiText.controlsFollowAppTheme"
+                                    @update:model-value="setFollowAppTheme"
+                                />
                             </div>
 
                             <div class="reader-control-field">
@@ -220,7 +230,7 @@
                                     :options="fontFamilyOptions"
                                     class="reader-font-select"
                                     behavior="menu"
-                                    :dark="preferences.theme === 'dark'"
+                                    :dark="isDarkReaderTheme"
                                     popup-content-class="reader-font-menu"
                                     :popup-content-style="readerDialogStyle"
                                     borderless
@@ -262,6 +272,49 @@
                                     <q-btn flat dense no-caps :class="{'is-active': !activePreferences.textShadow}" @click="setTextShadow(false)">{{ uiText.textShadowOff }}</q-btn>
                                 </div>
                             </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Выравнивание</div>
+                                <div class="reader-theme-switch">
+                                    <q-btn flat dense no-caps :class="{'is-active': activePreferences.textAlign !== 'left'}" @click="setTextAlign('justify')">По ширине</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': activePreferences.textAlign === 'left'}" @click="setTextAlign('left')">По левому</q-btn>
+                                </div>
+                            </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Переносы слов</div>
+                                <div class="reader-theme-switch">
+                                    <q-btn flat dense no-caps :class="{'is-active': !!activePreferences.hyphens}" @click="setHyphens(true)">Вкл</q-btn>
+                                    <q-btn flat dense no-caps :class="{'is-active': !activePreferences.hyphens}" @click="setHyphens(false)">Выкл</q-btn>
+                                </div>
+                            </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Межбуквенный интервал</div>
+                                <div class="reader-stepper">
+                                    <q-btn flat dense round icon="la la-minus" @click="changeLetterSpacing(-0.01)" />
+                                    <div class="reader-stepper-value">{{ formatSignedEm(activePreferences.letterSpacing) }}</div>
+                                    <q-btn flat dense round icon="la la-plus" @click="changeLetterSpacing(0.01)" />
+                                </div>
+                            </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Красная строка</div>
+                                <div class="reader-stepper">
+                                    <q-btn flat dense round icon="la la-minus" @click="changeParagraphIndent(-0.5)" />
+                                    <div class="reader-stepper-value">{{ Number(activePreferences.paragraphIndent || 0).toFixed(1) }}em</div>
+                                    <q-btn flat dense round icon="la la-plus" @click="changeParagraphIndent(0.5)" />
+                                </div>
+                            </div>
+
+                            <div class="reader-control-field">
+                                <div class="reader-control-label">Отступ абзацев</div>
+                                <div class="reader-stepper">
+                                    <q-btn flat dense round icon="la la-minus" @click="changeParagraphSpacing(-0.1)" />
+                                    <div class="reader-stepper-value">{{ Number(activePreferences.paragraphSpacing != null ? activePreferences.paragraphSpacing : 0.8).toFixed(2) }}em</div>
+                                    <q-btn flat dense round icon="la la-plus" @click="changeParagraphSpacing(0.1)" />
+                                </div>
+                            </div>
                         </section>
 
                         <section class="reader-controls-group">
@@ -285,7 +338,7 @@
                             </div>
                         </section>
 
-                        <section v-if="preferences.theme === 'eink'" class="reader-controls-group">
+                        <section v-if="effectiveReaderTheme === 'eink' && !readerFollowAppTheme" class="reader-controls-group">
                             <div class="reader-controls-group-title">{{ uiText.controlsInk }}</div>
 
                             <div class="reader-control-field">
@@ -603,11 +656,13 @@
                         <div class="reader-home-subtitle">{{ readerHomeSubtitle }}</div>
                     </div>
                     <div class="reader-home-actions">
-                        <div class="reader-theme-switch reader-home-theme">
-                            <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'dark'}" @click="setTheme('dark')">{{ uiText.themeDark }}</q-btn>
-                            <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'sepia'}" @click="setTheme('sepia')">{{ uiText.themeSepia }}</q-btn>
-                            <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'light'}" @click="setTheme('light')">{{ uiText.themeLight }}</q-btn>
-                            <q-btn flat dense no-caps :class="{'is-active': preferences.theme === 'eink'}" @click="setTheme('eink')">{{ uiText.themeEink }}</q-btn>
+                        <div class="reader-theme-switch reader-theme-switch--themes reader-home-theme">
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'dark'}" @click="setTheme('dark')">{{ uiText.themeDark }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'oled'}" @click="setTheme('oled')">{{ uiText.themeOled }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'warm-dark'}" @click="setTheme('warm-dark')">{{ uiText.themeWarmDark }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'sepia'}" @click="setTheme('sepia')">{{ uiText.themeSepia }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'light'}" @click="setTheme('light')">{{ uiText.themeLight }}</q-btn>
+                            <q-btn flat dense no-caps :class="{'is-active': effectiveReaderTheme === 'eink'}" @click="setTheme('eink')">{{ uiText.themeEink }}</q-btn>
                         </div>
                         <q-btn
                             v-if="readerHomeCanLogin"
@@ -673,7 +728,7 @@
                     <div class="reader-home-search-row">
                         <q-input
                             v-model="readerHomeSearch"
-                            :dark="preferences.theme === 'dark'"
+                            :dark="isDarkReaderTheme"
                             dense
                             outlined
                             clearable
@@ -691,7 +746,7 @@
                             v-model="readerHomeSort"
                             :options="readerHomeSortOptions"
                             behavior="menu"
-                            :dark="preferences.theme === 'dark'"
+                            :dark="isDarkReaderTheme"
                             popup-content-class="reader-font-menu"
                             :popup-content-style="readerDialogStyle"
                             dense
@@ -829,6 +884,7 @@
                         :class="{
                             'reader-body--paged': activePreferences.readMode === 'paged',
                         }"
+                        :lang="readerLanguage || undefined"
                         :style="readerBodyStyle"
                     >
                         <template v-if="!isPagedMode">
@@ -900,6 +956,8 @@
                                                         :key="spreadPage.index"
                                                         class="reader-page-column-sheet"
                                                         :class="[{'reader-page-column-sheet--empty': spreadPage.empty}, pagePaddingPreviewClass]"
+                                                        :data-page-index="spreadPage.index"
+                                                        :data-section-id="spreadPage.sectionId || ''"
                                                     >
                                                         <div class="reader-html" v-html="spreadPage.html"></div>
                                                     </section>
@@ -936,7 +994,7 @@
             </transition>
 
             <transition name="reader-reflow-fade" :css="isCompactLayout">
-                <div v-if="bookPreparing && !desktopPagesStreaming" class="reader-reflow-indicator reader-reflow-indicator--strong">
+                <div v-if="bookPreparing && !pagesStreaming" class="reader-reflow-indicator reader-reflow-indicator--strong">
                     <div class="reader-reflow-card reader-reflow-card--loading">
                         <q-icon name="la la-spinner" class="icon-rotate" size="24px" />
                         <span>{{ loadingMessage || uiText.loadingBook }}</span>
@@ -1152,7 +1210,30 @@
         <div v-if="fullscreenActive && bookmarksDialogOpen" class="reader-overlay-panel std-dialog-card--reader" :class="readerThemeClass" :style="readerDialogSurfaceStyle">
             <div class="reader-dialog-header">
                 <div class="reader-dialog-title">{{ uiText.myPlaces }}</div>
-                <q-btn flat dense round icon="la la-times" @click="bookmarksDialogOpen = false" />
+                <div class="reader-dialog-header-actions">
+                    <q-btn
+                        v-if="bookmarks.length"
+                        flat
+                        dense
+                        no-caps
+                        size="sm"
+                        icon="la la-file-download"
+                        label=".md"
+                        title="Экспорт заметок и цитат в Markdown"
+                        @click="exportBookmarksToMarkdown"
+                    />
+                    <q-btn
+                        v-if="bookmarks.length"
+                        flat
+                        dense
+                        round
+                        size="sm"
+                        icon="la la-copy"
+                        title="Скопировать в Markdown"
+                        @click="copyBookmarksToMarkdown"
+                    />
+                    <q-btn flat dense round icon="la la-times" @click="bookmarksDialogOpen = false" />
+                </div>
             </div>
 
             <div class="reader-dialog-body">
@@ -1183,6 +1264,28 @@
                     </button>
                 </div>
 
+                <div v-if="currentPlacesTab !== 'progress' && hasColoredBookmarks" class="reader-color-filter">
+                    <button
+                        type="button"
+                        class="reader-color-filter__chip"
+                        :class="{'is-active': !bookmarkColorFilter}"
+                        @click="bookmarkColorFilter = ''"
+                    >
+                        Все
+                    </button>
+                    <button
+                        v-for="color in highlightColorOptions"
+                        :key="color.id"
+                        type="button"
+                        class="reader-color-filter__dot"
+                        :class="{'is-active': bookmarkColorFilter === color.id}"
+                        :style="{backgroundColor: color.swatch}"
+                        :title="color.label"
+                        :aria-label="color.label"
+                        @click="bookmarkColorFilter = bookmarkColorFilter === color.id ? '' : color.id"
+                    />
+                </div>
+
                 <div v-if="currentPlacesTab === 'progress'" class="reader-continue-card">
                     <div class="reader-continue-title">{{ currentSectionTitle || title }}</div>
                     <div class="reader-continue-meta">
@@ -1197,11 +1300,16 @@
 
                 <template v-else-if="currentPlacesTab === 'bookmarks'">
                     <button
-                        v-for="item in plainBookmarks"
+                        v-for="item in filteredPlainBookmarks"
                         :key="item.id"
                         class="reader-dialog-link reader-dialog-link--bookmark"
                         @click="jumpToBookmark(item)"
                     >
+                        <span
+                            v-if="item.color"
+                            class="reader-bookmark-color-dot"
+                            :style="{backgroundColor: highlightSwatch(item.color)}"
+                        />
                         <span class="reader-dialog-link-text">
                             <span>{{ item.title }}</span>
                             <small v-if="item.excerpt" class="reader-dialog-link-subtext">{{ item.excerpt }}</small>
@@ -1211,21 +1319,35 @@
                             flat
                             dense
                             round
+                            icon="la la-pen"
+                            class="reader-bookmark-edit"
+                            title="Редактировать"
+                            @click.stop="editBookmark(item)"
+                        />
+                        <q-btn
+                            flat
+                            dense
+                            round
                             icon="la la-trash"
                             class="reader-bookmark-delete"
                             @click.stop="removeBookmark(item.id)"
                         />
                     </button>
-                    <div v-if="!plainBookmarks.length" class="reader-dialog-empty">{{ uiText.noBookmarks }}</div>
+                    <div v-if="!filteredPlainBookmarks.length" class="reader-dialog-empty">{{ uiText.noBookmarks }}</div>
                 </template>
 
                 <template v-else>
                     <button
-                        v-for="item in noteBookmarks"
+                        v-for="item in filteredNoteBookmarks"
                         :key="item.id"
                         class="reader-dialog-link reader-dialog-link--bookmark"
                         @click="jumpToBookmark(item)"
                     >
+                        <span
+                            v-if="item.color"
+                            class="reader-bookmark-color-dot"
+                            :style="{backgroundColor: highlightSwatch(item.color)}"
+                        />
                         <span class="reader-dialog-link-text">
                             <span>{{ item.title }}</span>
                             <small v-if="item.note" class="reader-dialog-link-note">{{ item.note }}</small>
@@ -1236,12 +1358,21 @@
                             flat
                             dense
                             round
+                            icon="la la-pen"
+                            class="reader-bookmark-edit"
+                            title="Редактировать"
+                            @click.stop="editBookmark(item)"
+                        />
+                        <q-btn
+                            flat
+                            dense
+                            round
                             icon="la la-trash"
                             class="reader-bookmark-delete"
                             @click.stop="removeBookmark(item.id)"
                         />
                     </button>
-                    <div v-if="!noteBookmarks.length" class="reader-dialog-empty">{{ uiText.noNotes }}</div>
+                    <div v-if="!filteredNoteBookmarks.length" class="reader-dialog-empty">{{ uiText.noNotes }}</div>
                 </template>
             </div>
         </div>
@@ -1328,6 +1459,7 @@
                 <div class="reader-dialog-body" :class="{'reader-dialog-body--annotation': contentsPanelView === 'annotation'}">
                     <div
                         v-if="contentsPanelView === 'annotation'"
+                        :ref="setDialogAnnotation"
                         class="reader-html reader-annotation-html"
                         :style="readerAnnotationStyle"
                         @click="handleReaderAnnotationClick"
@@ -1374,7 +1506,30 @@
             <div class="reader-dialog reader-dialog--contents std-dialog-card--reader" :class="readerThemeClass" :style="readerDialogSurfaceStyle">
                 <div class="reader-dialog-header">
                     <div class="reader-dialog-title">{{ uiText.myPlaces }}</div>
-                    <q-btn flat dense round icon="la la-times" @click="bookmarksDialogOpen = false" />
+                    <div class="reader-dialog-header-actions">
+                        <q-btn
+                            v-if="bookmarks.length"
+                            flat
+                            dense
+                            no-caps
+                            size="sm"
+                            icon="la la-file-download"
+                            label=".md"
+                            title="Экспорт заметок и цитат в Markdown"
+                            @click="exportBookmarksToMarkdown"
+                        />
+                        <q-btn
+                            v-if="bookmarks.length"
+                            flat
+                            dense
+                            round
+                            size="sm"
+                            icon="la la-copy"
+                            title="Скопировать в Markdown"
+                            @click="copyBookmarksToMarkdown"
+                        />
+                        <q-btn flat dense round icon="la la-times" @click="bookmarksDialogOpen = false" />
+                    </div>
                 </div>
 
                 <div class="reader-dialog-body">
@@ -1405,6 +1560,28 @@
                         </button>
                     </div>
 
+                    <div v-if="currentPlacesTab !== 'progress' && hasColoredBookmarks" class="reader-color-filter">
+                        <button
+                            type="button"
+                            class="reader-color-filter__chip"
+                            :class="{'is-active': !bookmarkColorFilter}"
+                            @click="bookmarkColorFilter = ''"
+                        >
+                            Все
+                        </button>
+                        <button
+                            v-for="color in highlightColorOptions"
+                            :key="color.id"
+                            type="button"
+                            class="reader-color-filter__dot"
+                            :class="{'is-active': bookmarkColorFilter === color.id}"
+                            :style="{backgroundColor: color.swatch}"
+                            :title="color.label"
+                            :aria-label="color.label"
+                            @click="bookmarkColorFilter = bookmarkColorFilter === color.id ? '' : color.id"
+                        />
+                    </div>
+
                     <div v-if="currentPlacesTab === 'progress'" class="reader-continue-card">
                         <div class="reader-continue-title">{{ currentSectionTitle || title }}</div>
                         <div class="reader-continue-meta">
@@ -1419,11 +1596,16 @@
 
                     <template v-else-if="currentPlacesTab === 'bookmarks'">
                         <button
-                            v-for="item in plainBookmarks"
+                            v-for="item in filteredPlainBookmarks"
                             :key="item.id"
                             class="reader-dialog-link reader-dialog-link--bookmark"
                             @click="jumpToBookmark(item)"
                         >
+                            <span
+                                v-if="item.color"
+                                class="reader-bookmark-color-dot"
+                                :style="{backgroundColor: highlightSwatch(item.color)}"
+                            />
                             <span class="reader-dialog-link-text">
                                 <span>{{ item.title }}</span>
                                 <small v-if="item.excerpt" class="reader-dialog-link-subtext">{{ item.excerpt }}</small>
@@ -1433,21 +1615,35 @@
                                 flat
                                 dense
                                 round
+                                icon="la la-pen"
+                                class="reader-bookmark-edit"
+                                title="Редактировать"
+                                @click.stop="editBookmark(item)"
+                            />
+                            <q-btn
+                                flat
+                                dense
+                                round
                                 icon="la la-trash"
                                 class="reader-bookmark-delete"
                                 @click.stop="removeBookmark(item.id)"
                             />
                         </button>
-                        <div v-if="!plainBookmarks.length" class="reader-dialog-empty">{{ uiText.noBookmarks }}</div>
+                        <div v-if="!filteredPlainBookmarks.length" class="reader-dialog-empty">{{ uiText.noBookmarks }}</div>
                     </template>
 
                     <template v-else>
                         <button
-                            v-for="item in noteBookmarks"
+                            v-for="item in filteredNoteBookmarks"
                             :key="item.id"
                             class="reader-dialog-link reader-dialog-link--bookmark"
                             @click="jumpToBookmark(item)"
                         >
+                            <span
+                                v-if="item.color"
+                                class="reader-bookmark-color-dot"
+                                :style="{backgroundColor: highlightSwatch(item.color)}"
+                            />
                             <span class="reader-dialog-link-text">
                                 <span>{{ item.title }}</span>
                                 <small v-if="item.note" class="reader-dialog-link-note">{{ item.note }}</small>
@@ -1458,12 +1654,21 @@
                                 flat
                                 dense
                                 round
+                                icon="la la-pen"
+                                class="reader-bookmark-edit"
+                                title="Редактировать"
+                                @click.stop="editBookmark(item)"
+                            />
+                            <q-btn
+                                flat
+                                dense
+                                round
                                 icon="la la-trash"
                                 class="reader-bookmark-delete"
                                 @click.stop="removeBookmark(item.id)"
                             />
                         </button>
-                        <div v-if="!noteBookmarks.length" class="reader-dialog-empty">{{ uiText.noNotes }}</div>
+                        <div v-if="!filteredNoteBookmarks.length" class="reader-dialog-empty">{{ uiText.noNotes }}</div>
                     </template>
                 </div>
             </div>
@@ -1571,10 +1776,10 @@
                         @click="readerReplacementSelected = candidate._uid; readerReplacementError = ''"
                     >
                         <strong>{{ candidate.title }}</strong>
-                        <span>{{ candidate.author }}</span>
+                        <span>{{ candidate.author }}<template v-if="candidate.ext"> · {{ String(candidate.ext).toUpperCase() }}</template></span>
                         <span v-if="candidate.series">{{ candidate.series }}<span v-if="candidate.serno"> #{{ candidate.serno }}</span></span>
                     </button>
-                    <div v-if="readerReplacementSelected" class="reader-replacement-hint">Перенесём позицию и закладки. В другом издании место чтения может немного отличаться. Позиция аудио остаётся у старой записи.</div>
+                    <div v-if="readerReplacementSelected" class="reader-replacement-hint">Перенесём позицию, закладки, полки, аудио и цели чтения. В другом издании место чтения может немного отличаться.</div>
                     <q-btn v-if="readerReplacementSelected" outline no-caps icon="la la-exchange-alt" label="Перенести прогресс" :loading="readerReplacementSaving" :disable="readerReplacementBusy" @click="saveReaderReplacement" />
                 </div>
             </div>
@@ -1583,13 +1788,37 @@
         <q-dialog v-model="bookmarkComposerOpen">
             <div class="reader-dialog reader-dialog--composer std-dialog-card--reader" :class="readerThemeClass" :style="readerDialogSurfaceStyle">
                 <div class="reader-dialog-header">
-                    <div class="reader-dialog-title">{{ uiText.newPlace }}</div>
+                    <div class="reader-dialog-title">{{ bookmarkDraft.id ? 'Редактировать заметку' : uiText.newPlace }}</div>
                     <q-btn flat dense round icon="la la-times" @click="bookmarkComposerOpen = false" />
                 </div>
 
                 <div class="reader-dialog-body">
                     <div class="reader-compose-title">{{ bookmarkDraft.title || title }}</div>
                     <div v-if="bookmarkDraft.excerpt" class="reader-compose-excerpt">{{ bookmarkDraft.excerpt }}</div>
+                    <div v-if="bookmarkDraft.excerpt" class="reader-compose-colors">
+                        <span class="reader-compose-colors__label">Цвет цитаты</span>
+                        <div class="reader-compose-colors__row">
+                            <button
+                                type="button"
+                                class="reader-color-filter__chip"
+                                :class="{'is-active': !bookmarkDraft.color}"
+                                @click="bookmarkDraft.color = ''"
+                            >
+                                Нет
+                            </button>
+                            <button
+                                v-for="color in highlightColorOptions"
+                                :key="color.id"
+                                type="button"
+                                class="reader-color-filter__dot"
+                                :class="{'is-active': bookmarkDraft.color === color.id}"
+                                :style="{backgroundColor: color.swatch}"
+                                :title="color.label"
+                                :aria-label="color.label"
+                                @click="bookmarkDraft.color = color.id"
+                            />
+                        </div>
+                    </div>
                     <q-input
                         class="reader-compose-input"
                         v-model="bookmarkDraft.note"
@@ -1598,13 +1827,36 @@
                         type="textarea"
                         :label="uiText.noteLabel"
                     />
-                    <div class="reader-compose-actions">
+                    <div v-if="bookmarkDraft.id" class="reader-compose-actions">
+                        <q-btn flat dense no-caps icon="la la-trash" color="negative" class="reader-inline-action-btn" @click="removeEditingBookmark">Удалить</q-btn>
+                        <q-btn flat dense no-caps icon="la la-check" class="reader-inline-action-btn" @click="saveEditedBookmark">Сохранить</q-btn>
+                    </div>
+                    <div v-else class="reader-compose-actions">
                         <q-btn flat dense no-caps icon="la la-bookmark" class="reader-inline-action-btn" @click="saveBookmarkDraft('bookmark')">{{ uiText.simpleBookmark }}</q-btn>
                         <q-btn flat dense no-caps icon="la la-sticky-note" class="reader-inline-action-btn" @click="saveBookmarkDraft('note')">{{ uiText.saveAsNote }}</q-btn>
                     </div>
                 </div>
             </div>
         </q-dialog>
+
+        <ReaderSelectionToolbar
+            :visible="selectionToolbar.visible"
+            :x="selectionToolbar.x"
+            :y="selectionToolbar.y"
+            @highlight="highlightCurrentSelection"
+            @note="openNoteForSelection"
+            @copy="copyCurrentSelection"
+            @bookmark="bookmarkCurrentSelection"
+        />
+
+        <ReaderFootnotePopup
+            ref="footnote"
+            :visible="footnotePopup.visible"
+            :html="footnotePopup.html"
+            :target-id="footnotePopup.targetId"
+            @close="closeFootnotePopup"
+            @jump="jumpFromFootnotePopup"
+        />
     </div>
 </template>
 
@@ -1612,6 +1864,7 @@
 import vueComponent from '../vueComponent.js';
 import Fb2Parser from '../../../server/core/fb2/Fb2Parser';
 import readerContent from '../../../server/core/fb2/ReaderContent';
+import ReaderLazyImages from './readerLazyImages';
 import cloneDeep from 'lodash/cloneDeep';
 import debounce from 'lodash/debounce';
 import isEqual from 'lodash/isEqual';
@@ -1619,6 +1872,8 @@ const _ = {cloneDeep, debounce, isEqual};
 import he from 'he';
 import ReaderAudio from './ReaderAudio.vue';
 import ReaderBrowserSpeech from './ReaderBrowserSpeech.vue';
+import ReaderSelectionToolbar from './ReaderSelectionToolbar.vue';
+import ReaderFootnotePopup from './ReaderFootnotePopup.vue';
 import {goalClock} from './readingGoalClock';
 import readerPreferencesStorage from './readerPreferencesStorage';
 import {clearStoredReaderProgress, readerProgressStorageKey} from './readerProgressStorage';
@@ -1628,6 +1883,21 @@ import * as readerSearchUtils from './readerSearchUtils';
 import * as readerPaginationUtils from './readerPaginationUtils';
 import * as readerProgressUtils from './readerProgressUtils';
 import * as readerSpeechUtils from './readerSpeechUtils';
+import {
+    HIGHLIGHT_COLORS,
+    applyHighlightsToHtml,
+    isReaderHighlight,
+    computePagedHighlightBaseOffsets,
+    extractHighlightPlainText,
+    highlightColorMeta,
+    measureSelectionInRoot,
+    normalizeHighlightColor,
+} from './readerHighlightsUtils';
+import {
+    copyBookmarksMarkdown,
+    downloadBookmarksMarkdown,
+} from './readerBookmarksExport';
+import uiThemes from '../../../shared/UiThemes';
 
 const readerPreferencesVersion = 3;
 const readerDeviceProfileKeys = ['regularProfile', 'compactProfile'];
@@ -1656,8 +1926,25 @@ const readerDeviceScopedPreferenceKeys = new Set([
 
 const componentOptions = {
     name: 'Reader',
-    components: {ReaderAudio, ReaderBrowserSpeech},
+    components: {
+        ReaderAudio,
+        ReaderBrowserSpeech,
+        ReaderSelectionToolbar,
+        ReaderFootnotePopup,
+    },
     watch: {
+        readerSessionKey: {
+            flush: 'sync',
+            handler() {
+                this.savePreferencesDebounced?.cancel();
+                this.pendingThemeChoice = null;
+                this.profileReaderPreferencesApplied = false;
+                this.localReaderBackground = null;
+                this.preferences = _.cloneDeep(this.defaultReaderPreferences);
+                this.preferenceBaseline = this.preferences;
+                if (!this.currentProfileReaderPreferences) this.applyStoredReaderPreferences();
+            },
+        },
         readerSourceKey: {
             immediate: true,
             handler(key) {
@@ -1668,11 +1955,18 @@ const componentOptions = {
         currentProfileReaderPreferences: {
             immediate: true,
             handler(newValue) {
-                if (newValue) {
+                if (newValue && !this.profileReaderPreferencesApplied) {
                     this.profileReaderPreferencesApplied = true;
                     this.applyReaderPreferences(newValue, {persistLocal: true});
                 }
             },
+        },
+        profileFollowAppTheme(value) {
+            if (value === null || this.preferences.followAppTheme === value) return;
+            const previous = this.bookUid && this.layoutSignatureForPreferences(this.activePreferences);
+            this.preferences = {...this.preferences, followAppTheme: value};
+            if (previous && !this.loading && previous !== this.layoutSignatureForPreferences(this.activePreferences))
+                this.reflowReaderLayout();
         },
     },
 };
@@ -1691,11 +1985,10 @@ class Reader {
     loadingMessage = '';
     bookPreparing = false;
     pagedBuildProgressPercent = 0;
-    desktopPagesStreaming = false;
-    desktopPreviewTurned = false;
-    pendingDesktopPage = null;
+    pagesStreaming = false;
+    previewPageTurned = false;
+    pendingStreamPage = null;
     error = '';
-    bookInfo = null;
     title = '';
     authorLine = '';
     seriesLine = '';
@@ -1711,7 +2004,7 @@ class Reader {
     readerAnnotationHtml = '';
     readerNotesAnchorId = '';
     readerPageFootnotes = new Map();
-    readerSearchText = '';
+    documentSearchText = null;
     pagedPages = [];
     currentPageIndex = 0;
     controlsOpen = false;
@@ -1764,15 +2057,37 @@ class Reader {
     reflowPageStartOverride = null;
     reflowAnchorHighlightTimer = null;
     bookmarkDraft = {
+        id: '',
         title: '',
         excerpt: '',
         note: '',
+        color: '',
         percent: 0,
         sectionId: '',
+        textOffset: -1,
+        length: 0,
+    };
+    bookmarkColorFilter = '';
+    selectionToolbar = {
+        visible: false,
+        x: 0,
+        y: 0,
+        text: '',
+        sectionId: '',
+        percent: 0,
+        textOffset: -1,
+        length: 0,
+    };
+    selectionToolbarTimer = null;
+    footnotePopup = {
+        visible: false,
+        html: '',
+        targetId: '',
     };
     preferences = {
         readerPreferencesVersion,
         theme: 'dark',
+        followAppTheme: false,
         readMode: 'scroll',
         pagedNavigation: 'tap',
         pagedDirection: 'vertical',
@@ -1789,6 +2104,11 @@ class Reader {
         fontFamily: 'serif',
         fontSize: 18,
         lineHeight: 1.7,
+        textAlign: 'justify',
+        hyphens: false,
+        letterSpacing: 0,
+        paragraphIndent: 0,
+        paragraphSpacing: 0.8,
         textShadow: false,
         contentWidth: 1040,
         contentWidthMode: 'viewport',
@@ -1825,6 +2145,11 @@ class Reader {
             fontFamily: 'serif',
             fontSize: 19,
             lineHeight: 1.8,
+            textAlign: 'justify',
+            hyphens: false,
+            letterSpacing: 0,
+            paragraphIndent: 0,
+            paragraphSpacing: 0.8,
             textShadow: false,
             contentWidth: 920,
             contentWidthMode: 'fixed',
@@ -1849,6 +2174,8 @@ class Reader {
         },
     };
     defaultReaderPreferences = _.cloneDeep(this.preferences);
+    preferenceBaseline = _.cloneDeep(this.preferences);
+    pendingThemeChoice = null;
     progress = {
         percent: 0,
         sectionId: '',
@@ -2019,6 +2346,9 @@ class Reader {
         this.handleReaderKeydown = (event) => {
             this.handleGlobalKeydown(event);
         };
+        this.handleReaderSelectionChange = () => {
+            this.scheduleReaderSelectionToolbarUpdate();
+        };
         this.handleVisibilityChange = () => {
             if (document.visibilityState === 'hidden') {
                 this.flushProgress();
@@ -2040,7 +2370,9 @@ class Reader {
         }, 800);
 
         this.savePreferencesDebounced = _.debounce(() => {
-            this.persistPreferences();// no await
+            this.persistPreferences().catch(error => {
+                this.$root.stdDialog.alert(error.message, 'Не удалось сохранить настройки читалки');
+            });
         }, 500);
     }
 
@@ -2055,6 +2387,7 @@ class Reader {
         else
             window.screen.orientation?.addEventListener('change', this.handleOrientationChange);
         window.addEventListener('keydown', this.handleReaderKeydown);
+        document.addEventListener('selectionchange', this.handleReaderSelectionChange);
         document.addEventListener('visibilitychange', this.handleVisibilityChange);
         window.addEventListener('pagehide', this.handlePageHide);
         this.startStatusClock();
@@ -2079,6 +2412,7 @@ class Reader {
 
     activated() {
         this.readerActive = true;
+        this.scheduleBindReaderImageListeners();
         this.cacheReaderBackground();
     }
 
@@ -2090,6 +2424,8 @@ class Reader {
         this.clearSnapTimer();
         this.clearSpacingReflowTimer();
         this.clearSearchInputTimer();
+        this.dismissSelectionToolbar();
+        this.closeFootnotePopup();
         clearTimeout(this.pageTurnTimer);
         if (this.savePreferencesDebounced && this.savePreferencesDebounced.flush)
             this.savePreferencesDebounced.flush();
@@ -2107,6 +2443,7 @@ class Reader {
         else
             window.screen.orientation?.removeEventListener('change', this.handleOrientationChange);
         window.removeEventListener('keydown', this.handleReaderKeydown);
+        document.removeEventListener('selectionchange', this.handleReaderSelectionChange);
         document.removeEventListener('visibilitychange', this.handleVisibilityChange);
         window.removeEventListener('pagehide', this.handlePageHide);
         if (window.visualViewport) {
@@ -2116,6 +2453,8 @@ class Reader {
         this.clearSnapTimer();
         this.clearSpacingReflowTimer();
         this.clearSearchInputTimer();
+        this.dismissSelectionToolbar();
+        this.closeFootnotePopup();
         this.clearReaderReflowAnchorHighlight();
         if (this.pagePaddingPreviewTimer) {
             clearTimeout(this.pagePaddingPreviewTimer);
@@ -2176,6 +2515,7 @@ class Reader {
         this.unbindReaderLinkDelegation();
         if (this.htmlSearchTextCache)
             this.htmlSearchTextCache.clear();
+        this._pagedHighlightBaseOffsetsCache = null;
         this.flushProgress();
         if (this.savePreferencesDebounced && this.savePreferencesDebounced.flush)
             this.savePreferencesDebounced.flush();
@@ -2225,12 +2565,18 @@ class Reader {
     }
 
     get currentProfileReaderPreferences() {
-        const current = this.currentSelectedProfile || null;
-        if (!current || current.anonymousProfile)
-            return null;
-        if (current.requiresLogin && !this.config.profileAuthorized)
-            return null;
-        return current.readerPreferences || null;
+        const current = this.config.currentUserProfile;
+        return this.config.profileAuthorized && current?.id === this.currentUserId && !current.anonymousProfile
+            ? current.readerPreferences || {} : null;
+    }
+
+    get readerSessionKey() {
+        return JSON.stringify([this.currentUserId, !!this.currentProfileReaderPreferences]);
+    }
+
+    get profileFollowAppTheme() {
+        const prefs = this.currentProfileReaderPreferences;
+        return prefs ? prefs.followAppTheme === true : null;
     }
 
     get readerProfileNeedsLogin() {
@@ -2305,7 +2651,7 @@ class Reader {
             return `standalone:${String(source.sourceKey || source.fileName || source.title || source.fb2 || '').slice(0, 256)}`;
         }
 
-        return this.bookUid ? `book:${this.bookUid}` : `reader-home:${this.currentUserId}:${this.config.profileAuthorized ? 'auth' : 'guest'}`;
+        return this.bookUid ? `book:${this.bookUid}:${this.readerSessionKey}` : `reader-home:${this.readerSessionKey}`;
     }
 
     get readerHeaderTitle() {
@@ -2370,8 +2716,29 @@ class Reader {
         return ['1', 'true', 'yes', 'on'].includes(String(this.$route.query.debugReader || '').trim().toLowerCase());
     }
 
+    get readerFollowAppTheme() {
+        if (this.config.profileAuthorized && !this.readerAnonymousProfile)
+            return this.preferences.followAppTheme === true;
+        return !!this.settings.readerFollowAppTheme;
+    }
+
+    get effectiveReaderTheme() {
+        return uiThemes.resolveReaderThemeForApp(
+            this.preferences.theme,
+            this.readerFollowAppTheme,
+            !!this.$q?.dark?.isActive,
+            this.settings.uiTheme,
+        );
+    }
+
+    get isDarkReaderTheme() {
+        if (this.readerFollowAppTheme)
+            return !!this.$q?.dark?.isActive;
+        return uiThemes.DARK_READER_THEMES.has(this.effectiveReaderTheme);
+    }
+
     get readerThemeClass() {
-        return `reader-theme-${this.preferences.theme || 'dark'}`;
+        return `reader-theme-${this.effectiveReaderTheme}`;
     }
 
     get readerBackgroundClass() {
@@ -2402,7 +2769,7 @@ class Reader {
     }
 
     get activePreferences() {
-        const basePreferences = (this.preferences.theme === 'eink')
+        const basePreferences = (this.effectiveReaderTheme === 'eink')
             ? Object.assign({}, this.preferences, this.preferences.einkProfile || {})
             : this.preferences;
         return Object.assign(
@@ -2411,14 +2778,6 @@ class Reader {
             this.getDeviceScopedReaderPreferences(basePreferences),
             this.readerDebugPreferenceOverrides,
         );
-    }
-
-    getActivePreferencesForTheme(theme = '', basePreferences = null) {
-        const source = Object.assign({}, (basePreferences || this.preferences || {}), {theme});
-        const themedPreferences = (theme === 'eink')
-            ? Object.assign({}, source, source.einkProfile || {})
-            : source;
-        return Object.assign({}, themedPreferences, this.getDeviceScopedReaderPreferences(themedPreferences));
     }
 
     get activeReaderDeviceProfileKey() {
@@ -2517,9 +2876,26 @@ class Reader {
         }
     }
 
+    get readerAppPaletteStyle() {
+        // The reader route has no catalog CSS variables. Use the same palette for the page and its dialogs.
+        const {palette} = uiThemes.resolveThemeTokens(this.settings.uiTheme, this.isDarkReaderTheme, this.settings.uiAccent);
+        return {
+            '--reader-bg': palette.bg,
+            '--reader-surface': palette.surface,
+            '--reader-surface-2': palette.surface2,
+            '--reader-text': palette.text,
+            '--reader-muted': palette.muted,
+            '--reader-border': palette.border,
+            '--reader-accent': palette.primary,
+            '--reader-accent-soft': 'color-mix(in srgb, var(--reader-accent) 12%, transparent)',
+        };
+    }
+
     get readerThemeStyle() {
         const backgroundStyle = this.readerBackgroundStyle;
-        if (this.preferences.theme !== 'eink')
+        if (this.readerFollowAppTheme)
+            return {...this.readerAppPaletteStyle, ...backgroundStyle};
+        if (this.effectiveReaderTheme !== 'eink')
             return backgroundStyle;
 
         const contrast = Math.max(72, Math.min(100, Number(this.activePreferences.einkContrast || 92) || 92));
@@ -2548,8 +2924,7 @@ class Reader {
         if (this.localReaderBackground?.source === image) image = this.localReaderBackground.data;
         else if (this.isReaderBackgroundPath(image)) return {};
 
-        const theme = String(this.preferences.theme || 'dark');
-        const overlay = (theme === 'dark')
+        const overlay = this.isDarkReaderTheme
             ? 'rgba(18, 23, 27, 0.58)'
             : 'rgba(248, 241, 229, 0.46)';
 
@@ -2560,7 +2935,10 @@ class Reader {
     }
 
     get readerDialogStyle() {
-        if (this.preferences.theme === 'eink') {
+        if (this.readerFollowAppTheme)
+            return this.readerAppPaletteStyle;
+        const theme = this.effectiveReaderTheme;
+        if (theme === 'eink') {
             const themeStyle = this.readerThemeStyle;
             return Object.assign({}, themeStyle, {
                 '--reader-bg': themeStyle['--reader-eink-bg'],
@@ -2574,7 +2952,32 @@ class Reader {
             });
         }
 
-        const theme = String(this.preferences.theme || 'dark');
+        if (theme === 'oled') {
+            return {
+                '--reader-bg': '#000000',
+                '--reader-surface': '#0a0c0f',
+                '--reader-surface-2': '#14181e',
+                '--reader-text': '#d6dbe0',
+                '--reader-muted': '#8a96a3',
+                '--reader-border': 'rgba(150, 166, 184, 0.2)',
+                '--reader-accent': '#58b4ff',
+                '--reader-accent-soft': 'rgba(88, 180, 255, 0.14)',
+            };
+        }
+
+        if (theme === 'warm-dark') {
+            return {
+                '--reader-bg': '#1a140f',
+                '--reader-surface': '#231b14',
+                '--reader-surface-2': '#2f241b',
+                '--reader-text': '#e8dac4',
+                '--reader-muted': '#b59f84',
+                '--reader-border': 'rgba(210, 180, 144, 0.2)',
+                '--reader-accent': '#e5a467',
+                '--reader-accent-soft': 'rgba(229, 164, 103, 0.14)',
+            };
+        }
+
         if (theme === 'sepia') {
             return {
                 '--reader-bg': '#f4ecdd',
@@ -2742,9 +3145,12 @@ class Reader {
             untitledBook: '\u0411\u0435\u0437 \u043d\u0430\u0437\u0432\u0430\u043d\u0438\u044f',
             series: '\u0421\u0435\u0440\u0438\u044f',
             themeDark: '\u0422\u0451\u043c\u043d\u0430\u044f',
+            themeOled: 'AMOLED',
+            themeWarmDark: '\u0422\u0451\u043f\u043b\u0430\u044f \u043d\u043e\u0447\u044c',
             themeSepia: '\u0421\u0435\u043f\u0438\u044f',
             themeLight: '\u0421\u0432\u0435\u0442\u043b\u0430\u044f',
             themeEink: 'eink',
+            controlsFollowAppTheme: '\u0421\u043b\u0435\u0434\u043e\u0432\u0430\u0442\u044c \u0437\u0430 \u0442\u0435\u043c\u043e\u0439 \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u044f',
             readModeScroll: '\u041b\u0435\u043d\u0442\u0430',
             readModePages: '\u0421\u0442\u0440\u0430\u043d\u0438\u0446\u044b',
             widthFixed: '\u0424\u0438\u043a\u0441',
@@ -2844,7 +3250,6 @@ class Reader {
             loadingParse: '\u041f\u043e\u0434\u0433\u043e\u0442\u043e\u0432\u043a\u0430 \u0442\u0435\u043a\u0441\u0442\u0430...',
             loadingPages: '\u0420\u0430\u0437\u0431\u0438\u0432\u043a\u0430 \u043d\u0430 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u044b...',
             loadingPagesCompact: '\u0421\u0447\u0438\u0442\u0430\u044e \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u044b...',
-            loadingPagesCompacting: '\u0423\u0431\u0438\u0440\u0430\u044e \u043f\u0443\u0441\u0442\u044b\u0435 \u043c\u0435\u0441\u0442\u0430...',
             loadingPagesFinalizing: '\u0413\u043e\u0442\u043e\u0432\u043b\u044e \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443...',
             loadingPagedPage: '\u0413\u043e\u0442\u043e\u0432\u043b\u044e \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443',
             restoringPage: '\u0412\u043e\u0441\u0441\u0442\u0430\u043d\u0430\u0432\u043b\u0438\u0432\u0430\u044e \u043c\u0435\u0441\u0442\u043e \u0447\u0442\u0435\u043d\u0438\u044f...',
@@ -2989,7 +3394,7 @@ class Reader {
             !this.isCompactLayout
             && this.showDesktopStatusBar
             && this.isPagedBuildPending
-            && (!this.activePagedPage || this.desktopPagesStreaming)
+            && (!this.activePagedPage || this.pagesStreaming)
         );
     }
 
@@ -3273,8 +3678,38 @@ class Reader {
         return this.renderPagedPageHtml(page, this.currentPageIndex);
     }
 
+    getPagedHighlightState() {
+        const pages = this.pagedPages || [];
+        const html = this.readerHtml || '';
+        let cache = this._pagedHighlightBaseOffsetsCache;
+        // The layout builder only appends to this array. Reflow replaces it.
+        if (!cache || cache.pages !== pages || cache.html !== html || cache.offsets.length > pages.length) {
+            const lineBreaks = new Set();
+            const docText = cache?.html === html ? cache.docText : extractHighlightPlainText(html, lineBreaks);
+            cache = {pages, html, offsets: [], docText, lineBreaks: cache?.html === html ? cache.lineBreaks : lineBreaks};
+            this._pagedHighlightBaseOffsetsCache = cache;
+        }
+        if (cache.offsets.length < pages.length) {
+            const added = pages.slice(cache.offsets.length).map(page => extractHighlightPlainText(page?.html || ''));
+            computePagedHighlightBaseOffsets(cache.docText, added, cache);
+        }
+        return cache;
+    }
+
+    getPagedHighlightBaseOffsets() {
+        return this.getPagedHighlightState().offsets;
+    }
+
+    getPagedHighlightBaseOffset(pageIndex = 0) {
+        const offsets = this.getPagedHighlightBaseOffsets();
+        return Number(offsets[pageIndex]) || 0;
+    }
+
     get readerRenderedHtml() {
-        return this.hydrateReaderImages(this.readerHtml);
+        return applyHighlightsToHtml(this.hydrateReaderImages(this.readerHtml), this.bookmarks, {
+            paged: false,
+            baseOffset: 0,
+        });
     }
 
     renderPagedPageHtml(page = null, pageIndex = 0) {
@@ -3282,6 +3717,16 @@ class Reader {
             return '';
 
         let html = page.html || '';
+        if (this.bookmarks.some(isReaderHighlight)) {
+            const highlightState = this.getPagedHighlightState();
+            html = applyHighlightsToHtml(html, this.bookmarks, {
+                paged: true,
+                baseOffset: Number(highlightState.offsets[pageIndex]) || 0,
+                sectionId: String(page.sectionId || '').trim(),
+                documentText: highlightState.docText || '',
+                documentLineBreaks: highlightState.lineBreaks,
+            });
+        }
         const activeResult = this.searchResults[this.currentSearchResultIndex];
         if (this.searchQuery.trim() && activeResult?.pageIndex === pageIndex)
             html = this.highlightHtmlMatches(html, this.searchQuery);
@@ -3518,10 +3963,24 @@ class Reader {
             pageHeight - (this.isCompactLayout ? 48 : 84),
             pageHeight - this.pagePaddingTop - this.pagePaddingBottom - imageMargins - 14,
         );
+        const paragraphSpacing = Number.isFinite(Number(this.activePreferences.paragraphSpacing))
+            ? Number(this.activePreferences.paragraphSpacing)
+            : 0.8;
+        const pagedParagraphSpacing = Math.abs(paragraphSpacing - 0.8) < 0.001
+            ? 0.42
+            : Math.max(0, Math.round(paragraphSpacing * 0.65 * 100) / 100);
+        const letterSpacing = Number(this.activePreferences.letterSpacing || 0) || 0;
+        const paragraphIndent = Number(this.activePreferences.paragraphIndent || 0) || 0;
         return {
             '--reader-font-size': `${this.activePreferences.fontSize}px`,
             '--reader-font-family': this.readerFontFamilyCss,
             '--reader-line-height': String(this.activePreferences.lineHeight),
+            '--reader-text-align': this.activePreferences.textAlign === 'left' ? 'left' : 'justify',
+            '--reader-hyphens': this.activePreferences.hyphens ? 'auto' : 'manual',
+            '--reader-letter-spacing': `${letterSpacing}em`,
+            '--reader-paragraph-indent': `${paragraphIndent}em`,
+            '--reader-paragraph-spacing': `${paragraphSpacing}em`,
+            '--reader-paged-paragraph-spacing': `${pagedParagraphSpacing}em`,
             '--reader-content-width': this.activePreferences.contentWidthMode === 'viewport'
                 ? '100%' : `${this.readerFixedContentWidth}px`,
             '--reader-page-min-height': `${pageHeight}px`,
@@ -3709,6 +4168,37 @@ class Reader {
 
     get noteBookmarks() {
         return this.bookmarks.filter((item) => String(item.note || '').trim());
+    }
+
+    get highlightColorOptions() {
+        return HIGHLIGHT_COLORS;
+    }
+
+    get hasColoredBookmarks() {
+        return this.bookmarks.some((item) => Boolean(normalizeHighlightColor(item && item.color)));
+    }
+
+    get filteredPlainBookmarks() {
+        if (!this.bookmarkColorFilter)
+            return this.plainBookmarks;
+        return this.plainBookmarks.filter((item) => normalizeHighlightColor(item && item.color) === this.bookmarkColorFilter);
+    }
+
+    get filteredNoteBookmarks() {
+        if (!this.bookmarkColorFilter)
+            return this.noteBookmarks;
+        return this.noteBookmarks.filter((item) => normalizeHighlightColor(item && item.color) === this.bookmarkColorFilter);
+    }
+
+    get hasCustomPagedTypography() {
+        const prefs = this.activePreferences || {};
+        const spacing = Number.isFinite(Number(prefs.paragraphSpacing)) ? Number(prefs.paragraphSpacing) : 0.8;
+        return Boolean(
+            prefs.hyphens
+            || Math.abs(Number(prefs.letterSpacing || 0) || 0) > 0.001
+            || Math.abs(Number(prefs.paragraphIndent || 0) || 0) > 0.001
+            || Math.abs(spacing - 0.8) > 0.001
+        );
     }
 
     get currentSectionTitle() {
@@ -3926,6 +4416,9 @@ class Reader {
             return;
 
         this.readerHomeLoading = true;
+        this._pagedHighlightBaseOffsetsCache = null;
+        this._lazyImages?.disconnect();
+        this._lazyImages = null;
         this.error = '';
         this.loading = false;
         this.bookPreparing = false;
@@ -3934,7 +4427,8 @@ class Reader {
         this.readerAnnotationHtml = '';
         this.readerNotesAnchorId = '';
         this.readerPageFootnotes.clear();
-        this.readerSearchText = '';
+        this.documentSearchText?.stop();
+        this.documentSearchText = null;
         this.contents = [];
         this.bookmarks = [];
         this.title = this.uiText.readerHomeTitle;
@@ -3978,14 +4472,19 @@ class Reader {
     openReaderReplacement(book) {
         this.readerReplacementSource = {...book};
         this.readerReplacementProfile = this.currentUserId;
-        this.readerReplacementTitle = '';
-        this.readerReplacementAuthor = '';
+        const savedTitle = String(book && book.title || '').trim();
+        this.readerReplacementTitle = (savedTitle && savedTitle !== 'Книга недоступна' && savedTitle !== 'Без названия')
+            ? savedTitle
+            : '';
+        this.readerReplacementAuthor = String(book && book.author || '').trim();
         this.readerReplacementBooks = [];
         this.readerReplacementSelected = '';
         this.readerReplacementTotal = 0;
         this.readerReplacementSearched = false;
         this.readerReplacementError = '';
         this.readerReplacementOpen = true;
+        if (this.readerReplacementTitle || this.readerReplacementAuthor)
+            this.searchReaderReplacement();
     }
 
     async searchReaderReplacement() {
@@ -4422,7 +4921,7 @@ class Reader {
             this.savePreferencesDebounced.cancel();
 
         this.preferences = _.cloneDeep(this.defaultReaderPreferences);
-        this.writeStoredReaderPreferences();
+        this.setThemeDraft({theme: this.preferences.theme, followAppTheme: false});
         this.requestReaderSettingsReflow();
         try {
             await this.persistPreferences();
@@ -4447,7 +4946,7 @@ class Reader {
     }
 
     changeEinkContrast(delta = 0) {
-        if (this.preferences.theme !== 'eink')
+        if (this.effectiveReaderTheme !== 'eink')
             return;
         this.updateActivePreferences({
             einkContrast: Math.max(72, Math.min(100, (Number(this.activePreferences.einkContrast || 92) || 92) + delta)),
@@ -4456,7 +4955,7 @@ class Reader {
     }
 
     changeEinkPaperTone(delta = 0) {
-        if (this.preferences.theme !== 'eink')
+        if (this.effectiveReaderTheme !== 'eink')
             return;
         this.updateActivePreferences({
             einkPaperTone: Math.max(84, Math.min(99, (Number(this.activePreferences.einkPaperTone || 94) || 94) + delta)),
@@ -4465,7 +4964,7 @@ class Reader {
     }
 
     changeEinkInkTone(delta = 0) {
-        if (this.preferences.theme !== 'eink')
+        if (this.effectiveReaderTheme !== 'eink')
             return;
         this.updateActivePreferences({
             einkInkTone: Math.max(4, Math.min(26, (Number(this.activePreferences.einkInkTone || 10) || 10) + delta)),
@@ -4486,7 +4985,7 @@ class Reader {
         const hasGlobalPatch = Object.keys(globalPatch).length > 0;
         const deviceProfileKey = this.activeReaderDeviceProfileKey;
 
-        if (this.preferences.theme === 'eink') {
+        if (this.effectiveReaderTheme === 'eink') {
             const currentEinkProfile = this.preferences.einkProfile || {};
             const nextEinkProfile = Object.assign({}, currentEinkProfile, globalPatch);
             if (hasScopedPatch) {
@@ -5626,6 +6125,14 @@ class Reader {
         this._handleDelegatedReaderClick = null;
     }
 
+    setDialogAnnotation(element) {
+        // QDialog renders this slot outside the page and can update without
+        // triggering the reader's updated hook.
+        if (this._dialogAnnotation === element) return;
+        this._dialogAnnotation = element;
+        if (this.readerActive) this.scheduleBindReaderImageListeners();
+    }
+
     scheduleBindReaderImageListeners() {
         if (this.bindImageListenersFrame || typeof requestAnimationFrame !== 'function')
             return;
@@ -5639,6 +6146,8 @@ class Reader {
         if (typeof window === 'undefined' || !this.$refs || !this.$refs.page)
             return;
 
+        if (this.readerActive) this._lazyImages?.sync(this.$refs.page, this._dialogAnnotation,
+            this.footnotePopup.visible ? this.$refs.footnote?.$el : null);
         const images = this.$refs.page.getElementsByTagName('img');
         for (let i = 0; i < images.length; i++) {
             const img = images[i];
@@ -5668,11 +6177,7 @@ class Reader {
     }
 
     getReaderDocumentSearchText() {
-        if (this.readerSearchText)
-            return this.readerSearchText;
-
-        this.readerSearchText = this.normalizeReaderSearchText(this.stripHtml(this.readerHtml || '')).toLowerCase();
-        return this.readerSearchText;
+        return this.documentSearchText?.get() ?? '';
     }
 
     isBlankPagedPageUnits(units = []) {
@@ -5798,7 +6303,7 @@ class Reader {
     }
 
     clearPendingReaderNavigationRestore({clearNoteReturn = false} = {}) {
-        this.pendingDesktopPage = null;
+        this.pendingStreamPage = null;
         this.pendingReflowAnchor = null;
         this.stableReaderReflowAnchor = null;
         this.reflowPageStartOverride = null;
@@ -6457,10 +6962,12 @@ class Reader {
             }
         }
 
-        this.readerDebug = Object.assign({}, this.readerDebug, {
-            measureContentHeight: Math.round(measuredHeight),
-            measureOverflowPx: Math.round(measuredHeight - availableHeight),
-        });
+        if (this.readerDebugEnabled) {
+            this.readerDebug = Object.assign({}, this.readerDebug, {
+                measureContentHeight: Math.round(measuredHeight),
+                measureOverflowPx: Math.round(measuredHeight - availableHeight),
+            });
+        }
 
         return measuredHeight > limit;
     }
@@ -6477,7 +6984,7 @@ class Reader {
             return;
         if (!this.pagedPages.length)
             return;
-        const partial = this.desktopPagesStreaming && this.pagedBuildInProgress;
+        const partial = this.pagesStreaming && this.pagedBuildInProgress;
         if (!save && (this.restorePending || partial))
             return;
 
@@ -6490,8 +6997,9 @@ class Reader {
         const textSnippet = String(anchor.textSnippet || '').trim();
         const textOffset = Number(anchor.textOffset);
         // A partial page count cannot be the denominator of a saved position.
+        const documentLength = partial && textOffset >= 0 ? this.getReaderDocumentSearchText().length : 0;
         const percent = partial
-            ? (textOffset >= 0 && this.readerSearchText.length ? Math.min(1, textOffset / this.readerSearchText.length) : this.progress.percent)
+            ? (documentLength ? Math.min(1, textOffset / documentLength) : this.progress.percent)
             : (this.totalPagedLogicalPages > 1 ? safeIndex / (this.totalPagedLogicalPages - 1) : 0);
 
         this.currentPageIndex = safeIndex;
@@ -6525,8 +7033,8 @@ class Reader {
         this.pageTurnDirection = (nextIndex < this.currentPageIndex ? -1 : 1);
         this.currentPageIndex = nextIndex;
         if (nextIndex !== previousIndex) {
-            if (save && this.desktopPagesStreaming)
-                this.desktopPreviewTurned = true;
+            if (save && this.pagesStreaming)
+                this.previewPageTurned = true;
             this.bottomClipPageActivityAt = Date.now();
             this.resetBottomClipCalibrationSample();
         }
@@ -6641,10 +7149,14 @@ class Reader {
                 const title = (titleNode && titleNode.count) ? getNodeText(titleNode) : '';
                 if (title)
                     result.push({title, level});
+                if (result.length >= 200)
+                    return;
 
                 const childSections = section.$$array('/section');
                 if (childSections.length)
                     walk(childSections, level + 1);
+                if (result.length >= 200)
+                    return;
             }
         };
 
@@ -6655,9 +7167,11 @@ class Reader {
                 continue;
 
             walk(body.$$array('/section'));
+            if (result.length >= 200)
+                break;
         }
 
-        return result.slice(0, 200);
+        return result;
     }
 
     escapeCssId(id = '') {
@@ -6706,6 +7220,35 @@ class Reader {
         return readerPaginationUtils.extractPagedContentUnits(html);
     }
 
+    // Only the following page can contribute content to this one. Once this
+    // pair has been fitted, the first page is safe to show and never moves.
+    compactMobilePair(page, next, measureHost, measureHtml) {
+        // The splitter already tried this exact boundary. If the preceding
+        // page took any of our content, finalizePage omits this hint.
+        if (page.rejected && page.rejected === next.units[0])
+            return;
+        while (next.units.length) {
+            const candidateUnits = page.units.concat(next.units[0]);
+            measureHtml.innerHTML = this.wrapPagedMeasureHtml(candidateUnits);
+            if (this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
+                const splitUnits = this.splitUnitToFitCurrentPage({html: next.units[0]}, page.units);
+                if (splitUnits.length > 1) {
+                    const firstSplitUnit = splitUnits[0];
+                    const remainingSplitUnits = splitUnits.slice(1).map((unit) => unit.html).filter(Boolean);
+                    const splitCandidateUnits = page.units.concat(firstSplitUnit.html);
+                    measureHtml.innerHTML = this.wrapPagedMeasureHtml(splitCandidateUnits);
+                    if (firstSplitUnit.html && remainingSplitUnits.length && !this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
+                        page.units.push(firstSplitUnit.html);
+                        next.units.splice(0, 1, ...remainingSplitUnits);
+                    }
+                }
+                break;
+            }
+
+            page.units.push(next.units.shift());
+        }
+    }
+
     compactMobilePagedPages(pages = [], measureHost = null, measureHtml = null) {
         if (!this.isCompactLayout || !this.isPagedMode || !measureHost || !measureHtml || !Array.isArray(pages) || pages.length < 2)
             return pages;
@@ -6714,32 +7257,10 @@ class Reader {
             units: this.extractPagedContentUnits(page.html),
         }));
 
-        for (let index = 0; index < compacted.length - 1; index += 1) {
-            const page = compacted[index];
-            const next = compacted[index + 1];
-            if (!page || !next || !Array.isArray(page.units) || !Array.isArray(next.units))
-                continue;
-
-            while (next.units.length) {
-                const candidateUnits = page.units.concat(next.units[0]);
-                measureHtml.innerHTML = this.wrapPagedMeasureHtml(candidateUnits);
-                if (this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
-                    const splitUnits = this.splitUnitToFitCurrentPage({html: next.units[0]}, page.units);
-                    if (splitUnits.length > 1) {
-                        const firstSplitUnit = splitUnits[0];
-                        const remainingSplitUnits = splitUnits.slice(1).map((unit) => unit.html).filter(Boolean);
-                        const splitCandidateUnits = page.units.concat(firstSplitUnit.html);
-                        measureHtml.innerHTML = this.wrapPagedMeasureHtml(splitCandidateUnits);
-                        if (firstSplitUnit.html && remainingSplitUnits.length && !this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
-                            page.units.push(firstSplitUnit.html);
-                            next.units.splice(0, 1, ...remainingSplitUnits);
-                        }
-                    }
-                    break;
-                }
-
-                page.units.push(next.units.shift());
-            }
+        let tail = null;
+        for (const page of compacted) {
+            if (tail) this.compactMobilePair(tail, page, measureHost, measureHtml);
+            if (page.units.length) tail = page;
         }
 
         const result = compacted
@@ -6747,88 +7268,6 @@ class Reader {
             .map((page) => this.createPagedPage(page.units, page.sectionId || '', measureHost, measureHtml));
         measureHtml.innerHTML = '';
         return result;
-    }
-
-    async compactMobilePagedPagesChunked(pages = [], measureHost = null, measureHtml = null, jobId = 0) {
-        if (!this.isCompactLayout || !this.isPagedMode || !measureHost || !measureHtml || !Array.isArray(pages) || pages.length < 2)
-            return pages;
-
-        const compacted = pages.map((page) => Object.assign({}, page, {
-            units: this.extractPagedContentUnits(page.html),
-        }));
-        const totalIndexes = Math.max(1, compacted.length - 1);
-        let operationsSinceYield = 0;
-        let compactSliceStartedAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-
-        const finalizeCompactedPages = () => {
-            const result = compacted
-                .filter((page) => page.units && page.units.length && !this.isBlankPagedPageUnits(page.units))
-                .map((page) => this.createPagedPage(page.units, page.sectionId || '', measureHost, measureHtml));
-            measureHtml.innerHTML = '';
-            return result;
-        };
-
-        const maybeYield = async(index = 0, force = false) => {
-            if (this.pagedBuildNeedsRefresh || (jobId && jobId !== this.pagedBuildJobId))
-                return 'cancelled';
-
-            operationsSinceYield += 1;
-            const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-            const sliceElapsedMs = Math.max(0, now - compactSliceStartedAt);
-            if (!force && operationsSinceYield < 48 && sliceElapsedMs < 12)
-                return '';
-
-            operationsSinceYield = 0;
-            const indexRatio = Math.max(0, index) / totalIndexes;
-            const compactProgress = Math.min(98, Math.max(93, Math.round(93 + indexRatio * 5)));
-            this.pagedBuildStage = 'compacting';
-            this.pagedBuildProgressPercent = compactProgress;
-            this.loadingMessage = `${this.uiText.loadingPagesCompacting.replace('...', '')} ${compactProgress}%`;
-            await this.waitForAnimationFrames(1);
-            compactSliceStartedAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-            return (this.pagedBuildNeedsRefresh || (jobId && jobId !== this.pagedBuildJobId)) ? 'cancelled' : '';
-        };
-
-        if (await maybeYield(0, true) === 'cancelled')
-            return null;
-        for (let index = 0; index < compacted.length - 1; index += 1) {
-            const yieldResult = await maybeYield(index);
-            if (yieldResult === 'cancelled')
-                return null;
-
-            const page = compacted[index];
-            const next = compacted[index + 1];
-            if (!page || !next || !Array.isArray(page.units) || !Array.isArray(next.units))
-                continue;
-
-            while (next.units.length) {
-                const candidateUnits = page.units.concat(next.units[0]);
-                measureHtml.innerHTML = this.wrapPagedMeasureHtml(candidateUnits);
-                if (this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
-                    const splitUnits = this.splitUnitToFitCurrentPage({html: next.units[0]}, page.units);
-                    if (splitUnits.length > 1) {
-                        const firstSplitUnit = splitUnits[0];
-                        const remainingSplitUnits = splitUnits.slice(1).map((unit) => unit.html).filter(Boolean);
-                        const splitCandidateUnits = page.units.concat(firstSplitUnit.html);
-                        measureHtml.innerHTML = this.wrapPagedMeasureHtml(splitCandidateUnits);
-                        if (firstSplitUnit.html && remainingSplitUnits.length && !this.doesPagedMeasureOverflow(measureHost, measureHtml)) {
-                            page.units.push(firstSplitUnit.html);
-                            next.units.splice(0, 1, ...remainingSplitUnits);
-                        }
-                    }
-                    break;
-                }
-
-                page.units.push(next.units.shift());
-                const innerYieldResult = await maybeYield(index);
-                if (innerYieldResult === 'cancelled')
-                    return null;
-            }
-        }
-
-        if (await maybeYield(totalIndexes, true) === 'cancelled')
-            return null;
-        return finalizeCompactedPages();
     }
 
     collectPagedAnchorIdsFromUnits(units = [], sectionId = '') {
@@ -6867,13 +7306,15 @@ class Reader {
         if (words.length <= 1)
             return [];
 
-        const fallbackChunks = this.splitTextIntoReadableChunks(sourceText, (this.isCompactLayout ? 220 : 420), (this.isCompactLayout ? 90 : 140));
-        const fastBudget = this.getFastPagedLineBudget(measureHost);
+        const fallback = () => this.wrapSplitTextChunks(root, unit, this.splitTextIntoReadableChunks(
+            sourceText, this.isCompactLayout ? 220 : 420, this.isCompactLayout ? 90 : 140,
+        ));
         if (!baseHtml.length) {
-            const fastSplit = this.splitFastRootByLineBudget(root, unit, fastBudget);
+            const fastSplit = this.splitFastRootByLineBudget(root, unit, this.getFastPagedLineBudget(measureHost));
             if (fastSplit.length > 1)
                 return fastSplit;
         } else if (measureHost && !this.isCompactLayout) {
+            const fastBudget = this.getFastPagedLineBudget(measureHost);
             const usedLines = baseHtml.reduce((acc, item) => {
                 const info = this.getFastPagedUnitInfo({html: item});
                 return acc + (info ? info.lines : fastBudget);
@@ -6885,22 +7326,46 @@ class Reader {
         }
 
         if (!measureHost || !measureHtml)
-            return this.wrapSplitTextChunks(root, unit, fallbackChunks);
+            return fallback();
 
         const chunks = [];
         let start = 0;
 
+        // During this synchronous binary search only the last paragraph
+        // changes. Footnote fitting can mutate the layout, so rebuild those
+        // pages for every probe as before.
+        const clone = root.cloneNode(false);
+        let paragraph;
+        let height;
         const fits = (end) => {
-            const clone = root.cloneNode(false);
-            clone.textContent = words.slice(start, end).join(' ');
-            measureHtml.innerHTML = this.wrapPagedMeasureHtml(baseHtml.concat(clone.outerHTML));
-            return !this.doesPagedMeasureOverflow(measureHost, measureHtml);
+            const text = words.slice(start, end).join(' ');
+            if (paragraph) {
+                paragraph.textContent = text;
+            } else {
+                clone.textContent = text;
+                measureHtml.innerHTML = this.wrapPagedMeasureHtml(baseHtml.concat(clone.outerHTML));
+                if (tagName === 'p' && this.isCompactLayout && !measureHtml.querySelector('.reader-page-layout')) {
+                    const last = measureHtml.querySelector('.reader-page-content')?.lastElementChild?.previousElementSibling;
+                    if (last?.outerHTML === clone.outerHTML) {
+                        paragraph = last;
+                        height = this.getPagedMeasureAvailableHeight(measureHost);
+                    }
+                }
+            }
+            return !this.doesPagedMeasureOverflow(measureHost, measureHtml, false, height);
         };
 
         while (start < words.length) {
             let low = start + 1;
             let high = words.length;
             let best = -1;
+
+            if (baseHtml.length && !allowOverflowFallback && this.isCompactLayout && words.length > 3) {
+                if (!fits(1))
+                    break;
+                best = 1;
+                low = 2;
+            }
 
             while (low <= high) {
                 const mid = Math.floor((low + high) / 2);
@@ -6934,7 +7399,7 @@ class Reader {
 
         measureHtml.innerHTML = '';
         if (chunks.length <= 1 || start < words.length)
-            return (allowOverflowFallback ? this.wrapSplitTextChunks(root, unit, fallbackChunks) : []);
+            return (allowOverflowFallback ? fallback() : []);
 
         return this.wrapSplitTextChunks(root, unit, chunks);
     }
@@ -7007,6 +7472,8 @@ class Reader {
     }
 
     canFastMeasurePagedRoot(root = null) {
+        if (this.hasCustomPagedTypography)
+            return false;
         return readerPaginationUtils.canFastMeasurePagedRoot(root);
     }
 
@@ -7218,8 +7685,11 @@ class Reader {
 
         const root = document.createElement('div');
         root.innerHTML = this.readerHtml || '';
+        // Reuse the pagination DOM before footnote indexing changes it.
+        this.documentSearchText?.usePlainText(root);
         this.indexReaderPageFootnotes(root);
 
+        const firstId = element => element.id || (element.childElementCount && element.querySelector('[id]')?.id) || '';
         const flattenNode = (node, sectionBreak = false, noteAnchor = '') => {
             if (!node)
                 return;
@@ -7251,7 +7721,7 @@ class Reader {
                         element.dataset.readerNoteAnchor = targetAnchor;
                     pushUnit(element.outerHTML, {
                         breakBefore: sectionBreak,
-                        sectionId: containerSectionId || (element.querySelector('[id]') || {}).id || '',
+                        sectionId: containerSectionId,
                     });
                     return;
                 }
@@ -7259,7 +7729,7 @@ class Reader {
                 let first = true;
                 for (const child of children) {
                     const sectionId = (child.nodeType === Node.ELEMENT_NODE
-                        ? (child.id || ((child.querySelector && child.querySelector('[id]')) || {}).id || (first ? containerSectionId : '') || '')
+                        ? (firstId(child) || (first ? containerSectionId : ''))
                         : '');
                     const firstGeneratedUnitIndex = units.length;
                     flattenNode(child, (sectionBreak && first), first ? targetAnchor : '');
@@ -7272,7 +7742,7 @@ class Reader {
                 return;
             }
 
-            const sectionId = element.id || ((element.querySelector && element.querySelector('[id]')) || {}).id || '';
+            const sectionId = firstId(element);
             const breakBefore = sectionBreak;
             if (targetAnchor)
                 element.dataset.readerNoteAnchor = targetAnchor;
@@ -7476,18 +7946,19 @@ class Reader {
         let buildProgressPercent = Math.max(1, (checkpoint && checkpoint.buildProgressPercent) || 1);
         const startIndex = Math.max(0, Math.min(queue.length, (checkpoint && checkpoint.nextIndex) || 0));
         const buildStartedAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-        const streamDesktop = this.bookPreparing && !this.isCompactLayout;
+        const streamPages = this.bookPreparing;
+        const compact = this.isCompactLayout;
         const saved = this.progress || {};
-        const hasSavedPlace = streamDesktop && (this.hasReaderProgressPlace(saved) || !!saved.textSnippet || saved.textOffset > 0);
+        const hasSavedPlace = streamPages && (this.hasReaderProgressPlace(saved) || !!saved.textSnippet || saved.textOffset > 0);
         const preferred = Math.max(0, Number(saved.pageIndex) || 0);
         const needle = hasSavedPlace && this.normalizeReaderSearchText(saved.textSnippet ||
-            (saved.textOffset >= 0 ? this.readerSearchText.slice(saved.textOffset, saved.textOffset + 80) : '')).toLowerCase().slice(0, 180);
+            (saved.textOffset >= 0 ? this.getReaderDocumentSearchText().slice(saved.textOffset, saved.textOffset + 80) : '')).toLowerCase().slice(0, 180);
         let checkedPages = 0;
         let targetPage = hasSavedPlace ? -1 : 0;
-        const publishDesktopPages = () => {
-            if (!streamDesktop || this.isCompactLayout || !pages.length)
+        const publishReadyPages = () => {
+            if (!streamPages || this.isCompactLayout !== compact || !pages.length)
                 return false;
-            if (!this.desktopPagesStreaming) {
+            if (!this.pagesStreaming) {
                 // With a percentage alone the destination depends on the final count.
                 // Exact text matches can be published as soon as no later page can be closer.
                 if (hasSavedPlace && needle && needle.length >= 12) {
@@ -7517,14 +7988,15 @@ class Reader {
                 this.pagedPages = pages.slice();
                 this.committedPagedContentSize = buildContentSize;
                 this.currentPageIndex = targetPage;
-                this.desktopPagesStreaming = true;
+                this.pagesStreaming = true;
                 if (hasSavedPlace) this.setCurrentPagedRestorePage(targetPage, saved);
+                this.documentSearchText?.schedule();
                 return true;
             }
             if (pages.length > this.pagedPages.length)
                 this.pagedPages.push(...pages.slice(this.pagedPages.length));
-            if (this.pendingDesktopPage !== null && pages.length >= this.pendingDesktopPage + this.pagedStep)
-                this.setCurrentPagedPage(this.pendingDesktopPage, true);
+            if (this.pendingStreamPage !== null && pages.length >= this.pendingStreamPage + this.pagedStep)
+                this.setCurrentPagedPage(this.pendingStreamPage, true);
             return false;
         };
         const fallbackRoots = new Map((checkpoint && checkpoint.fallbackRoots) || []);
@@ -7562,11 +8034,32 @@ class Reader {
             const label = this.describePagedUnitRoot(this.getPagedUnitRoot(unit));
             fallbackRoots.set(label, (fallbackRoots.get(label) || 0) + 1);
         };
-        const finalizePage = () => {
+        // Keep only the unfinished tail instead of rebuilding a second copy
+        // of the entire book after the last page has been measured.
+        let mobileTail = checkpoint?.mobileTail || null;
+        const flushMobileTail = () => {
+            if (mobileTail && !this.isBlankPagedPageUnits(mobileTail.units))
+                pages.push(this.createPagedPage(mobileTail.units, mobileTail.sectionId, measureHost, measureHtml));
+            mobileTail = null;
+        };
+        const finalizePage = (rejected = '') => {
             if (!currentUnits.length)
                 return;
             if (!this.isBlankPagedPageUnits(currentUnits)) {
-                pages.push(this.createPagedPage(currentUnits, currentPageSectionId || activeSectionId || '', measureHost, measureHtml));
+                const sectionId = currentPageSectionId || activeSectionId || '';
+                if (compact) {
+                    const next = {sectionId, units: this.extractPagedContentUnits(this.wrapPagedContentHtml(currentUnits))};
+                    if (mobileTail) {
+                        this.compactMobilePair(mobileTail, next, measureHost, measureHtml);
+                        if (next.units.length) flushMobileTail();
+                    }
+                    if (rejected && next.units.length === currentUnits.length
+                        && next.units.every((html, i) => html === currentUnits[i]))
+                        next.rejected = rejected;
+                    if (next.units.length) mobileTail = next;
+                } else {
+                    pages.push(this.createPagedPage(currentUnits, sectionId, measureHost, measureHtml));
+                }
             }
             stats.pages = pages.length;
             currentUnits = [];
@@ -7574,10 +8067,11 @@ class Reader {
             applyUnits([]);
         };
         let sliceStarted = performance.now();
+        let lastTaskBreak = sliceStarted;
         let sliceHeight;
         let blockedBatchPage = -1;
         const overflows = () => {
-            if (!streamDesktop) return this.doesPagedMeasureOverflow(measureHost, measureHtml);
+            if (!streamPages) return this.doesPagedMeasureOverflow(measureHost, measureHtml);
             sliceHeight ??= this.getPagedMeasureAvailableHeight(measureHost);
             return this.doesPagedMeasureOverflow(measureHost, measureHtml, false, sliceHeight);
         };
@@ -7585,17 +8079,25 @@ class Reader {
         const maybeYield = async(index) => {
             if (jobId && jobId !== this.pagedBuildJobId)
                 return;
-            const firstPage = pages.length !== publishedCount && publishDesktopPages();
+            const firstPage = pages.length !== publishedCount && publishReadyPages();
             publishedCount = pages.length;
-            if (streamDesktop ? !firstPage && performance.now() - sliceStarted < 10 : index <= 0 || index % 18 !== 0)
+            if (streamPages ? !firstPage && performance.now() - sliceStarted < 10 : index <= 0 || index % 18 !== 0)
                 return;
             const dynamicTotalUnits = Math.max(totalUnits, queue.length || 1, index + 1);
             const percent = Math.min(92, Math.max(1, Math.round((index / dynamicTotalUnits) * 92)));
             buildProgressPercent = Math.max(buildProgressPercent, percent);
             this.pagedBuildProgressPercent = buildProgressPercent;
             this.loadingMessage = `${this.uiText.loadingPages} ${buildProgressPercent}%`;
-            if (!streamDesktop || firstPage || !window.scheduler?.yield) await this.waitForAnimationFrames(1);
-            else await window.scheduler.yield();
+            if (!streamPages || firstPage || !window.scheduler?.yield) {
+                await this.waitForAnimationFrames(1);
+            } else if (performance.now() - lastTaskBreak >= 60) {
+                // Chained scheduler continuations can outrank ordinary tasks
+                // for the whole book. Let timers and image loads run too.
+                await new Promise(resolve => setTimeout(resolve, 0));
+                lastTaskBreak = performance.now();
+            } else {
+                await window.scheduler.yield();
+            }
             sliceHeight = undefined;
             sliceStarted = performance.now();
         };
@@ -7609,6 +8111,7 @@ class Reader {
                 totalUnits,
                 pages,
                 currentUnits,
+                mobileTail,
                 activeSectionId,
                 currentPageSectionId,
                 buildProgressPercent,
@@ -7653,7 +8156,7 @@ class Reader {
                 // Plain consecutive paragraphs can share a single layout read.
                 // Leave the exact page boundary and complex markup to the existing splitter.
                 let end = index;
-                while (streamDesktop && blockedBatchPage !== pages.length && end < Math.min(queue.length, index + 6)) {
+                while (streamPages && blockedBatchPage !== pages.length && end < Math.min(queue.length, index + 6)) {
                     const next = queue[end];
                     if (next.breakBefore || next.sectionId || !/^<p class="reader-paragraph">[^<]*<\/p>$/.test(next.html)) break;
                     end++;
@@ -7703,7 +8206,7 @@ class Reader {
                         continue;
                     }
 
-                    finalizePage();
+                    finalizePage(unit.html);
                     currentPageSectionId = unit.sectionId || activeSectionId || '';
                     currentUnits = [unit.html];
                     applyUnits(currentUnits);
@@ -7734,18 +8237,14 @@ class Reader {
                 return false;
             }
             finalizePage();
-            let finalPages = (pages.length ? pages : [{
+            flushMobileTail();
+            stats.pages = pages.length;
+            const finalPages = (pages.length ? pages : [{
                 html: this.readerHtml || '',
                 sectionId: '',
                 anchorIds: this.collectPagedAnchorIdsFromUnits([this.readerHtml || ''], ''),
             }]);
-            if (this.isCompactLayout) {
-                finalPages = await this.compactMobilePagedPagesChunked(finalPages, measureHost, measureHtml, jobId);
-                if (!finalPages) {
-                    storePartialLayout(queue.length);
-                    return false;
-                }
-            } else {
+            if (!compact) {
                 this.pagedBuildStage = 'finalizing';
                 this.pagedBuildProgressPercent = 98;
                 this.loadingMessage = `${this.uiText.loadingPagesFinalizing.replace('...', '')} 98%`;
@@ -7809,7 +8308,6 @@ class Reader {
                 this.pagedBuildStage = 'idle';
                 if (
                     String(this.loadingMessage || '').startsWith(this.uiText.loadingPages.replace('...', ''))
-                    || String(this.loadingMessage || '').startsWith(this.uiText.loadingPagesCompacting.replace('...', ''))
                     || String(this.loadingMessage || '').startsWith(this.uiText.loadingPagesFinalizing.replace('...', ''))
                 )
                     this.loadingMessage = '';
@@ -7938,12 +8436,12 @@ class Reader {
     createReaderImageHtml(image) {
         if (!image) return '';
         const {index, src, width, height, pending} = image;
-        const anchor = this.normalizeReaderImageAnchor(src.slice(0, 225));
+        const anchor = image.slot != null ? `fb2-image-${image.slot}` : this.normalizeReaderImageAnchor(src.slice(0, 225));
         // Page layouts store the size and image reference. The visible page supplies the source.
         const dimensions = width && height
             ? ` data-reader-image-sized style="--reader-image-width:${width}px;--reader-image-ratio:${width / height}"`
             : (pending ? ' data-reader-image-pending' : '');
-        return `<img data-reader-image="${index}" data-reader-image-anchor="${this.escapeHtml(anchor)}"${dimensions} class="reader-inline-image" alt="fb2-image">`;
+        return `<img data-reader-image="${index}" data-reader-image-anchor="${this.escapeHtml(anchor)}"${dimensions} class="reader-inline-image" alt="${image.slot != null ? '' : 'fb2-image'}">`;
     }
 
     hydrateReaderImages(html) {
@@ -7951,20 +8449,21 @@ class Reader {
         return html.replace(/<img data-reader-image="(\d+)"/g, (tag, index) => {
             // The image source was validated while reading the FB2 binary.
             const src = this.readerImageSources[index];
+            if (Number.isInteger(src)) return `${tag} data-reader-lazy="${src}"`;
             return src ? `${tag} src="${src}"` : tag;
         });
     }
 
     decodeReaderText(value = '') {
         const source = String(value || '');
-        if (!source)
-            return '';
-
-        return he.decode(source, {isAttributeValue: false});
+        return source.includes('&') ? he.decode(source, {isAttributeValue: false}) : source;
     }
 
     escapeHtml(value = '') {
-        return this.decodeReaderText(value)
+        const text = this.decodeReaderText(value);
+        if (!/[&<>"']/.test(text))
+            return text;
+        return text
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
@@ -8012,7 +8511,7 @@ class Reader {
                 continue;
 
             const name = String(raw[1] || '').toLowerCase();
-            const attrs = Object.fromEntries(raw[2] || []);
+            const attrs = raw[2]?.length ? Object.fromEntries(raw[2]) : {};
             const children = raw[3] || [];
 
             if (name === 'strong') {
@@ -8098,7 +8597,7 @@ class Reader {
                 continue;
 
             const name = String(raw[1] || '').toLowerCase();
-            const attrs = Object.fromEntries(raw[2] || []);
+            const attrs = raw[2]?.length ? Object.fromEntries(raw[2]) : {};
             const children = raw[3] || [];
 
             if (name === 'section') {
@@ -8165,15 +8664,21 @@ class Reader {
     createReaderNotesAnchorId(parser) {
         const baseId = 'reader-book-notes';
         const usedIds = new Set();
-        parser.eachDeepSelf((node) => {
-            if (node.type !== 1)
-                return;
-
-            const attrs = node.attrs();
-            const nodeId = attrs && (attrs.get('id') || attrs.get('xml:id') || attrs.get('l:id') || attrs.get('name'));
-            if (nodeId)
-                usedIds.add(String(nodeId).trim());
-        });
+        // Avoid allocating an XML wrapper for every paragraph and text node.
+        const collect = nodes => {
+            for (const raw of nodes) {
+                if (raw[0] !== 1)
+                    continue;
+                if (raw[2]?.length) {
+                    const id = this.resolveReaderNodeId(Object.fromEntries(raw[2]));
+                    if (id.startsWith(baseId))
+                        usedIds.add(id);
+                }
+                if (raw[3]?.length)
+                    collect(raw[3]);
+            }
+        };
+        collect(parser.rawNodes);
 
         let anchorId = baseId;
         let suffix = 2;
@@ -8187,8 +8692,7 @@ class Reader {
     buildReaderHtml(parser, imageMap = this.extractImageMap(parser)) {
         const parts = [];
         const state = {sectionIndex: 0};
-        const notesAnchorId = this.createReaderNotesAnchorId(parser);
-        let notesAnchorAdded = false;
+        let notesAnchorId = '';
 
         for (const body of parser.$$array('/body')) {
             const attrs = (body.attrs() || {});
@@ -8205,16 +8709,19 @@ class Reader {
                 if (!String(html || '').trim())
                     continue;
 
-                const anchorAttribute = notesAnchorAdded ? '' : ` id="${this.escapeHtml(notesAnchorId)}"`;
+                let anchorAttribute = '';
+                if (!notesAnchorId) {
+                    notesAnchorId = this.createReaderNotesAnchorId(parser);
+                    anchorAttribute = ` id="${this.escapeHtml(notesAnchorId)}"`;
+                }
                 parts.push(`<section class="reader-notes"><h2${anchorAttribute}>Примечания</h2>${html}</section>`);
-                notesAnchorAdded = true;
             } else {
                 const commentsAttr = bodyName === 'comments' ? ' data-reader-comments' : '';
                 parts.push(`<section class="reader-section"${commentsAttr}>${html}</section>`);
             }
         }
 
-        this.readerNotesAnchorId = notesAnchorAdded ? notesAnchorId : '';
+        this.readerNotesAnchorId = notesAnchorId;
         return parts.join('\n');
     }
 
@@ -8245,6 +8752,8 @@ class Reader {
         book = {},
         fb2 = '',
         cover = '',
+        lazyImages,
+        contentVersion,
         stateResponse = {},
     } = {}) {
         const loadJobId = this.readerLoadJobId;
@@ -8263,7 +8772,19 @@ class Reader {
         const imageMap = this.extractImageMap(parser);
         await Promise.all([this.prepareReaderImages(imageMap, loadJobId), this.isPagedMode ? coverSizePromise : null]);
         if (loadJobId !== this.readerLoadJobId) return;
-        this.readerImageSources = Array.from(imageMap.values(), image => image.src);
+        if (Array.isArray(lazyImages) && lazyImages.length && contentVersion) {
+            const uid = this.bookUid;
+            const api = this.$root.api;
+            this._lazyImages = new ReaderLazyImages((slot, signal) =>
+                api.getReaderBook(uid, {signal, image: {version: contentVersion, slot}}));
+            lazyImages.forEach(({id, width, height}, slot) => {
+                if (!id || imageMap.has(id)) return;
+                const sized = Number.isInteger(width) && width > 0 && width <= 65536
+                    && Number.isInteger(height) && height > 0 && height <= 65536;
+                imageMap.set(id, {index: imageMap.size, slot, width: sized ? width : 640, height: sized ? height : 480});
+            });
+        }
+        this.readerImageSources = Array.from(imageMap.values(), image => image.slot ?? image.src);
         this.readerAnnotationHtml = this.hydrateReaderImages(this.buildReaderAnnotationHtml(
             imageMap,
             (fb2Info.titleInfo && fb2Info.titleInfo.annotation) || []
@@ -8271,7 +8792,7 @@ class Reader {
         this.contents = this.sanitizeContents(this.extractReaderContents(parser));
         this.readerHtml = this.buildReaderHtml(parser, imageMap);
         this.pagedDocumentDigest = null;
-        this.readerSearchText = this.normalizeReaderSearchText(this.stripHtml(this.readerHtml || '')).toLowerCase();
+        this.documentSearchText = readerTextUtils.createDocumentSearchText(this.readerHtml);
 
         const emptyProgress = {percent: 0, sectionId: '', pageIndex: 0, textOffset: -1, textSnippet: '', updatedAt: ''};
         const progressResetAt = String((stateResponse && stateResponse.progressResetAt) || '').trim();
@@ -8329,6 +8850,8 @@ class Reader {
     }
 
     cancelReaderLoad() {
+        this.documentSearchText?.stop();
+        this._lazyImages?.disconnect();
         this.clearPagedOrientation();
         this.readerLoadJobId++;
         this.readerRequestController?.abort();
@@ -8347,6 +8870,10 @@ class Reader {
 
     async loadReader() {
         if (!this.readerSourceKey) return;
+        this.documentSearchText?.stop();
+        this._pagedHighlightBaseOffsetsCache = null;
+        this._lazyImages?.disconnect();
+        this._lazyImages = null;
         this.clearPagedOrientation();
         const loadJobId = ++this.readerLoadJobId;
         this.readerRequestController?.abort();
@@ -8364,9 +8891,9 @@ class Reader {
         this.pagedLayoutSignature = '';
         this.committedPagedContentSize = null;
         this.pagedLayoutCache.clear();
-        this.desktopPagesStreaming = false;
-        this.desktopPreviewTurned = false;
-        this.pendingDesktopPage = null;
+        this.pagesStreaming = false;
+        this.previewPageTurned = false;
+        this.pendingStreamPage = null;
         this.$refs?.browserAudio?.close();
         this.$refs?.audioPlayer?.close();
         this.progressPersistPendingAfterPagedBuild = false;
@@ -8419,7 +8946,7 @@ class Reader {
         this.readerAnnotationHtml = '';
         this.readerNotesAnchorId = '';
         this.readerPageFootnotes.clear();
-        this.readerSearchText = '';
+        this.documentSearchText = null;
         this.contents = [];
         this.bookmarks = [];
         this.currentPlacesTab = 'progress';
@@ -8451,22 +8978,17 @@ class Reader {
 
         if (this.isStandaloneMode) {
                 const source = (this.standaloneSource || {});
-                this.bookInfo = {
-                    book: Object.assign({}, source.book || {}, {
-                        title: source.title || (source.book && source.book.title) || '',
-                        author: source.author || (source.book && source.book.author) || '',
-                        series: source.series || (source.book && source.book.series) || '',
-                        serno: source.serno || (source.book && source.book.serno) || 0,
-                    }),
-                    fb2: source.fb2 || '',
-                    cover: source.cover || '',
-                    contents: Array.isArray(source.contents) ? source.contents : [],
-                };
+                const book = Object.assign({}, source.book || {}, {
+                    title: source.title || source.book?.title || '',
+                    author: source.author || source.book?.author || '',
+                    series: source.series || source.book?.series || '',
+                    serno: source.serno || source.book?.serno || 0,
+                });
 
                 await this.applyReaderDocumentSource({
-                    book: this.bookInfo.book || {},
-                    fb2: this.bookInfo.fb2 || '',
-                    cover: this.bookInfo.cover || '',
+                    book,
+                    fb2: source.fb2 || '',
+                    cover: source.cover || '',
                     stateResponse: (source.stateResponse || {}),
                 });
             } else {
@@ -8476,7 +8998,7 @@ class Reader {
                 let bookResponse, stateResponseRaw;
                 try {
                     [bookResponse, stateResponseRaw] = await Promise.all([
-                        api.getReaderBook(bookUid, {signal}),
+                        api.getReaderBook(bookUid, {signal, lazyImages: typeof IntersectionObserver === 'function'}),
                         api.getReaderState(bookUid, {signal, suppressProfileLogin: true}).catch(() => null),
                     ]);
                 } finally {
@@ -8487,8 +9009,9 @@ class Reader {
                 if (loadJobId !== this.readerLoadJobId) return;
                 const stateResponse = (stateResponseRaw || {preferences: {}, progress: {}});
 
-                this.bookInfo = (bookResponse ? bookResponse.bookInfo : null);
-                const info = (this.bookInfo || {});
+                // The FB2 tree is only needed to build the reader HTML. Keeping it
+                // in Vue state proxies every paragraph and retains both copies.
+                const info = bookResponse?.bookInfo || {};
                 if (!info.fb2)
                     throw new Error('Для этой книги недоступна подготовка текста для чтения.');
 
@@ -8496,6 +9019,8 @@ class Reader {
                     book: (info.book || {}),
                     fb2: info.fb2 || '',
                     cover: info.cover || '',
+                    lazyImages: info.lazyImages,
+                    contentVersion: info.contentVersion,
                     stateResponse,
                 });
             }
@@ -8537,10 +9062,10 @@ class Reader {
                     )
                         return;
                     if (!initialBuildCommitted) {
-                        if (this.desktopPagesStreaming) {
-                            this.desktopPagesStreaming = false;
-                            this.desktopPreviewTurned = false;
-                            this.pendingDesktopPage = null;
+                        if (this.pagesStreaming) {
+                            this.pagesStreaming = false;
+                            this.previewPageTurned = false;
+                            this.pendingStreamPage = null;
                             this.pagedPages = [];
                         }
                         await this.waitForAnimationFrames(2);
@@ -8548,13 +9073,13 @@ class Reader {
                 }
                 if (!initialBuildCommitted)
                     throw new Error('Геометрия страницы не стабилизировалась.');
-                if (this.pendingDesktopPage !== null && this.pendingDesktopPage < this.pagedPages.length)
-                    this.setCurrentPagedPage(this.pendingDesktopPage, true);
-                if (this.desktopPreviewTurned) this.restorePending = false;
+                if (this.pendingStreamPage !== null && this.pendingStreamPage < this.pagedPages.length)
+                    this.setCurrentPagedPage(this.pendingStreamPage, true);
+                if (this.previewPageTurned) this.restorePending = false;
                 else if (this.hasReaderProgressPlace(this.progress)) this.restorePending = true;
                 this.restoreFromSavedProgress = this.restorePending;
                 if (!this.restorePending)
-                    this.syncPagedProgress(this.desktopPreviewTurned);
+                    this.syncPagedProgress(this.previewPageTurned);
                 if (this.bottomClipCalibrationPending)
                     this.scheduleBottomClipCalibration();
             } else {
@@ -8577,10 +9102,11 @@ class Reader {
             if (loadJobId === this.readerLoadJobId) {
                 this.loading = false;
                 this.bookPreparing = false;
-                this.desktopPagesStreaming = false;
-                this.desktopPreviewTurned = false;
-                this.pendingDesktopPage = null;
+                this.pagesStreaming = false;
+                this.previewPageTurned = false;
+                this.pendingStreamPage = null;
                 this.loadingMessage = '';
+                if (!this.error) this.documentSearchText?.schedule();
                 this.captureStableReaderStatus(true);
                 if (this.isPagedMode && this.bottomClipCalibrationPending)
                     this.scheduleBottomClipCalibration();
@@ -8813,11 +9339,33 @@ class Reader {
         }
 
         const target = event.target;
+        const highlightMark = (target && target.closest)
+            ? target.closest('mark.reader-highlight[data-bookmark-id]')
+            : null;
+        if (highlightMark && this.$refs.page && this.$refs.page.contains(highlightMark)) {
+            const selectionText = (window.getSelection ? window.getSelection().toString().trim() : '');
+            if (!selectionText) {
+                const bookmarkId = String(highlightMark.dataset.bookmarkId || '').trim();
+                const found = this.bookmarks.find((item) => item && item.id === bookmarkId);
+                if (found) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    this.editBookmark(found);
+                    return;
+                }
+            }
+        }
+
         const noteLink = this.getReaderInternalLink(target);
         if (noteLink) {
             event.preventDefault();
             event.stopPropagation();
             this.followReaderLink(noteLink);
+            return;
+        }
+
+        if (this.footnotePopup.visible) {
+            this.closeFootnotePopup();
             return;
         }
 
@@ -8900,6 +9448,16 @@ class Reader {
 
         const key = String(event.key || '');
         if (key === 'Escape') {
+            if (this.footnotePopup.visible) {
+                event.preventDefault();
+                this.closeFootnotePopup();
+                return;
+            }
+            if (this.selectionToolbar.visible) {
+                event.preventDefault();
+                this.dismissSelectionToolbar();
+                return;
+            }
             if (this.searchDialogOpen) {
                 event.preventDefault();
                 this.searchDialogOpen = false;
@@ -9158,7 +9716,34 @@ class Reader {
                 return;
             }
         }
+        if (target && !this.readerPageFootnotes.size && this.$refs && this.$refs.readerHtml)
+            this.indexReaderPageFootnotes(this.$refs.readerHtml);
+        const popupHtml = target ? this.readerPageFootnotes.get(target) : '';
+        if (popupHtml) {
+            this.dismissSelectionToolbar();
+            this.footnotePopup = {
+                visible: true,
+                html: this.hydrateReaderImages(popupHtml),
+                targetId: target,
+            };
+            this.scheduleBindReaderImageListeners();
+            return;
+        }
         this.jumpToReaderAnchor(target, {returnPoint: this.captureReaderNoteReturnPoint()});
+    }
+
+    closeFootnotePopup() {
+        if (!this.footnotePopup.visible)
+            return;
+        this.footnotePopup = {visible: false, html: '', targetId: ''};
+        this.scheduleBindReaderImageListeners();
+    }
+
+    jumpFromFootnotePopup(targetId = '') {
+        const id = String(targetId || this.footnotePopup.targetId || '').trim();
+        this.closeFootnotePopup();
+        if (id)
+            this.jumpToReaderAnchor(id, {returnPoint: this.captureReaderNoteReturnPoint()});
     }
 
     getReaderInternalLink(target = null) {
@@ -9466,8 +10051,8 @@ class Reader {
         const scroller = this.$refs.scroller;
         if (this.isPagedMode) {
             const nextIndex = this.currentPagedPageIndex + (delta * this.pagedStep);
-            if (this.desktopPagesStreaming && this.pagedBuildInProgress && delta > 0 && nextIndex + this.pagedStep > this.pagedPages.length) {
-                this.pendingDesktopPage = nextIndex;
+            if (this.pagesStreaming && this.pagedBuildInProgress && delta > 0 && nextIndex + this.pagedStep > this.pagedPages.length) {
+                this.pendingStreamPage = nextIndex;
                 return;
             }
             this.setCurrentPagedPage(nextIndex, true);
@@ -9488,18 +10073,352 @@ class Reader {
         this.setCurrentPagedPage(this.currentPagedPageIndex, false);
     }
 
+    highlightSwatch(color = '') {
+        const meta = highlightColorMeta(color);
+        return meta ? meta.swatch : '';
+    }
+
+    formatSignedEm(value = 0) {
+        const num = Number(value || 0) || 0;
+        if (Math.abs(num) < 0.0005)
+            return '0em';
+        return `${num > 0 ? '+' : ''}${num.toFixed(2)}em`;
+    }
+
+    dismissSelectionToolbar() {
+        if (this.selectionToolbarTimer) {
+            clearTimeout(this.selectionToolbarTimer);
+            this.selectionToolbarTimer = null;
+        }
+        if (this.selectionToolbar.visible) {
+            this.selectionToolbar = {
+                visible: false,
+                x: 0,
+                y: 0,
+                text: '',
+                sectionId: '',
+                percent: 0,
+                textOffset: -1,
+                length: 0,
+            };
+        }
+    }
+
+    scheduleReaderSelectionToolbarUpdate() {
+        if (this.selectionToolbarTimer)
+            clearTimeout(this.selectionToolbarTimer);
+        this.selectionToolbarTimer = setTimeout(() => {
+            this.selectionToolbarTimer = null;
+            this.updateReaderSelectionToolbar();
+        }, 120);
+    }
+
+    resolveSelectionAnchor(readerHtmlEl = null, range = null, fallbackLength = 0) {
+        const fallbackPercent = Number(this.progress.percent || 0) || 0;
+        if (!readerHtmlEl || !range) {
+            return {
+                sectionId: this.currentSectionId || '',
+                textOffset: -1,
+                length: fallbackLength,
+                percent: fallbackPercent,
+            };
+        }
+
+        const startContainer = range.startContainer;
+        const startElement = startContainer && startContainer.nodeType === Node.ELEMENT_NODE
+            ? startContainer
+            : startContainer?.parentElement;
+        const sectionEl = startElement && startElement.closest
+            ? startElement.closest('section.reader-section-block[id], [data-section-id]')
+            : null;
+
+        let pageIndex = this.currentPageIndex;
+        let pageSectionId = '';
+        if (this.isPagedMode) {
+            const pageHolder = readerHtmlEl.closest ? readerHtmlEl.closest('[data-page-index]') : null;
+            if (pageHolder) {
+                const parsed = Number(pageHolder.getAttribute('data-page-index'));
+                if (Number.isFinite(parsed) && parsed >= 0)
+                    pageIndex = parsed;
+                pageSectionId = String(pageHolder.getAttribute('data-section-id') || '').trim();
+            }
+            const page = this.pagedPages[pageIndex] || null;
+            if (!pageSectionId && page?.sectionId)
+                pageSectionId = String(page.sectionId || '').trim();
+        }
+
+        const sectionId = String(
+            sectionEl?.getAttribute?.('id')
+            || sectionEl?.getAttribute?.('data-section-id')
+            || pageSectionId
+            || this.currentSectionId
+            || ''
+        ).trim();
+
+        const measured = measureSelectionInRoot(readerHtmlEl, range);
+        let textOffset = -1;
+        let length = fallbackLength;
+        if (measured && measured.textOffset >= 0) {
+            const baseOffset = this.isPagedMode ? this.getPagedHighlightBaseOffset(pageIndex) : 0;
+            textOffset = baseOffset + measured.textOffset;
+            length = measured.length || fallbackLength;
+        }
+
+        let percent = fallbackPercent;
+        if (this.isPagedMode && this.totalPagedLogicalPages > 1) {
+            percent = Math.max(0, Math.min(1, pageIndex / (this.totalPagedLogicalPages - 1)));
+        }
+
+        return {sectionId, textOffset, length, percent};
+    }
+
+    updateReaderSelectionToolbar() {
+        if (!this.readerActive || !this.bookUid || this.bookmarkComposerOpen || this.controlsOpen) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const selection = (typeof window !== 'undefined' && window.getSelection) ? window.getSelection() : null;
+        if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const text = String(selection.toString() || '').replace(/\s+/g, ' ').trim();
+        if (text.length < 2) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const range = selection.getRangeAt(0);
+        const common = range.commonAncestorContainer;
+        const hostElement = common && common.nodeType === Node.ELEMENT_NODE ? common : common?.parentElement;
+        const readerHtmlEl = hostElement && hostElement.closest ? hostElement.closest('.reader-html') : null;
+        if (!readerHtmlEl || !this.$refs.page || !this.$refs.page.contains(readerHtmlEl)) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const rect = range.getBoundingClientRect();
+        if (!rect || (!rect.width && !rect.height)) {
+            this.dismissSelectionToolbar();
+            return;
+        }
+        const toolbarHeight = 44;
+        const y = rect.top >= toolbarHeight + 16 ? (rect.top - toolbarHeight - 10) : (rect.bottom + 10);
+        const x = rect.left + rect.width / 2;
+        const clipped = text.slice(0, 600);
+        const anchor = this.resolveSelectionAnchor(readerHtmlEl, range, clipped.length);
+        this.selectionToolbar = {
+            visible: true,
+            x,
+            y,
+            text: clipped,
+            sectionId: anchor.sectionId,
+            percent: anchor.percent,
+            textOffset: anchor.textOffset,
+            length: anchor.length,
+        };
+    }
+
+    clearBrowserSelection() {
+        try {
+            const selection = window.getSelection ? window.getSelection() : null;
+            if (selection && selection.removeAllRanges)
+                selection.removeAllRanges();
+        } catch (e) {
+            // ignore
+        }
+        this.dismissSelectionToolbar();
+    }
+
+    async highlightCurrentSelection(color = 'yellow') {
+        const snap = {...this.selectionToolbar};
+        this.clearBrowserSelection();
+        if (!snap.text)
+            return;
+        if (!await this.ensureReaderProfileReady())
+            return;
+        await this.saveBookmark({
+            title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
+            excerpt: snap.text,
+            note: '',
+            color: normalizeHighlightColor(color) || 'yellow',
+            percent: snap.percent,
+            sectionId: snap.sectionId,
+            textOffset: snap.textOffset,
+            length: snap.length,
+        }, 'Цитата выделена');
+    }
+
+    async openNoteForSelection() {
+        const snap = {...this.selectionToolbar};
+        this.clearBrowserSelection();
+        if (!snap.text)
+            return;
+        if (!await this.ensureReaderProfileReady())
+            return;
+        this.bookmarkDraft = {
+            id: '',
+            title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
+            excerpt: snap.text,
+            note: '',
+            color: 'yellow',
+            percent: snap.percent,
+            sectionId: snap.sectionId,
+            textOffset: snap.textOffset,
+            length: snap.length,
+        };
+        this.bookmarkComposerOpen = true;
+    }
+
+    async copyCurrentSelection() {
+        const text = String(this.selectionToolbar.text || '').trim();
+        this.clearBrowserSelection();
+        if (!text)
+            return;
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+            } else {
+                const area = document.createElement('textarea');
+                area.value = text;
+                area.setAttribute('readonly', 'readonly');
+                area.style.position = 'fixed';
+                area.style.opacity = '0';
+                document.body.appendChild(area);
+                area.select();
+                document.execCommand('copy');
+                document.body.removeChild(area);
+            }
+            this.$root.notify.success('Цитата скопирована', '', this.readerNotifyOptions);
+        } catch (e) {
+            this.$root.notify.error('Не удалось скопировать текст', '', this.readerNotifyOptions);
+        }
+    }
+
+    async bookmarkCurrentSelection() {
+        const snap = {...this.selectionToolbar};
+        this.clearBrowserSelection();
+        if (!snap.text)
+            return;
+        if (!await this.ensureReaderProfileReady())
+            return;
+        await this.saveBookmark({
+            title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
+            excerpt: snap.text,
+            note: '',
+            color: '',
+            percent: snap.percent,
+            sectionId: snap.sectionId,
+            textOffset: snap.textOffset,
+            length: snap.length,
+        }, this.uiText.bookmarkAdded);
+    }
+
+    editBookmark(item = null) {
+        if (!item || !item.id)
+            return;
+        this.dismissSelectionToolbar();
+        this.bookmarkDraft = {
+            id: String(item.id),
+            title: String(item.title || this.title || this.uiText.bookmarkTitle),
+            excerpt: String(item.excerpt || ''),
+            note: String(item.note || ''),
+            color: normalizeHighlightColor(item.color),
+            percent: Number(item.percent || 0) || 0,
+            sectionId: String(item.sectionId || ''),
+            textOffset: Number.isFinite(Number(item.textOffset)) ? Number(item.textOffset) : -1,
+            length: Number(item.length || 0) || 0,
+        };
+        this.bookmarkComposerOpen = true;
+    }
+
+    async saveEditedBookmark() {
+        const api = this.$root.api;
+        const bookmarkId = String(this.bookmarkDraft.id || '').trim();
+        if (!api || !this.bookUid || !bookmarkId)
+            return;
+        try {
+            const response = await api.updateReaderBookmark(this.bookUid, bookmarkId, {
+                title: this.bookmarkDraft.title || this.title || this.uiText.bookmarkTitle,
+                note: String(this.bookmarkDraft.note || '').trim(),
+                color: normalizeHighlightColor(this.bookmarkDraft.color),
+            });
+            this.bookmarks = Array.isArray(response.bookmarks) ? response.bookmarks : this.bookmarks;
+            this.bookmarkComposerOpen = false;
+            this.$root.notify.success('Изменения сохранены', '', this.readerNotifyOptions);
+        } catch (e) {
+            this.$root.stdDialog.alert(e.message, this.uiText.error);
+        }
+    }
+
+    async removeEditingBookmark() {
+        const bookmarkId = String(this.bookmarkDraft.id || '').trim();
+        this.bookmarkComposerOpen = false;
+        if (bookmarkId)
+            await this.removeBookmark(bookmarkId);
+    }
+
+    exportBookmarksToMarkdown() {
+        if (!this.bookmarks.length)
+            return;
+        const ok = downloadBookmarksMarkdown({
+            title: this.title,
+            author: this.authorLine,
+            series: this.seriesLine,
+            bookmarks: this.bookmarks,
+            contents: this.contents,
+        });
+        if (ok)
+            this.$root.notify.success('Заметки экспортированы в Markdown', '', this.readerNotifyOptions);
+    }
+
+    async copyBookmarksToMarkdown() {
+        if (!this.bookmarks.length)
+            return;
+        try {
+            await copyBookmarksMarkdown({
+                title: this.title,
+                author: this.authorLine,
+                series: this.seriesLine,
+                bookmarks: this.bookmarks,
+                contents: this.contents,
+            });
+            this.$root.notify.success('Markdown скопирован в буфер обмена', '', this.readerNotifyOptions);
+        } catch (e) {
+            this.$root.notify.error('Не удалось скопировать Markdown', '', this.readerNotifyOptions);
+        }
+    }
+
     async addCurrentBookmark() {
         if (!await this.ensureReaderProfileReady())
             return;
 
-        const selection = (window.getSelection ? window.getSelection().toString().trim() : '');
+        const browserSelection = (window.getSelection ? window.getSelection() : null);
+        const selection = (browserSelection ? String(browserSelection.toString() || '').replace(/\s+/g, ' ').trim() : '');
         if (selection) {
-            this.bookmarkDraft = {
-                title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
-                excerpt: selection,
-                note: '',
-                percent: Number(this.progress.percent || 0) || 0,
+            let anchor = {
                 sectionId: this.currentSectionId || '',
+                textOffset: -1,
+                length: Math.min(600, selection.length),
+                percent: Number(this.progress.percent || 0) || 0,
+            };
+            if (browserSelection && browserSelection.rangeCount > 0) {
+                const range = browserSelection.getRangeAt(0);
+                const common = range.commonAncestorContainer;
+                const hostElement = common && common.nodeType === Node.ELEMENT_NODE ? common : common?.parentElement;
+                const readerHtmlEl = hostElement && hostElement.closest ? hostElement.closest('.reader-html') : null;
+                if (readerHtmlEl && this.$refs.page && this.$refs.page.contains(readerHtmlEl))
+                    anchor = this.resolveSelectionAnchor(readerHtmlEl, range, Math.min(600, selection.length));
+            }
+            this.dismissSelectionToolbar();
+            this.bookmarkDraft = {
+                id: '',
+                title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
+                excerpt: selection.slice(0, 600),
+                note: '',
+                color: '',
+                percent: anchor.percent,
+                sectionId: anchor.sectionId,
+                textOffset: anchor.textOffset,
+                length: anchor.length,
             };
             this.bookmarkComposerOpen = true;
             return;
@@ -9509,6 +10428,7 @@ class Reader {
             title: this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
             excerpt: '',
             note: '',
+            color: '',
             percent: Number(this.progress.percent || 0) || 0,
             sectionId: this.currentSectionId || '',
         });
@@ -9535,16 +10455,23 @@ class Reader {
             title: this.bookmarkDraft.title || this.currentSectionTitle || this.title || this.uiText.bookmarkTitle,
             excerpt: this.bookmarkDraft.excerpt || '',
             note,
+            color: normalizeHighlightColor(this.bookmarkDraft.color),
             percent: Number(this.bookmarkDraft.percent || 0) || 0,
             sectionId: this.bookmarkDraft.sectionId || '',
+            textOffset: this.bookmarkDraft.textOffset,
+            length: this.bookmarkDraft.length,
         }, mode === 'note' ? this.uiText.noteSaved : this.uiText.bookmarkAdded);
         this.bookmarkComposerOpen = false;
         this.bookmarkDraft = {
+            id: '',
             title: '',
             excerpt: '',
             note: '',
+            color: '',
             percent: 0,
             sectionId: '',
+            textOffset: -1,
+            length: 0,
         };
         this.openPlacesDialog(mode === 'note' ? 'notes' : 'bookmarks');
     }
@@ -9574,6 +10501,47 @@ class Reader {
         this.$nextTick(() => {
             const scroller = this.$refs.scroller;
             const percent = Math.max(0, Math.min(1, Number(bookmark.percent || 0) || 0));
+            const excerpt = String(bookmark.excerpt || '').trim();
+            const bookmarkId = String(bookmark.id || '').trim();
+
+            if (!this.isPagedMode && bookmarkId && this.$refs.readerHtml) {
+                const escapedId = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(bookmarkId) : bookmarkId.replace(/"/g, '\\"');
+                const mark = this.$refs.readerHtml.querySelector(`mark[data-bookmark-id="${escapedId}"]`);
+                if (mark && mark.scrollIntoView) {
+                    mark.scrollIntoView({behavior: this.effectiveReaderTheme === 'eink' ? 'auto' : 'smooth', block: 'center'});
+                    return;
+                }
+            }
+
+            if (this.isPagedMode && Number(bookmark.textOffset) >= 0 && this.pagedPages.length) {
+                const targetOffset = Number(bookmark.textOffset);
+                const offsets = this.getPagedHighlightBaseOffsets();
+                let matchedByOffset = -1;
+                for (let index = 0; index < offsets.length; index += 1) {
+                    const start = offsets[index];
+                    const nextStart = index + 1 < offsets.length ? offsets[index + 1] : Infinity;
+                    if (targetOffset >= start && targetOffset < nextStart) {
+                        matchedByOffset = index;
+                        break;
+                    }
+                }
+                if (matchedByOffset >= 0) {
+                    this.setCurrentPagedPage(matchedByOffset, true);
+                    return;
+                }
+            }
+
+            if (this.isPagedMode && excerpt && typeof this.findPagedPageIndexByReaderTextAnchor === 'function') {
+                const approxPage = percent > 0 ? Math.round((this.totalPagedLogicalPages - 1) * percent) : 0;
+                const matchedPage = this.findPagedPageIndexByReaderTextAnchor(excerpt.slice(0, 140), {
+                    preferredPageIndex: approxPage,
+                    sectionId: String(bookmark.sectionId || '').trim(),
+                });
+                if (matchedPage >= 0) {
+                    this.setCurrentPagedPage(matchedPage, true);
+                    return;
+                }
+            }
 
             if (percent > 0) {
                 if (this.isPagedMode) {
@@ -9779,28 +10747,54 @@ class Reader {
         }
     }
 
+    readerPreferenceChanges() {
+        // RC14 merges at the top level only. Send the entire changed device
+        // or E-Ink profile, but never include unrelated top-level fields.
+        const patch = {...this.pendingThemeChoice};
+        for (const key of Object.keys(this.defaultReaderPreferences)) {
+            if (['theme', 'followAppTheme', 'readerPreferencesVersion'].includes(key)) continue;
+            if (!_.isEqual(this.preferenceBaseline[key], this.preferences[key]))
+                patch[key] = this.preferences[key];
+        }
+        return patch;
+    }
+
     async persistPreferences() {
         const userId = this.currentUserId;
-        const submitted = _.cloneDeep(this.preferences);
-        await this.writeStoredReaderPreferences();
-
         const api = this.$root.api;
-        if (!api)
-            return;
+        const sync = api?.readerThemeSync;
+        const submitted = _.cloneDeep(this.readerPreferenceChanges());
+        const previous = this.preferenceBaseline;
+        this.preferenceBaseline = this.preferences;
+        this.pendingThemeChoice = null;
+        const local = this.writeStoredReaderPreferences();
+        if (!api || !this.currentProfileReaderPreferences || userId !== this.currentUserId || !Object.keys(submitted).length)
+            return local;
 
         try {
-            const result = await api.updateReaderPreferences(submitted, {suppressProfileLogin: true});
-            if (userId !== this.currentUserId || !result?.preferences) return;
+            const [result] = await Promise.all([
+                api.updateReaderPreferences(submitted, {suppressProfileLogin: true, userId}), local,
+            ]);
+            if (sync !== api.readerThemeSync || userId !== this.currentUserId || !result?.preferences) return;
             const canonical = result.preferences;
-            if (this.preferences.backgroundImage === submitted.backgroundImage) {
+            if ('backgroundImage' in submitted && this.preferences.backgroundImage === submitted.backgroundImage) {
                 if (String(submitted.backgroundImage || '').startsWith('data:image/') && canonical.backgroundImage) {
                     this.localReaderBackground = {source: canonical.backgroundImage, data: submitted.backgroundImage};
                 }
                 // A font/spacing edit made while saving must not be overwritten.
                 this.preferences = {...this.preferences, backgroundImage: canonical.backgroundImage || ''};
+                this.preferenceBaseline = {...this.preferenceBaseline, backgroundImage: this.preferences.backgroundImage};
                 await this.writeStoredReaderPreferences();
             }
         } catch (e) {
+            if (sync !== api.readerThemeSync || userId !== this.currentUserId) return;
+            // Keep unsaved non-theme edits available for the next save. A failed
+            // toggle rolls back in the shared session and can be clicked again.
+            const baseline = {...this.preferenceBaseline};
+            for (const key of Object.keys(submitted)) {
+                if (_.isEqual(baseline[key], submitted[key])) baseline[key] = previous[key];
+            }
+            this.preferenceBaseline = baseline;
             if ((e && e.message) !== 'need_profile_login')
                 throw e;
         }
@@ -9896,7 +10890,12 @@ class Reader {
     }
 
     applyReaderPreferences(preferences = {}, options = {}) {
-        const nextPreferences = this.mergeReaderPreferences(preferences);
+        const draft = this.readerPreferenceChanges();
+        const incoming = this.mergeReaderPreferences(preferences);
+        this.preferenceBaseline = incoming;
+        const nextPreferences = {...incoming, ...draft};
+        if (this.profileFollowAppTheme !== null)
+            nextPreferences.followAppTheme = this.profileFollowAppTheme;
         if (_.isEqual(nextPreferences, this.preferences)) {
             if (options.persistLocal)
                 this.writeStoredReaderPreferences();
@@ -10199,24 +11198,30 @@ class Reader {
         return this.progressSavePromise;
     }
 
-    async setTheme(theme) {
-        if (!this.bookUid) {
-            this.preferences = Object.assign({}, this.preferences, {theme});
-            this.savePreferencesDebounced();
-            return;
-        }
+    setFollowAppTheme(enabled) {
+        return this.applyThemeChoice({followAppTheme: !!enabled});
+    }
 
-        const previousSignature = this.layoutSignatureForPreferences(this.activePreferences);
-        this.beginLayoutRefresh();
-        await this.afterLayoutRefreshPaint();
-        this.preferences = Object.assign({}, this.preferences, {theme});
-        this.savePreferencesDebounced();
-        const nextSignature = this.layoutSignatureForPreferences(this.getActivePreferencesForTheme(theme, this.preferences));
-        if (previousSignature !== nextSignature) {
-            this.reflowReaderLayout();
+    setTheme(theme) {
+        return this.applyThemeChoice({theme, followAppTheme: false});
+    }
+
+    setThemeDraft(patch) {
+        this.preferences = {...this.preferences, ...patch};
+        if (this.currentProfileReaderPreferences) {
+            this.pendingThemeChoice = {...this.pendingThemeChoice, ...patch};
+            this.$root.api?.readerThemeSync?.stage(patch.followAppTheme);
         } else {
-            this.endLayoutRefresh(140);
+            this.$store.commit('setSettings', {readerFollowAppTheme: patch.followAppTheme});
         }
+    }
+
+    applyThemeChoice(patch) {
+        const previousSignature = this.bookUid && this.layoutSignatureForPreferences(this.activePreferences);
+        this.setThemeDraft(patch);
+        this.savePreferencesDebounced();
+        if (this.bookUid && previousSignature !== this.layoutSignatureForPreferences(this.activePreferences))
+            this.reflowReaderLayout();
     }
 
     openReaderBackgroundPicker() {
@@ -10314,6 +11319,55 @@ class Reader {
         });
         this.savePreferencesDebounced();
     }
+
+    setTextAlign(align = 'justify') {
+        const next = String(align || '').trim().toLowerCase() === 'left' ? 'left' : 'justify';
+        if (next === (this.activePreferences.textAlign || 'justify'))
+            return;
+        this.capturePendingReflowAnchor(true);
+        this.updateActivePreferences({textAlign: next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
+    }
+
+    setHyphens(enabled = false) {
+        const next = !!enabled;
+        if (next === !!this.activePreferences.hyphens)
+            return;
+        this.capturePendingReflowAnchor(true);
+        this.updateActivePreferences({hyphens: next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
+    }
+
+    changeLetterSpacing(delta = 0) {
+        this.capturePendingReflowAnchor(true);
+        const current = Number(this.activePreferences.letterSpacing || 0) || 0;
+        const next = Math.round(Math.max(-0.04, Math.min(0.15, current + delta)) * 100) / 100;
+        this.updateActivePreferences({letterSpacing: next === 0 ? 0 : next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
+    }
+
+    changeParagraphIndent(delta = 0) {
+        this.capturePendingReflowAnchor(true);
+        const current = Number(this.activePreferences.paragraphIndent || 0) || 0;
+        const next = Math.round(Math.max(0, Math.min(3, current + delta)) * 10) / 10;
+        this.updateActivePreferences({paragraphIndent: next === 0 ? 0 : next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
+    }
+
+    changeParagraphSpacing(delta = 0) {
+        this.capturePendingReflowAnchor(true);
+        const current = Number.isFinite(Number(this.activePreferences.paragraphSpacing))
+            ? Number(this.activePreferences.paragraphSpacing)
+            : 0.8;
+        const next = Math.round(Math.max(0, Math.min(2, current + delta)) * 20) / 20;
+        this.updateActivePreferences({paragraphSpacing: next === 0 ? 0 : next});
+        this.savePreferencesDebounced();
+        this.requestReaderSettingsReflow();
+    }
 }
 
 export default vueComponent(Reader);
@@ -10322,6 +11376,7 @@ export default vueComponent(Reader);
 <style scoped>
 .reader-page {
     --q-primary: var(--reader-accent);
+    --reader-panel: var(--reader-surface);
     position: relative;
     display: flex;
     flex-direction: column;
@@ -10694,6 +11749,16 @@ export default vueComponent(Reader);
     flex: 1 1 0;
     min-width: 0;
     border-radius: 12px;
+}
+
+.reader-theme-switch--themes :deep(.q-btn) {
+    flex: 1 1 auto;
+}
+
+.reader-follow-theme-toggle {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--reader-muted);
 }
 
 .reader-stepper :deep(.q-btn--round) {
@@ -11870,13 +12935,135 @@ export default vueComponent(Reader);
 
 .reader-html :deep(p),
 .reader-paragraph {
-    margin: 0.8em 0;
-    text-align: justify;
+    margin: var(--reader-paragraph-spacing, 0.8em) 0;
+    text-align: var(--reader-text-align, justify);
+    text-indent: var(--reader-paragraph-indent, 0);
+    letter-spacing: var(--reader-letter-spacing, 0);
+    hyphens: var(--reader-hyphens, manual);
+    -webkit-hyphens: var(--reader-hyphens, manual);
 }
 
 .reader-body--paged .reader-html :deep(p),
 .reader-body--paged .reader-paragraph {
-    margin: 0.42em 0;
+    margin: var(--reader-paged-paragraph-spacing, 0.42em) 0;
+}
+
+.reader-html :deep(mark.reader-highlight) {
+    color: inherit;
+    border-radius: 3px;
+    padding: 0 2px;
+    cursor: pointer;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+}
+
+.reader-html :deep(mark.reader-highlight--yellow) {
+    background: rgba(246, 213, 92, 0.34);
+    border-bottom: 1.5px solid rgba(212, 168, 22, 0.65);
+}
+
+.reader-html :deep(mark.reader-highlight--green) {
+    background: rgba(103, 197, 135, 0.30);
+    border-bottom: 1.5px solid rgba(52, 162, 92, 0.65);
+}
+
+.reader-html :deep(mark.reader-highlight--blue) {
+    background: rgba(99, 169, 245, 0.30);
+    border-bottom: 1.5px solid rgba(52, 128, 214, 0.65);
+}
+
+.reader-html :deep(mark.reader-highlight--pink) {
+    background: rgba(242, 138, 178, 0.30);
+    border-bottom: 1.5px solid rgba(204, 78, 128, 0.65);
+}
+
+.reader-html :deep(mark.reader-highlight--purple) {
+    background: rgba(181, 142, 242, 0.32);
+    border-bottom: 1.5px solid rgba(132, 86, 214, 0.65);
+}
+
+.reader-theme--eink .reader-html :deep(mark.reader-highlight) {
+    background: rgba(0, 0, 0, 0.09);
+    border-bottom: 2px solid currentColor;
+}
+
+.reader-dialog-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.reader-color-filter {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.reader-color-filter__chip {
+    padding: 2px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--reader-border);
+    background: transparent;
+    color: var(--reader-text);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.reader-color-filter__chip.is-active {
+    background: var(--reader-accent);
+    border-color: var(--reader-accent);
+    color: #fff;
+}
+
+.reader-color-filter__dot {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    padding: 0;
+}
+
+.reader-color-filter__dot.is-active {
+    border-color: var(--reader-text);
+    box-shadow: 0 0 0 2px var(--reader-panel);
+}
+
+.reader-bookmark-color-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex: 0 0 10px;
+    align-self: center;
+}
+
+.reader-bookmark-edit {
+    opacity: 0.72;
+}
+
+.reader-bookmark-edit:hover {
+    opacity: 1;
+}
+
+.reader-compose-colors {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 8px 0 10px;
+}
+
+.reader-compose-colors__label {
+    font-size: 12px;
+    opacity: 0.8;
+}
+
+.reader-compose-colors__row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
 }
 
 .reader-body--paged .reader-html :deep(.reader-section-heading) {
@@ -11924,6 +13111,10 @@ export default vueComponent(Reader);
 .reader-html :deep(img[data-reader-image-sized]) {
     width: min(var(--reader-image-width), 100%, 680px);
     aspect-ratio: var(--reader-image-ratio);
+}
+
+.reader-html :deep(img[data-reader-lazy]) {
+    object-fit: contain;
 }
 
 .reader-body--paged .reader-html :deep(img[data-reader-image-sized]) {
@@ -12051,9 +13242,9 @@ export default vueComponent(Reader);
     text-align: center;
     text-wrap: balance;
     white-space: normal;
-    overflow-wrap: anywhere;
+    overflow-wrap: normal;
     word-break: normal;
-    hyphens: auto;
+    hyphens: none;
 }
 
 .reader-mobile-btn.is-active {
@@ -12495,6 +13686,28 @@ export default vueComponent(Reader);
     --reader-border: rgba(157, 176, 188, 0.22);
     --reader-accent: #5eead4;
     --reader-accent-soft: rgba(94, 234, 212, 0.12);
+}
+
+.reader-theme-oled {
+    --reader-bg: #000000;
+    --reader-surface: #0a0c0f;
+    --reader-surface-2: #14181e;
+    --reader-text: #d6dbe0;
+    --reader-muted: #8a96a3;
+    --reader-border: rgba(150, 166, 184, 0.2);
+    --reader-accent: #58b4ff;
+    --reader-accent-soft: rgba(88, 180, 255, 0.14);
+}
+
+.reader-theme-warm-dark {
+    --reader-bg: #1a140f;
+    --reader-surface: #231b14;
+    --reader-surface-2: #2f241b;
+    --reader-text: #e8dac4;
+    --reader-muted: #b59f84;
+    --reader-border: rgba(210, 180, 144, 0.2);
+    --reader-accent: #e5a467;
+    --reader-accent-soft: rgba(229, 164, 103, 0.14);
 }
 
 .reader-theme-sepia {
@@ -13098,16 +14311,19 @@ export default vueComponent(Reader);
         grid-template-columns: repeat(3, minmax(0, 1fr));
     }
 
-    .reader-mobile-bar--with-contents {
-        grid-template-columns: repeat(4, minmax(0, 1fr));
-    }
-
+    /* Reserve room for whole words before distributing the remaining space. */
+    .reader-mobile-bar--with-contents,
     .reader-mobile-bar--tts {
-        grid-template-columns: repeat(4, minmax(0, 1fr));
+        grid-template-columns: repeat(4, minmax(min-content, 1fr));
     }
 
     .reader-mobile-bar--tts.reader-mobile-bar--with-contents {
-        grid-template-columns: repeat(5, minmax(0, 1fr));
+        grid-template-columns: repeat(5, minmax(min-content, 1fr));
+        gap: clamp(2px, 5vw - 14px, 6px);
+    }
+
+    .reader-mobile-bar--tts.reader-mobile-bar--with-contents .reader-mobile-btn {
+        padding-inline: clamp(1px, 4vw - 12px, 4px);
     }
 
     .reader-mobile-btn {
@@ -13122,11 +14338,6 @@ export default vueComponent(Reader);
     .reader-mobile-btn :deep(.block),
     .reader-mobile-btn-label {
         font-size: 10px;
-    }
-
-    .reader-html :deep(p),
-    .reader-paragraph {
-        text-align: left;
     }
 }
 </style>

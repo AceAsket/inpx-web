@@ -37,6 +37,8 @@ import * as utils from '../../share/utils';
 import * as cryptoUtils from '../../share/cryptoUtils';
 import LockQueue from '../../../server/core/LockQueue';
 import {watchReaderEvents} from './readerEvents';
+import {createUiSync} from './uiSync';
+import uiThemes from '../../../shared/UiThemes';
 
 const webAppVersion = (typeof __INPX_WEB_VERSION__ !== 'undefined' ? __INPX_WEB_VERSION__ : '');
 
@@ -88,6 +90,8 @@ class Api {
     currentUserId = '';
     profileAccessToken = '';
     profileSigningOut = false;
+    readerThemeSync = null;
+    uiSync = null;
     readerBookRequests = new Set();
     profileLoginPromise = null;
     _configFetchPromise = null;
@@ -97,7 +101,9 @@ class Api {
     created() {
         this.commit = this.$store.commit;
         this.lock = new LockQueue();
-
+        this.uiSync = createUiSync(this.$store, (userId, preferences, initialize, signal) =>
+            this.request({action:'update-ui-preferences', preferences, initialize}, 10,
+                {userId, signal, suppressProfileLogin:true, suppressAccessLogin:true}));
         this.loadSettings();
     }
 
@@ -115,6 +121,7 @@ class Api {
 
     beforeUnmount() {
         this.removeAccessObserver?.();
+        this.uiSync?.dispose();
     }
 
     async saveAdminAccess(access) {
@@ -234,8 +241,12 @@ class Api {
         };
         try {
             this.loadSettings();
+            const sync = this.readerThemeSync;
+            const stamp = sync?.snapshot();
+            const uiStamp = this.uiSync?.snapshot();
+            const owner = this.settings.currentUserId;
             let config = await this.getConfig();
-            if (this.profileSigningOut) return;
+            if (this.profileSigningOut || this.settings.currentUserId !== owner || sync !== this.readerThemeSync) return;
             const selectedUserId = String(this.settings.currentUserId || this.currentUserId || '').trim();
             if (!selectedUserId && !config.profileAuthorized && !config.profileLoginRequired && Array.isArray(config.userProfiles)) {
                 const preferredProfile = config.userProfiles.find(profile => profile && !profile.anonymousProfile && !profile.isAdmin)
@@ -245,6 +256,13 @@ class Api {
                     if (this.profileSigningOut || this.settings.currentUserId || this.currentUserId) return;
                 }
             }
+            const profile = config.currentUserProfile;
+            if (sync && config.profileAuthorized && profile?.id === sync.userId && !profile.anonymousProfile) {
+                if (!sync.accept(stamp, profile.readerPreferences?.followAppTheme === true)) {
+                    profile.readerPreferences ||= {};
+                    profile.readerPreferences.followAppTheme = sync.value;
+                }
+            }
             config.webAppVersion = webAppVersion;
             const loginWasRequired = this.$store.state.config.profileLoginRequired;
             this.commit('setConfig', config);
@@ -252,6 +270,7 @@ class Api {
             if (this.profileLoginPromise && loginWasRequired && !config.profileLoginRequired)
                 this.$root.stdDialog.dismissRequiredProfileLogin();
             if (config.profileLoginRequired && !config.profileAuthorized) {
+                this.uiSync?.leave();
                 this.accessGranted = false;
                 if (options.skipProfileLogin)
                     return;
@@ -276,6 +295,13 @@ class Api {
             const defaults = config.uiDefaults;
             if (!this.settings.defaultsSet && defaults && typeof defaults === 'object' && !Array.isArray(defaults))
                 this.commit('setSettings', {...defaults, defaultsSet:true});
+            this.uiSync?.connect(config, uiStamp);
+            // The router resolved a bare URL before the remote profile was available.
+            if (!this.accessGranted && this.$route?.redirectedFrom?.fullPath === '/') {
+                const settings = this.$store.state.settings;
+                const path = uiThemes.resolveStartPath(settings.startPage, settings.lastSection);
+                if (path !== this.$route.path) await this.$router.replace(path);
+            }
             this.accessGranted = true;
         } catch (e) {
             if (this.profileSigningOut) return;
@@ -379,6 +405,7 @@ class Api {
 
     async request(params, timeoutSecs = 10, options = {}) {
         let errCount = 0;
+        let retriedSilentRead = false;
         let retryCount = 0;
         const maxRetries = 5;
         while (1) {// eslint-disable-line
@@ -438,6 +465,13 @@ class Api {
                 errCount = 0;
             } catch(e) {
                 if(options.signal?.aborted)throw options.signal.reason || new Error('Запрос отменён');
+                // The socket timed out without receiving any frames. Only
+                // replay known reads, never a change that might have succeeded.
+                if (e.code === 'WS_SILENT' && !retriedSilentRead &&
+                    ['get-book-preview', 'get-book-info', 'get-admin-dashboard', 'bookSearch'].includes(params.action)) {
+                    retriedSilentRead = true;
+                    continue;
+                }
                 errCount++;
                 if (e.message !== 'WebSocket не отвечает' || errCount > 10) {
                     errCount = 0;
@@ -456,6 +490,11 @@ class Api {
         return this.request({action: 'telegram-bot-account', operation, options}, 30);
     }
 
+    async notifications(operation = 'list', payload = {}, summary = false) {
+        const action = operation === 'list' ? 'get-notifications' : 'change-notifications';
+        return this.request({action, operation, payload, summary}, 30, {suppressProfileLogin:true});
+    }
+
     async getLibraryFollows(options = {}, requestOptions = {}) {
         return this.request({action: 'get-library-follows', options}, 60, requestOptions);
     }
@@ -466,6 +505,10 @@ class Api {
 
     async catalogBrowse(options) {
         return this.request({action: 'catalog-browse', options}, 30);
+    }
+
+    async catalogRandomBook(options = {}, requestOptions = {}) {
+        return this.request({action: 'catalog-random-book', options}, 30, {suppressProfileLogin: true, ...requestOptions});
     }
 
     async catalogEntity(options) {
@@ -606,8 +649,8 @@ class Api {
         return await this.request({action:'get-admin-performance'}, 30);
     }
 
-    async setAdminResourceProfile(profile) {
-        return await this.request({action:'set-admin-resource-profile', profile}, 30);
+    async setAdminResourceProfile(profile, limits) {
+        return await this.request({action:'set-admin-resource-profile', profile, limits}, 30);
     }
 
     async startAdminBenchmark(options = {}) {
@@ -746,6 +789,74 @@ class Api {
         return this.request({action: 'admin-backup-vault', operation, options}, 300);
     }
 
+    async uploadAdminBook({file, sourceId = '', subfolder = '', autoReindex = true} = {}) {
+        if (!file)
+            throw new Error('Выберите файл книги');
+        const config = this.$store.state.config || {};
+        const settings = this.settings || {};
+        const base = String(config.rootPathStatic || '').replace(/\/+$/, '');
+        const headers = {};
+        if (config.csrfToken)
+            headers['x-inpx-csrf-token'] = config.csrfToken;
+        const profileAccessToken = settings.profileAccessToken || this.profileAccessToken;
+        if (profileAccessToken)
+            headers['x-inpx-profile-token'] = profileAccessToken;
+        const accessToken = settings.accessToken || this.accessToken;
+        if (accessToken)
+            headers['x-inpx-access-token'] = accessToken;
+
+        const form = new FormData();
+        if (sourceId)
+            form.append('sourceId', String(sourceId));
+        if (subfolder)
+            form.append('subfolder', String(subfolder));
+        form.append('autoReindex', autoReindex ? 'true' : 'false');
+        form.append('file', file, file.name || 'book.fb2');
+
+        const response = await fetch(`${base}/admin-upload`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            redirect: 'error',
+            headers,
+            body: form,
+        });
+        const result = await response.json().catch(() => null);
+        if (response.ok) {
+            if (result && typeof result === 'object') {
+                if (result.error)
+                    throw new Error(result.error);
+                return result;
+            }
+            throw new Error('Некорректный ответ сервера при загрузке книги');
+        }
+        const fallbackByStatus = {
+            400: 'Некорректные данные загрузки книги',
+            401: 'Войдите в профиль администратора',
+            403: 'Требуются права администратора и действующий токен CSRF',
+            408: 'Истекло время загрузки книги',
+            409: 'Выполняется слишком много одновременных загрузок',
+            413: 'Размер книги превышает лимит (64 МБ)',
+            415: 'Ожидается multipart/form-data',
+        };
+        throw Object.assign(
+            new Error(result?.error || fallbackByStatus[response.status] || `Не удалось загрузить книгу (HTTP ${response.status})`),
+            {status: response.status},
+        );
+    }
+
+    async listShareLinks(options = {}) {
+        return await this.request({action: 'list-share-links', all: options.all === true}, 60);
+    }
+
+    async createShareLink({kind = 'book', targetId = '', title = '', ttlHours = 72, maxDownloads = 0} = {}) {
+        return await this.request({action: 'create-share-link', kind, targetId, title, ttlHours, maxDownloads}, 60);
+    }
+
+    async revokeShareLink(linkId) {
+        return await this.request({action: 'revoke-share-link', linkId}, 60);
+    }
+
     async updateBookMetadata(bookUid, metadata = {}) {
         return await this.request({action: 'update-book-metadata', bookUid, metadata}, 120);
     }
@@ -794,6 +905,8 @@ class Api {
             await this._configFetchPromise;
         if (options.signal?.aborted)
             throw options.signal.reason || new Error('Запрос отменён');
+        if (options.image && !this.usesReaderBookHttp())
+            throw new Error('Иллюстрация недоступна');
         if (!this.usesReaderBookHttp())
             return await this.request({action: 'get-book-info', bookUid, readerOnly: true}, 300, options);
 
@@ -807,6 +920,21 @@ class Api {
             this.readerBookRequests.delete(controller);
             options.signal?.removeEventListener('abort', abort);
         }
+    }
+
+    waitForReaderImageRetry(delay, signal) {
+        return new Promise((resolve, reject) => {
+            const abort = () => {
+                clearTimeout(timer);
+                reject(signal.reason || new Error('Запрос отменён'));
+            };
+            const timer = setTimeout(() => {
+                signal?.removeEventListener('abort', abort);
+                resolve();
+            }, delay);
+            if (signal?.aborted) abort();
+            else signal?.addEventListener('abort', abort, {once: true});
+        });
     }
 
     async requestReaderBookHttp(bookUid, options) {
@@ -832,7 +960,14 @@ class Api {
                 headers['x-inpx-user-id'] = currentUserId;
 
             const base = String(config.rootPathStatic || '').replace(/\/+$/, '');
-            const response = await fetch(`${base}/reader-book?uid=${encodeURIComponent(String(bookUid ?? ''))}`, {
+            let url = `${base}/reader-book?uid=${encodeURIComponent(String(bookUid ?? ''))}`;
+            if (options.image) {
+                const {version, slot} = options.image;
+                url += `&image=${slot}&version=${encodeURIComponent(version)}`;
+            } else if (options.lazyImages && config.clientApi?.features?.includes('readerLazyImages')) {
+                url += '&images=lazy';
+            }
+            const response = await fetch(url, {
                 method: 'GET',
                 credentials: 'same-origin',
                 cache: 'no-store',
@@ -845,6 +980,17 @@ class Api {
             if (this.profileSigningOut)
                 throw new Error('Выполняется выход из профиля');
 
+            if (options.image) {
+                // Retry a busy image queue silently, never open a dialog for each illustration.
+                if ((response.status === 503 || response.status === 429) && retryCount < 2) {
+                    await response.body?.cancel();
+                    await this.waitForReaderImageRetry(++retryCount * 250, options.signal);
+                    continue;
+                }
+                if (!response.ok || !response.headers.get('content-type')?.startsWith('image/'))
+                    throw new Error('Иллюстрация недоступна');
+                return await response.blob();
+            }
             const result = await response.json().catch(() => null);
             if (options.signal?.aborted)
                 throw options.signal.reason || new Error('Запрос отменён');
@@ -890,7 +1036,12 @@ class Api {
     }
 
     async getReaderState(bookUid, options = {}) {
-        return await this.request({action: 'get-reader-state', bookUid}, 120, options);
+        const sync = this.readerThemeSync;
+        const stamp = sync?.snapshot();
+        const result = await this.request({action: 'get-reader-state', bookUid}, 120, options);
+        if (sync && sync === this.readerThemeSync && (!options.userId || options.userId === sync.userId))
+            sync.accept(stamp, result?.preferences?.followAppTheme);
+        return result;
     }
 
     async getUserReadingLibrary(options = {}, requestOptions = {}) {
@@ -919,8 +1070,10 @@ class Api {
         return await this.request({action: 'relink-reader-book', bookUid, replacementBookUid, baseRevision}, 120);
     }
 
-    async searchReaderReplacement(title, author) {
-        return await this.request({action: 'search-reader-replacement', title, author}, 30);
+    async searchReaderReplacement(title, author, ext = '') {
+        const payload = {action: 'search-reader-replacement', title, author};
+        if (ext) payload.ext = ext;
+        return await this.request(payload, 30);
     }
 
     async deleteReaderProgress(bookUid) {
@@ -948,11 +1101,19 @@ class Api {
     }
 
     async updateReaderPreferences(preferences = {}, options = {}) {
-        return await this.request({action: 'update-reader-preferences', preferences}, 120, options);
+        const userId = options.userId ?? (this.settings.currentUserId || this.currentUserId);
+        const sync = this.readerThemeSync;
+        if (!sync || sync.userId !== userId) return;
+        return sync.save(preferences, signal => this.request({action: 'update-reader-preferences', preferences},
+            120, {...options, userId, signal}));
     }
 
     async addReaderBookmark(bookUid, bookmark = {}) {
         return await this.request({action: 'add-reader-bookmark', bookUid, bookmark}, 120);
+    }
+
+    async updateReaderBookmark(bookUid, bookmarkId, bookmark = {}) {
+        return await this.request({action: 'update-reader-bookmark', bookUid, bookmarkId, bookmark}, 120);
     }
 
     async deleteReaderBookmark(bookUid, bookmarkId) {
@@ -1055,17 +1216,20 @@ class Api {
     }
 
     async logoutUserProfile() {
+        if (!this.profileSigningOut) await this.uiSync?.flush();
         return await this.request({action: 'logout-user-profile'}, 120);
     }
 
     async signOutProfile() {
         if (this.$store.state.config.profileBoundId)
             throw new Error('Профиль выбран через SSO. Для выхода завершите сеанс SSO.');
+        await this.uiSync?.flush();
         this.profileSigningOut = true;
         for (const controller of this.readerBookRequests)
             controller.abort(new Error('Выполняется выход из профиля'));
         try { await this.logoutUserProfile(); }
         catch (error) { this.profileSigningOut = false; throw error; }
+        this.uiSync?.leave();
         // Clear the stored credentials before settings watchers can restore them.
         this.writeStoredProfileSession('', '');
         this.currentUserId = 'default';
@@ -1191,8 +1355,8 @@ class Api {
         return await this.request({action: 'get-reader-audio-status', jobId}, 30);
     }
 
-    async getConfig(userId) {
-        return await this.request({action: 'get-config'}, 10, {userId});
+    async getConfig(userId, options = {}) {
+        return await this.request({action: 'get-config'}, 10, {...options, userId});
     }
 
     async logout() {

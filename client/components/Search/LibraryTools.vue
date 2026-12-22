@@ -210,6 +210,7 @@
 <script>
 export default {
     name:'LibraryTools',
+    emits:['follow-count'],
     props:{author:{type:String,default:''},series:{type:String,default:''}},
     data() {return {tasksOpen:false,followsOpen:false,tasks:[],resources:null,audit:null,isAdmin:false,deep:false,
         isbnIndex:null,taskAction:'',loading:false,error:'',pollTimer:null,generation:0,follows:[],books:[],truncated:false,kind:'author',value:'',busy:false,followError:''};},
@@ -296,6 +297,7 @@ export default {
             const identity = this.identity; this.busy = true;
             try {const result = await this.$root.api.libraryFollows(operation,payload); if (identity !== this.identity) return;
                 this.follows = result.follows; this.books = result.books; this.truncated = result.truncated; this.followError = '';
+                this.$emit('follow-count', result.unseenCount);
             } catch (error) {if (identity === this.identity) this.followError = error.message;}
             finally {if (identity === this.identity) this.busy = false;}
         },

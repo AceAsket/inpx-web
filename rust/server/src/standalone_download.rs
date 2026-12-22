@@ -23,6 +23,19 @@ use crate::standalone::remote::{Remote, Unavailable};
 use crate::standalone::resources::{Budget, Kind};
 use crate::standalone_access::Access;
 
+pub(crate) fn cover_memory_mb(config: &Value, low_memory: bool) -> u64 {
+    config["coverMemoryMb"]
+        .as_u64()
+        .unwrap_or(if low_memory { 8 } else { 64 })
+        .min(1024)
+}
+
+pub(crate) enum BookRequest {
+    Full,
+    Card,
+    Reader { lazy: bool },
+}
+
 pub(crate) struct Downloads {
     root: String,
     cache: PathBuf,
@@ -31,7 +44,7 @@ pub(crate) struct Downloads {
     cover_root: String,
     pub(super) covers: Covers,
     recent_covers: Mutex<CoverCache>,
-    local_books: book_delivery::LocalBooks,
+    pub(super) local_books: book_delivery::LocalBooks,
     media: RwLock<Media>,
     remote: Option<Arc<Remote>>,
 }
@@ -49,6 +62,13 @@ pub(crate) struct Requested {
     gzip: bool,
     ascii_only: bool,
     scoped: bool,
+}
+
+impl Requested {
+    pub(super) fn requires_conversion(&self) -> bool {
+        self.format
+            .is_some_and(|format| format.resource() == Kind::Conversions)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,7 +107,18 @@ impl Format {
 
 enum Target {
     ByUid,
+    DirectByUid,
     Hash(String),
+}
+
+enum DownloadSource<'a> {
+    Live(&'a RwLock<Option<Catalogue>>),
+    Sample {
+        catalogue: &'a Catalogue,
+        books: &'a book_delivery::LocalBooks,
+        directory: &'a Path,
+        max_bytes: u64,
+    },
 }
 
 pub(crate) enum Prepared {
@@ -123,7 +154,7 @@ impl Downloads {
         media.conversion = conversion.map(Arc::new);
     }
 
-    pub(super) fn configure_names_and_covers(&self, config: &Value) {
+    pub(super) fn configure_names_and_covers(&self, config: &Value, low_memory: bool) {
         *self.template.write().expect("filename template") =
             std::env::var("INPX_BOOK_FILENAME_TEMPLATE").unwrap_or_else(|_| {
                 config["bookFilenameTemplate"]
@@ -134,7 +165,7 @@ impl Downloads {
         let decoder = std::env::var("INPX_JXL_DECODER")
             .unwrap_or_else(|_| config["jxlDecoder"].as_str().unwrap_or_default().into());
         self.covers.set_jxl_mode(&decoder);
-        let mib = config["coverMemoryMb"].as_u64().unwrap_or(64).min(1024);
+        let mib = cover_memory_mb(config, low_memory);
         self.recent_covers
             .lock()
             .expect("cover cache")
@@ -226,7 +257,7 @@ impl Downloads {
             &self.covers,
             Some(inpx_catalog::ebook_text::FILE_LIMIT),
         )?;
-        let path = cached.reader_file(&self.cache, &book.ext)?;
+        let path = cached.online_reader_file(&self.cache, &book.ext)?;
         inpx_catalog::ebook_text::read(&path)
     }
 
@@ -482,14 +513,35 @@ impl Downloads {
         })))
     }
 
-    pub(crate) fn book_info(
+    pub(crate) fn reader_image(
         &self,
         uid: &str,
         catalogue: &RwLock<Option<Catalogue>>,
         sources: &[Source],
-        card: bool,
-        reader_only: bool,
-    ) -> CatalogueResult<Option<Value>> {
+        version: &str,
+        slot: usize,
+    ) -> CatalogueResult<Option<Image>> {
+        let _permit = self.resources.acquire(Kind::Images)?;
+        let Some(book) = load_book(catalogue, uid)?.filter(|b| b.ext.eq_ignore_ascii_case("fb2"))
+        else {
+            return Ok(None);
+        };
+        let Some(source) = book.source(sources).filter(|s| !s.remote) else {
+            return Ok(None);
+        };
+        self.local_books
+            .fb2_image(&self.cache, &book, source, &self.covers, version, slot)
+    }
+
+    pub(crate) fn book_info_stream(
+        &self,
+        uid: &str,
+        catalogue: &RwLock<Option<Catalogue>>,
+        sources: &[Source],
+        request: BookRequest,
+    ) -> CatalogueResult<Option<inpx_catalog::reader_document::BookInfoResponse>> {
+        let card = matches!(request, BookRequest::Card);
+        let reader_only = matches!(request, BookRequest::Reader { .. });
         let _permit = self.resources.acquire(Kind::Archives)?;
         let Some(row) = load_row(catalogue, uid)? else {
             return Ok(None);
@@ -498,12 +550,38 @@ impl Downloads {
         if !book.ext.eq_ignore_ascii_case("fb2")
             && !(reader_only && book.ext.eq_ignore_ascii_case("epub"))
         {
-            return Ok(Some(json!({"bookInfo":{
-                "book":row,"cover":"","fb2":false,"contents":[],"reviews":[],
-                "libraryRating":null,"reviewsDeferred":card,
-            }})));
+            return Ok(Some(
+                inpx_catalog::reader_document::BookInfoResponse::unsupported(row, card),
+            ));
         }
-        let Some((document, cached)) = self.document(&book, sources)? else {
+        if card
+            && book.ext.eq_ignore_ascii_case("fb2")
+            && let Some(source) = book.source(sources).filter(|source| !source.remote)
+        {
+            return self
+                .local_books
+                .fb2_card(&self.cache, &book, source, row)
+                .map(Some);
+        }
+        if matches!(request, BookRequest::Reader { lazy: true })
+            && book.ext.eq_ignore_ascii_case("fb2")
+            && let Some(source) = book.source(sources).filter(|source| !source.remote)
+        {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("uid", uid)
+                .finish();
+            return self
+                .local_books
+                .fb2_reader(
+                    &self.cache,
+                    &book,
+                    source,
+                    row,
+                    format!("{}?{query}", self.cover_root),
+                )
+                .map(Some);
+        }
+        let Some((document, cached)) = self.document(&book, sources, false)? else {
             return Ok(None);
         };
         let mut cover = String::new();
@@ -528,9 +606,33 @@ impl Downloads {
             "fb2-images-v9"
         };
         let version = format!("{}:{version}", cached.hash);
-        document
-            .book_info(row, cached.size(), &version, &cover, card)
-            .map(Some)
+        Ok(Some(document.into_book_info(
+            row,
+            cached.size(),
+            version,
+            cover,
+            card,
+        )))
+    }
+
+    pub(crate) fn book_info(
+        &self,
+        uid: &str,
+        catalogue: &RwLock<Option<Catalogue>>,
+        sources: &[Source],
+        card: bool,
+        reader_only: bool,
+    ) -> CatalogueResult<Option<Value>> {
+        let request = if card {
+            BookRequest::Card
+        } else if reader_only {
+            BookRequest::Reader { lazy: false }
+        } else {
+            BookRequest::Full
+        };
+        self.book_info_stream(uid, catalogue, sources, request)?
+            .map(|response| serde_json::to_value(response).map_err(Into::into))
+            .transpose()
     }
 
     pub(crate) fn gallery(
@@ -549,11 +651,17 @@ impl Downloads {
         let Some(source) = book.source(sources) else {
             return Ok(None);
         };
+        if !source.remote {
+            return self
+                .local_books
+                .fb2_gallery(&self.cache, &book, source, &self.covers)
+                .map(Some);
+        }
         let cached = self.cache_book(&book, source)?;
         if cached.size() > 32 * 1024 * 1024 {
             return Ok(Some(json!({"images":[],"limited":true,"omitted":1})));
         }
-        let file = cached.reader_file(&self.cache, &book.ext)?;
+        let file = cached.online_reader_file(&self.cache, &book.ext)?;
         Ok(Some(Document::read(&file)?.gallery()))
     }
 
@@ -571,7 +679,7 @@ impl Downloads {
         }
         let source = book.source(sources).ok_or("404 Файл не найден")?;
         let cached = self.cache_book(&book, source)?;
-        let path = cached.reader_file(&self.cache, &book.ext)?;
+        let path = cached.online_reader_file(&self.cache, &book.ext)?;
         let format = if epub {
             "epub-reader-v2"
         } else {
@@ -580,16 +688,39 @@ impl Downloads {
         Ok((path, format!("{}:{format}", cached.hash)))
     }
 
+    fn reader_path(
+        &self,
+        book: &Book,
+        sources: &[Source],
+        cover_only: bool,
+    ) -> CatalogueResult<Option<(PathBuf, book_delivery::Cached)>> {
+        let Some(source) = book.source(sources) else {
+            return Ok(None);
+        };
+        let cached = if cover_only && !source.remote {
+            let Some(cached) =
+                self.local_books
+                    .prepare_for_cover(&self.cache, book, source, &self.covers)?
+            else {
+                return Ok(None);
+            };
+            cached
+        } else {
+            self.cache_book(book, source)?
+        };
+        let path = cached.online_reader_file(&self.cache, &book.ext)?;
+        Ok(Some((path, cached)))
+    }
+
     fn document(
         &self,
         book: &Book,
         sources: &[Source],
+        cover_only: bool,
     ) -> CatalogueResult<Option<(Document, book_delivery::Cached)>> {
-        let Some(source) = book.source(sources) else {
+        let Some((path, cached)) = self.reader_path(book, sources, cover_only)? else {
             return Ok(None);
         };
-        let cached = self.cache_book(book, source)?;
-        let path = cached.reader_file(&self.cache, &book.ext)?;
         Ok(Some((Document::read(&path)?, cached)))
     }
 
@@ -607,6 +738,15 @@ impl Downloads {
             return Ok(None);
         }
         Ok(Some(cached.reader_file(&self.cache, &book.ext)?))
+    }
+
+    pub(crate) fn signed_cover_request(&self, request: &Request<Incoming>) -> bool {
+        request.method() == hyper::Method::GET
+            && request.uri().path() == self.cover_root
+            && request.uri().query().is_some_and(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(key, _)| matches!(key.as_ref(), "sig" | "exp"))
+            })
     }
 
     pub(crate) fn cover_request(&self, request: &Request<Incoming>) -> Option<String> {
@@ -644,13 +784,56 @@ impl Downloads {
     ) -> CatalogueResult<Option<Image>> {
         let _permit = self.resources.acquire(Kind::Images)?;
         self.source_cover(book, sources, || {
-            if reader_format(&book.ext)
-                && let Some((document, _)) = self.document(book, sources)?
+            if book.ext.eq_ignore_ascii_case("fb2")
+                && let Some(source) = book.source(sources).filter(|source| !source.remote)
             {
-                return self.covers.embedded(&document, &self.cache);
+                return self.local_books.fb2_embedded_cover(
+                    &self.cache,
+                    book,
+                    source,
+                    &self.covers,
+                );
+            }
+            if reader_format(&book.ext)
+                && let Some((path, _)) = self.reader_path(book, sources, true)?
+            {
+                return self.covers.embedded_file(&path, &self.cache);
             }
             Ok(None)
         })
+    }
+
+    pub(super) fn missing_cover(&self, generation: u64, uid: &str) -> bool {
+        CoverCache::revalidate(&self.recent_covers, generation, uid);
+        self.cached_missing_cover(generation, uid)
+    }
+
+    pub(super) fn cached_missing_cover(&self, generation: u64, uid: &str) -> bool {
+        self.recent_covers
+            .lock()
+            .expect("cover cache")
+            .missing(generation, uid)
+    }
+
+    pub(super) fn check_preview_cover(&self, generation: u64, book: &Book, sources: &[Source]) {
+        CoverCache::revalidate(&self.recent_covers, generation, &book.uid);
+        let epoch = {
+            let mut cache = self.recent_covers.lock().expect("cover cache");
+            if cache.get(generation, &book.uid).is_some() {
+                return;
+            }
+            cache.epoch
+        };
+        if let Some(evidence) = self
+            .local_books
+            .previews
+            .missing_cover_evidence(book, sources)
+        {
+            let mut cache = self.recent_covers.lock().expect("cover cache");
+            if cache.get(generation, &book.uid).is_none() {
+                cache.store(epoch, generation, &book.uid, None, Some(evidence));
+            }
+        }
     }
 
     pub(crate) fn cover(
@@ -671,6 +854,7 @@ impl Downloads {
             }
             loaded_book = Some(book);
         }
+        CoverCache::revalidate(&self.recent_covers, generation, uid);
         let (epoch, hit) = {
             let mut cache = self.recent_covers.lock().expect("cover cache");
             (cache.epoch, cache.get(generation, uid))
@@ -691,11 +875,19 @@ impl Downloads {
                     .map(|image| CoverFile::stage(image, &self.cache))
                     .transpose()
                     .map_err(failure)?;
-                self.recent_covers.lock().expect("cover cache").put(
+                let evidence = if file.is_none() {
+                    self.local_books
+                        .previews
+                        .missing_cover_evidence(&book, sources)
+                } else {
+                    None
+                };
+                self.recent_covers.lock().expect("cover cache").store(
                     epoch,
                     generation,
                     uid,
                     file.clone(),
+                    evidence,
                 );
                 file.ok_or(StatusCode::NOT_FOUND)?
             }
@@ -726,10 +918,7 @@ impl Downloads {
         })
     }
 
-    pub(crate) fn request(
-        &self,
-        request: &Request<Incoming>,
-    ) -> Option<Result<Requested, StatusCode>> {
+    pub(crate) fn request<B>(&self, request: &Request<B>) -> Option<Result<Requested, StatusCode>> {
         let pathname = request
             .uri()
             .path()
@@ -774,9 +963,11 @@ impl Downloads {
             }
         }
         let format = match target {
-            Target::ByUid => query_format
-                .as_deref()
-                .or(if zip { Some("zip") } else { None }),
+            Target::ByUid | Target::DirectByUid => {
+                query_format
+                    .as_deref()
+                    .or(if zip { Some("zip") } else { None })
+            }
             Target::Hash(_) => path_format.filter(|value| !value.is_empty()),
         };
         let format = match format {
@@ -805,6 +996,38 @@ impl Downloads {
         }))
     }
 
+    pub(crate) fn direct_by_uid_request(
+        &self,
+        uid: String,
+        format: Option<&str>,
+        gzip: bool,
+    ) -> Result<Requested, StatusCode> {
+        let format = match format.map(str::trim).filter(|value| !value.is_empty()) {
+            Some("raw" | "original") => Some(Format::Raw),
+            Some("zip") => Some(Format::Zip),
+            Some(name) if self.conversion(name).is_some() => self.conversion(name),
+            Some(other)
+                if other.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'_' | b'-')
+                }) =>
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Some(_) => return Err(StatusCode::BAD_REQUEST),
+            None => None,
+        };
+        Ok(Requested {
+            target: Target::DirectByUid,
+            uid: Some(uid),
+            format,
+            gzip,
+            ascii_only: false,
+            scoped: false,
+        })
+    }
+
     pub(crate) fn prepare(
         &self,
         request: Requested,
@@ -814,18 +1037,90 @@ impl Downloads {
         restriction: &GenreFilter,
         profile_id: Option<&str>,
     ) -> Result<Prepared, StatusCode> {
+        self.prepare_from(
+            request,
+            DownloadSource::Live(catalogue),
+            sources,
+            sync,
+            restriction,
+            profile_id,
+        )
+    }
+
+    // The sample runs under the benchmark's permit. It uses the original
+    // OPDS link and redirect but cannot write to the live cache or KOSync.
+    pub(crate) fn sample_acquisition(
+        &self,
+        uid: &str,
+        catalogue: &Catalogue,
+        source: &Source,
+        books: &book_delivery::LocalBooks,
+        directory: &Path,
+        max_bytes: u64,
+    ) -> CatalogueResult<Prepared> {
+        let path = crate::opds::original_acquisition(&self.root, uid);
+        let prepare = |path: &str| -> CatalogueResult<Prepared> {
+            let http = Request::get(path).body(())?;
+            let request = self
+                .request(&http)
+                .and_then(Result::ok)
+                .filter(|r| r.uid.as_deref() == Some(uid) && r.format == Some(Format::Raw))
+                .ok_or("Недоступна ссылка OPDS на оригинал")?;
+            self.prepare_from(
+                request,
+                DownloadSource::Sample {
+                    catalogue,
+                    books,
+                    directory,
+                    max_bytes,
+                },
+                std::slice::from_ref(source),
+                None,
+                &GenreFilter::none(),
+                None,
+            )
+            .map_err(|status| format!("Ошибка выдачи OPDS ({status})").into())
+        };
+        let Prepared::Redirect(href) = prepare(&path)? else {
+            return Err("Не получена ссылка на файл OPDS".into());
+        };
+        prepare(&href)
+    }
+
+    fn prepare_from(
+        &self,
+        request: Requested,
+        origin: DownloadSource<'_>,
+        sources: &[Source],
+        sync: Option<&Access>,
+        restriction: &GenreFilter,
+        profile_id: Option<&str>,
+    ) -> Result<Prepared, StatusCode> {
+        let cache = match &origin {
+            DownloadSource::Live(_) => self.cache(),
+            DownloadSource::Sample { directory, .. } => *directory,
+        };
         let initial = match &request.target {
-            Target::ByUid => None,
-            Target::Hash(hash) => book_delivery::cached(&self.cache, hash).map_err(failure)?,
+            Target::ByUid | Target::DirectByUid => None,
+            Target::Hash(hash) => book_delivery::cached(cache, hash).map_err(failure)?,
         };
         let uid = request
             .uid
             .as_deref()
             .or_else(|| initial.as_ref().map(book_delivery::Cached::uid))
             .ok_or(StatusCode::NOT_FOUND)?;
-        let book = load_book(catalogue, uid)
-            .map_err(failure)?
-            .ok_or(StatusCode::NOT_FOUND)?;
+        let book = match &origin {
+            DownloadSource::Live(catalogue) => load_book(catalogue, uid),
+            DownloadSource::Sample { catalogue, .. } => {
+                catalogue.browser_book(uid).and_then(|row| {
+                    row.map(serde_json::from_value)
+                        .transpose()
+                        .map_err(Into::into)
+                })
+            }
+        }
+        .map_err(failure)?
+        .ok_or(StatusCode::NOT_FOUND)?;
         if !restriction.allows_book_genres(&book.genre) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -839,8 +1134,16 @@ impl Downloads {
         let cached = match initial {
             Some(cached) if cached.matches(&book, source) => cached,
             _ => {
-                let _permit = self.resources.acquire(Kind::Archives).map_err(failure)?;
-                let cached = self.cache_book(&book, source).map_err(failure)?;
+                let cached = match &origin {
+                    DownloadSource::Live(_) => {
+                        let _permit = self.resources.acquire(Kind::Archives).map_err(failure)?;
+                        self.cache_book(&book, source)
+                    }
+                    DownloadSource::Sample {
+                        books, max_bytes, ..
+                    } => books.prepare(cache, &book, source, &self.covers, Some(*max_bytes)),
+                }
+                .map_err(failure)?;
                 if let Target::Hash(hash) = &request.target
                     && *hash != cached.hash
                 {
@@ -880,9 +1183,13 @@ impl Downloads {
             return Ok(Prepared::Redirect(href));
         }
         let compressed = request.format.is_none() && request.gzip;
-        let path = self
-            .variant(&book, &cached, &name, request.format, compressed)
-            .map_err(failure)?;
+        let path = match origin {
+            DownloadSource::Live(_) => {
+                self.variant(&book, &cached, &name, request.format, compressed)
+            }
+            DownloadSource::Sample { .. } => cached.file(cache, &name, Representation::Raw),
+        }
+        .map_err(failure)?;
         let mut headers = HeaderMap::new();
         let media_type = if request.format == Some(Format::Zip) {
             name.push_str(".zip");
@@ -1008,6 +1315,7 @@ fn failure(error: Box<dyn std::error::Error>) -> StatusCode {
         DownloadError::Limit => StatusCode::PAYLOAD_TOO_LARGE,
         DownloadError::Unsupported => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         DownloadError::DecoderMemory => StatusCode::UNPROCESSABLE_ENTITY,
+        DownloadError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
         DownloadError::Internal => {
             log::error!(target: "inpx::download", "Не удалось подготовить скачивание");
             StatusCode::INTERNAL_SERVER_ERROR
@@ -1015,7 +1323,7 @@ fn failure(error: Box<dyn std::error::Error>) -> StatusCode {
     }
 }
 
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+pub(crate) fn accepts_gzip(headers: &HeaderMap) -> bool {
     let mut wildcard = false;
     for value in headers
         .get_all(header::ACCEPT_ENCODING)

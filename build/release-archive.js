@@ -5,16 +5,27 @@ const {pipeline} = require('stream/promises');
 const {ZipFile} = require('yazl');
 const {fileName} = require('../server/core/RustPrograms');
 
+const experimentalTargets = ['linux-x86-sse2', 'win-x86-sse2'];
+const releaseTargets = ['linux', 'linux-arm64', 'macos', 'win', ...experimentalTargets];
+
+function isWindows(target) {
+    return target === 'win' || target === 'win-x86-sse2';
+}
+
+function archiveLabel(target) {
+    return experimentalTargets.includes(target) ? target + '-experimental' : target;
+}
+
 function executableNames(target, converters = true) {
-    if (!['linux', 'linux-arm64', 'macos', 'win'].includes(target))
+    if (!releaseTargets.includes(target))
         throw new Error(`Unknown release target: ${target}`);
-    const suffix = target === 'win' ? '.exe' : '';
+    const suffix = isWindows(target) ? '.exe' : '';
     const tools = ['fbc', 'kindling', 'mutool'];
     return ['inpx-web' + suffix, ...(converters ? tools.map(name => 'bin/' + name + suffix) : [])];
 }
 
 function rustProgramEntry(target, program) {
-    return `bin/${fileName(program,target==='win')}`;
+    return `bin/${fileName(program,isWindows(target))}`;
 }
 
 async function createReleaseArchive(sourceDir, archiveFile, target) {
@@ -35,7 +46,7 @@ async function createReleaseArchive(sourceDir, archiveFile, target) {
                 const stat = await fs.stat(file);
                 // Explicit Unix modes also work when a ZIP is built on Windows
                 // or the input was copied through a filesystem without +x.
-                const executable = target !== 'win' && (executables.has(name) || (stat.mode & 0o111));
+                const executable = !isWindows(target) && (executables.has(name) || (stat.mode & 0o111));
                 entries.push({name, file, mode:executable ? 0o100755 : 0o100644});
             } else throw new Error(`Unsupported release entry: ${name}`);
         }
@@ -60,4 +71,4 @@ async function createReleaseArchive(sourceDir, archiveFile, target) {
     return archiveFile;
 }
 
-module.exports = {createReleaseArchive, executableNames, rustProgramEntry};
+module.exports = {createReleaseArchive, executableNames, rustProgramEntry, isWindows, archiveLabel, experimentalTargets, releaseTargets};

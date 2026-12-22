@@ -83,9 +83,26 @@ impl Config {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let [flag, member, limit] = args.as_slice()
+        && flag == inpx_catalog::book_archive::DECODER_WORKER
+    {
+        std::process::exit(inpx_catalog::book_archive::decoder_worker(
+            member.to_str().ok_or("invalid archive member")?,
+            limit.to_str().ok_or("invalid output limit")?.parse()?,
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    inpx_catalog::book_archive::enable_decoder_worker();
+    if let [flag, directory, count, limit] = args.as_slice()
+        && flag == inpx_catalog::legacy_library_files::NATIVE_JXL_BATCH
+    {
+        let count = count.to_str().ok_or("invalid batch size")?.parse()?;
+        let limit = limit.to_str().ok_or("invalid batch limit")?.parse()?;
+        return native_jxl::batch(directory.as_ref(), count, limit);
+    }
     if let [flag, input, output, limit] = args.as_slice()
         && flag == inpx_catalog::legacy_library_files::NATIVE_JXL_WORKER
     {
@@ -95,19 +112,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .parse()?;
         return native_jxl::worker(input.as_ref(), output.as_ref(), limit);
     }
-    if let [flag, options @ ..] = args.as_slice()
+    let standalone_args = if let [flag, options @ ..] = args.as_slice()
         && flag == "--standalone"
     {
-        return standalone::run(options).await;
-    }
-    if std::env::current_exe()?
+        Some(options)
+    } else if std::env::current_exe()?
         .file_stem()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("inpx-web"))
     {
-        return standalone::run(&args).await;
+        Some(args.as_slice())
+    } else {
+        None
+    };
+
+    let standalone_args = standalone_args.map(standalone::prepare).transpose()?;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(options) = &standalone_args
+        && standalone::startup_low_memory(options)
+    {
+        // Admission limits change live. Allow the queued cover requests to run
+        // when leaving economy mode, then retire idle blocking threads quickly.
+        builder
+            .worker_threads(2)
+            .max_blocking_threads(32)
+            .thread_keep_alive(Duration::from_secs(2));
     }
-    bridge().await
+    let runtime = builder.build()?;
+    runtime.block_on(async {
+        if let Some(options) = standalone_args {
+            standalone::run(options).await
+        } else {
+            bridge().await
+        }
+    })
 }
 
 async fn bridge() -> Result<(), Box<dyn std::error::Error>> {

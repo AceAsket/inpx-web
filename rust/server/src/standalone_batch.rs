@@ -28,6 +28,7 @@ pub(super) struct Downloads {
 }
 
 struct Ticket {
+    workspace: Option<tempfile::TempDir>,
     owner: String,
     path: PathBuf,
     count: usize,
@@ -38,12 +39,14 @@ struct Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let path = std::mem::take(&mut self.path);
+        let workspace = self.workspace.take();
         if path.as_os_str().is_empty() {
             return;
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
                 let _ = std::fs::remove_file(path);
+                drop(workspace);
             });
         } else {
             let _ = std::fs::remove_file(path);
@@ -54,7 +57,9 @@ impl Drop for Ticket {
 impl Downloads {
     pub(super) fn new(data: &Path, book_root: &str) -> Self {
         let directory = data.join("batch-downloads");
-        if let Ok(entries) = std::fs::read_dir(&directory) {
+        if inpx_catalog::scratch::custom().is_none()
+            && let Ok(entries) = std::fs::read_dir(&directory)
+        {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path
@@ -110,9 +115,16 @@ impl Downloads {
             }
             limits.output_bytes - retained
         };
-        std::fs::create_dir_all(&self.directory)?;
+        // The configured parent can be shared. Remove only our own ticket directory.
+        let workspace = inpx_catalog::scratch::custom()
+            .map(|dir| inpx_catalog::scratch::workspace(".batch-", dir))
+            .transpose()?;
+        let directory = workspace
+            .as_ref()
+            .map_or(self.directory.as_path(), |t| t.path());
+        std::fs::create_dir_all(directory)?;
         let token = super::delivery::random_id()?;
-        let path = self.directory.join(format!("batch-{token}.zip"));
+        let path = directory.join(format!("batch-{token}.zip"));
         let mut archive = Batch::open(path.clone(), limits, output_budget)?;
         let mut names = HashSet::new();
         task.progress("Подготовка ZIP", 0, uids.len());
@@ -143,6 +155,7 @@ impl Downloads {
         }
         let bytes = archive.finish()?;
         let ticket = Arc::new(Ticket {
+            workspace,
             owner: owner.into(),
             path,
             count: uids.len(),
@@ -153,7 +166,14 @@ impl Downloads {
             .lock()
             .expect("batch tickets")
             .insert(token.clone(), ticket);
-        Ok(json!({"url":format!("{}{token}", self.root),"count":uids.len()}))
+        let url = format!("{}{token}", self.root);
+        if let Some(series) = selection["series"].as_str().filter(|s| !s.is_empty())
+            && let Ok(id) = super::delivery::random_id()
+        {
+            state.record_notice(owner,json!({"id":format!("archive:{id}"),"kind":"archive",
+                "title":"Архив серии готов","body":series,"series":series,"url":url,"expires":inpx_catalog::access_runtime::now_ms() + 900000}));
+        }
+        Ok(json!({"url":url,"count":uids.len()}))
     }
 
     pub(super) async fn serve(

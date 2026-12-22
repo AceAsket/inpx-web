@@ -22,7 +22,7 @@
                 </div>
             </div>
             <div class="book-actions-content">
-                <div v-if="bookAvailable || (config.profileAuthorized && ['reading', 'hidden'].includes(book.state))" class="book-actions-primary">
+                <div v-if="bookAvailable || (config.profileAuthorized && (book.unavailable || ['reading', 'hidden', 'read'].includes(book.state)))" class="book-actions-primary">
                     <q-select v-if="bookAvailable" v-model="downloadFormat" outlined dense emit-value map-options :options="downloadFormats" :display-value="downloadLabel" aria-label="Формат скачивания" class="book-actions-formats" />
                     <q-btn v-if="bookAvailable" outline aria-label="Поделиться книгой" title="Поделиться книгой" aria-haspopup="menu" :aria-expanded="shareMenuOpen" :disable="actionBusy">
                         <BookActionIcon name="share" />
@@ -30,6 +30,7 @@
                             <q-list role="menu" aria-label="Поделиться книгой">
                                 <q-item v-if="nativeShareSupported" v-close-popup clickable role="menuitem" @click="shareBook"><q-item-section avatar><BookActionIcon name="share" /></q-item-section><q-item-section>Поделиться…</q-item-section></q-item>
                                 <q-item v-close-popup clickable role="menuitem" @click="perform('copyLink')"><q-item-section avatar><q-icon name="la la-link" /></q-item-section><q-item-section>Копировать ссылку</q-item-section></q-item>
+                                <q-item v-if="shareLinksSupported" v-close-popup clickable role="menuitem" @click="shareLinkDialogVisible = true"><q-item-section avatar><q-icon name="la la-globe" /></q-item-section><q-item-section>Публичная ссылка…</q-item-section></q-item>
                                 <q-item v-if="!embedded && fullCardTarget" v-close-popup clickable role="menuitem" :to="fullCardTarget" @click="dialogVisible = false"><q-item-section avatar><q-icon name="la la-external-link-alt" /></q-item-section><q-item-section>Открыть страницу книги</q-item-section></q-item>
                             </q-list>
                         </q-menu>
@@ -37,14 +38,30 @@
                     <BookSendButton v-if="bookAvailable" :book="book" :config="config" />
                     <q-btn v-if="bookAvailable && canRead" outline no-caps icon="la la-book-open" :aria-label="readLabel" :title="readLabel" @click="bookEvent({action: 'readBook', book})" />
                     <BookQuickMenu :book="book" @changed="historyChanged">
-                        <q-item v-if="bookAvailable" v-close-popup clickable role="menuitem" @click="bookEvent({action: 'readingList', book})"><q-item-section avatar><BookActionIcon name="shelf" /></q-item-section><q-item-section>Добавить на полку</q-item-section></q-item>
+                        <q-item v-if="bookAvailable || (book.unavailable && config.profileAuthorized && !book.discoveryMissingLocal)" v-close-popup clickable role="menuitem" @click="bookEvent({action: 'readingList', book})"><q-item-section avatar><BookActionIcon name="shelf" /></q-item-section><q-item-section>{{ book.unavailable ? 'Полки (убрать с полки)' : 'Добавить на полку' }}</q-item-section></q-item>
                         <q-item v-if="bookAvailable && config.profileAuthorized" v-close-popup clickable role="menuitem" :disable="updatingRead" @click="toggleRead"><q-item-section avatar><q-icon :name="markedRead ? 'la la-undo' : 'la la-check-circle'" /></q-item-section><q-item-section>{{ markedRead ? 'Снять отметку' : 'Прочитано' }}</q-item-section></q-item>
                     </BookQuickMenu>
                 </div>
                 <a v-if="bookAvailable" :href="getDirectBookDownloadHref(book, downloadFormat)" class="book-actions-download" :aria-label="'Скачать ' + downloadLabel"><span>Скачать книгу</span><span>{{ downloadLabel }}</span></a>
                 <button v-if="!embedded && bookAvailable" type="button" class="book-actions-full-description" @click="$emit('details', book); dialogVisible = false">Полное описание</button>
                 <a v-if="lightReaderUrl" :href="lightReaderUrl" class="book-actions-reader">Лёгкая читалка</a>
-                <RouterLink v-if="book.series" class="book-actions-series" :to="seriesTarget" @click="dialogVisible = false">Серия: {{ book.series }}<span v-if="book.serno"> · Том {{ book.serno }}</span></RouterLink>
+                <div v-if="book.series" class="book-actions-series-box">
+                    <RouterLink class="book-actions-series" :to="seriesTarget" @click="dialogVisible = false">
+                        Серия: {{ book.series }}<span v-if="book.serno"> · Том {{ book.serno }}</span>
+                        <span v-if="seriesProgressLabel" class="book-actions-series-badge">{{ seriesProgressLabel }}</span>
+                    </RouterLink>
+                    <q-btn
+                        v-if="nextInSeries"
+                        flat
+                        dense
+                        no-caps
+                        color="primary"
+                        icon="la la-step-forward"
+                        label="Следующая в серии"
+                        class="book-actions-series-next"
+                        @click="openNextInSeries"
+                    />
+                </div>
                 <dl v-if="keywordLabels.length" class="book-actions-details book-actions-keywords"><div><dt>Ключевые слова</dt><dd>{{ keywordLabels.join(', ') }}</dd></div></dl>
                 <p v-if="sizeLabel || dateLabel" class="book-actions-file"><span v-if="sizeLabel">Файл · {{ sizeLabel }}</span><span v-if="dateLabel">Добавлена {{ dateLabel }}</span></p>
                 <section v-if="!embedded && bookAvailable" class="book-actions-annotation" :aria-busy="annotationLoading" aria-label="Аннотация книги">
@@ -62,9 +79,23 @@
             <div v-if="!bookAvailable && externalUrl" class="book-actions-source">
                 <q-btn color="primary" no-caps unelevated label="Открыть источник" icon="la la-external-link-alt" :href="externalUrl" target="_blank" rel="noopener noreferrer" />
             </div>
-            <p v-else-if="!bookAvailable" class="book-actions-unavailable">Книга сейчас недоступна в каталоге.</p>
+            <div v-else-if="!bookAvailable" class="book-actions-unavailable-box">
+                <p class="book-actions-unavailable">Книга сейчас недоступна в каталоге.</p>
+                <q-btn
+                    v-if="config.profileAuthorized && !book.discoveryMissingLocal"
+                    color="primary"
+                    unelevated
+                    no-caps
+                    icon="la la-exchange-alt"
+                    label="Найти замену / Перепривязать"
+                    class="book-actions-relink-btn"
+                    @click="relinkDialogVisible = true"
+                />
+            </div>
         </div>
         <BookImageDialog v-model="coverDialogVisible" :src="loadedCover" label="Обложка" />
+        <BookRelinkDialog v-if="config.profileAuthorized && book.unavailable" v-model="relinkDialogVisible" :book="book" @relinked="onBookRelinked" />
+        <ShareLinkDialog v-if="shareLinksSupported && bookAvailable" v-model="shareLinkDialogVisible" kind="book" :target-id="getBookUid(book)" :title="book.title || ''" />
     </DialogSurface>
 </template>
 
@@ -75,6 +106,8 @@ import BookCover from './BookCover.vue';
 import BookActionIcon from './BookActionIcon.vue';
 import BookQuickMenu from './BookQuickMenu.vue';
 import BookSendButton from './BookSendButton.vue';
+import BookRelinkDialog from './BookRelinkDialog.vue';
+import ShareLinkDialog from './ShareLinkDialog.vue';
 import LoadingMessage from '../Search/LoadingMessage/LoadingMessage.vue';
 import DialogSurface from '../share/DialogSurface.vue';
 import BookImageDialog from '../share/BookImageDialog.vue';
@@ -90,7 +123,7 @@ const previewMetadata = require('../../../shared/BookPreview');
 class BookActionsDialog extends BaseList {
     _props = {modelValue: Boolean, book: Object, genreMap: Object, embedded: Boolean};
     _options = {
-        components: {DialogSurface, BookImageDialog, BookCover, BookActionIcon, BookQuickMenu, BookSendButton, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
+        components: {DialogSurface, BookImageDialog, BookCover, BookActionIcon, BookQuickMenu, BookSendButton, BookRelinkDialog, ShareLinkDialog, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
         emits: ['update:modelValue', 'listEvent', 'navigate', 'details', 'updated'],
         watch: {
             modelValue(value) {this.dialogVisible = value;},
@@ -110,6 +143,8 @@ class BookActionsDialog extends BaseList {
     };
     dialogVisible = false;
     coverDialogVisible = false;
+    relinkDialogVisible = false;
+    shareLinkDialogVisible = false;
     loadedCover = '';
     list = {liberamaReady: false};
     downloadFormat = 'raw';
@@ -126,6 +161,7 @@ class BookActionsDialog extends BaseList {
     annotationActive = true;
     annotationController = null;
     previewDetails = {};
+    seriesStats = null;
     summaryElement = null;
     stopCoverSizing = null;
 
@@ -207,13 +243,47 @@ class BookActionsDialog extends BaseList {
         this.annotationGeneration++;this.annotationController?.abort();this.annotationController=null;
         this.annotationText='';this.annotationStatus='';this.annotationLimited=false;this.annotationLoading=false;this.annotationLoaded=false;
         this.previewDetails={};
+        this.seriesStats=null;
     }
     annotationCurrent(generation,identity) {return this.annotationActive && this.dialogVisible && generation===this.annotationGeneration && identity===this.annotationIdentity;}
+    get seriesProgressLabel() {
+        if (!this.seriesStats || !this.seriesStats.total) return '';
+        if (typeof this.seriesStats.read === 'number')
+            return `прочитано ${this.seriesStats.read} из ${this.seriesStats.total}`;
+        return `книг: ${this.seriesStats.total}`;
+    }
+    get nextInSeries() {
+        const next = this.seriesStats?.next;
+        const currentUid = this.getBookUid(this.book);
+        return next && next._uid && next._uid !== currentUid ? next : null;
+    }
+    openNextInSeries() {
+        const next = this.nextInSeries;
+        if (!next) return;
+        this.dialogVisible = false;
+        this.$router.push(catalogTarget('/book', {bookUid: next._uid}, this.previewScope));
+    }
+    async loadSeriesProgress(generation, identity) {
+        const series = String(this.book?.series || '').trim();
+        if (!series || this.embedded || !this.bookAvailable || !this.api?.catalogEntity) return;
+        try {
+            const response = await this.api.catalogEntity({kind: 'series', name: series, limit: 1, filters: this.previewScope});
+            if (!this.annotationCurrent(generation, identity)) return;
+            this.seriesStats = {
+                total: Number(response?.total) || 0,
+                read: typeof response?.read === 'number' ? response.read : null,
+                next: response?.next || null,
+            };
+        } catch {
+            // Optional series stats; ignore errors
+        }
+    }
     async loadAnnotation() {
         if(!this.annotationActive || !this.dialogVisible || this.embedded || this.annotationLoading || this.annotationLoaded
             || !this.getBookUid(this.book) || this.book.discoveryMissingLocal || this.book.unavailable)return;
         const generation=this.annotationGeneration,identity=this.annotationIdentity,uid=this.getBookUid(this.book),controller=new AbortController();
         this.annotationController=controller;this.annotationLoading=true;this.annotationStatus='';
+        this.loadSeriesProgress(generation, identity);
         try {
             const response=await this.api.getBookPreview(uid,{signal:controller.signal});
             if(!this.annotationCurrent(generation,identity))return;
@@ -233,6 +303,7 @@ class BookActionsDialog extends BaseList {
     get sourceFormat() {return String(this.book.ext || 'Книга').toUpperCase();}
     get bookAvailable() {return !this.book.discoveryMissingLocal && !this.book.unavailable;}
     get nativeShareSupported() {return typeof navigator!=='undefined' && typeof navigator.share==='function';}
+    get shareLinksSupported() {return !!(this.config.profileAuthorized && this.config.clientApi?.features?.includes('shareLinks'));}
     get downloadLabel() {return this.downloadFormat === 'raw' ? this.sourceFormat : this.downloadFormat.toUpperCase();}
     get annotationParagraphs() {return this.annotationText.split(/\n\s*\n/).filter(text=>text.trim());}
     get languageLabel() {
@@ -283,6 +354,11 @@ class BookActionsDialog extends BaseList {
     historyChanged() {
         if (this.embedded) this.$emit('updated');
         else this.dialogVisible = false;
+    }
+    onBookRelinked() {
+        this.relinkDialogVisible = false;
+        this.$emit('updated');
+        if (!this.embedded) this.dialogVisible = false;
     }
     async toggleRead() {
         if (this.updatingRead) return;
@@ -340,7 +416,9 @@ h2 {font-size: 23px; font-weight: 550; line-height: 1.35; margin: 0 0 10px; over
 .book-actions-download {display: flex; align-items: center; gap: 9px; text-decoration: none; color: var(--app-primary); border: 1px solid var(--app-border);}
 .book-actions-formats {margin-top: 16px; max-width: 340px;}
 .book-actions-source {padding-block-start: 20px;}
-.book-actions-unavailable {margin: 20px 0 0; color: var(--app-muted);}
+.book-actions-unavailable-box {display: flex; flex-direction: column; align-items: flex-start; gap: 12px; margin: 20px 0 0;}
+.book-actions-unavailable {margin: 0; color: var(--app-muted);}
+.book-actions-relink-btn {border-radius: 12px; min-height: 42px; padding: 8px 16px;}
 .book-actions-annotation {margin: 20px 0 0; padding: 16px 0 0; border-top: 1px solid var(--app-border);}
 .book-actions-annotation h3 {font-size: 14px; font-weight: 600; margin: 0 0 10px;}
 .book-actions-annotation-text {white-space: pre-line; overflow-wrap: anywhere; font-size: 14px; line-height: 1.65; margin: 0;}
@@ -366,8 +444,11 @@ h1.book-actions-title {margin-bottom: 20px;}
 .book-actions-download span:last-child {font-size: 12px; font-weight: 500; opacity: .85;}
 .book-actions-full-description {width: 100%; min-height: 44px; margin-top: 14px; padding: 10px 16px; border: 1px solid var(--app-muted); border-radius: 13px; color: var(--app-link); background: transparent; font: inherit; font-size: 14px; cursor: pointer;}
 .book-actions-reader {display: inline-block; padding: 8px 0; color: var(--app-link); font-size: 14px;}
-.book-actions-series {font-size: 14px; margin-top: 26px; margin-bottom: 24px; text-decoration: none;}
+.book-actions-series-box {display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 22px; margin-bottom: 20px;}
+.book-actions-series {font-size: 14px; text-decoration: none; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px;}
 .book-actions-series:hover {text-decoration: underline;}
+.book-actions-series-badge {font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--app-surface-2); color: var(--app-primary); font-weight: 550; text-decoration: none;}
+.book-actions-series-next {border-radius: 10px;}
 .book-actions-keywords dt {display: block; color: var(--app-muted); font-size: 12px; margin-bottom: 5px;}
 .book-actions-keywords dd {margin: 0; display: block; line-height: 1.55;}
 .book-actions-file {display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--app-muted); font-size: 12px; margin: 14px 0 22px;}

@@ -115,6 +115,88 @@ async function fixture(directory) {
         allowAnonymousAccess: true, onlineReaderEnabled: true, discovery: {enabled: true}});
 }
 
+async function assertPersonalization(browser, base) {
+    const page = await browser.newPage({serviceWorkers: 'block', viewport: {width: 1440, height: 1000}});
+    try {
+        const paletteSaved = holdReply(), followSaved = holdReply();
+        page.on('websocket', socket => socket.on('framereceived', ({payload}) => {
+            let reply;
+            try { reply = JSON.parse(payload); } catch { return; }
+            if (reply.uiPreferences?.uiTheme === 'eink') paletteSaved.resolve();
+            if (reply.preferences?.followAppTheme === true) followSaved.resolve();
+        }));
+        await page.addInitScript(() => {
+            if (!localStorage.getItem('vuex'))
+                localStorage.setItem('vuex', JSON.stringify({settings: {bookClickAction: 'reader'}}));
+        });
+        await page.goto(base + '/#/profile');
+        const panel = page.locator('.profile-section .theme-panel');
+        const follow = panel.getByRole('switch', {name: 'Тема читалки следует за приложением'});
+        await panel.getByRole('button', {name: 'Светлая', exact: true}).click();
+        await panel.getByRole('button', {name: 'AMOLED', exact: true}).click();
+        const {rgbToHex, contrastRatio} = require('../shared/UiThemes');
+        for (const accent of ['', '#ffee00']) {
+            if (accent) await panel.locator('input[type=color]').fill(accent);
+            const colors = await page.locator('.library-nav-link.is-active:visible').first().evaluate(node => {
+                const style = getComputedStyle(node);
+                return [style.color, style.backgroundColor];
+            });
+            const hex = colors.map(color => {
+                const [r, g, b] = color.match(/\d+/g).map(Number);
+                return rgbToHex({r, g, b});
+            });
+            assert(contrastRatio(...hex) >= 4.5, `Active link contrast for ${colors}`);
+        }
+        const eink = panel.getByRole('button', {name: 'E-Ink', exact: true});
+        await eink.click();
+        await panel.getByRole('button', {name: 'Тёмная', exact: true}).click();
+        await follow.click();
+        await page.getByRole('link', {name: 'Каталог', exact: true}).click();
+        const book = page.locator('.library-result-card').filter({has: page.getByRole('button', {name: /^Читать: /})}).first();
+        await book.getByRole('button', {name: 'Информация о книге', exact: true}).click();
+        const info = page.locator('[data-dialog-kind="book-info"]');
+        await info.waitFor();
+        await info.getByRole('button', {name: 'Закрыть окно'}).click();
+        await book.locator('.library-result-card__title').click();
+        await page.waitForURL(/#\/reader\?bookUid=/);
+        await page.locator('.reader-theme-eink').waitFor();
+        await page.locator('button').filter({has: page.locator('.la-sliders-h')}).click();
+        await page.getByRole('button', {name: 'AMOLED', exact: true}).click();
+        await page.locator('.reader-theme-oled').waitFor();
+        await page.goto(base + '/#/profile');
+        await follow.waitFor();
+        assert.equal(await follow.getAttribute('aria-checked'), 'false');
+        await follow.click();
+
+        await page.getByRole('region', {name: 'Текущий профиль'}).getByRole('button', {name: 'Войти'}).click();
+        await page.getByRole('textbox', {name: 'Логин', exact: true}).fill('admin');
+        await page.getByRole('textbox', {name: 'Пароль', exact: true}).fill('appearance-local-test');
+        await page.getByRole('button', {name: 'OK', exact: true}).click();
+        await page.locator('.profile-bottom .profile-logout').waitFor();
+        assert.equal(await follow.getAttribute('aria-checked'), 'false', 'Guest theme must stay scoped to the guest');
+        assert.equal(await eink.getAttribute('aria-pressed'), 'false', 'Guest palette must not replace the profile palette');
+        await eink.click();
+        await paletteSaved.wait();
+        await follow.click();
+        await followSaved.wait();
+        await page.reload();
+        await page.locator('.profile-bottom .profile-logout').waitFor();
+        assert.equal(await eink.getAttribute('aria-pressed'), 'true', 'Profile palette persists across a reload');
+        assert.equal(await follow.getAttribute('aria-checked'), 'true');
+        await page.goto(base + '/#/reader');
+        await page.locator('.reader-theme-eink').waitFor();
+        await page.locator('.reader-home-theme').getByRole('button', {name: 'AMOLED', exact: true}).click();
+        await page.locator('.reader-theme-oled').waitFor();
+        await page.goto(base + '/#/profile');
+        await panel.getByRole('switch', {name: 'Тема читалки следует за приложением', checked: false}).waitFor();
+        await page.reload();
+        await page.locator('.profile-bottom .profile-logout').waitFor();
+        assert.equal(await follow.getAttribute('aria-checked'), 'false', 'Manual reader theme persists in the profile');
+    } finally {
+        await page.close();
+    }
+}
+
 if (require.main === module) (async() => {
     const directory = process.env.INPX_ARTIFACT_DIR || await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-appearance-'));
     await fs.ensureDir(directory);
@@ -143,13 +225,23 @@ if (require.main === module) (async() => {
         let favoritesFixture = null, readingReplies = null;
         const overviewPreviews = [], pinWrites = [], deliveries = [];
         let testDelivery = false;
+        // The Node fixture listens only on loopback. Simulate the Rust server's
+        // connection hints without exposing the test library to the local network.
+        const lanHost = '192.168.10.2', lanUrl = `http://${lanHost}:${port}/`;
+        let loopbackOnly = false;
         await page.routeWebSocket('**/ws', socket => {
-            const configRequests = new Set();
+            const configRequests = new Map();
             const server = socket.connectToServer(), bookRequests = new Set(), authorRequests = new Set(), pinRequests = new Set(), heldReplies = new Map();
             socket.onMessage(message => {
                 try {
                     const request = JSON.parse(String(message));
-                    if (testDelivery && request.action === 'get-config') configRequests.add(request.requestId);
+                    if (request.action === 'get-config') configRequests.set(request.requestId, testDelivery);
+                    if (request.action === 'get-app-connection') {
+                        socket.send(JSON.stringify({requestId:request.requestId,_rok:1}));
+                        socket.send(JSON.stringify({requestId:request.requestId,url:null,opdsRoot:'/opds',
+                            addresses:loopbackOnly ? [] : [lanHost],loopbackOnly}));
+                        return;
+                    }
                     if (['send-book-email','send-book-telegram'].includes(request.action)) {
                         deliveries.push({action:request.action,bookUid:request.bookUid,format:request.format});
                         socket.send(JSON.stringify({requestId:request.requestId,_rok:1}));
@@ -203,8 +295,11 @@ if (require.main === module) (async() => {
             server.onMessage(message => {
                 try {
                     const response = JSON.parse(String(message));
-                    if (!response._rok && configRequests.delete(response.requestId)) {
-                        socket.send(JSON.stringify({...response,telegramShareEnabled:true,emailShareEnabled:true})); return;
+                    if (!response._rok && configRequests.has(response.requestId)) {
+                        if (configRequests.get(response.requestId)) Object.assign(response,{telegramShareEnabled:true,emailShareEnabled:true});
+                        configRequests.delete(response.requestId);
+                        if (response.clientApi) response.clientApi.features.push('appConnection');
+                        message = JSON.stringify(response);
                     }
                     if (!response._rok && heldReplies.has(response.requestId)) {
                         heldReplies.get(response.requestId).resolve(() => socket.send(message));
@@ -276,6 +371,8 @@ if (require.main === module) (async() => {
         await desktopSettings.waitFor();
         assert.equal(await desktopSettings.locator('.settings-group[open]').count(), 0);
         await desktopSettings.screenshot({path:path.join(directory,'settings-desktop.png')});
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Библиотека',exact:true}).click();
         await desktopSettings.getByRole('button', {name:/Внешний источник витрины/}).click();
         const sourceDialog = page.locator('.library-dialog-card').filter({has:page.getByText('Тип источника', {exact:true})});
         await sourceDialog.waitFor();
@@ -293,6 +390,7 @@ if (require.main === module) (async() => {
         await sourceDialog.getByRole('button', {name:'Удалить источник',exact:true}).click();
         await page.setViewportSize({width:1440, height:1000});
         await sourceDialog.getByRole('button', {name:'Закрыть окно',exact:true}).click();
+        await desktopSettings.getByRole('tab',{name:'Личные настройки'}).click();
         await page.locator('summary').filter({hasText:'Каталог и карточки'}).click();
         for (const name of ['Автоматически загружать отзывы и оценки', 'Автоматически загружать сведения об авторе']) {
             const option = page.getByRole('checkbox', {name, exact:true});
@@ -324,8 +422,18 @@ if (require.main === module) (async() => {
         await appDialog.getByRole('button',{name:'Подключить к серверу',exact:true}).click();
         const serverQr=appDialog.getByRole('img',{name:'QR-код адреса сервера INPX',exact:true});await serverQr.waitFor();
         assert((await serverQr.getAttribute('src')).startsWith('data:image/png'));
-        assert.equal(await appDialog.locator('.app-connect-address').innerText(),base+'/');
+        const connectionAddress=appDialog.locator('.app-connect-address');
+        assert.equal(await connectionAddress.innerText(),lanUrl);
         await screenshot('app-connect-light-1440');
+        const readerCode=await serverQr.getAttribute('src');
+        await appDialog.getByRole('button',{name:'OPDS',exact:true}).click();
+        await serverQr.waitFor();
+        assert.equal(await connectionAddress.innerText(),lanUrl+'opds');
+        assert.notEqual(await serverQr.getAttribute('src'),readerCode);
+        await appDialog.getByRole('button',{name:'Браузер',exact:true}).click();
+        await serverQr.waitFor();
+        assert.equal(await connectionAddress.innerText(),lanUrl);
+        assert.notEqual(await serverQr.getAttribute('src'),readerCode);
         await downloadChoice.click();await downloadQr.waitFor();
         assert.equal(await appDialog.locator('.app-connect-address').count(),0,'Download mode does not retain the server address');
         await appDialog.getByRole('button',{name:'Закрыть подключение',exact:true}).click();await appDialog.waitFor({state:'hidden'});
@@ -338,8 +446,14 @@ if (require.main === module) (async() => {
         await appearanceSettings.locator('summary').filter({hasText:'Приложение и загрузки'}).click();
         const appSwitch=appearanceSettings.getByRole('checkbox',{name:'QR-код приложения в боковом меню',exact:true});
         assert.equal(await appSwitch.getAttribute('aria-checked'),'false');
+        loopbackOnly=true;
         await appearanceSettings.getByRole('button',{name:'Открыть QR',exact:true}).click();await appDialog.waitFor();
         await downloadChoice.waitFor();await appDialog.getByRole('button',{name:'Подключить к серверу',exact:true}).waitFor();
+        await appDialog.getByRole('alert').waitFor();
+        assert.match(await appDialog.getByRole('alert').innerText(),/только с этого компьютера/);
+        assert.equal(await serverQr.count(),0);
+        assert.equal(await connectionAddress.count(),0);
+        loopbackOnly=false;
         await appDialog.getByRole('button',{name:'Закрыть подключение',exact:true}).click();await appDialog.waitFor({state:'hidden'});
         assert.equal(await appSwitch.getAttribute('aria-checked'),'false','Opening the QR from settings does not restore the pinned block');
         await appSwitch.click();
@@ -526,6 +640,8 @@ if (require.main === module) (async() => {
             const panel = page.locator(`.library-dialog-card[data-dialog-kind="${kind}"]`);
             await panel.waitFor(); await pause(350);
             if (kind === 'profiles') {
+                await panel.locator('.profile-card--current .profile-settings').waitFor();
+                await panel.getByRole('button', {name:'Чтение', exact:true}).click();
                 await panel.getByRole('region', {name:'Книги в чтении'}).getByRole('listitem').first().waitFor();
                 assert.equal(await panel.locator('.profile-card--current').getByRole('button', {name: 'Выбрать', exact: true}).count(), 0, 'Current profile cannot be selected again');
                 assert.equal(await panel.locator('.opds-link').count(), 0, 'Admin profile is not offered as a public OPDS profile');
@@ -539,7 +655,7 @@ if (require.main === module) (async() => {
                 const opdsSwitch = panel.getByRole('switch', {name: 'Показывать профиль в OPDS', exact: true});
                 for (const enabled of [true, false]) {
                     assert.equal(await opdsSwitch.getAttribute('aria-checked'), String(enabled));
-                    const geometry = await opdsSwitch.evaluate(async (node, enabled) => {
+                    const geometry = await opdsSwitch.evaluate(async(node, enabled) => {
                         const thumb = node.querySelector('.q-toggle__thumb');
                         await Promise.all(thumb.getAnimations().map(animation => animation.finished));
                         const track = node.querySelector('.q-toggle__track').getBoundingClientRect();
@@ -719,18 +835,46 @@ if (require.main === module) (async() => {
         const favoriteBooks = indexedBooks.slice(4,6);
         assert.equal(favoriteBooks.length, 2);
         const favoritesLoad = holdReply();
-        favoritesFixture = {books:favoriteBooks, reads:[], writes:[], hold:favoritesLoad, follows:[
+        const manyNewBooks = Array.from({length:101}, (_, i) => ({...favoriteBooks[0], _uid:`news-${i}`}));
+        favoritesFixture = {books:manyNewBooks, reads:[], writes:[], hold:favoritesLoad, follows:[
             {id:'favorite-author',kind:'author',value:favoriteBooks[0].author,unread:2},
         ]};
         await myBooks.click();
-        const favoritesTab = page.locator('a[href*="view=favorites"]');
+        const favoritesTab = page.getByRole('link', {name:/^Новое у любимых/});
         const favoritesBadge = favoritesTab.getByTestId('favorite-books-count');
         await favoritesBadge.waitFor();
+        const cappedBell = page.getByRole('button', {name:'Уведомления: непросмотренных — 101',exact:true});
+        await page.setViewportSize({width:320,height:780});
+        const badge = cappedBell.locator('.library-shell__news-count');
+        assert.equal(await badge.innerText(), '99+');
+        const badgeBox = await badge.boundingBox(), qrBox = await page.locator('.library-shell__header-actions .library-shell__app-mobile').boundingBox();
+        assert(badgeBox.x + badgeBox.width <= qrBox.x - 3, 'Notification badge and QR button bounds: ' + JSON.stringify({badgeBox, qrBox}));
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        await page.locator('.library-shell__header').screenshot({path:path.join(directory,'notifications-320.png')});
+        favoritesFixture.books = favoriteBooks;
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+        await page.getByRole('button', {name:'Уведомления: непросмотренных — 2',exact:true}).waitFor();
         assert.equal((await favoritesBadge.innerText()).trim(), '2');
         assert(favoritesFixture.reads.some(({offset,limit,autoRefresh}) => offset === 0 && limit === 0 && autoRefresh),
             'The Favorites tab fetches the badge without requesting books');
         await page.setViewportSize({width:390,height:844});
-        await favoritesTab.click();
+        const newsBell = page.getByRole('button', {name:'Уведомления: непросмотренных — 2',exact:true});
+        assert.equal(await newsBell.locator('.library-shell__news-count').innerText(), '2');
+        await page.locator('.library-shell__header').screenshot({path:path.join(directory,'notifications-390.png')});
+        await newsBell.click();
+        const inbox = page.getByRole('dialog').filter({has:page.locator('.inbox')});
+        await inbox.getByText('Отправить сообщение читателям',{exact:true}).click();
+        await inbox.getByLabel('Получатель').selectOption('*');
+        await inbox.getByLabel('Сообщение',{exact:true}).fill('Проверка уведомлений');
+        await inbox.getByRole('button',{name:'Отправить',exact:true}).click();
+        await inbox.getByText('Проверка уведомлений',{exact:true}).waitFor();
+        await screenshot('notification-inbox-mobile');
+        await inbox.getByRole('button',{name:'Сервер',exact:true}).click();
+        assert.equal(await inbox.getByText('Проверка уведомлений',{exact:true}).count(),0);
+        await inbox.getByRole('button',{name:'Личные',exact:true}).click();
+        await inbox.getByRole('button',{name:'Отметить просмотренным: Сообщение администратора'}).click();
+        await inbox.getByText('Проверка уведомлений',{exact:true}).waitFor({state:'hidden'});
+        await inbox.getByRole('button',{name:/Новинки по подпискам/}).click();
         const favoriteNew = page.getByRole('region', {name: 'Новое у любимых', exact: true});
         await favoriteNew.waitFor();
         const favoriteResults = favoriteNew.locator('.favorite-books__results');
@@ -741,6 +885,19 @@ if (require.main === module) (async() => {
         (await favoritesLoad.wait())();
         for (const book of favoriteBooks)
             await favoriteNew.getByRole('button', {name: `Открыть карточку: ${book.title}`, exact: true}).waitFor();
+        const newsTools = favoriteNew.getByRole('group', {name:'Действия с новинками'});
+        for (const width of [320,390]) {
+            await page.setViewportSize({width,height:844});
+            const rows = await newsTools.getByRole('button').evaluateAll(buttons => buttons.map(button => {
+                const icon = button.querySelector('.q-icon').getBoundingClientRect();
+                const label = button.querySelector('.q-btn__content .block').getBoundingClientRect();
+                return {iconX:icon.x, labelX:label.x, gap:label.left - icon.right,
+                    centered:Math.abs((icon.top + icon.bottom - label.top - label.bottom) / 2)};
+            }));
+            assert.equal(rows.length, 3);
+            assert(rows.every(row => Math.abs(row.iconX - rows[0].iconX) <= 1 && Math.abs(row.labelX - rows[0].labelX) <= 1 && row.gap >= 8 && row.centered <= 1), JSON.stringify(rows));
+            await newsTools.screenshot({path:path.join(directory,`notification-actions-${width}.png`)});
+        }
         await assertPosition(favoriteResults.locator('.book-tile').first(), favoriteBox);
         await assertPosition(markSeen, markBox);
         assert(favoritesFixture.reads.some(({offset,limit,autoRefresh}) => offset === 0 && limit === 40 && autoRefresh),
@@ -748,6 +905,7 @@ if (require.main === module) (async() => {
         await screenshot('favorites-new-dark-390');
         await markSeen.click();
         await favoritesBadge.waitFor({state:'hidden'});
+        await page.getByRole('button', {name:'Уведомления',exact:true}).waitFor();
         await favoriteNew.getByRole('heading', {name: 'Новых книг пока нет', exact: true}).waitFor();
         await assertPosition(markSeen, markBox);
         assert.deepEqual(favoritesFixture.writes, [favoriteBooks.map(book => book._uid)]);
@@ -1094,6 +1252,7 @@ if (require.main === module) (async() => {
         await page.getByRole('link', {name: 'Обзор', exact: true}).click();
         await page.locator('.overview-welcome').waitFor();
         assert.equal(await page.locator('.current-book').count(), 0, 'Logout clears private reading history');
+        assert.equal(await page.locator('.library-shell__header-actions [aria-label^="Уведомления"]').count(), 0, 'Guests do not see profile notifications');
         assert.equal(await recommendations.count(), 0, 'Logout clears private recommendations');
         assert.equal(await shelves.count(), 0, 'Logout clears pinned private shelves');
         await page.reload(); await page.locator('.overview-welcome').waitFor();
@@ -1111,6 +1270,7 @@ if (require.main === module) (async() => {
         await fresh.reload(); await fresh.locator('.library-shell--active').waitFor();
         assert.equal(await fresh.locator('.appearance-hint').count(), 0);
         await fresh.close();
+        await assertPersonalization(browser, base);
         assert.deepEqual(errors, []);
         await fs.writeJson(path.join(directory, 'result.json'), {base, artifacts, errors, actions}, {spaces: 2});
         console.log(`Library appearance: shelves, saved settings, mobile/tablet/desktop, light/dark, reading progress, catalog query, pinned shelves, favorites and logout passed. Artifacts: ${directory}`);
@@ -1119,4 +1279,4 @@ if (require.main === module) (async() => {
         console.error(output); throw error;
     } finally {if (browser) await browser.close(); if (child) child.kill();}
 })().catch(error => {console.error(error); process.exitCode = 1;});
-module.exports = {fixture, archive, assertCoverRecovery};
+module.exports = {fixture, archive, assertCoverRecovery, assertPersonalization};

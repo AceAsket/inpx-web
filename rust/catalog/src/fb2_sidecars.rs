@@ -1,20 +1,20 @@
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Seek, Write};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use quick_xml::{Reader, events::Event};
 
 use crate::Result;
-use crate::book_archive::{Failure, input_directory};
+use crate::book_archive::{Failure, visit_images};
 use crate::book_source::Input;
-use crate::legacy_library_files::{Covers, read_member};
+use crate::legacy_library_files::{Covers, JXL_BATCH_COUNT, read_png};
 use crate::reader_document::Image;
 
 // Keep full-sized illustrations in the downloaded book. The gallery applies
 // its own thumbnail and response limits when it reads the prepared document.
-const ASSET_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const ASSET_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct Layout {
@@ -26,13 +26,15 @@ struct Layout {
     end: usize,
 }
 
-fn layout(xml: &str) -> Option<Layout> {
-    let mut reader = Reader::from_str(xml);
+fn layout(input: &File) -> Option<Layout> {
+    let mut reader = Reader::from_reader(BufReader::new(input));
+    let mut buf = Vec::new();
     let mut result = Layout::default();
     let mut stack = Vec::new();
     loop {
         let start = reader.buffer_position() as usize;
-        let event = reader.read_event().ok()?;
+        buf.clear();
+        let event = reader.read_event_into(&mut buf).ok()?;
         let empty = matches!(event, Event::Empty(_));
         match event {
             Event::Start(tag) | Event::Empty(tag) => {
@@ -58,9 +60,13 @@ fn layout(xml: &str) -> Option<Layout> {
                 if name == "image" || name == "binary" {
                     for attr in tag.attributes().flatten() {
                         let key = attr.key.as_ref().rsplit(':').next()?;
-                        let value = attr
-                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                            .ok()?;
+                        if !matches!((name.as_str(), key), ("image", "href") | ("binary", "id")) {
+                            continue;
+                        }
+                        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        else {
+                            continue;
+                        };
                         let id = value.trim();
                         if name == "binary" && key == "id" {
                             result.binaries.insert(id.to_owned());
@@ -105,12 +111,12 @@ pub(crate) fn restore(
     images: Vec<Input>,
     limit: u64,
 ) -> Result<()> {
-    let xml = fs::read_to_string(raw)?;
+    let mut xml = File::open(raw)?;
     let Some(mut layout) = layout(&xml) else {
         return Ok(());
     };
-    let mut binaries = BufWriter::new(tempfile::tempfile_in(cache)?);
-    let mut size = xml.len() as u64;
+    let mut binaries = BufWriter::new(tempfile::tempfile_in(crate::scratch::directory(cache))?);
+    let mut size = xml.metadata()?.len();
     let mut append = |id: &str, image: Image| -> Result<()> {
         let tag = format!(
             "<binary id=\"{}\" content-type=\"{}\">",
@@ -170,26 +176,65 @@ pub(crate) fn restore(
             break;
         }
         let Some(stem) = input.member else { continue };
-        let Ok(mut archive) = input_directory(&input.path, input.file) else {
-            continue;
-        };
+        let ids: Vec<_> = layout.images.iter().collect();
+        let names: Vec<_> = ids.iter().map(|id| format!("{stem}/{id}")).collect();
         let mut found = Vec::new();
-        for id in &layout.images {
-            let name = format!("{stem}/{id}");
-            let data =
-                read_member(&mut archive, &name, ASSET_LIMIT as u64).or_else(|error| match error {
-                    Failure::Missing => {
-                        read_member(&mut archive, &format!("{stem}\\{id}"), ASSET_LIMIT as u64)
-                    }
-                    other => Err(other),
-                });
-            if let Ok(bytes) = data
-                && let Ok(Some(image)) = decoder.browser_image(bytes, cache, ASSET_LIMIT)
-            {
-                append(id, image)?;
-                found.push(id.clone());
+        let mut pending = Vec::new();
+        let mut buffered = 0;
+        let mut flush = |pending: &mut Vec<(usize, Vec<u8>)>| -> Result<()> {
+            let batch = if pending.len() > 1 {
+                decoder.fb2_batch(cache, pending, ASSET_LIMIT).ok()
+            } else {
+                None
+            };
+            for (n, (index, bytes)) in pending.drain(..).enumerate() {
+                let image = batch
+                    .as_ref()
+                    .and_then(|dir| {
+                        read_png(&dir.path().join(format!("{n}.png")), ASSET_LIMIT)
+                            .ok()
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        decoder
+                            .browser_image(bytes, cache, ASSET_LIMIT)
+                            .ok()
+                            .flatten()
+                    });
+                if let Some(image) = image {
+                    append(ids[index], image)?;
+                    found.push(ids[index].clone());
+                }
             }
-        }
+            Ok(())
+        };
+        // Bound compressed inputs too. Large images and non-native formats
+        // still use the single-image path and retain their original ordering.
+        const BATCH_BYTES: usize = 1024 * 1024;
+        visit_images(
+            &input.path,
+            input.file,
+            &names,
+            ASSET_LIMIT as u64,
+            |index, bytes| {
+                let single = bytes.len() > BATCH_BYTES || !decoder.batchable(&bytes);
+                if single
+                    || pending.len() == JXL_BATCH_COUNT
+                    || buffered + bytes.len() > BATCH_BYTES
+                {
+                    flush(&mut pending)?;
+                    buffered = 0;
+                }
+                buffered += bytes.len();
+                pending.push((index, bytes));
+                if single {
+                    flush(&mut pending)?;
+                    buffered = 0;
+                }
+                Ok(())
+            },
+        )?;
+        flush(&mut pending)?;
         for id in found {
             layout.images.remove(&id);
         }
@@ -205,16 +250,56 @@ pub(crate) fn restore(
     }
     binaries.rewind()?;
     // raw is private staging. Preserve the original markup outside the two insertions.
-    let mut output = BufWriter::new(File::create(raw)?);
+    xml.rewind()?;
+    let mut staged = tempfile::NamedTempFile::new_in(raw.parent().unwrap_or(cache))?;
+    let mut output = BufWriter::new(staged.as_file_mut());
     let mut start = 0;
     if let Some((a, b, tag)) = link {
-        output.write_all(&xml.as_bytes()[..a])?;
+        io::copy(&mut (&mut xml).take(a as u64), &mut output)?;
+        xml.seek(io::SeekFrom::Start(b as u64))?;
         output.write_all(tag.as_bytes())?;
         start = b;
     }
-    output.write_all(&xml.as_bytes()[start..layout.end])?;
+    io::copy(
+        &mut (&mut xml).take((layout.end - start) as u64),
+        &mut output,
+    )?;
     io::copy(&mut binaries, &mut output)?;
-    output.write_all(&xml.as_bytes()[layout.end..])?;
+    io::copy(&mut xml, &mut output)?;
     output.flush()?;
+    drop(output);
+    drop(xml);
+    staged.persist(raw)?;
+    Ok(())
+}
+
+#[test]
+fn layout_ignores_unrelated_image_attributes() -> Result<()> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(br##"<FictionBook><body><image alt="A &amp; B & C &mdash;" href="#test"/></body><binary title="&mdash;" id="other">AAAA</binary></FictionBook>"##)?;
+    file.rewind()?;
+    let result = layout(&file).unwrap();
+    assert!(result.images.contains("test"));
+    assert!(result.binaries.contains("other"));
+    Ok(())
+}
+
+#[test]
+fn layout_skips_only_malformed_image_references() -> Result<()> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(
+        br##"<FictionBook>
+        <description><title-info><coverpage>
+            <image l:href="#bad&cover"/><image l:href="#a&amp;b"/>
+        </coverpage></title-info></description>
+        <body><image href="#next"/></body>
+        <binary id="bad&id">AAAA</binary><binary id="a&amp;b">BBBB</binary>
+    </FictionBook>"##,
+    )?;
+    file.rewind()?;
+    let result = layout(&file).unwrap();
+    assert_eq!(result.cover.as_deref(), Some("a&b"));
+    assert_eq!(result.images, BTreeSet::from(["a&b".into(), "next".into()]));
+    assert_eq!(result.binaries, BTreeSet::from(["a&b".into()]));
     Ok(())
 }

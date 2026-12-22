@@ -12,6 +12,12 @@ assert.deepStrictEqual(plan.keep, ['latest', 'dev', 'lite', '1.7.8', '1.7.2-lite
     '1.7.9-rc.11', '1.7.9-rc.11-silero', '1.7.9-rc.12', '1.7.9-rc.12-silero', 'custom-rc.1']);
 assert.deepStrictEqual(cleanupPlan([{name: '1.7.9-rc.1'}]).remove, []);
 assert.throws(() => cleanupPlan([{name: '1.7.9-rc.12-silero'}, {name: '1.7.9-rc.11'}]), /Main image missing/);
+const cancelled = [{name: '2.0.6-rc.13-silero'}, {name: '2.0.6-rc.14'}, {name: '2.0.6-rc.14-silero'}];
+assert.deepStrictEqual(cleanupPlan(cancelled).remove, []);
+const rollback = [...cancelled, {name: '2.0.6-rc.12'}, {name: '2.0.6-rc.12-silero'}, {name: '2.0.6-rc.11'}];
+assert.deepStrictEqual(cleanupPlan(rollback).remove, ['2.0.6-rc.13-silero', '2.0.6-rc.11']);
+assert.throws(() => cleanupPlan([...rollback, {name: '2.0.6-rc.15-silero'}]), /Main image missing/);
+assert.deepStrictEqual(cleanupPlan(rollback, {oldRc: false}).remove, []);
 const next = cleanupPlan([...tags, {name: '1.8.0-rc.1'}, {name: '1.8.0-rc.1-silero'}]);
 assert(next.keep.includes('1.7.9-rc.12-silero'));
 assert(next.keep.includes('1.8.0-rc.1'));

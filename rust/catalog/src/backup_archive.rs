@@ -534,7 +534,11 @@ fn inspect_zip<R: Read + Seek>(mut source: R, limit: u64) -> Result<(ZipArchive<
     if zip.len() != expected.entries || zip.central_directory_start() != expected.offset {
         return Err(ENTRY_COUNT.into());
     }
-    validate_names(zip.file_names())?;
+    let names = zip
+        .file_names()
+        .collect::<zip::result::ZipResult<Vec<_>>>()
+        .map_err(|_| INVALID_ZIP)?;
+    validate_names(names.iter().map(|name| name.as_ref()))?;
     if zip.index_for_name("backup-info.json").is_none()
         || (zip.index_for_name("config.json").is_none()
             && zip.index_for_name("reading-lists.json").is_none())
@@ -552,7 +556,7 @@ fn inspect_zip<R: Read + Seek>(mut source: R, limit: u64) -> Result<(ZipArchive<
         let size = file.size();
         remaining = remaining.checked_sub(size).ok_or(EXPANDED)?;
         files.push(Entry {
-            name: file.name().to_owned(),
+            name: file.name().map_err(|_| INVALID_ZIP)?.into_owned(),
             size,
         });
     }

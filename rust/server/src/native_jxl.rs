@@ -11,6 +11,26 @@ use jxl::api::{
 
 const MAX_PIXELS: usize = 32 * 1024 * 1024;
 
+// Each image is released before decoding the next. Bound disk usage for
+// the whole batch to the same amount as for one standalone illustration.
+pub(crate) fn batch(directory: &Path, count: usize, mut remaining: usize) -> Result<()> {
+    if count > inpx_catalog::legacy_library_files::JXL_BATCH_COUNT {
+        return Err("invalid JPEG XL batch size".into());
+    }
+    for i in 0..count {
+        let output = directory.join(format!("{i}.png"));
+        decode(
+            File::open(directory.join(format!("{i}.jxl")))?,
+            &output,
+            remaining,
+        )?;
+        remaining = remaining
+            .checked_sub(output.metadata()?.len() as usize)
+            .ok_or(io::Error::from(io::ErrorKind::FileTooLarge))?;
+    }
+    Ok(())
+}
+
 // The parent enforces the deadline and keeps native and fallback work in the same image slot.
 pub(crate) fn worker(input: &Path, output: &Path, limit: usize) -> Result<()> {
     let result = decode(File::open(input)?, output, limit);

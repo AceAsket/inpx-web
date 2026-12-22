@@ -16,7 +16,10 @@
                     <button type="button" :aria-label="`Ниже: ${row.title}`" :disabled="saving || index === rows.length - 1" @click="move(index, index + 1)"><q-icon name="la la-arrow-down" /></button>
                 </li>
             </ol>
-            <q-btn v-if="canPin" flat dense no-caps label="Закрепить личные полки" @click="emit('lists')" />
+            <div class="shelf-settings__extra-actions">
+                <q-btn v-if="canPin" flat dense no-caps label="Закрепить личные полки" @click="emit('lists')" />
+                <q-btn flat dense no-caps icon="la la-undo" label="Сбросить по умолчанию" :disable="saving" @click="resetDefault" />
+            </div>
             <p v-if="error" role="alert">{{ error }}</p>
         </div>
         <template #footer><q-btn flat no-caps label="Отмена" :disable="saving" @click="emit('close')" /><q-btn unelevated no-caps color="primary" label="Сохранить" :loading="saving" @click="save" /></template>
@@ -41,6 +44,9 @@ function update(next) {
 }
 function toggle(id) {
     update(rows.value.map(row => row.id === id ? {...row, hidden: !row.hidden} : row));
+}
+function resetDefault() {
+    draft.value = [];
 }
 function move(from, to) {
     if (from === to) return;
@@ -114,4 +120,5 @@ async function save() {
 .shelf-settings li button {background: transparent; border: 0; border-radius: 8px; color: var(--app-text); cursor: pointer; width: 38px; height: 38px; font-size: 19px;}
 .shelf-settings li button:disabled {opacity: .28; cursor: default;}
 .shelf-settings li button:enabled:hover {background: var(--app-surface-2);}
+.shelf-settings__extra-actions {display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;}
 </style>

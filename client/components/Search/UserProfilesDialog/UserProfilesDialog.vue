@@ -507,7 +507,7 @@ const componentOptions = {
         modelValue(newValue) {
             this.dialogVisible = newValue;
             if (newValue)
-                this.loadProfiles();// no await
+                this.loadProfiles({tab: this.initialTab});
         },
         dialogVisible(newValue) {
             this.$emit('update:modelValue', newValue);
@@ -524,6 +524,7 @@ class UserProfilesDialog {
     _options = componentOptions;
     _props = {
         modelValue: Boolean,
+        initialTab: String,
     };
 
     dialogVisible = false;
@@ -574,7 +575,7 @@ class UserProfilesDialog {
     mounted() {
         if (this.modelValue) {
             this.dialogVisible = true;
-            this.loadProfiles();
+            this.loadProfiles({tab: this.initialTab});
         }
     }
 
@@ -782,8 +783,7 @@ class UserProfilesDialog {
         };
     }
 
-    async loadProfiles(options = {}) {
-        const preserveState = (options && options.preserveState === true);
+    async loadProfiles({preserveState = false, tab = 'reading'} = {}) {
         await this.refreshConfig();
         const sourceProfiles = (this.canViewAllProfiles
             ? (this.config.userProfiles || [])
@@ -805,7 +805,7 @@ class UserProfilesDialog {
             genreFilter: profileGenreFilter.normalizeFilter(item.genreFilter, {isAdmin: !!item.isAdmin}),
         }));
         if (!preserveState) {
-            this.currentProfileTab = 'reading';
+            this.currentProfileTab = tab;
         }
         this.newProfilePasswordVisible = false;
         this.syncEditableProfile();

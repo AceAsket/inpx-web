@@ -686,6 +686,16 @@ function getAuthorArchiveEntryHash(entryName = '') {
 //singleton
 let instance = null;
 
+function opdsFlags(patch) {
+    const flags = {};
+    for (const key of ['listAnnotations', 'pageEntries']) {
+        if (!utils.hasProp(patch, key)) continue;
+        if (typeof patch[key] !== 'boolean') throw new Error('opds.' + key + ': true или false');
+        flags[key] = patch[key];
+    }
+    return flags;
+}
+
 class WebWorker {
     constructor(config, readingListStore, options = {}) {
         if (!instance) {
@@ -1037,8 +1047,10 @@ class WebWorker {
                 await this.closeDb();
                 if (!controller.signal.aborted) await this.loadOrCreateDb(true, 0, controller.signal);
             }
+            this.indexFailureAt = null;
         })().catch(error => {
             if (!controller.signal.aborted) {
+                this.indexFailureAt = new Date().toISOString();
                 log(LM_ERR, `Index update failed: ${error.message}`);
                 if (!this.db) asyncExit.exit(1);
             }
@@ -2841,9 +2853,14 @@ class WebWorker {
                 continue;
 
             seenBookUids.add(nextBook._uid);
+            const seriesTotal = books.length;
+            const seriesRead = books.filter((book) => book && book._uid && readBookUids.has(book._uid)).length;
             const updatedLabel = this.formatPersonalDiscoveryDate(state.updatedAt);
+            const progressPrefix = seriesTotal > 0 ? `\u041f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u043e ${seriesRead} \u0438\u0437 ${seriesTotal} \u00b7 ` : '';
             items.push(Object.assign({}, nextBook, {
-                discoveryReason: `\u0421\u043b\u0435\u0434\u0443\u044e\u0449\u0438\u0439 \u0442\u043e\u043c \u043f\u043e\u0441\u043b\u0435 \u00ab${state.lastTitle || '\u043f\u0440\u0435\u0434\u044b\u0434\u0443\u0449\u0435\u0439 \u043a\u043d\u0438\u0433\u0438'}\u00bb${updatedLabel ? ` \u00b7 \u0421\u0435\u0440\u0438\u044f \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0430 ${updatedLabel}` : ''}`,
+                seriesRead,
+                seriesTotal,
+                discoveryReason: `${progressPrefix}\u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0438\u0439 \u043f\u043e\u0441\u043b\u0435 \u00ab${state.lastTitle || '\u043f\u0440\u0435\u0434\u044b\u0434\u0443\u0449\u0435\u0439 \u043a\u043d\u0438\u0433\u0438'}\u00bb${updatedLabel ? ` \u00b7 \u0421\u0435\u0440\u0438\u044f \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0430 ${updatedLabel}` : ''}`,
                 discoveryRead: false,
             }));
 
@@ -3607,13 +3624,17 @@ class WebWorker {
         const limit = Math.max(1, Math.min(500, Number(options.limit || 200) || 200));
         const offset = Math.max(0, Math.trunc(Number(options.offset) || 0));
 
+        const profileGenreFilter = require('../../shared/ProfileGenreFilter');
+        const restriction = profileGenreFilter.normalizeFilter(user?.genreFilter, {isAdmin: !!user?.isAdmin});
+        const filterActive = profileGenreFilter.isActive(restriction);
+
         const counters = {
             all: 0,
             reading: 0,
             read: 0,
             hidden: 0,
         };
-        const rows = Object.entries(progressMap)
+        const rawRows = Object.entries(progressMap)
             .map(([bookUid, progress]) => {
                 bookUid = String(bookUid || '').trim();
                 if (!bookUid || (progress && progress.relinkedTo))
@@ -3622,34 +3643,42 @@ class WebWorker {
                 const percent = Math.max(0, Math.min(1, Number(normalizedProgress.percent || 0) || 0));
                 const hidden = normalizedProgress.hidden === true;
                 const rowState = hidden ? 'hidden' : (percent >= READ_PERCENT ? 'read' : 'reading');
-                counters.all++;
-                counters[rowState]++;
                 return {
                     bookUid,
                     progress: Object.assign(normalizedProgress, {percent, hidden}),
                     state: rowState,
                 };
             })
-            .filter(item => item && (item.state === state ||
-                (state === 'all' && (options.excludeHidden !== true || item.state !== 'hidden'))));
+            .filter(Boolean);
 
         const items = [];
-        for (const item of rows) {
+        for (const item of rawRows) {
             const book = await this.getBookRecordByUid(item.bookUid);
+            if (filterActive && (!book || !profileGenreFilter.allowsBook(restriction, book)))
+                continue;
+            counters.all++;
+            counters[item.state]++;
+            if (!(item.state === state || (state === 'all' && (options.excludeHidden !== true || item.state !== 'hidden'))))
+                continue;
+            const unavailable = !book;
             const metadata = book || {};
+            const savedTitle = String(item.progress.bookTitle || '').trim();
+            const savedAuthor = String(item.progress.bookAuthor || '').trim();
+            const savedSeries = String(item.progress.bookSeries || '').trim();
+            const savedExt = String(item.progress.bookExt || '').trim();
 
             const resultItem = {
                 bookUid: item.bookUid,
-                title: metadata.title || (book ? 'Без названия' : 'Книга недоступна'),
-                author: metadata.author || '',
-                series: metadata.series || '',
+                title: unavailable ? (savedTitle || 'Книга недоступна') : (metadata.title || 'Без названия'),
+                author: unavailable ? savedAuthor : (metadata.author || ''),
+                series: unavailable ? savedSeries : (metadata.series || ''),
                 serno: metadata.serno || '',
-                ext: metadata.ext || '',
+                ext: unavailable ? savedExt : (metadata.ext || ''),
                 librate: metadata.librate || 0,
                 del: metadata.del || 0,
                 genre: metadata.genre || '',
                 publishedYear: previewMetadata.year(metadata.publishedYear) || previewMetadata.year(metadata.year),
-                unavailable: !book,
+                unavailable,
                 percent: item.progress.percent,
                 hidden: item.progress.hidden === true,
                 state: item.state,
@@ -3834,6 +3863,34 @@ class WebWorker {
         return user;
     }
 
+    async profileNotifications(request) {
+        const authorize = () => this.personalLibraryUser(request.userId, request.profileAccessToken);
+        const user = await authorize();
+        const signals = [];
+        if (user.isAdmin) {
+            await this.requireAdmin(user.id,request.profileAccessToken);
+            const version = this.config.latestVersion;
+            if (version && compareReleaseVersions(version,this.config.version)>0)
+                signals.push({id:'update:'+version,kind:'update',title:'Доступна версия '+version});
+            const policy = await this.backupVault?.policy();
+            if (policy?.lastError) signals.push({id:'backup:'+(policy.lastScheduledAt||''),kind:'backup',title:'Не удалось создать резервную копию по расписанию',body:'Проверьте хранилище и настройки резервного копирования.'});
+            if (this.indexFailureAt) signals.push({id:'index:'+this.indexFailureAt,kind:'index',title:'Не удалось обновить индекс каталога',body:'Проверьте журнал индексации.'});
+            const bot = this.telegramBot?.status();
+            if (bot?.enabled && bot.error) signals.push({id:'integration:telegram',kind:'integration',title:'Telegram-бот сообщает об ошибке',body:'Проверьте подключение в настройках интеграций.'});
+            this.notificationStorageCheck ||= require('./DataStorageWarning').detect(this.config.dataDir);
+            const storage = await this.notificationStorageCheck;
+            if (storage) signals.push({id:'storage:'+storage.filesystem,kind:'storage',title:'Проверьте хранилище профилей',body:storage.reason});
+        }
+        const reply = await this.readingListStore.notifications(user.id,request,signals,authorize);
+        await authorize();
+        return reply;
+    }
+
+    async recordNotification(owner,event) {
+        try {await this.readingListStore.recordNotification(owner,event);}
+        catch {log(LM_WARN,'Не удалось сохранить уведомление профиля');}
+    }
+
     async libraryFollowAction(userId, token, operation, payload = {}) {
         const user = await this.personalLibraryUser(userId,token);
         this.checkMyState();
@@ -3895,6 +3952,7 @@ class WebWorker {
                 opdsAuthEnabled: user.opdsAuthEnabled === true,
                 genreFilter: require('../../shared/ProfileGenreFilter').normalizeFilter(user.genreFilter, {isAdmin: !!user.isAdmin}),
                 overviewShelfLayout: profileAuthorized ? user.overviewShelfLayout || [] : [],
+                uiPreferences: profileAuthorized ? user.uiPreferences || {} : null,
                 readerPreferences: (profileAuthorized ? this.readingListStore.normalizeReaderPreferences(user.readerPreferences) : null),
                 currentReading: readingSummary.items,
                 currentReadingCount: readingSummary.count,
@@ -4300,6 +4358,14 @@ class WebWorker {
         return await this.readingListStore.getReaderState(userId, bookUid);
     }
 
+    async updateUiPreferences(userId, token, patch, initialize) {
+        this.checkMyState();
+        return withFileTransaction(this.readingListStore.file, async() => {
+            const user = await this.personalLibraryUser(userId, token);
+            return {uiPreferences: await this.readingListStore.updateUiPreferences(user.id, patch, initialize)};
+        });
+    }
+
     async updateReaderPreferences(userId = '', patch = {}) {
         this.checkMyState();
         const preferences = await this.readingListStore.updateReaderPreferences(userId, patch);
@@ -4362,6 +4428,9 @@ class WebWorker {
         const hasPassword = !!String(opds.password || '').trim();
         return {
             enabled: opds.enabled !== false,
+            listAnnotations: opds.listAnnotations !== false,
+            pageEntries: opds.pageEntries === true,
+            listAnnotationsTimeoutMs: previewMetadata.listTimeoutMs(opds.listAnnotationsTimeoutMs),
             root: String(opds.root || '/opds'),
             user: String(opds.user || ''),
             password: hasPassword ? '__KEEP__' : '',
@@ -4594,13 +4663,20 @@ class WebWorker {
                 authors:{bytes:this.authorInfoCache?.bytes || 0, entries:this.authorInfoCache?.size || 0}}};
     }
 
-    async setAdminResourceProfile(userId, profileAccessToken, profile) {
+    async setAdminResourceProfile(userId, profileAccessToken, profile, limits) {
         await this.requireAdmin(userId, profileAccessToken);
         if (profile !== null && (typeof profile !== 'string' || !profile))
             throw new Error('Выберите профиль сервера');
         return withFileTransaction(this.config.configFile, async() => {
-            const settings = require('./ResourcePolicy').resolve(process.env, undefined, profile);
-            await this.saveRuntimeConfigPatch({resourceProfile: profile});
+            const policy = require('./ResourcePolicy');
+            const patch = {resourceProfile:profile};
+            if (limits !== undefined) {
+                if (profile !== 'custom') throw new Error('Лимиты можно сохранить только для своего режима');
+                patch.resourceCustomLimits = policy.validateCustomLimits(limits, resourceRuntime.settings.hardMax);
+            }
+            const settings = policy.resolve(process.env, undefined, profile, this.config.resourceProfileDefault,
+                patch.resourceCustomLimits ?? this.config.resourceCustomLimits);
+            await this.saveRuntimeConfigPatch(patch);
             resourceRuntime.configure(settings);
             imageRuntime.drain();
             reviewRuntime.drain();
@@ -5039,6 +5115,9 @@ class WebWorker {
 
         if (utils.hasProp(patch, 'enabled'))
             normalized.enabled = (patch.enabled !== false);
+        Object.assign(normalized, opdsFlags(patch));
+        if (utils.hasProp(patch, 'listAnnotationsTimeoutMs'))
+            normalized.listAnnotationsTimeoutMs = previewMetadata.requireListTimeoutMs(patch.listAnnotationsTimeoutMs);
         if (utils.hasProp(patch, 'root')) {
             let root = String(patch.root || '/opds').trim() || '/opds';
             if (!root.startsWith('/'))
@@ -5238,7 +5317,9 @@ class WebWorker {
 
         if (patch.opds && typeof patch.opds === 'object') {
             const currentOpds = this.config.opds || {};
-            const opds = Object.assign({}, currentOpds, patch.opds);
+            const opds = Object.assign({}, currentOpds, patch.opds, opdsFlags(patch.opds));
+            if (utils.hasProp(patch.opds, 'listAnnotationsTimeoutMs'))
+                opds.listAnnotationsTimeoutMs = previewMetadata.requireListTimeoutMs(patch.opds.listAnnotationsTimeoutMs);
             if (utils.hasProp(opds, 'passwordSet'))
                 delete opds.passwordSet;
             if (!utils.hasProp(patch.opds, 'password'))
@@ -5455,14 +5536,25 @@ class WebWorker {
         if (await this.getBookRecordByUid(bookUid))
             throw new Error('Исходная книга доступна. Перенос не требуется');
         const replacement = await this.getBookRecordByUid(replacementBookUid);
-        if (!replacement || String(replacement.ext || '').toLowerCase() !== 'fb2')
-            throw new Error('Выберите доступную книгу в формате FB2');
-        return await this.readingListStore.relinkReaderBook(userId, bookUid, replacementBookUid, baseRevision);
+        const ext = String(replacement?.ext || '').toLowerCase();
+        if (!replacement || (ext !== 'fb2' && ext !== 'epub'))
+            throw new Error('Выберите доступную книгу в формате FB2 или EPUB');
+        return await this.readingListStore.relinkReaderBook(userId, bookUid, replacementBookUid, baseRevision, replacement);
     }
 
     async updateReaderProgress(userId = '', bookUid = '', patch = {}) {
         this.checkMyState();
-        const progress = await this.readingListStore.updateReaderProgress(userId, bookUid, patch);
+        let nextPatch = patch || {};
+        if (bookUid && (!nextPatch.bookTitle || !nextPatch.bookExt)) {
+            const book = await this.getBookRecordByUid(bookUid).catch(() => null);
+            if (book) {
+                nextPatch = Object.assign(
+                    this.readingListStore.bookMetaSnapshot(book),
+                    nextPatch
+                );
+            }
+        }
+        const progress = await this.readingListStore.updateReaderProgress(userId, bookUid, nextPatch);
         return {progress};
     }
 
@@ -5479,6 +5571,12 @@ class WebWorker {
     async addReaderBookmark(userId = '', bookUid = '', bookmark = {}) {
         this.checkMyState();
         const bookmarks = await this.readingListStore.addReaderBookmark(userId, bookUid, bookmark);
+        return {bookmarks};
+    }
+
+    async updateReaderBookmark(userId = '', bookUid = '', bookmarkId = '', bookmark = {}) {
+        this.checkMyState();
+        const bookmarks = await this.readingListStore.updateReaderBookmark(userId, bookUid, bookmarkId, bookmark);
         return {bookmarks};
     }
 
@@ -5581,15 +5679,39 @@ class WebWorker {
         const books = [];
         for (let offset = 0; offset < listEntries.length; offset += 500) {
             const chunk = listEntries.slice(offset, offset + 500);
-            const read = new Map(chunk.map(entry => [entry.bookUid, !!entry.read]));
             const uids = chunk.map(entry => entry.bookUid);
             const rows = this.db.booksByUids ? await this.db.booksByUids(uids)
                 : await this.db.select({table:'book',where:`@@hash('_uid', ${this.db.esc(uids)})`});
-            for (const book of rows) {
-                book._readingListRead = read.get(book._uid);
-                const progress = progressByBook[book._uid];
-                book._readerProgress = progress ? {percent: progress.percent, started: !!progress.updatedAt} : null;
-                books.push(book);
+            const byUid = new Map(rows.map(book => [book._uid, book]));
+            for (const entry of chunk) {
+                const progress = progressByBook[entry.bookUid];
+                const found = byUid.get(entry.bookUid);
+                if (found) {
+                    found._readingListRead = !!entry.read;
+                    found._readerProgress = progress ? {percent: progress.percent, started: !!progress.updatedAt} : null;
+                    books.push(found);
+                } else {
+                    const savedTitle = String(entry.bookTitle || progress?.bookTitle || '').trim();
+                    const savedAuthor = String(entry.bookAuthor || progress?.bookAuthor || '').trim();
+                    const savedSeries = String(entry.bookSeries || progress?.bookSeries || '').trim();
+                    const savedExt = String(entry.bookExt || progress?.bookExt || '').trim();
+                    books.push({
+                        _uid: entry.bookUid,
+                        title: savedTitle || 'Книга недоступна',
+                        author: savedAuthor,
+                        series: savedSeries,
+                        ext: savedExt,
+                        unavailable: true,
+                        _readingListRead: !!entry.read,
+                        _readerProgress: progress ? {percent: progress.percent, started: !!progress.updatedAt} : null,
+                        ...(progress ? {
+                            percent: Number(progress.percent) || 0,
+                            revision: Number(progress.revision) || 0,
+                            hidden: progress.hidden === true,
+                            textSnippet: String(progress.textSnippet || '').trim().slice(0, 240),
+                        } : {}),
+                    });
+                }
             }
         }
 
@@ -5670,11 +5792,14 @@ class WebWorker {
     async updateReadingListBook(userId = '', listId, bookUid, enabled) {
         this.checkMyState();
 
-        const book = await this.getBookRecordByUid(bookUid);
-        if (!book)
-            throw new Error('404 Файл не найден');
+        let book = null;
+        if (enabled) {
+            book = await this.getBookRecordByUid(bookUid);
+            if (!book)
+                throw new Error('404 Файл не найден');
+        }
 
-        const item = await this.readingListStore.setBookMembership(userId, listId, bookUid, enabled);
+        const item = await this.readingListStore.setBookMembership(userId, listId, bookUid, enabled, book);
         return {
             list: this.readingListStore.listStats(item),
             bookUid,
@@ -7851,6 +7976,62 @@ class WebWorker {
 
             await utils.sleep(inpxCheckInterval*60*1000);
         }
+    }
+
+    getShareLinksStore() {
+        if (!this.shareLinksStore) {
+            const ShareLinksStore = require('./ShareLinksStore');
+            this.shareLinksStore = new ShareLinksStore(this.config.dataDir);
+        }
+        return this.shareLinksStore;
+    }
+
+    async listShareLinks(userId, token, includeAll = false) {
+        const user = await this.personalLibraryUser(userId, token);
+        const links = await this.getShareLinksStore().list(
+            user.id,
+            !!user.isAdmin,
+            !!user.isAdmin && includeAll === true,
+            this.config.rootPathStatic || ''
+        );
+        return {links};
+    }
+
+    async createShareLink(userId, token, payload = {}, restriction = null) {
+        const user = await this.personalLibraryUser(userId, token);
+        this.checkMyState();
+        const kind = String(payload.kind || 'book').trim();
+        const targetId = String(payload.targetId || '').trim();
+        let defaultTitle = '';
+        if (kind === 'book') {
+            const book = await this.getBookRecordByUid(targetId);
+            if (!book) throw new Error('Книга не найдена в каталоге');
+            if (restriction && !profileGenreFilter.allowsBook(restriction, book)) {
+                throw new Error(profileGenreFilter.RESTRICTED_BOOK_ERROR);
+            }
+            defaultTitle = String(book.title || 'Книга').trim();
+        } else if (kind === 'shelf') {
+            const detail = await this.getReadingList(user.id, targetId);
+            defaultTitle = String(detail.list?.name || 'Полка').trim();
+        } else {
+            throw new Error('Укажите тип ссылки: book или shelf');
+        }
+        const link = await this.getShareLinksStore().create({
+            ownerId: user.id,
+            kind,
+            targetId,
+            title: String(payload.title || '').trim() || defaultTitle,
+            ttlHours: payload.ttlHours,
+            maxDownloads: payload.maxDownloads,
+            prefix: this.config.rootPathStatic || '',
+        });
+        return {link};
+    }
+
+    async revokeShareLink(userId, token, linkId = '') {
+        const user = await this.personalLibraryUser(userId, token);
+        const revoked = await this.getShareLinksStore().revoke(user.id, !!user.isAdmin, linkId);
+        return {revoked, linkId: String(linkId || '').trim()};
     }
 
     async periodicCheckNewRelease() {

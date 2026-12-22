@@ -40,8 +40,12 @@ function phraseInScrollViewport(phrase) {
         const zip = new (require('yazl').ZipFile)();
         const archive = fs.createWriteStream(path.join(library, 'smoke.zip'));
         const archived = require('stream/promises').pipeline(zip.outputStream, archive);
-        zip.addBuffer(Buffer.from('<FictionBook><description><title-info><book-title>Книга KOSync</book-title></title-info></description>' +
-            '<body><section><p>Текст книги для синхронизации KOReader.</p><p>Второй абзац книги для синхронизации.</p></section></body></FictionBook>'), '1.fb2');
+        // The OPDS 2 check below also downloads the cover of this replacement FB2.
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+        zip.addBuffer(Buffer.from('<FictionBook xmlns:l="http://www.w3.org/1999/xlink"><description><title-info>' +
+            '<book-title>Книга KOSync</book-title><coverpage><image l:href="#cover"/></coverpage></title-info></description>' +
+            '<body><section><p>Текст книги для синхронизации KOReader.</p><p>Второй абзац книги для синхронизации.</p></section></body>' +
+            '<binary id="cover" content-type="image/png">' + png + '</binary></FictionBook>'), '1.fb2');
         zip.end(); await archived;
         const dataDir = path.join(directory, 'data');
         await fs.copy(path.resolve('dist/tmp/public'), path.join(dataDir, 'public'));

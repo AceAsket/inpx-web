@@ -4,22 +4,21 @@ use std::sync::Mutex;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use once_cell::sync::OnceCell;
-use redb::{
-    Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
-};
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::book_maps::BookIds;
-use crate::index::{check_generation, publish_with_cache};
+use crate::index::{ReadDatabase, check_generation, publish_with_cache};
 use crate::jemba_identity::BookRows;
 use crate::lookup_discovery::{BrowseFilter, BrowseResult, BrowseResults, SelectedBooks};
 use crate::lookup_order::{
-    LabelOrder, NameRunDirectory, NameSelection, SuggestionWindows, load_order,
+    LabelOrder, Labels, NameRunDirectory, NameSelection, SuggestionWindows, load_order,
 };
 
 const POSTINGS: TableDefinition<(u8, u32), &[u8]> = TableDefinition::new("lookup_v1");
 const LABEL_ORDER: TableDefinition<u8, &[u8]> = TableDefinition::new("lookup_label_order_v1");
+const LABEL_ORDER_BIN: TableDefinition<u8, &[u8]> = TableDefinition::new("lookup_label_order_v2");
 const LABEL_DELETIONS: TableDefinition<(u8, u32), u32> =
     TableDefinition::new("lookup_deleted_count_v1");
 
@@ -61,11 +60,12 @@ pub fn seal_lookup(path: &Path, generation: &str) -> Result<usize> {
     let tx = database.begin_write()?;
     let mut count = 0;
     {
-        let mut orders = tx.open_table(LABEL_ORDER)?;
+        let mut orders = tx.open_table(LABEL_ORDER_BIN)?;
         for table in Table::ALL {
             if let Ok(order) = load_order(&parent.join(table.name())) {
-                let data = serde_json::to_vec(&order)?;
-                orders.insert(table.key(0).0, data.as_slice())?;
+                let len = order.encode_binary_len()?;
+                let mut slot = orders.insert_reserve(table.key(0).0, len)?;
+                order.encode_binary(&mut slot.as_mut())?;
                 count += 1;
             }
         }
@@ -101,6 +101,18 @@ pub fn build_lookup(
     build_lookup_with_cache(path, generation, expected, book_maps, false, rows)
 }
 
+fn write_label_order(
+    orders: &mut redb::Table<'_, u8, &'static [u8]>,
+    table: u8,
+    labels: Labels,
+) -> Result<()> {
+    let order = LabelOrder::sorted(labels)?;
+    let len = order.encode_binary_len()?;
+    let mut slot = orders.insert_reserve(table, len)?;
+    order.encode_binary(&mut slot.as_mut())?;
+    Ok(())
+}
+
 pub fn build_lookup_with_cache(
     path: &Path,
     generation: &str,
@@ -112,8 +124,12 @@ pub fn build_lookup_with_cache(
     publish_with_cache(path, generation, low_memory, |transaction| {
         let mut data = transaction.open_table(POSTINGS)?;
         let mut deletions = transaction.open_table(LABEL_DELETIONS)?;
+        let mut orders = transaction.open_table(LABEL_ORDER_BIN)?;
         let mut maps: Option<[BookIds; 3]> = book_maps.then(Default::default);
-        let mut labels: [Vec<(u32, String)>; 4] = Default::default();
+        let mut labels: [Labels; 4] = Default::default();
+        let mut flushed = [false; 4];
+        let mut active_table: Option<u8> = None;
+        let mut had_labels = false;
         let mut count = 0;
         let mut bytes = Vec::new();
         for row in rows {
@@ -122,15 +138,34 @@ pub fn build_lookup_with_cache(
             if row.value.is_some() && row.omit_from_book_map {
                 continue;
             }
+            let key = row.table.key(row.id);
+            if let Some(prev) = active_table
+                && prev != key.0
+                && !flushed[prev as usize]
+                && !labels[prev as usize].is_empty()
+            {
+                let finished = std::mem::take(&mut labels[prev as usize]);
+                write_label_order(&mut orders, prev, finished)?;
+                flushed[prev as usize] = true;
+            }
+            active_table = Some(key.0);
             bytes.clear();
             bytes.extend_from_slice(&row.count.to_le_bytes());
             bytes.extend_from_slice(&u32::try_from(row.name.len())?.to_le_bytes());
             bytes.extend_from_slice(row.name.as_bytes());
-            let key = row.table.key(row.id);
             if let Some(value) = row.value
                 && !row.omit_from_book_map
             {
-                labels[key.0 as usize].push((row.id, value));
+                if flushed[key.0 as usize] {
+                    // Interleaved input from an external caller: reload into memory.
+                    if let Some(existing) = orders.get(key.0)? {
+                        let order = LabelOrder::decode_binary(existing.value())?;
+                        labels[key.0 as usize] = order.into_labels();
+                    }
+                    flushed[key.0 as usize] = false;
+                }
+                labels[key.0 as usize].push(row.id, &value)?;
+                had_labels = true;
             }
             if let Some(deleted) = row.deleted {
                 deletions.insert(key, deleted)?;
@@ -153,20 +188,18 @@ pub fn build_lookup_with_cache(
                 format!("incomplete lookup: expected {expected} rows, read {count}").into(),
             );
         }
-        let mut orders = transaction.open_table(LABEL_ORDER)?;
-        let ordered = expected == 0 || labels.iter().any(|labels| !labels.is_empty());
-        for (table, labels) in labels.into_iter().enumerate() {
-            if ordered {
-                let data = serde_json::to_vec(&LabelOrder::sorted(labels))?;
-                orders.insert(table as u8, data.as_slice())?;
-            }
-        }
         if let Some(maps) = maps {
-            for (map, name) in maps
-                .iter()
-                .zip(["author_id.map", "series_id.map", "title_id.map"])
+            for (map, name) in
+                maps.into_iter()
+                    .zip(["author_id.map", "series_id.map", "title_id.map"])
             {
                 map.save(&path.with_file_name(name))?;
+            }
+        }
+        let ordered = expected == 0 || had_labels;
+        for (table, table_labels) in labels.into_iter().enumerate() {
+            if ordered && !flushed[table] {
+                write_label_order(&mut orders, table as u8, table_labels)?;
             }
         }
         Ok(count)
@@ -363,14 +396,31 @@ struct OldNameCount {
     deleted: u32,
 }
 
+enum NameScan<'a> {
+    InOrder(Option<&'a str>),
+    Candidates(&'a [&'a str]),
+}
+
 pub struct LookupIndex {
-    db: ReadOnlyDatabase,
+    db: ReadDatabase,
     directory: PathBuf,
     old_counts: Mutex<HashMap<Table, HashMap<u32, u32>>>,
     orders: [OnceCell<Option<LabelOrder>>; Table::ALL.len()],
 }
 
 impl LookupIndex {
+    pub(crate) fn trim_read_cache(&mut self) {
+        self.db.trim();
+    }
+
+    pub(crate) fn release_idle_views(&mut self, close: bool) {
+        self.orders = Default::default();
+        self.old_counts = Mutex::default();
+        if close {
+            self.db.release();
+        }
+    }
+
     pub(crate) fn browser_label(
         &self,
         generation: &str,
@@ -386,10 +436,16 @@ impl LookupIndex {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_cache(path, 32 * 1024 * 1024)
+    }
+
+    pub(crate) fn read_cache_bytes(&self) -> usize {
+        self.db.cache_bytes()
+    }
+
+    pub(crate) fn open_with_cache(path: &Path, cache_bytes: usize) -> Result<Self> {
         Ok(Self {
-            db: Database::builder()
-                .set_cache_size(32 * 1024 * 1024)
-                .open_read_only(path)?,
+            db: ReadDatabase::open(path, cache_bytes)?,
             directory: path.parent().unwrap_or_else(|| Path::new(".")).into(),
             old_counts: Mutex::default(),
             orders: Default::default(),
@@ -404,13 +460,24 @@ impl LookupIndex {
     ) -> Result<T> {
         let key = table.key(0).0;
         let order = self.orders[key as usize].get_or_try_init(|| -> Result<_> {
-            let persisted = match transaction.open_table(LABEL_ORDER) {
+            let persisted = match transaction.open_table(LABEL_ORDER_BIN) {
                 Ok(data) => data
                     .get(key)?
-                    .map(|row| serde_json::from_slice(row.value()))
+                    .map(|row| LabelOrder::decode_binary(row.value()))
                     .transpose()?,
                 Err(redb::TableError::TableDoesNotExist(_)) => None,
                 Err(error) => return Err(error.into()),
+            };
+            let persisted = match persisted {
+                Some(order) => Some(order),
+                None => match transaction.open_table(LABEL_ORDER) {
+                    Ok(data) => data
+                        .get(key)?
+                        .map(|row| serde_json::from_slice(row.value()))
+                        .transpose()?,
+                    Err(redb::TableError::TableDoesNotExist(_)) => None,
+                    Err(error) => return Err(error.into()),
+                },
             };
             Ok(persisted.or_else(|| load_order(&self.directory.join(table.name())).ok()))
         })?;
@@ -464,10 +531,11 @@ impl LookupIndex {
         &self,
         generation: &str,
         table: Table,
+        prefix: Option<&str>,
         matches: impl Fn(&str) -> bool,
         visit: impl FnMut(u32, &str, &str, u32, &[[u8; 4]]) -> Result<()>,
     ) -> Result<()> {
-        self.visit_name_candidates(generation, table, &[], matches, visit)
+        self.visit_labels(generation, table, NameScan::InOrder(prefix), matches, visit)
     }
 
     pub(crate) fn browser_candidates(
@@ -517,6 +585,23 @@ impl LookupIndex {
         table: Table,
         prefixes: &[&str],
         matches: impl Fn(&str) -> bool,
+        visit: impl FnMut(u32, &str, &str, u32, &[[u8; 4]]) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_labels(
+            generation,
+            table,
+            NameScan::Candidates(prefixes),
+            matches,
+            visit,
+        )
+    }
+
+    fn visit_labels(
+        &self,
+        generation: &str,
+        table: Table,
+        scan: NameScan<'_>,
+        matches: impl Fn(&str) -> bool,
         mut visit: impl FnMut(u32, &str, &str, u32, &[[u8; 4]]) -> Result<()>,
     ) -> Result<()> {
         let transaction = self.db.begin_read()?;
@@ -524,23 +609,25 @@ impl LookupIndex {
         let data = transaction.open_table(POSTINGS)?;
         self.with_order(&transaction, table, |order| {
             let order = order.ok_or("missing catalogue name order")?;
-            let mut read = |(id, label): &(u32, String)| {
+            let mut read = |(id, label): (u32, &str)| {
                 if matches(label)
-                    && let Some(raw) = data.get(table.key(*id))?
+                    && let Some(raw) = data.get(table.key(id))?
                 {
                     let row = Entry::decode(raw.value())?;
-                    visit(*id, label, row.name, row.count, row.books)?;
+                    visit(id, label, row.name, row.count, row.books)?;
                 }
                 Ok(())
             };
-            if prefixes.is_empty() {
-                order.visit_selected(NameSelection::All, read)?;
-            } else {
-                for prefix in prefixes {
-                    order.visit_prefix(prefix, &mut read)?;
+            match scan {
+                NameScan::InOrder(prefix) => order.visit_in_order(prefix, read),
+                NameScan::Candidates([]) => order.visit_selected(NameSelection::All, read),
+                NameScan::Candidates(prefixes) => {
+                    for prefix in prefixes {
+                        order.visit_prefix(prefix, &mut read)?;
+                    }
+                    Ok(())
                 }
             }
-            Ok(())
         })
     }
 
@@ -628,13 +715,13 @@ impl LookupIndex {
                     };
                     let mut results = BrowseResults::default();
                     order.visit_selected(selection, |(id, label)| {
-                        if *id == 0 || label == "?" {
+                        if id == 0 || label == "?" {
                             return Ok(());
                         }
                         let Some(suffix) = label.strip_prefix(&prefix) else {
                             return Ok(());
                         };
-                        let Some(raw) = data.get(table.key(*id))? else {
+                        let Some(raw) = data.get(table.key(id))? else {
                             return Ok(());
                         };
                         let row = Entry::decode(raw.value())?;

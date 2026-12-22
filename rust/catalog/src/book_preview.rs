@@ -7,25 +7,43 @@ use quick_xml::{Reader, escape, events::Event};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::book_archive::{Failure, read_member};
+use crate::book_archive::{Failure, PreviewMember, preview_epub, read_member};
 use crate::book_delivery::Book;
 use crate::book_metadata::{self, FB2_PREFIX, trim_incomplete_utf8};
 use crate::library_sources::Source;
 use crate::{book_source, fb2_prepare};
 
-const EPUB_BYTES: u64 = 32 * 1024 * 1024;
-const ANNOTATION_CHARS: usize = 6000;
+mod cache;
+mod epub_cache;
+mod sidecar;
+pub use cache::{AnnotationCache, MissingCover, OpdsPreview, PagePreviewLimits};
 
-pub fn read(uid: &str, book: Option<&Book>, sources: &[Source]) -> Value {
+pub(crate) const EPUB_BYTES: u64 = 32 * 1024 * 1024;
+const ANNOTATION_CHARS: usize = 6000;
+// Most FB2 descriptions fit in the first few KiB. Keep the decoder's
+// read-ahead in step with the parser, including for solid PPMd archives.
+const FB2_FIRST_READ: usize = 2048;
+
+struct Preview {
+    data: Value,
+    sidecar: Option<sidecar::Source>,
+    // Only a fully parsed FB2 description can rule out an embedded cover.
+    no_cover: bool,
+}
+
+fn web_response(
+    uid: &str,
+    book: Option<&Book>,
+    sources: &[Source],
+    read: impl FnOnce(book_source::Input, &'static str) -> Result<Value, Failure>,
+) -> Value {
     let result = book.map_or_else(
         || Ok(response("unavailable", "")),
         |book| {
-            let ext = book.ext.to_ascii_lowercase();
-            if !matches!(ext.as_str(), "fb2" | "epub") {
+            let Some(ext) = preview_format(&book.ext) else {
                 return Ok(response("unsupported", ""));
-            }
-            let source = book.source(sources).ok_or(Failure::Missing)?;
-            preview(book, source, &ext)
+            };
+            read(open(book, sources)?, ext)
         },
     );
     let mut result = match result {
@@ -37,32 +55,77 @@ pub fn read(uid: &str, book: Option<&Book>, sources: &[Source]) -> Value {
     json!({"bookPreview":result})
 }
 
-fn preview(book: &Book, source: &Source, ext: &str) -> Result<Value, Failure> {
+pub fn read(uid: &str, book: Option<&Book>, sources: &[Source]) -> Value {
+    web_response(uid, book, sources, |input, ext| {
+        preview(input, ext, None).map(|preview| preview.data)
+    })
+}
+
+fn preview_format(ext: &str) -> Option<&'static str> {
+    ["fb2", "epub"]
+        .into_iter()
+        .find(|format| ext.eq_ignore_ascii_case(format))
+}
+
+fn open(book: &Book, sources: &[Source]) -> Result<book_source::Input, Failure> {
+    let source = book.source(sources).ok_or(Failure::Missing)?;
     let extension = book.extension().ok_or(Failure::InvalidType)?;
-    let input = book_source::resolve(
+    Ok(book_source::resolve(
         &source.lib_dir,
         &book.folder,
         &format!("{}.{extension}", book.file),
-    )?;
-    if ext == "fb2" {
-        if let Some(member) = input.member {
-            return read_member(&input.path, input.file, &member, |_, reader| {
-                fb2(BufReader::new(reader))
-            });
+    )?)
+}
+
+fn preview(
+    input: book_source::Input,
+    ext: &str,
+    cache: Option<&AnnotationCache>,
+) -> Result<Preview, Failure> {
+    if let Some(member) = input.member {
+        if ext == "epub" {
+            let file = preview_epub(&input.path, input.file, &member)?;
+            return epub_cache::read(
+                BufReader::new(file),
+                cache,
+                Some((&input.path, &member, false)),
+            );
         }
+        return read_member(&input.path, input.file, &member, |_, reader| {
+            fb2(BufReader::with_capacity(FB2_FIRST_READ, reader))
+        });
+    }
+    if ext == "fb2" {
         return fb2(BufReader::new(input.file));
     }
-    let data = if let Some(member) = input.member {
-        let bytes = read_member(&input.path, input.file, &member, |size, reader| {
-            book_metadata::bounded(size, EPUB_BYTES, reader)
-        })?;
-        book_metadata::read_epub(std::io::Cursor::new(bytes), false)?
-    } else {
-        if input.file.metadata()?.len() > EPUB_BYTES {
-            return Err(Failure::Limit);
+    if input.file.metadata()?.len() > EPUB_BYTES {
+        return Err(Failure::Limit);
+    }
+    Ok(epub_preview(book_metadata::read_epub(
+        BufReader::new(input.file),
+        false,
+    )?))
+}
+
+fn member_preview(
+    ext: &str,
+    member: PreviewMember<'_>,
+    cache: Option<&AnnotationCache>,
+    source: Option<(&std::path::Path, &str, bool)>,
+) -> Result<Preview, Failure> {
+    match member {
+        PreviewMember::Epub(file) => epub_cache::read(BufReader::new(file), cache, source),
+        PreviewMember::Stream(_, reader) if ext == "fb2" => {
+            fb2(BufReader::with_capacity(FB2_FIRST_READ, reader))
         }
-        book_metadata::read_epub(BufReader::new(input.file), false)?
-    };
+        PreviewMember::Stream(size, reader) => {
+            let bytes = book_metadata::bounded(size, EPUB_BYTES, reader)?;
+            epub_cache::read(std::io::Cursor::new(bytes), cache, None)
+        }
+    }
+}
+
+fn epub_preview(data: Value) -> Preview {
     let mut result = annotation(data["description"].as_str().unwrap_or_default(), false);
     let tags = tokens(
         data["tags"]
@@ -77,23 +140,75 @@ fn preview(book: &Book, source: &Source, ext: &str) -> Result<Value, Failure> {
         tags,
         Vec::new(),
     );
-    Ok(result)
+    Preview {
+        data: result,
+        sidecar: None,
+        no_cover: false,
+    }
 }
 
-fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
-    let mut bytes = Vec::new();
+fn fb2(mut input: impl BufRead) -> Result<Preview, Failure> {
     if input.fill_buf()?.starts_with(b"\x1f\x8b") {
-        MultiGzDecoder::new(input)
-            .take(FB2_PREFIX)
-            .read_to_end(&mut bytes)?;
+        fb2_prefix(MultiGzDecoder::new(input))
     } else {
-        input.take(FB2_PREFIX).read_to_end(&mut bytes)?;
+        fb2_prefix(input)
     }
-    let xml = fb2_prepare::decode(trim_incomplete_utf8(&bytes)).ok_or(Failure::Unsupported)?;
-    let mut reader = Reader::from_str(&xml);
+}
+
+fn fb2_prefix(mut input: impl Read) -> Result<Preview, Failure> {
+    let mut bytes = Vec::with_capacity(FB2_FIRST_READ);
+    // A closing tag in a comment or CDATA is not enough. Stop only when
+    // the XML parser has actually reached the end of the description.
+    loop {
+        let chunk = bytes
+            .len()
+            .max(FB2_FIRST_READ)
+            .min(FB2_PREFIX as usize - bytes.len());
+        let read = input.by_ref().take(chunk as u64).read_to_end(&mut bytes)?;
+        let done = read < chunk || bytes.len() == FB2_PREFIX as usize;
+        if (done || memchr::memmem::find(&bytes, b"description").is_some())
+            && let Some(xml) = fb2_prepare::decode(trim_incomplete_utf8(&bytes))
+        {
+            let (preview, complete) = parse_fb2(&xml);
+            if complete || done {
+                return Ok(preview);
+            }
+        }
+        if done {
+            return Err(Failure::Unsupported);
+        }
+    }
+}
+
+#[test]
+fn preview_stops_early_but_reads_past_a_false_closing_tag() {
+    for padding in [0, 9000] {
+        let book = format!(
+            "<FictionBook><description><!-- </description> {} --><title-info><annotation><p>Полный текст</p></annotation></title-info></description><body>{}</body></FictionBook>",
+            " ".repeat(padding),
+            "x".repeat(65536)
+        );
+        let mut reader = std::io::Cursor::new(book.as_bytes());
+        let preview = member_preview(
+            "fb2",
+            PreviewMember::Stream(book.len() as u64, &mut reader),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(preview.data["annotation"], "Полный текст");
+        assert_eq!(reader.position(), if padding == 0 { 2048 } else { 16384 });
+    }
+}
+
+fn parse_fb2(xml: &str) -> (Preview, bool) {
+    let mut reader = Reader::from_str(xml);
     reader.config_mut().expand_empty_elements = true;
     let mut path = Vec::<String>::new();
     let mut preview = Fb2Preview::default();
+    let mut complete = false;
+    let mut description_closed = false;
+    let mut cover_image = false;
     loop {
         match reader.read_event() {
             Ok(Event::Start(tag) | Event::Empty(tag)) => {
@@ -105,8 +220,12 @@ fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
                 if path.len() == 1 {
                     preview.root = path[0] == "fictionbook";
                 }
+                if path.len() == 5 && path[3] == "coverpage" && path[4] == "image" {
+                    cover_image = true;
+                }
                 if path.len() == 2 && preview.root && matches!(path[1].as_str(), "body" | "binary")
                 {
+                    complete = true;
                     preview.finished = !preview.found;
                     break;
                 }
@@ -156,6 +275,8 @@ fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
                     preview.genre.clear();
                 }
                 if path.len() == 2 && preview.root && path[1] == "description" {
+                    complete = true;
+                    description_closed = true;
                     preview.finished |= !preview.found;
                     break;
                 }
@@ -175,7 +296,14 @@ fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
         }
     }
     if !preview.root {
-        return Ok(response("unavailable", ""));
+        return (
+            Preview {
+                data: response("unavailable", ""),
+                sidecar: None,
+                no_cover: false,
+            },
+            false,
+        );
     }
     let mut result = annotation(&preview.annotation, !preview.finished || preview.limited);
     let year = [&preview.publication, &preview.date_value, &preview.date]
@@ -189,7 +317,14 @@ fn fb2(mut input: impl BufRead) -> Result<Value, Failure> {
         tokens(preview.keywords.split([',', ';', '\n'])),
         tokens(preview.genres.iter().map(String::as_str)),
     );
-    Ok(result)
+    (
+        Preview {
+            data: result,
+            sidecar: None,
+            no_cover: description_closed && !cover_image,
+        },
+        complete,
+    )
 }
 
 #[derive(Default)]
@@ -300,6 +435,16 @@ fn tokens<'a>(values: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         .filter(|value| !value.is_empty() && seen.insert(*value))
         .take(12)
         .collect()
+}
+
+pub fn publication_year(row: &Value) -> Option<u16> {
+    ["publishedYear", "year"].iter().find_map(|field| {
+        let value = &row[*field];
+        if let Some(number) = value.as_u64() {
+            return (1000..=9999).contains(&number).then_some(number as u16);
+        }
+        year(value.as_str()?).parse().ok()
+    })
 }
 
 fn year(value: &str) -> &str {

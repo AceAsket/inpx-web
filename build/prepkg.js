@@ -3,8 +3,9 @@ const path = require('path');
 const yazl = require('yazl');
 
 const MarkdownIt = require('markdown-it');
+const {repository, version} = require('../package.json');
 const {fileName: authStateFile} = require('../server/core/RustAuthState');
-const {executableNames, rustProgramEntry} = require('./release-archive');
+const {executableNames, rustProgramEntry, isWindows, experimentalTargets} = require('./release-archive');
 
 const args = process.argv.slice(2);
 const native = args.includes('--rust');
@@ -77,6 +78,8 @@ async function build() {
     if (!platform || args.filter(value => value !== '--rust').length !== 1)
         throw new Error('Usage: node build/prepkg.js <target> [--rust]');
     const [application] = executableNames(platform, false);
+    if (experimentalTargets.includes(platform) && !native)
+        throw new Error('The experimental x86 package requires --rust');
 
     const rustTarget = process.env.CARGO_TARGET_DIR || path.resolve(__dirname,'../rust/target');
     const authState = process.env.INPX_RUST_AUTH_WASM || path.join(rustTarget,'wasm32-unknown-unknown/release',authStateFile);
@@ -105,6 +108,10 @@ async function build() {
 
     await fs.emptyDir(outDir);
     await fs.ensureDir(path.join(outDir,'bin'));
+    if (native && isWindows(platform)) {
+        const launcher = await fs.readFile(path.join(__dirname, 'start-portable.cmd'), 'utf8');
+        await fs.writeFile(path.join(outDir, 'start-portable.cmd'), launcher.replace(/\r?\n/g, '\r\n'));
+    }
     if (authBytes) {
         await bundleJxlDecoder();
         await fs.writeFile(path.join(outDir,'bin',authStateFile),authBytes);
@@ -112,7 +119,7 @@ async function build() {
     for (const {source,entry} of programs) {
         const output = path.join(outDir,entry);
         await fs.copyFile(source,output);
-        if (platform!=='win') await fs.chmod(output,0o755);
+        if (!isWindows(platform)) await fs.chmod(output,0o755);
     }
     if (programs.length) {
         await fs.copyFile(path.resolve(__dirname, '../rust/catalog/LICENSE.quickjs'),
@@ -120,10 +127,36 @@ async function build() {
     }
 
     // Добавляем README в релиз.
-    let readme = await fs.readFile(path.resolve(__dirname, '../README.md'), 'utf-8');
+    const readme = await fs.readFile(path.resolve(__dirname, '../README.md'), 'utf-8');
     const converter = new MarkdownIt({html: true, linkify: true});
+    // Match the GitHub anchors used by the README's plain-text headings.
+    converter.renderer.rules.heading_open = (tokens, i, options, env, renderer) => {
+        const id = tokens[i + 1].content.toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu, '').replace(/ /g, '-');
+        tokens[i].attrSet('id', id);
+        return renderer.renderToken(tokens, i, options);
+    };
+    // The release ZIP contains readme.html, but not the documentation tree.
+    converter.renderer.rules.link_open = (tokens, i, options, env, renderer) => {
+        const href = tokens[i].attrGet('href');
+        if (href.startsWith('./')) tokens[i].attrSet('href', `https://github.com/${repository}/blob/v${version}/${href.slice(2)}`);
+        return renderer.renderToken(tokens, i, options);
+    };
     const rendered = converter.render(readme);
-    const document = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>INPX Web</title></head><body>${rendered}</body></html>\n`;
+    const document = `<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>INPX Web</title>
+<style>
+body { max-width: 64rem; margin: auto; padding: 1rem; font: 1rem/1.55 system-ui, sans-serif; overflow-wrap: anywhere; }
+img { max-width: 100%; height: auto; }
+table, pre { display: block; overflow-x: auto; }
+th, td { padding: .3rem .6rem; text-align: left; }
+#оглавление + ul { list-style: none; padding: 0; }
+#оглавление + ul li { margin-block: .6rem; }
+#оглавление + ul a { display: inline-block; max-width: 100%; }
+</style>
+</head><body>${rendered}</body></html>\n`;
     await fs.writeFile(`${outDir}/readme.html`, document);
 
     const zipFile = `${tmpDir}/public.zip`;

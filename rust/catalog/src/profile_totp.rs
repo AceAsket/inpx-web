@@ -13,7 +13,7 @@ const PERIOD_MS: i64 = 30_000;
 const SECRET_BYTES: usize = 20;
 const RECOVERY_COUNT: usize = 8;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct State {
     secret: String,

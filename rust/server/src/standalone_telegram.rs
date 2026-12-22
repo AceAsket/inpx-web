@@ -276,8 +276,8 @@ impl Telegram {
             "link" => {
                 let owner = state
                     .access
-                    .with_personal_profile(profile, |_, owner, _| Ok(owner.into()))?;
-                let owner = owner.as_str().ok_or("Войдите в личный профиль")?;
+                    .with_personal_profile(profile, |_, owner, _| Ok(owner.to_owned()))?;
+                let owner = owner.as_str();
                 let mut bot = self.bot.lock().expect("Telegram links");
                 if !self.interactive || bot_id.is_empty() || username.is_empty() {
                     return Err(
@@ -313,7 +313,7 @@ impl Telegram {
             "unlink" => {
                 let owner = state
                     .access
-                    .with_personal_profile(profile, |_, owner, _| Ok(owner.into()))?;
+                    .with_personal_profile(profile, |_, owner, _| Ok(owner.to_owned()))?;
                 let mut bot = self.bot.lock().expect("Telegram links");
                 let result = read("unlink")?;
                 bot.pairs.retain(|_, pair| owner != pair.owner);

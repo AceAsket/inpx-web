@@ -170,8 +170,9 @@ impl<R: Read + Seek> Archive<R> {
     }
 
     pub fn input_files(&self) -> usize {
-        (0..self.zip.len())
-            .filter(|&index| self.zip.name_for_index(index).is_some_and(is_inp))
+        self.zip
+            .file_names()
+            .filter(|name| name.as_deref().is_ok_and(is_inp))
             .count()
     }
 
@@ -192,6 +193,8 @@ impl<R: Read + Seek> Archive<R> {
             let Some(name) = self.zip.name_for_index(index) else {
                 continue;
             };
+            let name = name.map_err(io::Error::other)?;
+            let name = name.as_ref();
             if !is_inp(name) {
                 continue;
             }

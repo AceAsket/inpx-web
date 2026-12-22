@@ -190,7 +190,11 @@ pub(crate) fn parse_xml(data: &[u8]) -> Result<(Node, usize)> {
             html.chars().map(|ch| format!("&#{};", ch as u32)).collect()
         }
     });
-    let mut reader = Reader::from_str(&source);
+    parse_tree(&source, true)
+}
+
+fn parse_tree(source: &str, repair_heading: bool) -> Result<(Node, usize)> {
+    let mut reader = Reader::from_str(source);
     let mut stack = vec![Node {
         name: "root".into(),
         children: Vec::new(),
@@ -201,9 +205,30 @@ pub(crate) fn parse_xml(data: &[u8]) -> Result<(Node, usize)> {
     let mut pending = String::new();
     let mut root_seen = false;
     loop {
-        let event = reader
-            .read_event()
-            .map_err(|_| invalid("некорректный XML/XHTML"))?;
+        let event = match reader.read_event() {
+            Ok(event) => event,
+            // Some generated XHTML headings omit </div> immediately before
+            // </h1> ... </h6>. Retry once with normal XML validation enabled.
+            Err(quick_xml::Error::IllFormed(
+                quick_xml::errors::IllFormedError::MismatchedEndTag { expected, found },
+            )) if repair_heading
+                && expected == "div"
+                && matches!(found.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                && stack.get(1).is_some_and(|root| root.name == "html")
+                && stack
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|node| node.name == found) =>
+            {
+                let offset = reader.error_position() as usize;
+                let mut fixed = source.to_owned();
+                fixed.insert_str(offset, "</div>");
+                drop(stack);
+                return parse_tree(&fixed, false);
+            }
+            Err(_) => return Err(invalid("некорректный XML/XHTML")),
+        };
         match event {
             Event::Text(text) => {
                 pending.push_str(text.as_ref());
@@ -428,7 +453,8 @@ impl<R: Read + Seek> Source<R> {
         let mut files = HashMap::new();
         for i in 0..zip.len() {
             let entry = zip.by_index_raw(i)?;
-            let name = entry.name().trim_end_matches('/');
+            let name = entry.name()?;
+            let name = name.trim_end_matches('/');
             if name.starts_with('/')
                 || name
                     .bytes()

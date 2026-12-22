@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -26,11 +27,89 @@ pub(crate) struct Folder {
     pub(crate) archived: bool,
 }
 
-impl Folder {
-    pub(crate) fn resolve(library: &Path, folder: &str) -> io::Result<Self> {
-        let folder = relative(folder)?;
+// INPX often names .zip files while the library actually contains .7z.
+// Share the case-insensitive fallback scan across a single page. Retain
+// only requested names and the canonical library root for this page.
+pub(crate) struct PageFolders {
+    root: Option<(PathBuf, PathBuf)>,
+    parent: Option<PathBuf>,
+    names: HashMap<String, Option<std::ffi::OsString>>,
+}
+
+#[test]
+fn page_uses_local_archive_names_without_reusing_file_paths_between_libraries() -> io::Result<()> {
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    std::fs::write(first.path().join("a.7z"), b"7z")?;
+    std::fs::write(first.path().join("B.ZIP"), b"zip")?;
+    std::fs::write(first.path().join("b.7z"), b"other")?;
+    std::fs::write(second.path().join("b.7z"), b"second")?;
+    let mut page = PageFolders::new(["a.zip", "b.zip"].into_iter());
+    let mut read = |root: &Path, name: &str| -> io::Result<String> {
+        let folder = Folder::resolve_with_page(root, name, Some(&mut page))?;
+        std::io::read_to_string(folder.open_archive()?)
+    };
+    assert_eq!(read(first.path(), "a.zip")?, "7z");
+    assert_eq!(read(first.path(), "b.zip")?, "zip");
+    assert_eq!(read(second.path(), "b.zip")?, "second");
+    // An exact match created after the scan still wins over the alias.
+    std::fs::write(first.path().join("a.zip"), b"new")?;
+    assert_eq!(read(first.path(), "a.zip")?, "new");
+    assert!(read(first.path(), "../b.zip").is_err());
+    Ok(())
+}
+
+impl PageFolders {
+    pub(crate) fn new<'a>(folders: impl Iterator<Item = &'a str>) -> Self {
+        Self {
+            root: None,
+            parent: None,
+            names: folders
+                .filter_map(|s| Path::new(s).file_name()?.to_str())
+                .map(|s| (s.to_lowercase(), None))
+                .collect(),
+        }
+    }
+
+    fn canonical_root(&mut self, library: &Path) -> io::Result<PathBuf> {
+        if let Some((source, root)) = &self.root
+            && source == library
+        {
+            return Ok(root.clone());
+        }
         let root = library.canonicalize()?;
-        let path = archive_location(&root, &folder)?.ok_or_else(|| {
+        self.root = Some((library.to_owned(), root.clone()));
+        Ok(root)
+    }
+
+    fn lookup(&mut self, parent: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+        if self.parent.as_deref() != Some(parent) {
+            self.parent = None;
+            self.names.values_mut().for_each(|value| *value = None);
+            for entry in ordered_entries(parent)? {
+                let (actual, _) = entry?;
+                if let Some(slot) = self.names.get_mut(&actual.to_string_lossy().to_lowercase()) {
+                    slot.get_or_insert(actual);
+                }
+            }
+            self.parent = Some(parent.to_owned());
+        }
+        Ok(self.names[name].as_ref().map(|actual| parent.join(actual)))
+    }
+}
+
+impl Folder {
+    pub(crate) fn resolve_with_page(
+        library: &Path,
+        folder: &str,
+        mut page: Option<&mut PageFolders>,
+    ) -> io::Result<Self> {
+        let folder = relative(folder)?;
+        let root = match page.as_deref_mut() {
+            Some(page) => page.canonical_root(library)?,
+            None => library.canonicalize()?,
+        };
+        let path = archive_location(&root, &folder, page)?.ok_or_else(|| {
             io::Error::new(ErrorKind::NotFound, "Book folder or archive not found")
         })?;
         Ok(Self {
@@ -38,6 +117,30 @@ impl Folder {
             path,
             root,
         })
+    }
+
+    // A join with an empty relative path changes the bytes used to name
+    // the catalogue's portable stamps file.
+    pub(crate) fn stamp_label(&self, base: &Path) -> PathBuf {
+        if self.relative_path().as_os_str().is_empty() {
+            base.to_owned()
+        } else {
+            base.join(self.relative_path())
+        }
+    }
+
+    pub(crate) fn relative_file<'a>(&self, file: &'a Path) -> Option<&'a Path> {
+        file.strip_prefix(&self.root).ok()
+    }
+
+    pub(crate) fn relative_path(&self) -> &Path {
+        self.path
+            .strip_prefix(&self.root)
+            .expect("resolved within library")
+    }
+
+    pub(crate) fn resolve(library: &Path, folder: &str) -> io::Result<Self> {
+        Self::resolve_with_page(library, folder, None)
     }
 
     pub(crate) fn open_archive(&self) -> io::Result<File> {
@@ -66,11 +169,24 @@ pub(crate) fn cover_inputs(library: &Path, folder: &str, file: &str) -> io::Resu
         return Ok(vec![]);
     }
     let root = library.canonicalize()?;
-    let archive = archive_location(&root, &folder)?.unwrap_or_else(|| root.join(folder));
+    let archive = archive_location(&root, &folder, None)?.unwrap_or_else(|| root.join(folder));
     asset_inputs(&root, &archive, file, "covers")
 }
 
-pub(crate) fn fb2_inputs(
+pub(crate) fn cover_inputs_for_book(
+    library: &Path,
+    folder: &str,
+    file: &str,
+    book: &Input,
+) -> io::Result<Vec<Input>> {
+    if folder.is_empty() {
+        return Ok(vec![]);
+    }
+    let (root, archive) = asset_location(library, folder, book)?;
+    asset_inputs(&root, &archive, file, "covers")
+}
+
+pub(crate) fn sidecar_inputs(
     library: &Path,
     folder: &str,
     file: &str,
@@ -79,17 +195,35 @@ pub(crate) fn fb2_inputs(
     if folder.is_empty() {
         return Ok((vec![], vec![]));
     }
+    let (root, archive) = asset_location(library, folder, book)?;
+    Ok((
+        asset_inputs(&root, &archive, file, "covers")?,
+        asset_inputs(&root, &archive, file, "images")?,
+    ))
+}
+
+pub(crate) fn image_inputs(
+    library: &Path,
+    folder: &str,
+    file: &str,
+    book: &Input,
+) -> io::Result<Vec<Input>> {
+    if folder.is_empty() {
+        return Ok(vec![]);
+    }
+    let (root, archive) = asset_location(library, folder, book)?;
+    asset_inputs(&root, &archive, file, "images")
+}
+
+fn asset_location(library: &Path, folder: &str, book: &Input) -> io::Result<(PathBuf, PathBuf)> {
     let root = library.canonicalize()?;
     let archive = if book.member.is_some() {
         book.path.clone()
     } else {
         let folder = relative(folder)?;
-        archive_location(&root, &folder)?.unwrap_or_else(|| root.join(folder))
+        archive_location(&root, &folder, None)?.unwrap_or_else(|| root.join(folder))
     };
-    Ok((
-        asset_inputs(&root, &archive, file, "covers")?,
-        asset_inputs(&root, &archive, file, "images")?,
-    ))
+    Ok((root, archive))
 }
 
 fn asset_inputs(root: &Path, archive: &Path, file: &str, kind: &str) -> io::Result<Vec<Input>> {
@@ -169,6 +303,14 @@ fn recoverable(error: &io::Error) -> bool {
 }
 
 fn existing(root: &Path, candidate: &Path) -> io::Result<Option<PathBuf>> {
+    existing_for_page(root, candidate, None)
+}
+
+fn existing_for_page(
+    root: &Path,
+    candidate: &Path,
+    page: Option<&mut PageFolders>,
+) -> io::Result<Option<PathBuf>> {
     match candidate.canonicalize() {
         Ok(path) => return within(root, path).map(Some),
         Err(error) if recoverable(&error) => {}
@@ -177,12 +319,25 @@ fn existing(root: &Path, candidate: &Path) -> io::Result<Option<PathBuf>> {
     let Some((parent, name)) = candidate.parent().zip(candidate.file_name()) else {
         return Ok(None);
     };
-    let parent = match parent.canonicalize() {
-        Ok(parent) => within(root, parent)?,
-        Err(error) if recoverable(&error) => return Ok(None),
-        Err(error) => return Err(error),
+    let parent = if parent == root {
+        root.to_owned()
+    } else {
+        match parent.canonicalize() {
+            Ok(parent) => within(root, parent)?,
+            Err(error) if recoverable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        }
     };
     let name = name.to_string_lossy().to_lowercase();
+    if let Some(page) = page
+        && page.names.len() > 1
+        && page.names.contains_key(&name)
+    {
+        return page
+            .lookup(&parent, &name)?
+            .map(|path| within(root, path.canonicalize()?))
+            .transpose();
+    }
     for entry in ordered_entries(&parent)? {
         let (actual, entry) = entry?;
         if actual.to_string_lossy().to_lowercase() == name {
@@ -192,10 +347,14 @@ fn existing(root: &Path, candidate: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-fn archive_location(root: &Path, folder: &str) -> io::Result<Option<PathBuf>> {
+fn archive_location(
+    root: &Path,
+    folder: &str,
+    page: Option<&mut PageFolders>,
+) -> io::Result<Option<PathBuf>> {
     let path = Path::new(folder);
     let candidate = root.join(path);
-    if let Some(found) = archive_variant(root, &candidate)? {
+    if let Some(found) = archive_variant(root, &candidate, page)? {
         return Ok(Some(found));
     }
     let Some(name) = path.file_name() else {
@@ -204,7 +363,7 @@ fn archive_location(root: &Path, folder: &str) -> io::Result<Option<PathBuf>> {
     for subdir in ["", "fb2", "books", "archives"] {
         let directory = root.join(subdir);
         for relative in [path, Path::new(name)] {
-            if let Some(found) = archive_variant(root, &directory.join(relative))? {
+            if let Some(found) = archive_variant(root, &directory.join(relative), None)? {
                 return Ok(Some(found));
             }
         }
@@ -217,7 +376,7 @@ fn archive_location(root: &Path, folder: &str) -> io::Result<Option<PathBuf>> {
             && !["fb2", "books", "archives", "images", "covers", "authors"]
                 .iter()
                 .any(|name| subdir.eq_ignore_ascii_case(name))
-            && let Some(found) = archive_variant(root, &entry.path().join(name))?
+            && let Some(found) = archive_variant(root, &entry.path().join(name), None)?
         {
             return Ok(Some(found));
         }
@@ -225,8 +384,12 @@ fn archive_location(root: &Path, folder: &str) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-fn archive_variant(root: &Path, candidate: &Path) -> io::Result<Option<PathBuf>> {
-    if let Some(found) = existing(root, candidate)? {
+fn archive_variant(
+    root: &Path,
+    candidate: &Path,
+    page: Option<&mut PageFolders>,
+) -> io::Result<Option<PathBuf>> {
+    if let Some(found) = existing_for_page(root, candidate, page)? {
         return Ok(Some(found));
     }
     let extension = candidate

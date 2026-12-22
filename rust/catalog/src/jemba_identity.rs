@@ -76,6 +76,7 @@ pub(crate) struct Identity {
     file: Option<Value>,
     ext: Option<Value>,
     insno: Option<Value>,
+    size: Option<Value>,
     libid: Option<Value>,
     sourcelib: Option<Value>,
 }
@@ -88,7 +89,98 @@ fn text(field: &Option<Value>) -> Option<&str> {
     }
 }
 
+fn positive_size(field: &Option<Value>) -> i64 {
+    match field {
+        Some(value) => value
+            .as_i64()
+            .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+            .filter(|&v| v > 0 && v < (1 << 53))
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FallbackKeys {
+    pub(crate) libid: Option<[u8; 16]>,
+    pub(crate) file_size: Option<[u8; 16]>,
+    pub(crate) folder_rel: Option<[u8; 16]>,
+}
+
+fn digest16(prefix: &[u8], encoded: &[u8]) -> [u8; 16] {
+    let mut hash = Sha256::new();
+    hash.update(prefix);
+    hash.update(encoded);
+    let digest = hash.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+pub(crate) fn fallback_keys(
+    source: &str,
+    folder: &str,
+    file: &str,
+    ext: &str,
+    size: i64,
+    libid: &str,
+    sourcelib: &str,
+) -> Result<FallbackKeys> {
+    let ext = ext.to_lowercase();
+    let libid = if !libid.is_empty() {
+        let encoded = serde_json::to_vec(&(source, sourcelib, libid, &ext))?;
+        Some(digest16(b"inpx-fallback-libid-v1:", &encoded))
+    } else {
+        None
+    };
+    let file_size = if !file.is_empty() && size > 0 {
+        let encoded = serde_json::to_vec(&(source, file, &ext, size))?;
+        Some(digest16(b"inpx-fallback-file-v1:", &encoded))
+    } else {
+        None
+    };
+    let folder_rel = if !file.is_empty() {
+        let folder = folder.replace('\\', "/");
+        let encoded = serde_json::to_vec(&(source, folder, file, &ext))?;
+        Some(digest16(b"inpx-fallback-folder-v1:", &encoded))
+    } else {
+        None
+    };
+    Ok(FallbackKeys {
+        libid,
+        file_size,
+        folder_rel,
+    })
+}
+
+fn hex_key(key: Option<[u8; 16]>) -> String {
+    key.map_or_else(String::new, |bytes| crate::crypto_support::hex(&bytes))
+}
+
 impl Identity {
+    pub(crate) fn fallback_keys(&self) -> FallbackKeys {
+        let (Some(source), Some(folder), Some(file), Some(ext), Some(libid), Some(sourcelib)) = (
+            text(&self.source_id),
+            text(&self.folder),
+            text(&self.file),
+            text(&self.ext),
+            text(&self.libid),
+            text(&self.sourcelib),
+        ) else {
+            return FallbackKeys::default();
+        };
+        fallback_keys(
+            source,
+            folder,
+            file,
+            ext,
+            positive_size(&self.size),
+            libid,
+            sourcelib,
+        )
+        .unwrap_or_default()
+    }
+
     pub(crate) fn physical_identity(&self) -> Option<String> {
         physical_identity(
             text(&self.source_id)?,
@@ -117,6 +209,12 @@ impl Identity {
         ];
         // The Node.js reader can compute the identity from the original values
         // when they are outside the projection's compatibility fast path.
+        let fallbacks = self.fallback_keys();
+        let fallback_hex = [
+            hex_key(fallbacks.libid),
+            hex_key(fallbacks.file_size),
+            hex_key(fallbacks.folder_rel),
+        ];
         if text(&self.ext).is_some_and(str::is_ascii)
             && fields
                 .iter()
@@ -126,12 +224,26 @@ impl Identity {
         {
             serde_json::to_writer(
                 &mut output,
-                &(self.id, &self.uid, &self.legacy_uid, &self.hash, identity),
+                &(
+                    self.id,
+                    &self.uid,
+                    &self.legacy_uid,
+                    &self.hash,
+                    identity,
+                    fallback_hex,
+                ),
             )?;
         } else {
             serde_json::to_writer(
                 &mut output,
-                &(self.id, &self.uid, &self.legacy_uid, &self.hash, fields),
+                &(
+                    self.id,
+                    &self.uid,
+                    &self.legacy_uid,
+                    &self.hash,
+                    fields,
+                    fallback_hex,
+                ),
             )?;
         }
         Ok(())

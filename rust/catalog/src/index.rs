@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use once_cell::sync::OnceCell;
 
 use redb::{
     Database, MultimapTableDefinition, ReadOnlyDatabase, ReadableDatabase, TableDefinition,
@@ -18,6 +20,90 @@ pub(crate) const RATED: TableDefinition<(i64, u32, u32, u32, u64), ()> =
     TableDefinition::new("rated");
 pub(crate) const METADATA: TableDefinition<&str, &str> = TableDefinition::new("catalog_v1");
 pub(crate) const REDUCED_CACHE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const LOW_MEMORY_WRITE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// A read-only catalogue file. The catalogue lease outlives the read handle.
+/// Closing the handle also drops redb's private page cache. Reopen lazily,
+/// checking the original generation before sharing it with concurrent readers.
+pub(crate) struct ReadDatabase {
+    path: PathBuf,
+    budget: usize,
+    generation: String,
+    handle: OnceCell<ReadOnlyDatabase>,
+}
+
+impl ReadDatabase {
+    pub(crate) fn open(path: &Path, budget: usize) -> Result<Self> {
+        let db = Database::builder()
+            .set_cache_size(budget)
+            .open_read_only(path)?;
+        let generation = {
+            let tx = db.begin_read()?;
+            let metadata = tx.open_table(METADATA)?;
+            metadata
+                .get("generation")?
+                .ok_or("missing catalogue generation")?
+                .value()
+                .to_owned()
+        };
+        Ok(Self {
+            path: path.into(),
+            budget,
+            generation,
+            handle: OnceCell::with_value(db),
+        })
+    }
+
+    pub(crate) fn begin_read(&self) -> Result<redb::ReadTransaction> {
+        let db = self.handle.get_or_try_init(|| -> Result<_> {
+            let db = Database::builder()
+                .set_cache_size(self.budget)
+                .open_read_only(&self.path)?;
+            check_generation(&db.begin_read()?, &self.generation)?;
+            Ok(db)
+        })?;
+        Ok(db.begin_read()?)
+    }
+
+    pub(crate) fn cache_bytes(&self) -> usize {
+        self.handle
+            .get()
+            .map_or(0, |db| db.cache_stats().used_bytes())
+    }
+
+    /// Drop only redb's private copy. Keep clean filesystem pages hot.
+    pub(crate) fn trim(&mut self) {
+        self.handle.take();
+    }
+
+    pub(crate) fn release(&mut self) {
+        if self.handle.take().is_some() {
+            release_cached_pages(&self.path);
+        }
+    }
+}
+
+/// Only advise on clean, server-owned cache files, never on user archives.
+/// This hint is optional and may be ignored by the filesystem.
+pub(crate) fn release_cached_pages(_path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(file) = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(_path)
+            && file.metadata().is_ok_and(|m| m.is_file())
+        {
+            // SAFETY: file owns the descriptor for the whole call. A zero
+            // length requests the range through EOF without changing contents.
+            unsafe {
+                libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+}
 
 pub(crate) fn publish<T>(
     path: &Path,
@@ -43,7 +129,7 @@ pub(crate) fn publish_with_cache<T>(
     let staging = NamedTempFile::new_in(parent)?;
     let mut builder = Database::builder();
     if low_memory {
-        builder.set_cache_size(REDUCED_CACHE_BYTES);
+        builder.set_cache_size(LOW_MEMORY_WRITE_CACHE_BYTES);
     }
     let db = builder.create_with_backend(FileBackend::new(staging.reopen()?)?)?;
     let transaction = db.begin_write()?;
@@ -154,5 +240,31 @@ impl Catalog {
         let transaction = self.db.begin_read()?;
         check_generation(&transaction, &request.generation)?;
         crate::shelves::select(&transaction, request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_handle_rejects_another_generation_and_retries_after_recovery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("test.redb");
+        let saved = root.path().join("saved.redb");
+        publish(&path, "original", |_| Ok(()))?;
+        let mut reader = ReadDatabase::open(&path, 4 * 1024 * 1024)?;
+        reader.release();
+        assert_eq!(reader.cache_bytes(), 0);
+        std::fs::rename(&path, &saved)?;
+        assert!(reader.begin_read().is_err());
+        publish(&path, "replacement", |_| Ok(()))?;
+        assert!(reader.begin_read().is_err());
+        assert_eq!(reader.cache_bytes(), 0);
+        std::fs::remove_file(&path)?;
+        std::fs::rename(saved, &path)?;
+        check_generation(&reader.begin_read()?, "original")?;
+        assert!(reader.cache_bytes() > 0);
+        Ok(())
     }
 }

@@ -21,11 +21,10 @@ async function load(worker, userId, listId) {
     return promise;
 }
 
-function page(books, options, query) {
+function page(books, options, query, limit = 50) {
     const grouping = normalize(options).grouping;
     const group = String(query.group || '');
     const pageNumber = Math.max(1, Math.min(1000000, Number.parseInt(query.page, 10) || 1));
-    const limit = 50;
     let entries = books;
     const names = book => {
         if (grouping !== 'authors') return [String(book.series || '').trim() || 'Без серии'];

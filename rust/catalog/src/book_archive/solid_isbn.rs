@@ -105,7 +105,7 @@ impl Cursor {
                 // process-wide memory permit while waiting for another page.
                 let decoder = BlockDecoder::new_with_memory_limit(
                     1,
-                    SEVEN_ZIP_MEMORY_KIB,
+                    initial_seven_zip_memory_kib(),
                     block,
                     &directory.archive,
                     &directory.password,
@@ -152,6 +152,35 @@ impl Cursor {
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
+
+    #[test]
+    fn solid_empty_entry_between_books_keeps_their_isbns() {
+        // One LZMA2 block with two FB2 streams and a zero-length middle member.
+        let encoded = "N3q8ryccAAQyBcOZXgAAAAAAAAB2AAAAAAAAAHyWdu/gANkAVl0AHhGJJjPZvDvmec9to3EqFkDfLoTPW156hzIm6036HCcwK6slm5qhVfPL+TyAD6CYydMsXUhLoAaUS7TZq/61MpDjHny8mzz8eCuyGCWXw/vT8qXHQAAAAQQGAAEJXgAHCwEAASEhAQAMgNoACA0CCW0KAWYY+qCsiVIeAAAFAw4BQA8BgBkNAAAAAAAAAAAAAAAAABElADAALgBmAGIAMgAAADEALgBmAGIAMgAAADIALgBmAGIAMgAAABUOAQAgAAAAIAAAACAAAAAAAA==";
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&STANDARD.decode(encoded).unwrap()).unwrap();
+        let archive = Arc::new(SevenZip::open(&mut file.reopen().unwrap()).unwrap());
+        assert!(!archive.archive.files[1].has_stream);
+        let cursor = Cursor::start(
+            archive,
+            0,
+            BufReader::new(file.reopen().unwrap()),
+            65536,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let requests = cursor.requests.as_ref().unwrap();
+        for (index, isbn) in [(0, "9780306406157"), (2, "9783161484100")] {
+            requests.send(vec![(index, Format::Fb2)]).unwrap();
+            let rows = cursor
+                .results
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, index);
+            assert_eq!(rows[0].1, [isbn]);
+        }
+    }
 
     #[test]
     fn solid_pages_reuse_the_decoder_and_rewind_for_earlier_entries() {

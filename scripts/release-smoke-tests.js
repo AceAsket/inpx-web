@@ -46,6 +46,27 @@ function createHttpServer(app) {
     });
 }
 
+async function testCustomTempDirIsNotEmptiedOrSavedAsAnOverride() {
+    const Config = require('../server/config');
+    await withTempDir(async dir => {
+        const original = path.join(dir,'Своя папка');
+        const cli = path.join(dir,'Разовый путь');
+        const manager = Object.create(Config.prototype);
+        Object.assign(manager, {inited:true, _config:{name:'inpx-web', tempDir:original}});
+        for (const override of [undefined, cli]) {
+            const target = override || original;
+            const marker = path.join(target,'other-app.txt');
+            await fs.outputFile(marker, 'keep');
+            assert.equal(await manager.prepareTempDir(override, dir), target);
+            assert.equal(await fs.readFile(marker,'utf8'), 'keep');
+            manager.config = {...manager.config, logDir:dir};
+            assert.equal(manager.config.tempDir, target);
+            assert.equal(manager._config.tempDir, original);
+        }
+        await assert.rejects(manager.prepareTempDir('',dir), /--temp-dir/);
+    });
+}
+
 async function testConfigSecretsSurviveRestart() {
     const execFile = require('util').promisify(require('child_process').execFile);
     const configModulePath = require.resolve('../server/config');
@@ -378,6 +399,14 @@ async function testFb2ContentsExcludeNotesBodies() {
     const readerContentsMethod = readerSource.slice(readerContentsStart, readerContentsEnd).trim();
     const ReaderContents = new Function(`return class ReaderContents {${readerContentsMethod}}`)();
     assert.deepStrictEqual(new ReaderContents().extractReaderContents(parser), expectedContents);
+
+    const longBook = new Fb2Parser();
+    const chapters = Array.from({length: 205}, (_, i) => `<section><title><p>${i}</p></title></section>`).join('');
+    longBook.fromString(`<FictionBook><body><section><title><p>Main</p></title>${chapters}</section></body>
+        <body><section><title><p>More</p></title></section></body></FictionBook>`, {lowerCase: true});
+    const contents = new ReaderContents().extractReaderContents(longBook);
+    assert.strictEqual(contents.length, 200);
+    assert.deepStrictEqual(contents[199], {title: '198', level: 1});
 }
 
 async function testReaderAnnotationStaysOutsideReadingFlow() {
@@ -394,13 +423,18 @@ async function testReaderAnnotationStaysOutsideReadingFlow() {
     assert.doesNotMatch(annotationBuilder, /annotationHtml|v-html|innerHTML/);
     assert.doesNotMatch(readerBuilder, /annotation/i);
     assert.match(readerSource, /this\.readerAnnotationHtml = this\.hydrateReaderImages\(this\.buildReaderAnnotationHtml\(/);
-    assert.match(readerSource, /this\.readerSearchText = this\.normalizeReaderSearchText\(this\.stripHtml\(this\.readerHtml \|\| ''\)\)\.toLowerCase\(\);/);
+    assert.match(readerSource, /this\.documentSearchText = readerTextUtils\.createDocumentSearchText\(this\.readerHtml\)/);
     assert.match(readerSource, /get hasContentsMenu\(\)[\s\S]{0,160}this\.hasContents \|\| this\.hasAnnotation/);
     assert.match(readerSource, /v-if="hasContentsMenu"/);
     assert.match(readerSource, /contentsPanelView === 'annotation'/);
     assert.match(readerSource, /this\.findPagedPageIndexByAnchor\(targetId\)/);
     assert.match(readerSource, /this\.readerHtmlHasAnchor\(targetId\)/);
-    assert.match(readerSource, /bindReaderImageListeners\(\) \{[\s\S]{0,450}img\.closest\('\.reader-annotation-html'\)/);
+    const imageHandlerStart = readerSource.indexOf('    bindReaderImageListeners() {');
+    const imageHandlerEnd = readerSource.indexOf('\n    }', imageHandlerStart);
+    assert.ok(imageHandlerStart >= 0 && imageHandlerEnd > imageHandlerStart);
+    const imageHandler = readerSource.slice(imageHandlerStart, imageHandlerEnd);
+    assert.match(imageHandler, /img\.closest\('\.reader-annotation-html'\)/);
+    assert.match(imageHandler, /this\.\$refs\.footnote\?\.\$el/);
     assert.match(readerSource, /bindReaderLinkDelegation\(\) \{[\s\S]{0,600}target\.closest\('\.reader-annotation-html'\)/);
     assert.strictEqual((readerSource.match(/this\.createReaderImageHtml\(this\.resolveReaderImage\(attrs, imageMap\)\)/g) || []).length, 2);
 
@@ -471,15 +505,19 @@ async function testReaderBookNotesMenuAndReturnLayout() {
     const anchorMethodEnd = readerSource.indexOf('    buildReaderHtml(', anchorMethodStart);
     assert.ok(anchorMethodStart >= 0 && anchorMethodEnd > anchorMethodStart);
     const anchorMethod = readerSource.slice(anchorMethodStart, anchorMethodEnd).trim();
-    const NotesAnchor = new Function(`return class NotesAnchor {${anchorMethod}}`)();
+    const nodeIdMethod = readerSource.slice(readerSource.indexOf('    resolveReaderNodeId('), readerSource.indexOf('    readerNodeIdAttribute('));
+    const NotesAnchor = new Function(`return class NotesAnchor {${nodeIdMethod} ${anchorMethod}}`)();
     const anchorHelper = new NotesAnchor();
     const anchorId = anchorHelper.createReaderNotesAnchorId({
-        eachDeepSelf(callback) {
-            callback({type: 1, attrs: () => new Map([['id', 'reader-book-notes']])});
-            callback({type: 1, attrs: () => new Map([['xml:id', 'reader-book-notes-2']])});
-        },
+        rawNodes: [[1, 'body', [], [
+            [1, 'section', [['id', 'reader-book-notes']], [
+                [1, 'p', [['xml:id', ' reader-book-notes-2 ']], [[2, 'reader-book-notes-5']]],
+            ]],
+            [1, 'section', [['l:id', 'reader-book-notes-3']], []],
+            [1, 'a', [['name', 'reader-book-notes-4']], []],
+        ]]],
     });
-    assert.strictEqual(anchorId, 'reader-book-notes-3');
+    assert.strictEqual(anchorId, 'reader-book-notes-5');
 
     const builderMethodStart = readerSource.indexOf('    buildReaderHtml(');
     const builderMethodEnd = readerSource.indexOf('    createFb2Parser(source = \'\') {', builderMethodStart);
@@ -514,7 +552,7 @@ async function testReaderBookNotesMenuAndReturnLayout() {
 
     const emptyNotesBuilder = new NotesBuilder();
     emptyNotesBuilder.extractImageMap = () => new Map();
-    emptyNotesBuilder.createReaderNotesAnchorId = () => 'reader-book-notes';
+    emptyNotesBuilder.createReaderNotesAnchorId = () => assert.fail('Empty notes must not scan the document');
     emptyNotesBuilder.escapeHtml = value => value;
     emptyNotesBuilder.renderBlockNodes = () => '   ';
     const emptyNotesHtml = emptyNotesBuilder.buildReaderHtml({
@@ -650,7 +688,7 @@ async function testReaderDefersViewportRefreshAcrossScreenUnlock() {
     assert.match(readerSource, /document\.visibilityState === 'visible'[\s\S]{0,140}this\.resumeViewportRefreshAfterVisibility\(\);/);
     assert.match(readerSource, /resumeViewportRefreshAfterVisibility\(\) \{[\s\S]{0,500}this\.viewportResumeGuardUntil = Date\.now\(\) \+ 520;/);
     assert.match(readerSource, /deferViewportRefreshForVisibility\(calibrate = true\)[\s\S]{0,700}Date\.now\(\) \+ 220/);
-    assert.match(readerSource, /^    scheduleViewportRefresh\([^\n]+\) \{[\s\S]{0,180}this\.deferViewportRefreshForVisibility\(calibrate\)/m);
+    assert.match(readerSource, /^ {4}scheduleViewportRefresh\([^\n]+\) \{[\s\S]{0,180}this\.deferViewportRefreshForVisibility\(calibrate\)/m);
     assert.match(readerSource, /await this\.waitForStablePagedStage\(\);\s*if \(this\.deferViewportRefreshForVisibility\(true\)\)/);
 }
 
@@ -683,8 +721,8 @@ async function testReaderImageDataUrlsAreValidated() {
     );
     assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'AQI'), 'data:image/png;base64,AQI');
     assert.strictEqual(readerContent.createReaderImageDataUrl('image/svg+xml', 'AAAA'), '');
-    assert.strictEqual(readerContent.createReaderImageDataUrl('image/png\" onerror=\"alert(1)', 'AAAA'), '');
-    assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'AAAA\" onerror=\"alert(1)'), '');
+    assert.strictEqual(readerContent.createReaderImageDataUrl('image/png" onerror="alert(1)', 'AAAA'), '');
+    assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'AAAA" onerror="alert(1)'), '');
     assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'A'), '');
     assert.strictEqual(readerContent.createReaderImageDataUrl('image/png', 'AAAA==='), '');
 }
@@ -760,6 +798,22 @@ async function testAppCacheRecoveryBootstrapAndRoute() {
             assert.match(response.body.toString('utf8'), /const BASE_PATH = "\/";/);
         });
     });
+}
+
+async function testOpdsTimeoutConfigFallbackAndValidation() {
+    const worker = makeWorker({opds:{}});
+    assert.strictEqual(worker.getAdminOpdsConfig().pageEntries, false);
+    assert.strictEqual(worker.normalizeAdminOpdsPatch({pageEntries:true}).pageEntries, true);
+    assert.throws(() => worker.normalizeAdminOpdsPatch({pageEntries:'false'}), /pageEntries/);
+    assert.throws(() => worker.normalizeImportedAdminSettings({settings:{opds:{pageEntries:1}}}), /pageEntries/);
+    for (const ms of [null, 99, 30001, '4000', 123.5]) {
+        const opds = {listAnnotationsTimeoutMs:ms};
+        const worker = makeWorker({opds});
+        assert.strictEqual(worker.getAdminOpdsConfig().listAnnotationsTimeoutMs, 4000);
+        assert.throws(() => worker.normalizeAdminOpdsPatch(opds), RangeError);
+        assert.throws(() => worker.normalizeImportedAdminSettings({settings:{opds}}), RangeError);
+        assert.strictEqual(worker.normalizeAdminOpdsPatch({listAnnotationsTimeoutMs:250}).listAnnotationsTimeoutMs, 250);
+    }
 }
 
 async function testAdminSettingsRestoreKeepsSecrets() {
@@ -1050,7 +1104,10 @@ async function testUserBackupExportsAndRestoresReaderState() {
             }],
         });
 
+        const ui = {uiTheme:'indigo',showDates:true};
+        await store.updateUiPreferences('reader-a',ui);
         const exported = await store.exportData('reader-a');
+        assert.deepStrictEqual(exported.user.uiPreferences,ui);
         assert.strictEqual(exported.version, 4);
         assert.strictEqual(exported.user.emailTo, 'reader@example.test');
         assert.strictEqual(exported.user.readerPreferences.theme, 'sepia');
@@ -1067,6 +1124,7 @@ async function testUserBackupExportsAndRestoresReaderState() {
 
         const restored = await store.exportData('reader-b');
         assert.strictEqual(restored.user.name, 'Reader B');
+        assert.deepStrictEqual(restored.user.uiPreferences,ui);
         assert.strictEqual(restored.user.telegramChatId, '12345');
         assert.strictEqual(restored.user.readerPreferences.fontFamily, 'sans');
         assert.strictEqual(restored.user.readerProgress['source:book:1'].sectionId, 'chapter-3');
@@ -1939,6 +1997,8 @@ const tests = [
     ...require('./rc13-catalog-tests'),
     ...require('./rc13-io-tests'),
     ...require('./rc13-client-tests'),
+    ...require('./reader-theme-sync-tests'),
+    ...require('./ui-sync-tests'),
     ...Object.values(require('./catalog-discovery-tests')),
     require('./backup-vault-tests').testEncryptedBackupPreviewRestoreAndRotation,
     ...Object.values(require('./telegram-bot-tests')),
@@ -1972,6 +2032,7 @@ const tests = [
     ...require('./search-navigation-tests'),
     ...require('./fb2-encoding-tests'),
     ...require('./fb2-image-tests'),
+    ...require('./reader-lazy-image-tests'),
     ...require('./release-archive-tests'),
     ...require('./notification-tests'),
     ...require('./audiobookshelf-tests'),
@@ -2004,6 +2065,7 @@ const tests = [
     ...require('./telegram-proxy-tests'),
     ...require('./dependency-smoke-tests'),
     ...require('./security-regression-tests'),
+    testCustomTempDirIsNotEmptiedOrSavedAsAnOverride,
     testConfigSecretsSurviveRestart,
     testAppCacheRecoveryBootstrapAndRoute,
     testTitleSearchKeepsIndexedPrefixFallbacks,
@@ -2018,6 +2080,7 @@ const tests = [
     testReaderImageDataUrlsAreValidated,
     testConvertedBookFileNames,
     testFb2cngConfigAndConversionCache,
+    testOpdsTimeoutConfigFallbackAndValidation,
     testAdminSettingsRestoreKeepsSecrets,
     testAdminBackupArchiveAndDownload,
     testUserBackupExportsAndRestoresReaderState,

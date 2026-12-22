@@ -3,12 +3,14 @@ const fs = require('fs-extra');
 const os = require('os');
 const path = require('path');
 const {distance, relevance, scope} = require('../shared/CatalogDiscovery');
-const {languageOptions, sortIndexRows} = require('../client/components/Library/catalogLanguages');
+const {normalizeLanguageFilter, languageOptions, sortIndexRows} = require('../client/components/Library/catalogLanguages');
 
 function testCatalogLanguages() {
     const options = languageOptions(['ar','en','am','ru','ja','en'],true);
     assert.deepEqual(options.map(option=>option.value),['ru','en','','am','ar','ja']);
     assert.deepEqual(languageOptions(['am','ar']).map(option=>option.value),['am','ar']);
+    assert.deepEqual(languageOptions([' RU ', 'ru', '', 'EN']).map(option => option.value), ['ru', 'en']);
+    assert.equal(normalizeLanguageFilter(' RU, en ,ru,, '), 'ru,en');
     const prefixes = ['9','Я','Ж','Ё','Е','B','A','@','م','ج','カ','あ','山','Ї'];
     const groups = prefixes.map(prefix=>({prefix}));
     const ordered = lang=>sortIndexRows(groups,'prefix','',lang).map(group=>group.prefix);

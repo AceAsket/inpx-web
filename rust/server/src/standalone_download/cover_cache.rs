@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use hyper::body::Bytes;
+use inpx_catalog::book_preview::MissingCover;
 use inpx_catalog::reader_document::Image;
 
 const CAPACITY: usize = 1024;
@@ -46,6 +48,7 @@ struct Entry {
     uid: String,
     stored: Instant,
     file: Option<CoverFile>,
+    evidence: Option<Arc<MissingCover>>,
 }
 
 pub(super) struct CoverCache {
@@ -65,6 +68,47 @@ impl Default for CoverCache {
 }
 
 impl CoverCache {
+    // Called on a blocking worker. Never hold the cache lock while checking
+    // network files or renew a row replaced by a concurrent request.
+    pub(super) fn revalidate(cache: &Mutex<Self>, generation: u64, uid: &str) {
+        let evidence = {
+            let cache = cache.lock().expect("cover cache");
+            let Some(evidence) = cache
+                .rows
+                .iter()
+                .find(|e| {
+                    e.generation == generation && e.uid == uid && e.stored.elapsed() >= MISSING_TTL
+                })
+                .and_then(|e| e.evidence.clone())
+            else {
+                return;
+            };
+            evidence
+        };
+        let current = evidence.is_current();
+        let mut cache = cache.lock().expect("cover cache");
+        if let Some(index) = cache.rows.iter().position(|e| {
+            e.evidence
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &evidence))
+        }) {
+            if current {
+                cache.rows[index].stored = Instant::now();
+            } else {
+                cache.rows.remove(index);
+            }
+        }
+    }
+
+    pub(super) fn missing(&self, generation: u64, uid: &str) -> bool {
+        self.rows.iter().any(|e| {
+            e.generation == generation
+                && e.uid == uid
+                && e.file.is_none()
+                && e.stored.elapsed() < MISSING_TTL
+        })
+    }
+
     pub(super) fn get(&mut self, generation: u64, uid: &str) -> Option<Option<CoverFile>> {
         let now = Instant::now();
         let index = self
@@ -80,7 +124,19 @@ impl CoverCache {
         Some(file)
     }
 
-    pub(super) fn put(&mut self, epoch: u64, generation: u64, uid: &str, file: Option<CoverFile>) {
+    #[cfg(test)]
+    fn put(&mut self, epoch: u64, generation: u64, uid: &str, file: Option<CoverFile>) {
+        self.store(epoch, generation, uid, file, None);
+    }
+
+    pub(super) fn store(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+        uid: &str,
+        file: Option<CoverFile>,
+        evidence: Option<MissingCover>,
+    ) {
         // A request already reading an archive must not undo an admin cache clear.
         if self.epoch != epoch {
             return;
@@ -92,6 +148,7 @@ impl CoverCache {
             uid: uid.to_owned(),
             stored: Instant::now(),
             file,
+            evidence: evidence.map(Arc::new),
         });
         self.rows.truncate(CAPACITY);
         self.trim(self.budget);
@@ -123,6 +180,7 @@ impl CoverCache {
     }
     pub(super) fn clear(&mut self) {
         self.rows.clear();
+        self.rows.shrink_to_fit();
         self.epoch = self.epoch.wrapping_add(1);
     }
 }
@@ -136,7 +194,7 @@ impl Entry {
             }
             age < FOUND_TTL
         } else {
-            age < MISSING_TTL
+            self.evidence.is_some() || age < MISSING_TTL
         }
     }
 }
@@ -176,13 +234,80 @@ mod tests {
     }
 
     #[test]
+    fn cover_budget_respects_explicit_settings_in_both_modes() {
+        use crate::standalone_download::cover_memory_mb;
+        use serde_json::json;
+        assert_eq!(cover_memory_mb(&json!({}), true), 8);
+        assert_eq!(cover_memory_mb(&json!({}), false), 64);
+        for mb in [0_u64, 16, 64] {
+            for compact in [true, false] {
+                assert_eq!(cover_memory_mb(&json!({"coverMemoryMb": mb}), compact), mb);
+            }
+        }
+    }
+
+    #[test]
+    fn confirmed_miss_survives_expiry_only_while_source_matches() -> inpx_catalog::Result<()> {
+        use inpx_catalog::book_delivery::Book;
+        use inpx_catalog::book_preview::AnnotationCache;
+        use inpx_catalog::library_sources::Source;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("823809.fb2");
+        fs::write(
+            &path,
+            "<FictionBook><description><title-info></title-info></description><body/></FictionBook>",
+        )?;
+        let sources = [Source {
+            kind: None,
+            id: "local".into(),
+            name: "Library".into(),
+            inpx: Default::default(),
+            inpx_file: Default::default(),
+            lib_dir: dir.path().to_owned(),
+            index_dir: None,
+            remote: false,
+            enabled: true,
+        }];
+        let book: Book = serde_json::from_value(serde_json::json!({
+            "_uid":"book", "folder":"", "file":"823809", "ext":"fb2"
+        }))?;
+        let previews = AnnotationCache::default();
+        previews.read_web(&book.uid, Some(&book), &sources);
+        let evidence = previews.missing_cover_evidence(&book, &sources).unwrap();
+        let cache = Mutex::new(CoverCache::default());
+        cache
+            .lock()
+            .unwrap()
+            .store(0, 1, "book", None, Some(evidence));
+        for unchanged in [true, false] {
+            if !unchanged {
+                fs::write(
+                    &path,
+                    "<FictionBook><description><title-info><coverpage><image href='#c'/></coverpage></title-info></description></FictionBook>",
+                )?;
+            }
+            cache.lock().unwrap().rows[0].stored -= MISSING_TTL;
+            cache.lock().unwrap().expire();
+            CoverCache::revalidate(&cache, 1, "book");
+            let mut rows = cache.lock().unwrap();
+            assert_eq!(rows.missing(1, "book"), unchanged);
+            assert_eq!(matches!(rows.get(1, "book"), Some(None)), unchanged);
+            assert!(!rows.missing(2, "book"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_cover_expires_and_cannot_survive_reindex_or_clear() {
         let mut cache = CoverCache::default();
         let epoch = cache.epoch;
         cache.put(epoch, 1, "book", None);
+        assert!(cache.missing(1, "book"));
+        assert!(!cache.missing(2, "book"));
         assert!(matches!(cache.get(1, "book"), Some(None)));
         assert!(cache.get(2, "book").is_none());
         cache.rows[0].stored -= MISSING_TTL;
+        assert!(!cache.missing(1, "book"));
         assert!(cache.get(1, "book").is_none());
         cache.clear();
         cache.put(epoch, 1, "book", None);

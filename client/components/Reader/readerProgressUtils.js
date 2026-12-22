@@ -47,6 +47,11 @@ export function layoutSignatureForPreferences(prefs = {}, isCompactLayout = fals
         preferenceValue('pageOuterGapLeft', outerInlineGap),
         preferenceValue('pageOuterGapRight', outerInlineGap),
         prefs.lineHeight || 1.7,
+        prefs.textAlign || 'justify',
+        Boolean(prefs.hyphens),
+        preferenceValue('letterSpacing', 0),
+        preferenceValue('paragraphIndent', 0),
+        preferenceValue('paragraphSpacing', 0.8),
     ].join('|');
 }
 

@@ -22,6 +22,10 @@ pub(crate) fn modified_ms(time: SystemTime) -> f64 {
         Ok(duration) => duration.as_nanos() as i128,
         Err(error) => -(error.duration().as_nanos() as i128),
     };
+    modified_ms_from_ns(nanos)
+}
+
+pub(crate) fn modified_ms_from_ns(nanos: i128) -> f64 {
     nanos.div_euclid(1_000_000_000) as f64 * 1000.0
         + nanos.rem_euclid(1_000_000_000) as f64 / 1_000_000.0
 }

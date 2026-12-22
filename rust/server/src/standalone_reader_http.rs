@@ -1,9 +1,8 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use flate2::{Compression, write::GzEncoder};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Bytes, Frame, Incoming};
 use hyper::header::{self, HeaderValue};
@@ -11,11 +10,14 @@ use hyper::{Request, Response, StatusCode};
 use inpx_catalog::book_conversion::Error as ConversionError;
 use inpx_catalog::book_delivery::{self, DownloadError};
 use inpx_catalog::genre_filter::RESTRICTED_BOOK_ERROR;
+use inpx_catalog::reader_document::BookInfoResponse;
 use inpx_catalog::reader_state::apply_metadata_override;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::{State, remote::Unavailable, resources::AdmissionPermit};
+#[cfg(test)]
+use super::resources::AdmissionPermit;
+use super::{State, remote::Unavailable};
 use crate::http::{Body, BodyError, body};
 use crate::request_access::Admission;
 use crate::standalone_access::{self, BLOCKED_PROFILE, PROXY_SCOPE, ReaderAuthError};
@@ -28,14 +30,21 @@ pub(super) async fn serve(
     request: Request<Incoming>,
     admission: Admission,
 ) -> Response<Body> {
-    let uid = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-        .find(|(key, _)| key == "uid")
-        .map(|(_, value)| value.into_owned())
-        .unwrap_or_default();
+    let query = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes());
+    let param = |name: &str| {
+        query
+            .clone()
+            .find(|(key, _)| key == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    let uid = param("uid").unwrap_or_default();
+    let lazy = param("images").as_deref() == Some("lazy");
+    let image = param("image");
     let gzip = crate::assets::accepts_gzip(request.headers());
     let headers = request.headers().clone();
-    let state = state.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
+    let check = state.clone();
+    let authorized = tokio::task::spawn_blocking(move || {
+        let state = check;
         let restriction = match state.access.authorize_http_reader(&headers, &admission) {
             Ok(restriction) => restriction,
             Err(auth_error) => return Err(auth_failure(auth_error)),
@@ -55,38 +64,117 @@ pub(super) async fn serve(
                 Err(error) => return Err(book_info_failure(error.as_ref())),
             }
         }
-        let Some(permit) = state.download_slots.try_take() else {
-            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server_busy"));
-        };
-        let loaded = state.downloads.book_info(
-            &uid,
-            &state.index.catalogue,
-            &state.index.sources(),
-            false,
-            true,
-        );
-        match loaded {
-            Ok(Some(mut value)) => {
-                if let Some(book) = value
-                    .get_mut("bookInfo")
-                    .and_then(|info| info.get_mut("book"))
-                    .and_then(Value::as_object_mut)
-                {
-                    let overrides = state
-                        .access
-                        .metadata_overrides()
-                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                    apply_metadata_override(book, &overrides);
-                }
-                Ok((value, permit))
-            }
-            Ok(None) => Err(err(StatusCode::NOT_FOUND, "404 Файл не найден")),
-            Err(error) => Err(book_info_failure(error.as_ref())),
-        }
+        Ok(uid)
     })
     .await;
-    let (value, permit) = match prepared {
-        Ok(Ok(value)) => value,
+    let uid = match authorized {
+        Ok(Ok(uid)) => uid,
+        Ok(Err((status, message))) => return json_error(status, &message),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Не удалось проверить доступ",
+            );
+        }
+    };
+    // Let cancellation remove a waiting reader without tying up a blocking worker.
+    let Some(permit) = state.download_slots.wait_interactive().await else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy");
+    };
+    let state = state.clone();
+    if let Some(image) = image {
+        let version = param("version").unwrap_or_default();
+        let Ok(slot) = image.parse::<usize>() else {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_image");
+        };
+        if version.is_empty() || version.len() > 128 {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_version");
+        }
+        return match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            state
+                .downloads
+                .reader_image(
+                    &uid,
+                    &state.index.catalogue,
+                    &state.index.sources(),
+                    &version,
+                    slot,
+                )
+                .map_err(|error| book_info_failure(error.as_ref()))
+        })
+        .await
+        {
+            Ok(Ok(Some(image))) => {
+                let mut response = Response::builder()
+                    .header(header::CONTENT_TYPE, image.content_type)
+                    .header(header::CONTENT_LENGTH, image.bytes.len())
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .body(body(Bytes::from(image.bytes)))
+                    .expect("valid reader image");
+                standalone_access::private(response.headers_mut());
+                response
+            }
+            Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, "image_not_found"),
+            Ok(Err((status, message))) => json_error(status, &message),
+            Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "image_unavailable"),
+        };
+    }
+    // Prepare, stream and free on the same blocking thread. Signal success
+    // only after extraction and XML validation have both completed.
+    let (ready, prepared) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let prepare = || {
+            let loaded = state.downloads.book_info_stream(
+                &uid,
+                &state.index.catalogue,
+                &state.index.sources(),
+                crate::standalone_download::BookRequest::Reader { lazy },
+            );
+            match loaded {
+                Ok(Some(mut value)) => {
+                    if let Some(book) = value.book_object_mut() {
+                        let overrides = state
+                            .access
+                            .metadata_overrides()
+                            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                        apply_metadata_override(book, &overrides);
+                    }
+                    Ok((value, permit))
+                }
+                Ok(None) => Err(err(StatusCode::NOT_FOUND, "404 Файл не найден")),
+                Err(error) => Err(book_info_failure(error.as_ref())),
+            }
+        };
+        let (value, _permit) = match prepare() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
+        let cached = gzip.then(|| value.cached_reader_gzip()).flatten();
+        let length = cached.as_ref().map(|(_, len)| *len);
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        if ready.send(Ok((rx, length))).is_err() {
+            return;
+        }
+        let result = match cached {
+            Some((file, len)) => send_cached(&tx, file, len),
+            None => write_json(tx.clone(), &value, gzip),
+        };
+        drop(value);
+        if inpx_catalog::book_archive::is_low_memory_mode() {
+            inpx_catalog::standalone_catalogue::collect_unused_memory();
+        }
+        if let Err(error) = result
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            let _ = tx.blocking_send(Err(Box::new(error)));
+        }
+    });
+    let (rx, length) = match prepared.await {
+        Ok(Ok(rx)) => rx,
         Ok(Err((status, message))) => return json_error(status, &message),
         Err(_) => {
             return json_error(
@@ -99,8 +187,13 @@ pub(super) async fn serve(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::VARY, "Accept-Encoding")
-        .body(stream_json(value, gzip, permit))
+        .body(ChannelBody { rx }.boxed_unsync())
         .expect("valid reader book response");
+    if let Some(len) = length {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, len.into());
+    }
     if gzip {
         response
             .headers_mut()
@@ -152,6 +245,10 @@ fn book_info_failure(error: &(dyn std::error::Error + 'static)) -> (StatusCode, 
             "Неподдерживаемый формат книги",
         ),
         DownloadError::DecoderMemory => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
+        DownloadError::StorageFull => err(
+            StatusCode::INSUFFICIENT_STORAGE,
+            book_delivery::STORAGE_FULL,
+        ),
         DownloadError::Limit => err(StatusCode::PAYLOAD_TOO_LARGE, "Файл книги слишком большой"),
         DownloadError::Internal => {
             log::error!(target: "inpx::download", "Не удалось подготовить ссылку на книгу");
@@ -164,7 +261,12 @@ fn book_info_failure(error: &(dyn std::error::Error + 'static)) -> (StatusCode, 
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response<Body> {
-    let payload = serde_json::to_vec(&json!({"error": message, "errorCode": message}))
+    let code = match status {
+        StatusCode::UNPROCESSABLE_ENTITY => "INPX_DECODER_MEMORY",
+        StatusCode::INSUFFICIENT_STORAGE => "INPX_STORAGE_FULL",
+        _ => message,
+    };
+    let payload = serde_json::to_vec(&json!({"error": message, "errorCode": code}))
         .expect("reader error json");
     let mut response = Response::builder()
         .status(status)
@@ -240,38 +342,35 @@ impl Write for ChannelWriter {
     }
 }
 
-fn stream_json(value: Value, gzip: bool, permit: AdmissionPermit) -> Body {
-    let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-    let err_tx = tx.clone();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let result = write_json(tx, &value, gzip);
-        drop(value);
-        if let Err(error) = result
-            && error.kind() != io::ErrorKind::BrokenPipe
-        {
-            let _ = err_tx.blocking_send(Err(Box::new(error)));
+// Read straight into the bounded HTTP frames instead of copying each
+// cached block through the serializer's staging buffer.
+fn send_cached(
+    tx: &mpsc::Sender<Result<Frame<Bytes>, BodyError>>,
+    mut file: impl Read,
+    mut left: u64,
+) -> io::Result<()> {
+    while left != 0 {
+        if tx.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
-    });
-    ChannelBody { rx }.boxed_unsync()
+        let n = left.min(CHUNK_BYTES as u64) as usize;
+        let mut chunk = vec![0; n];
+        file.read_exact(&mut chunk)?;
+        tx.blocking_send(Ok(Frame::data(Bytes::from(chunk))))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        left -= n as u64;
+    }
+    Ok(())
 }
 
 fn write_json(
     tx: mpsc::Sender<Result<Frame<Bytes>, BodyError>>,
-    value: &Value,
+    value: &BookInfoResponse,
     gzip: bool,
 ) -> io::Result<()> {
     let mut writer = ChannelWriter::new(tx);
-    if gzip {
-        let mut encoder = GzEncoder::new(writer, Compression::fast());
-        serde_json::to_writer(&mut encoder, value)?;
-        let mut writer = encoder.finish()?;
-        writer.flush()?;
-    } else {
-        serde_json::to_writer(&mut writer, value)?;
-        writer.flush()?;
-    }
-    Ok(())
+    value.write_reader(&mut writer, gzip)?;
+    writer.flush()
 }
 
 #[cfg(test)]
@@ -285,7 +384,40 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::super::resources::AdmissionSlots;
-    use super::{CHANNEL_CAPACITY, CHUNK_BYTES, stream_json, write_json};
+    use super::{
+        AdmissionPermit, BookInfoResponse, CHANNEL_CAPACITY, CHUNK_BYTES, ChannelBody, write_json,
+    };
+
+    fn stream_json(value: Value, gzip: bool, permit: AdmissionPermit) -> super::Body {
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let response = BookInfoResponse::unsupported(value, false);
+            let _ = write_json(tx, &response, gzip);
+        });
+        ChannelBody { rx }.boxed_unsync()
+    }
+
+    #[test]
+    fn cached_response_stops_on_disconnect_and_reports_short_reads() {
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let payload = vec![42; CHUNK_BYTES + 3];
+        super::send_cached(&tx, payload.as_slice(), payload.len() as u64).unwrap();
+        for n in [CHUNK_BYTES, 3] {
+            let chunk = rx.try_recv().unwrap().unwrap().into_data().unwrap();
+            assert_eq!(chunk.len(), n);
+            assert!(chunk.iter().all(|&b| b == 42));
+        }
+        assert_eq!(
+            super::send_cached(&tx, io::empty(), 1).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        drop(rx);
+        assert_eq!(
+            super::send_cached(&tx, io::empty(), 1).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
 
     fn sample_payload() -> Value {
         let paragraphs: Vec<String> = (0..1200)
@@ -315,7 +447,7 @@ mod tests {
             .read_to_end(&mut decoded)
             .expect("gunzip streamed payload");
         let parsed: Value = serde_json::from_slice(&decoded).expect("parse json");
-        assert_eq!(parsed, payload);
+        assert_eq!(parsed["bookInfo"]["book"], payload);
     }
 
     #[tokio::test]
@@ -328,7 +460,7 @@ mod tests {
             .expect("collect raw stream")
             .to_bytes();
         let parsed: Value = serde_json::from_slice(&raw).expect("parse raw json");
-        assert_eq!(parsed, payload);
+        assert_eq!(parsed["bookInfo"]["book"], payload);
     }
 
     #[tokio::test]
@@ -354,7 +486,7 @@ mod tests {
         for gzip in [false, true] {
             let (tx, rx) = mpsc::channel(1);
             drop(rx);
-            let value = payload.clone();
+            let value = BookInfoResponse::unsupported(payload.clone(), false);
             let result = tokio::task::spawn_blocking(move || write_json(tx, &value, gzip))
                 .await
                 .expect("writer task must not panic");

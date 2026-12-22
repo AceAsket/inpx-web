@@ -336,24 +336,41 @@ fn query(request: Request) -> Result<Value> {
     }
 }
 
-pub(crate) fn convert_epub(
+fn convert_epub(
     source: impl Read + Seek,
     output: &Path,
     token: &str,
     maximum: u64,
 ) -> Result<Value> {
+    render_epub(source, output, token, maximum, None)?;
+    Ok(Value::Null)
+}
+
+pub(crate) fn render_epub(
+    source: impl Read + Seek,
+    output: &Path,
+    token: &str,
+    maximum: u64,
+    partial_output: Option<&Path>,
+) -> Result<PathBuf> {
     let stage = Staging::new(output.parent().ok_or("Не задан каталог результата")?, token)?;
-    let target = stage.destination(output)?;
     let mut temporary = stage.file("convert")?;
-    crate::epub_fb2::convert(
+    let incomplete = crate::epub_fb2::convert(
         source,
         BufWriter::with_capacity(BUFFER_BYTES, &mut temporary),
         maximum,
+        partial_output.is_some(),
     )?;
+    // Never let a reader-only copy satisfy a later download or export.
+    let target = stage.destination(if incomplete {
+        partial_output.ok_or("Incomplete EPUB")?
+    } else {
+        output
+    })?;
     temporary
         .persist_noclobber(&target)
         .map_err(|error| error.error)?;
-    Ok(Value::Null)
+    Ok(target)
 }
 
 fn paths(directory: &Path, hash: &str) -> Result<(PathBuf, PathBuf)> {

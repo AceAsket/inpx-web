@@ -8,5 +8,8 @@ export default createStore(Object.assign({}, root, {
     modules: {
     },
     strict: debug,
-    plugins: [store => persistSettings(store)]
+    plugins: [store => {
+        store.initialSettings = {...store.state.settings};
+        persistSettings(store);
+    }]
 }));

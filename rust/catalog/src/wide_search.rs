@@ -297,81 +297,98 @@ pub(crate) fn search(
         0
     };
     let mut found = HashMap::<String, Candidate>::with_capacity(capacity);
-    let mut read =
-        |id, value: &[u8]| {
-            while ranks.peek().is_some_and(|rank| rank.id < id) {
-                ranks.next();
-            }
-            let rank = ranks
-                .next()
-                .filter(|rank| rank.id == id)
-                .ok_or("catalogue order does not cover the active store")?;
-            let mut key = rank.key;
-            if let Some(positions) = &positions {
-                let Some(&position) = positions.get(&id) else {
-                    return Ok(());
-                };
-                key.order = position;
-            }
-            if del.iter().any(|filter| match filter {
-                Filter::NumberValues { values, .. } => !values.contains(&rank.deleted),
-                Filter::NumberRange { from, to, .. } => rank.deleted < *from || rank.deleted > *to,
-                _ => unreachable!(),
+    let mut read = |id, value: &[u8]| {
+        while ranks.peek().is_some_and(|rank| rank.id < id) {
+            ranks.next();
+        }
+        let rank = ranks
+            .next()
+            .filter(|rank| rank.id == id)
+            .ok_or("catalogue order does not cover the active store")?;
+        let mut key = rank.key;
+        if let Some(positions) = &positions {
+            let Some(&position) = positions.get(&id) else {
+                return Ok(());
+            };
+            key.order = position;
+        }
+        if del.iter().any(|filter| match filter {
+            Filter::NumberValues { values, .. } => !values.contains(&rank.deleted),
+            Filter::NumberRange { from, to, .. } => rank.deleted < *from || rank.deleted > *to,
+            _ => unreachable!(),
+        }) {
+            return Ok(());
+        }
+        let (record, projection) = decode(value)?;
+        let projection: Projection = serde_json::from_slice(projection)?;
+        if use_terms {
+            #[derive(Deserialize)]
+            struct Borrowed<'a>(#[serde(borrow)] Cow<'a, str>);
+            let words: [Vec<Borrowed<'_>>; 3] =
+                serde_json::from_str(projection.words.ok_or("missing catalogue terms")?.get())?;
+            if !request.terms.iter().zip(&words).all(|(wanted, words)| {
+                wanted.iter().all(|term| {
+                    words.as_chunks::<2>().0.iter().any(|word| {
+                        word[0].0.starts_with(&term[0]) || word[1].0.starts_with(&term[1])
+                    })
+                })
             }) {
                 return Ok(());
             }
-            let (record, projection) = decode(value)?;
-            let projection: Projection = serde_json::from_slice(projection)?;
-            if use_terms {
-                let words: [Vec<String>; 3] =
-                    serde_json::from_str(projection.words.ok_or("missing catalogue terms")?.get())?;
-                if !request.terms.iter().zip(&words).all(|(wanted, words)| {
-                    wanted.iter().all(|term| {
-                        words.as_chunks::<2>().0.iter().any(|word| {
-                            word[0].starts_with(&term[0]) || word[1].starts_with(&term[1])
-                        })
-                    })
-                }) {
-                    return Ok(());
-                }
+        }
+        let copy = if scope_only {
+            let scope: BookScope = serde_json::from_slice(record)?;
+            if request
+                .source
+                .as_ref()
+                .is_some_and(|source| scope.source.as_deref().unwrap_or_default() != source)
+                || !filters.iter().all(|filter| filter.matches_scope(&scope))
+            {
+                return Ok(());
             }
-            let copy =
-                if scope_only {
-                    let scope: BookScope = serde_json::from_slice(record)?;
-                    if request
-                        .source
-                        .as_ref()
-                        .is_some_and(|source| scope.source.as_deref().unwrap_or_default() != source)
-                        || !filters.iter().all(|filter| filter.matches_scope(&scope))
-                    {
-                        return Ok(());
-                    }
-                    None
-                } else if copy_only {
-                    Some(merged_key_from_record(record)?)
-                } else if use_record {
-                    let row: inpx_reader::Record = serde_json::from_slice(record)?;
-                    if request.source.as_ref().is_some_and(|source| {
-                        crate::catalog_text::field(&row, "sourceId") != source
-                    }) || !filters.iter().all(|filter| filter.matches(&row))
-                    {
-                        return Ok(());
-                    }
-                    (request.copies != Copies::Physical).then(|| merged_key(&row))
-                } else {
-                    None
-                };
-            let (group, copy) = if request.copies == Copies::Merge {
-                (copy.expect("source-independent copy key"), None)
+            None
+        } else if copy_only {
+            Some(merged_key_from_record(record)?)
+        } else if use_record {
+            let row: inpx_reader::Record = serde_json::from_slice(record)?;
+            if request
+                .source
+                .as_ref()
+                .is_some_and(|source| crate::catalog_text::field(&row, "sourceId") != source)
+                || !filters.iter().all(|filter| filter.matches(&row))
+            {
+                return Ok(());
+            }
+            (request.copies != Copies::Physical).then(|| merged_key(&row))
+        } else {
+            None
+        };
+        let (merge_key, candidate_copy) = if request.copies == Copies::Merge {
+            (Some(copy.expect("source-independent copy key")), None)
+        } else {
+            (None, copy)
+        };
+        let mut candidate = Candidate {
+            id,
+            key,
+            score: projection.score,
+            copy: candidate_copy,
+        };
+        let existing = if merge_key.is_some() {
+            None
+        } else {
+            found.get_mut(projection.physical.as_ref())
+        };
+        if let Some(stored) = existing {
+            let first = candidate.key.order.min(stored.key.order);
+            if candidate.preferred(stored) {
+                candidate.key.order = first;
+                *stored = candidate;
             } else {
-                (projection.physical.into_owned(), copy)
-            };
-            let mut candidate = Candidate {
-                id,
-                key,
-                score: projection.score,
-                copy,
-            };
+                stored.key.order = first;
+            }
+        } else {
+            let group = merge_key.unwrap_or_else(|| projection.physical.into_owned());
             match found.entry(group) {
                 Entry::Vacant(entry) => {
                     entry.insert(candidate);
@@ -387,8 +404,9 @@ pub(crate) fn search(
                     }
                 }
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    };
     for bounds in candidate_ranges(positions.as_ref(), order.rows.len()) {
         visit_rows(records, updated, bounds, &mut read)?;
     }

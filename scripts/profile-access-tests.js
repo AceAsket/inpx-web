@@ -148,7 +148,7 @@ async function testAnonymousAccessDisabledHttpAndWebSocket(policy = {allowAnonym
         assert.strictEqual(state.state, 'normal');
         assert.strictEqual(state.fileName, undefined);
         for (const action of ['search', 'get-library-metadata', 'get-user-profiles', 'get-reading-lists', 'create-reading-list', 'get-admin-dashboard',
-            'get-background-tasks','get-library-follows','change-library-follow','start-library-audit','cancel-library-audit','get-rating-index-status']) {
+            'get-background-tasks','get-library-follows','change-library-follow','start-library-audit','cancel-library-audit','get-rating-index-status','update-ui-preferences']) {
             const response = await call({action, userId: bob.id, csrfToken: config.csrfToken});
             assert.strictEqual(response.error, 'need_profile_login', action);
         }
@@ -159,6 +159,16 @@ async function testAnonymousAccessDisabledHttpAndWebSocket(policy = {allowAnonym
         const authed = await call({action: 'get-config', userId: bob.id});
         assert.strictEqual(authed.currentUserId, alice.id, 'Stale selection must be replaced');
         assert.strictEqual(authed.profileAuthorized, true);
+        assert(authed.clientApi.features.includes('uiPreferences'));
+        const action = 'update-ui-preferences';
+        const write = {action, userId:alice.id, csrfToken:authed.csrfToken};
+        const ui = {uiTheme:'sepia',limit:42,showDates:false};
+        assert.equal((await call({...write,preferences:ui,csrfToken:''})).error,'bad_csrf_token');
+        assert.equal((await call({...write,userId:bob.id,preferences:ui})).error,'need_profile_login');
+        assert.deepEqual((await call({...write,initialize:true,preferences:{...ui,currentUserId:'bob',uiDensity:'bad'}})).uiPreferences,ui);
+        assert.deepEqual((await call({...write,initialize:true,preferences:{limit:20}})).uiPreferences,ui);
+        await call({...write,preferences:{bookCardView:'list'}});
+        assert.deepEqual((await call({action:'get-config'})).currentUserProfile.uiPreferences,{...ui,bookCardView:'list'});
         assert.strictEqual((await request('/book/fixture.txt', {cookie: browser.cookie})).status, 200);
         assert.strictEqual((await request('/opds?user=bob', {cookie: browser.cookie})).status, 401);
         assert.strictEqual((await (await request('/opds', {cookie: browser.cookie})).json()).user, alice.id);

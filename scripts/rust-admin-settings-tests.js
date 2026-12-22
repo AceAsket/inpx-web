@@ -50,7 +50,7 @@ async function legacySettings() {
     const Worker = require(path.resolve(legacy,'server/core/WebWorker'));
     const worker = Object.create(Worker.prototype);
     worker.checkMyState = () => {};
-    worker.requireAdmin = async () => {};
+    worker.requireAdmin = async() => {};
     worker.config = {
         librarySources:[primary,extra], extendedSearch:false, uiDefaults:{limit:47},
         opds:{enabled:true,root:'/restored-opds',user:'fixture-opds',password:opdsPassword},
@@ -67,7 +67,7 @@ async function verify(base, relay) {
         assert.equal(admin.config.adminLibrarySources,undefined);
         const identity = await signIn(admin,'admin',password);
         const request = (action, fields={})=>admin.send(action,{...identity,...fields});
-        const send = async (action, fields)=>{
+        const send = async(action, fields)=>{
             const result = await request(action,fields);
             assert.equal(result.error || '', '', `${action}: ${result.error}`);
             return result;
@@ -230,7 +230,7 @@ async function browserCheck(base) {
         const actions=[];
         page.on('pageerror',error=>errors.push(error.message));
         page.on('websocket',socket=>socket.on('framesent',frame=>{
-            try { actions.push(JSON.parse(frame.payload).action); } catch {}
+            try { actions.push(JSON.parse(frame.payload).action); } catch { /* Ignore non-JSON frames. */ }
         }));
         await page.addInitScript(()=>{
             if (!localStorage.getItem('vuex'))
@@ -243,12 +243,53 @@ async function browserCheck(base) {
         await page.getByRole('button',{name:'OK',exact:true}).click();
         await page.locator('.profile-bottom .profile-logout').waitFor();
         await page.locator('.library-shell__header').getByRole('button',{name:'Настройки библиотеки',exact:true}).click();
-        await page.getByRole('button',{name:/^Администрирование/}).click();
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        const menu=page.getByRole('navigation',{name:'Разделы управления сервером'});
+        assert.deepEqual(await menu.getByRole('button').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-label'))),[
+            'Состояние сервера','Библиотека','Производительность','Чтение и конвертация',
+            'Интеграции','Доступ и безопасность','Обслуживание',
+        ]);
+        await menu.getByRole('button',{name:'Производительность',exact:true}).click();
+        const limits=page.getByTestId('active-limits');
+        await limits.waitFor();
+        assert.equal(await limits.locator('[data-limit]').count(),5);
+        assert.equal(await page.getByText('Лимиты очередей',{exact:true}).count(),0);
+        await page.getByText('Управление кэшем',{exact:true}).click();
         await page.locator('.admin-cache-settings-grid').waitFor();
+        await page.getByRole('button',{name:'Все разделы',exact:true}).click();
+        await page.getByRole('button',{name:'Библиотека',exact:true}).click();
+        await page.getByText('Источники библиотек',{exact:true}).click();
         await page.waitForFunction(()=>Array.from(document.querySelectorAll('input')).some(input=>input.value==='Дополнительная папка'));
         assert(actions.includes('get-admin-dashboard'));
+        const back=()=>page.getByRole('button',{name:'Все разделы',exact:true}).click();
+        const open=name=>menu.getByRole('button',{name,exact:true}).click();
+        const source=page.getByRole('textbox',{name:'Название',exact:true}).first();
+        const cache=page.getByRole('spinbutton',{name:'Книги на диске, МиБ',exact:true});
+        const mode=page.getByLabel('Режим сервера',{exact:true});
+        const editor=page.getByTestId('custom-profile-editor');
+        await source.fill('Черновик');
+        await back();await open('Производительность');
+        await page.getByText('Управление кэшем',{exact:true}).click();
+        await cache.fill('621');await mode.selectOption('custom');
+        const customTotal=editor.getByRole('spinbutton',{name:'Всего задач'});
+        await customTotal.fill('1');
+        await back();await open('Состояние сервера');
+        await page.getByRole('button',{name:'Обновить',exact:true}).click();
+        await page.locator('.admin-runtime-value').first().waitFor();
+        const timing=await page.locator('.admin-runtime-value').first().textContent();
+        assert.match(timing,/среднее|p95/);
+        assert.doesNotMatch(timing,/p95 0 ms/);
+        await back();await open('Библиотека');
+        await page.getByText('Источники библиотек',{exact:true}).click();
+        assert.equal(await source.inputValue(),'Черновик');
+        await back();await open('Производительность');
+        await page.getByText('Управление кэшем',{exact:true}).click();
+        assert.equal(await cache.inputValue(),'621');
+        assert.equal(await mode.inputValue(),'custom');
+        assert.equal(await customTotal.inputValue(),'1');
+        assert(!actions.some(action=>['set-admin-resource-profile','update-admin-cache','update-admin-library-sources'].includes(action)));
         assert.deepEqual(errors,[]);
-        console.log('ok settings panel displays saved sources and cache in mobile Chromium');
+        console.log('ok mobile settings preserve drafts across dashboard refresh without applying changes');
     } finally { await browser.close(); }
 }
 

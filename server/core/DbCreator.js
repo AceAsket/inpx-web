@@ -70,6 +70,23 @@ class DbCreator {
         return hash('sha256', 'inpx-physical-v1:' + JSON.stringify(identity), 'base64');
     }
 
+    fallbackKeys(rec) {
+        const source = String(rec.sourceId || '');
+        const ext = String(rec.ext || '').toLowerCase();
+        const file = String(rec.file || '');
+        const libid = String(rec.libid || '');
+        const sourcelib = String(rec.sourcelib || '');
+        const folder = String(rec.folder || '').replace(/\\/g, '/');
+        const size = Number(rec.size);
+        const positiveSize = Number.isSafeInteger(size) && size > 0 ? size : 0;
+        const digest = (prefix, payload) => hash('sha256', prefix + JSON.stringify(payload), 'hex').slice(0, 32);
+        return {
+            libidKey: libid ? digest('inpx-fallback-libid-v1:', [source, sourcelib, libid, ext]) : '',
+            fileKey: file && positiveSize ? digest('inpx-fallback-file-v1:', [source, file, ext, positiveSize]) : '',
+            folderKey: file ? digest('inpx-fallback-folder-v1:', [source, folder, file, ext]) : '',
+        };
+    }
+
     async previousIdentities(db, consume) {
         const cursor = 'identity-' + require('crypto').randomBytes(8).toString('hex');
         try {
@@ -82,7 +99,7 @@ class DbCreator {
                         const next = cursor.next(); if (next.done) break;
                         const row = @unsafeRow(next.value);
                         rows.push({uid:row._uid,legacyUid:row._legacyUid,id:row.id,hash:row._recordHash,sourceId:row.sourceId,
-                            folder:row.folder,file:row.file,ext:row.ext,insno:row.insno,libid:row.libid,sourcelib:row.sourcelib});
+                            folder:row.folder,file:row.file,ext:row.ext,insno:row.insno,size:row.size,libid:row.libid,sourcelib:row.sourcelib});
                     }
                     return rows;
                 `});
@@ -91,7 +108,7 @@ class DbCreator {
                 // paths for every prior record alongside the posting lists
                 // would substantially increase full-reindex memory usage.
                 await consume(rows[0].rawResult.map(row => ({uid:row.uid,id:row.id,hash:row.hash,
-                    identity:this.physicalIdentity(row),legacyUid:row.legacyUid,sourceId:row.sourceId})));
+                    identity:this.physicalIdentity(row),...this.fallbackKeys(row),legacyUid:row.legacyUid,sourceId:row.sourceId})));
             }
         } finally {await db.select({table:'book',rawResult:true,where:`@delItem(${db.esc(cursor)}); return null;`});}
     }
@@ -151,7 +168,13 @@ class DbCreator {
         };
         if (uidIndex && !keepUidIndex) await dropUidIndex();
         const previous = new Map(), physical = new Map(), legacy = new Map();
+        const fallbackLibid = new Map(), fallbackFile = new Map(), fallbackFolder = new Map();
+        const reservedExact = new Set();
         let lastBookId = 0, hasLongUid = false;
+        const rememberUniqueFallback = (map, key, row) => {
+            if (!key) return;
+            map.set(key, map.has(key) ? null : row);
+        };
         const rememberLegacy = row => {
             if (!row.legacyUid) return;
             const key = `${row.identity}:${row.legacyUid}`;
@@ -172,6 +195,9 @@ class DbCreator {
                         physical.set(row.identity, null);
                     }
                 }
+                rememberUniqueFallback(fallbackLibid, row.libidKey, row);
+                rememberUniqueFallback(fallbackFile, row.fileKey, row);
+                rememberUniqueFallback(fallbackFolder, row.folderKey, row);
             }
         };
         let previousOrder;
@@ -197,6 +223,7 @@ class DbCreator {
                     nativeIdentities = true;
                 } catch (error) {
                     previous.clear(); physical.clear(); legacy.clear();
+                    fallbackLibid.clear(); fallbackFile.clear(); fallbackFolder.clear();
                     lastBookId = 0;
                     hasLongUid = false;
                     callback({rustIdentityWarning:error.message});
@@ -461,6 +488,66 @@ class DbCreator {
             bookStore = await RustBookStoreBuild.open(binary,config.indexDbPath,storeGeneration,null,!!config.lowMemoryMode);
         const patch = standalone && !!bookStore.previous;
         const changedIds = standalone ? [] : null;
+        const matchExactPrior = (parsedUid, identity) => {
+            const uidPrior = previous.get(parsedUid);
+            let prior = uidPrior;
+            if (identity && uidPrior?.identity !== identity) {
+                const owner = physical.get(identity);
+                prior = owner === null ? legacy.get(`${identity}:${parsedUid}`) : owner;
+            }
+            return {uidPrior, prior};
+        };
+        const resolveFallbackPrior = (map, key) => {
+            if (!key) return null;
+            const candidate = map.get(key);
+            if (!candidate || reservedExact.has(candidate.uid) || uidSet.has(candidate.uid)) return null;
+            return candidate;
+        };
+        if (previous.size > 0) {
+            const seenLibid = new Map(), seenFile = new Map(), seenFolder = new Map();
+            const markIncomingFallback = (map, seenMap, key, marker) => {
+                if (!key || !map.get(key)) return;
+                const existing = seenMap.get(key);
+                if (existing === undefined) seenMap.set(key, marker);
+                else if (existing !== marker) map.set(key, null);
+            };
+            const rustReader = require('./RustPrograms').executable('reader');
+            for (const source of librarySources) {
+                const isFolder = source.type === 'folder';
+                const preParser = isFolder ? new (require('./FolderIndexer').FolderIndexer)(source, config)
+                    : rustReader ? new RustInpxParser(rustReader) : new InpxParser();
+                await preParser.parse(source.inpxFile || source.inpx, async() => {}, async(chunk) => {
+                    for (const rec of chunk) {
+                        rec.sourceId = source.id;
+                        rec.sourceName = source.name;
+                        rec.sourceLibDir = source.libDir;
+                        if (!filter(rec)) continue;
+                        const identity = isFolder ? '' : this.physicalIdentity(rec);
+                        const parsedUid = rec._uid;
+                        const {prior} = matchExactPrior(parsedUid, identity);
+                        if (prior) {
+                            reservedExact.add(prior.uid);
+                            continue;
+                        }
+                        const keys = this.fallbackKeys(rec);
+                        const marker = identity || parsedUid;
+                        if (isFolder) {
+                            markIncomingFallback(fallbackFolder, seenFolder, keys.folderKey, marker);
+                            markIncomingFallback(fallbackFile, seenFile, keys.fileKey, marker);
+                        } else {
+                            markIncomingFallback(fallbackLibid, seenLibid, keys.libidKey, marker);
+                            markIncomingFallback(fallbackFile, seenFile, keys.fileKey, marker);
+                        }
+                    }
+                });
+            }
+            for (const map of [fallbackLibid, fallbackFile, fallbackFolder]) {
+                for (const [key, row] of map) {
+                    if (!row || reservedExact.has(row.uid)) map.delete(key);
+                }
+            }
+        }
+
         const parsedCallback = async(chunk) => {
             const encodedBooks = nativeBook ? [] : null;
             const encodedStore = standalone ? [] : null;
@@ -470,16 +557,18 @@ class DbCreator {
                 rec.sourceName = currentSource.name;
                 rec.sourceLibDir = currentSource.libDir;
 
-                const identity = currentSource.type === 'folder' ? '' : this.physicalIdentity(rec);
+                const isFolder = currentSource.type === 'folder';
+                const identity = isFolder ? '' : this.physicalIdentity(rec);
                 const parsedUid = rec._uid;
                 if (identity) rec._legacyUid = parsedUid;
-                const uidPrior = previous.get(parsedUid);
                 // The same INPX line can occur in several archives, since the
                 // archive name can come from the enclosing .inp entry.
-                let prior = uidPrior;
-                if (identity && uidPrior?.identity !== identity) {
-                    const owner = physical.get(identity);
-                    prior = owner === null ? legacy.get(`${identity}:${parsedUid}`) : owner;
+                let {uidPrior, prior} = matchExactPrior(parsedUid, identity);
+                if (!prior) {
+                    const keys = this.fallbackKeys(rec);
+                    prior = isFolder
+                        ? (resolveFallbackPrior(fallbackFolder, keys.folderKey) || resolveFallbackPrior(fallbackFile, keys.fileKey))
+                        : (resolveFallbackPrior(fallbackLibid, keys.libidKey) || resolveFallbackPrior(fallbackFile, keys.fileKey));
                 }
                 if (prior && !uidSet.has(prior.uid)) rec._uid = prior.uid;
                 else {
@@ -644,6 +733,7 @@ class DbCreator {
             await writeBookSequence(config.indexDbPath,storeGeneration,unchanged,changedIds,bookCount+bookDelCount);
         }
         physical.clear(); previous.clear(); legacy.clear();
+        fallbackLibid.clear(); fallbackFile.clear(); fallbackFolder.clear(); reservedExact.clear();
 
         uidSet = null;
 

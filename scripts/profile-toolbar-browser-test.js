@@ -10,6 +10,44 @@ const {createFixture, unusedPort} = require('./binary-smoke-test');
 const {chromium} = require(process.env.INPX_PLAYWRIGHT_MODULE || 'playwright');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+async function checkSettingsLayout(page) {
+    const dialog = page.locator('.library-dialog-card[data-dialog-kind="settings"]');
+    const body = dialog.locator('.dialog-body');
+    const catalog = dialog.locator('summary').filter({hasText: 'Каталог и карточки'});
+    const frame = () => dialog.evaluate(card =>
+        [card, ...card.querySelectorAll('.header, .settings-tabs, .dialog-footer')].map(node => {
+            const {x, y, width, height} = node.getBoundingClientRect();
+            return [x, y, width, height];
+        }));
+    const desktop = page.viewportSize();
+    for (const viewport of [desktop, {width: 390, height: 844}]) {
+        await page.setViewportSize(viewport);
+        await catalog.click({trial: true});
+        const initial = await frame();
+        await catalog.click();
+        assert.deepEqual(await frame(), initial, 'Expanding a group must not move the settings dialog');
+        await catalog.click();
+        await dialog.getByRole('tab', {name: 'Управление сервером'}).click();
+        assert.deepEqual(await frame(), initial, 'Switching settings tabs must keep the same frame');
+        await dialog.getByRole('button', {name: 'Состояние сервера', exact: true}).click();
+        await dialog.locator('.admin-activity-details').waitFor();
+        await body.evaluate(node => {node.scrollTop = node.scrollHeight;});
+        assert(await body.evaluate(node => node.scrollTop > 0 && node.scrollWidth <= node.clientWidth + 1));
+        assert.deepEqual(await frame(), initial, 'Long server sections must scroll inside the dialog');
+        await dialog.getByRole('tab', {name: 'Личные настройки'}).click();
+        assert.equal(await body.evaluate(node => node.scrollTop), 0);
+    }
+    await page.setViewportSize(desktop);
+}
+
+async function waitSafeTotpWindow(stepOffset = 0) {
+    const offset = Date.now() % 30000;
+    if (stepOffset < 0 && offset > 23000)
+        await pause(30500 - offset);
+    else if (stepOffset > 0 && offset < 5000)
+        await pause(5500 - offset);
+}
+
 function currentTotp(secret, stepOffset = 0) {
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
     const bits = [...secret].map(letter => alphabet.indexOf(letter).toString(2).padStart(5, '0')).join('');
@@ -103,7 +141,7 @@ function observeProfileSession(page) {
             loggingEnabled: false, opds: {enabled: true}, adminPassword: 'profile-toolbar-test', allowAnonymousAccess: true,
         });
         const dataDir = path.join(directory, 'data');
-        await fs.copy(path.resolve('dist/tmp/public'), path.join(dataDir, 'public'));
+        await fs.copy(path.join(require('../build/dist-dir'), 'tmp/public'), path.join(dataDir, 'public'));
         const port = await unusedPort(), base = `http://127.0.0.1:${port}`;
         child = spawn(process.execPath, [path.resolve('server'), `--data-dir=${dataDir}`, `--config=${library}/config.json`,
             `--lib-dir=${library}`, `--port=${port}`, '--host=127.0.0.1'], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
@@ -219,9 +257,10 @@ function observeProfileSession(page) {
             await target.getByRole('button', {name: /^Профили и личные настройки/}).click();
         };
         const openSettings = () => page.locator('.library-shell__header').getByRole('button', {name: 'Настройки библиотеки', exact: true}).click();
-        const login = async({autofill = false} = {}) => {
+        const login = async({autofill = false, viaSettings = false} = {}) => {
             await openProfile(page);
-            await profileLogin(page).click();
+            if (viaSettings) await openProfiles(page);
+            else await profileLogin(page).click();
             const dialog = page.getByRole('dialog');
             const username = dialog.getByRole('textbox', {name: 'Логин', exact: true});
             const password = dialog.getByRole('textbox', {name: 'Пароль', exact: true});
@@ -267,9 +306,15 @@ function observeProfileSession(page) {
         await page.keyboard.press('Enter');
         await page.getByRole('button', {name: 'Закрыть избранное', exact: true}).click();
         await openSettings();
-        await page.locator('summary').filter({hasText:'Каталог и карточки'}).click();
-        await page.getByRole('checkbox', {name: 'Ночная тема', exact: true}).click();
-        await page.getByRole('button', {name: /Администрирование/}).click();
+        const settingsBody = page.locator('.settings-dialog-body');
+        await checkSettingsLayout(page);
+        await settingsBody.locator('summary').filter({hasText: 'Оформление и интерфейс'}).click();
+        const darkMode = settingsBody.getByRole('button', {name: 'Тёмная', exact: true});
+        await darkMode.click();
+        await page.locator('body.body--dark').waitFor();
+        assert.equal(await darkMode.getAttribute('aria-pressed'), 'true');
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Состояние сервера',exact:true}).click();
         const activity = page.getByRole('region', {name: 'Активность пользователей', exact: true});
         await activity.getByText('С последнего запуска сервера', {exact: true}).waitFor();
         const downloads = activity.locator('.admin-stat').filter({hasText: 'Скачано книг'}).locator('.admin-stat-value');
@@ -305,7 +350,9 @@ function observeProfileSession(page) {
         await pause(350);
         await page.screenshot({path: path.join(directory, 'admin-tasks.png')});
         await page.getByRole('button', {name: 'Закрыть задачи', exact: true}).click();
-        await page.getByRole('button', {name: 'Производительность', exact: true}).click();
+        await page.getByRole('button',{name:'Все разделы',exact:true}).click();
+        await page.getByRole('button',{name:'Производительность',exact:true}).click();
+        await page.locator('.performance-check > summary').click();
         const performancePanel = page.locator('.performance-panel');
         const testMode = performancePanel.getByLabel('Режим проверки',{exact:true});
         await testMode.selectOption('custom');
@@ -322,8 +369,8 @@ function observeProfileSession(page) {
         await performancePanel.getByRole('button', {name: 'Остановить', exact: true}).waitFor();
         assert.deepEqual(benchmarkOptions, {sourceId: 'browser-fixture', mode: 'custom', limits: {total: 3, images: 2, reviews: 1, conversions: 1}});
         await performancePanel.getByText(/Проверка своих значений.*40%/).waitFor();
-        const resources = performancePanel.locator('details').filter({has:page.getByText('Ресурсы и лимиты',{exact:true})});
-        await resources.locator('summary').click();
+        const resources = performancePanel.locator('details.performance-details').filter({has:page.getByText('Ресурсы и лимиты',{exact:true})});
+        await resources.locator(':scope > summary').click();
         const cpu = resources.getByText(/^CPU, ядер/);
         await cpu.waitFor();
         assert(!(await cpu.innerText()).includes('—'), 'CPU is computed from successive counter samples');
@@ -331,6 +378,8 @@ function observeProfileSession(page) {
         await performancePanel.screenshot({path: path.join(directory, 'performance-custom-run.png')});
         await performancePanel.getByRole('button', {name: 'Остановить', exact: true}).click();
         await runBenchmark.waitFor(); assert.equal(benchmarkState, 'cancelled');
+        await page.getByRole('button',{name:'Все разделы',exact:true}).click();
+        await page.getByRole('button',{name:'Интеграции',exact:true}).click();
         await page.getByRole('button', {name: /^Отправка книг/}).click();
         await page.getByRole('combobox', {name: 'IP-семейство Telegram', exact: true}).click();
         await page.getByRole('option', {name: 'Только IPv6', exact: true}).click();
@@ -346,7 +395,7 @@ function observeProfileSession(page) {
         await telegramSettings.getByRole('textbox', {name:'Пользователь прокси',exact:true}).fill('fixture-user');
         const proxyPassword = telegramSettings.getByLabel('Пароль прокси', {exact:true});
         await proxyPassword.fill('client-proxy-browser-fixture');
-        const testTelegram = telegramSettings.getByRole('button', {name:'Проверить',exact:true});
+        const testTelegram = telegramSettings.getByRole('button', {name:'Сохранить и проверить',exact:true});
         await testTelegram.click();
         await page.locator('.app-notification--success').getByText('Подключение к Telegram проверено', {exact:true}).waitFor();
         assert((await page.locator('.app-notification--success').innerText()).includes('@fixture_bot'));
@@ -386,6 +435,8 @@ function observeProfileSession(page) {
         await page.reload();
         await profileLogout(page).waitFor();
         await openSettings();
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Интеграции',exact:true}).click();
         await page.getByRole('button', {name: /^Отправка книг/}).click();
         await deliverySettings.getByText('Только IPv6', {exact: true}).waitFor();
         await telegramSettings.getByText('Прокси окружения сервера', {exact:true}).waitFor();
@@ -411,9 +462,9 @@ function observeProfileSession(page) {
         assert.equal(await saveSearch.count(), 0, 'Guests cannot save a search as a private shelf');
         await openProfile(page);
         await openSettings();
-        assert.equal(await page.getByRole('button', {name: /Администрирование/}).count(), 0, 'Guests cannot see administration');
+        assert.equal(await page.getByRole('tab', {name:'Управление сервером'}).count(), 0, 'Guests cannot see administration');
         assert.equal(await page.getByRole('button', {name:'Производительность',exact:true}).count(), 0);
-        assert.equal(await page.getByRole('heading', {name:'Управление библиотекой'}).count(), 0);
+        assert.equal(await page.locator('#settings-server').count(), 0);
         assert.equal(await page.getByRole('button', {name:/Внешний источник витрины/}).count(), 0);
         await page.getByRole('button', {name: 'OK', exact: true}).click();
         assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('inpx-web-profile-session') || '{}').profileAccessToken || ''), '');
@@ -426,7 +477,9 @@ function observeProfileSession(page) {
         assert.equal(response.error, 'need_profile_login');
         await page.reload(); await openProfile(page);
         assert.equal(await profileLogout(page).count(), 0, 'Reload cannot restore an admin session');
-        await login();
+        await login({viaSettings:true});
+        await page.locator('.profile-card--current .profile-settings').waitFor();
+        await page.getByRole('button', {name:'Закрыть окно', exact:true}).click();
 
         const reader = {name:'Профиль для восстановления', login:'otp-recovery-reader', password:'recovery-reader-fixture', opdsEnabled:true};
         const created = await profileRequest(page, {action:'create-user-profile', profile:reader});
@@ -494,6 +547,12 @@ function observeProfileSession(page) {
         assert.equal((await profileRequest(page, {action:'update-reader-progress', bookUid, progress:{percent:.29}})).error, undefined);
         await openProfiles(page);
         const current = page.locator('.profile-card--current');
+        await current.locator('.profile-settings').waitFor();
+        assert.equal(await current.locator('.profile-tab-btn.is-active').innerText(), 'Настройки');
+        await page.getByRole('button', {name:'Закрыть окно', exact:true}).click();
+        await current.waitFor({state:'hidden'});
+        await page.getByRole('region', {name:'Текущий профиль'}).getByRole('button', {name:'Сменить', exact:true}).click();
+        assert.equal(await current.locator('.profile-tab-btn.is-active').innerText(), 'Чтение');
         const noOverflow = async locator => assert(await locator.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
         await page.setViewportSize({width:320,height:900});
         const readingRow = current.getByRole('region', {name:'Книги в чтении'}).getByRole('listitem')
@@ -671,6 +730,7 @@ function observeProfileSession(page) {
         await setupDialog.getByLabel('Код из приложения', {exact:true}).fill('incorrect');
         await setupDialog.getByRole('button', {name:'Включить OTP',exact:true}).click();
         await setupDialog.getByText('Не удалось подтвердить код. Проверьте код из приложения.').waitFor();
+        await waitSafeTotpWindow(-1);
         await setupDialog.getByLabel('Код из приложения', {exact:true}).fill(currentTotp(requiredSecret, -1));
         await setupDialog.getByRole('button', {name:'Включить OTP',exact:true}).click();
         const recoveryDialog = securePage.getByRole('dialog').filter({hasText:'Сохраните резервные коды'});
@@ -736,6 +796,7 @@ function observeProfileSession(page) {
         await securePage.reload();
         await submitSecureCredentials();
         await remember.click();
+        await waitSafeTotpWindow(1);
         await secureOtpDialog.getByLabel('Код из приложения или резервный код', {exact:true}).fill(currentTotp(requiredSecret, 1));
         await secureOtpDialog.getByRole('button', {name:'OK',exact:true}).click();
         await profileLogout(securePage).waitFor();

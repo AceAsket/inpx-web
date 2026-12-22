@@ -72,43 +72,45 @@ async function testOpds2FullPublicationKeepsEpubMetadataPathAndRejectsMissingBoo
     const record={...book,ext:'epub',size:2000,date:'2026-11-08',genre:'sf'};
     page.webWorker={getGenreMap:async()=>new Map([['sf','Фантастика']]),getGenreTree:async()=>({genreTree:[]}),
         getBookRecordByUid:async uid=>uid==='one'?record:null,applyMetadataOverridesToSearchResult:async()=>{},
+        getBookPreview:async()=>({bookPreview:{annotation:'Аннотация EPUB'}}),
         getBookCardInfo:async()=>assert.fail('EPUB JSON card must not parse/convert the book')};
     const publication=await page.body({...req,query:{user:'alice',uid:'one'},originalUrl:page.opdsRoot + '/book?uid=one&user=alice'});
     assert.equal(publication.metadata.identifier,'urn:inpx:book:one');assert(!publication.publications);
+    assert.match(publication.metadata.description,/Аннотация EPUB/);
     assert.equal(publication.links.find(link=>link.rel==='self').type,'application/opds-publication+json');
+    page.webWorker.getBookPreview = async () => { throw Object.assign(new Error('Preview queue full'), {code:'INPX_RESOURCE_IO_QUEUE_FULL'}); };
+    const busy = await page.body({...req,query:{uid:'one'}});
+    assert(busy.links.some(link=>link.rel==='http://opds-spec.org/acquisition'));
     await assert.rejects(page.body({...req,query:{uid:'missing'}}),error=>error.status===404);
 }
 
-async function testOpdsSearchOnlyFetchesGroupsNeededForThePage() {
+async function testOpdsBookSearchPagesByTitle() {
     const SearchPage = require('../server/core/opds/SearchPage');
     const {page,req,book} = fixture();
     Object.setPrototypeOf(page,SearchPage.prototype);
     page.id = 'search';
-    const first = Array.from({length:120},(_,index)=>({...book,_uid:String(index)}));
-    const second = Array.from({length:120},(_,index)=>({...book,_uid:String(index+100)}));
-    const seen = [];
+    const titles = Array.from({length:220},(_,index)=>({...book,_uid:String(index)}));
+    const offsets = [];
     page.webWorker = {bookSearch:async query=>{
-        const order = ['title','series','author'].find(key=>Object.hasOwn(query,key));
-        seen.push(order);
-        return {found:order==='title' ? first : order==='series' ? second : []};
+        assert.deepEqual(query,{title:'*Книга',genre:'',del:'0',offset:query.offset,limit:100});
+        offsets.push(query.offset);
+        return {found:titles.slice(query.offset, query.offset + query.limit), totalFound:titles.length};
     }};
     const run = number=>page.body({...req,query:{type:'title',term:'Книга',page:number}});
     const one = await run(1);
     assert.equal(one.publications.length,100);
     assert(one.links.some(link=>link.rel==='next'));
-    assert.deepEqual(seen.splice(0),['title']);
     const two = await run(2);
     assert.equal(two.publications.length,100);
     assert.equal(two.publications[0].metadata.identifier,'urn:inpx:book:100');
     assert(two.links.some(link=>link.rel==='next'));
-    assert.deepEqual(seen.splice(0),['title','series']);
     const three = await run(3);
     assert.equal(three.publications.length,20);
     assert(!three.links.some(link=>link.rel==='next'));
-    assert.deepEqual(seen,['title','series','author']);
+    assert.deepEqual(offsets,[0,100,200]);
 }
 
 module.exports=[testOpds2NativePublicationsPreserveProfileFormatsProgressAndMetadata,testOpds2SearchAndPaginationStayInJsonCatalogAndBoundPublicationWork,
     testOpds2EntrySanitizesDescriptionsAndLeavesAtomUnchanged,testOpds2FullPublicationKeepsEpubMetadataPathAndRejectsMissingBooks,
-    testOpdsSearchOnlyFetchesGroupsNeededForThePage];
+    testOpdsBookSearchPagesByTitle];
 module.exports.fixture=fixture;

@@ -4,15 +4,18 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 
-const version = '1.28.6';
+const version = '1.28.7';
 const sourceUrl = `https://casper.mupdf.com/downloads/archive/mupdf-${version}-source.tar.gz`;
-const sha256 = 'dc85000640a45d90ca9b77b061f6ca67cce0c4d4fbecf8819647baf573eef101';
+const sha256 = '4052527c5064dc15033f8c2d842665afd409be520c9f52945ef703e5dec9d3ea';
 
 const nativeTarget = {'linux:x64':'linux', 'linux:arm64':'linux-arm64', 'darwin:x64':'macos', 'win32:x64':'win'}[`${process.platform}:${process.arch}`];
 
 async function bundleMutool(target, bin, sourceArchive) {
-    if (!target || target !== nativeTarget)
-        throw new Error('Build mutool on the native release target: linux, linux-arm64, macos or win');
+    const x86 = target === 'win-x86-sse2' || target === 'linux-x86-sse2';
+    const host = x86 ? target.split('-')[0] : target;
+    if (!target || host !== nativeTarget)
+        throw new Error('Build mutool on the corresponding release host: linux, linux-arm64, macos or win');
+    const windows = host === 'win';
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-mutool-'));
     try {
         const archive = path.join(temp, 'source.tar.gz');
@@ -22,24 +25,32 @@ async function bundleMutool(target, bin, sourceArchive) {
         if (createHash('sha256').update(await fs.readFile(archive)).digest('hex') !== sha256)
             throw new Error('MuPDF source checksum mismatch');
         // Only these optional examples and language wrappers need symlinks on Windows.
-        const excludes = target === 'win' ? ['--exclude=*/thirdparty/freeglut/progs', '--exclude=*/thirdparty/zxing-cpp/wrappers'] : [];
+        const excludes = windows ? ['--exclude=*/thirdparty/freeglut/progs', '--exclude=*/thirdparty/zxing-cpp/wrappers'] : [];
         execFileSync('tar', [...excludes, '-xzf', 'source.tar.gz'], {cwd:temp, stdio:'inherit'});
         const cwd = path.join(temp, `mupdf-${version}-source`);
         const jobs = Math.min(os.availableParallelism(), 8);
-        const windows = target === 'win';
         const file = windows ? 'mutool.exe' : 'mutool';
         let built;
         if (windows) {
             execFileSync('msbuild', ['platform/win32/mupdf.sln', '/t:mutool', '/nr:false', `/m:${jobs}`,
-                '/p:Configuration=Release;Platform=x64;PlatformToolset=v143'], {
+                `/p:Configuration=Release;Platform=${x86 ? 'Win32' : 'x64'};PlatformToolset=v143`], {
                 cwd, stdio:'inherit', env:{...process.env, _CL_:'/MT'},
             });
-            built = path.join(cwd, 'platform/win32/x64/Release', file);
+            built = path.join(cwd, 'platform/win32', x86 ? '' : 'x64', 'Release', file);
         } else {
             built = path.join(cwd, 'build/release', file);
             execFileSync('make', [`-j${jobs}`, 'HAVE_X11=no', 'HAVE_GLUT=no', 'HAVE_CURL=no', 'HAVE_LIBCRYPTO=no',
+                ...(target === 'linux' ? ['XCFLAGS=-march=x86-64 -mtune=generic'] : []),
+                // MuPDF embeds fonts with LD directly, bypassing CC.
+                ...(x86 ? ['CC=i686-linux-gnu-gcc','CXX=i686-linux-gnu-g++','LD=i686-linux-gnu-ld',
+                    'XCFLAGS=-march=i686 -msse2 -mfpmath=sse'] : []),
                 ...(target.startsWith('linux') ? ['LDFLAGS=-static'] : []), 'build/release/mutool'], {cwd, stdio:'inherit'});
             execFileSync('strip', [built]);
+            if (target === 'linux') {
+                const notes = execFileSync('readelf', ['-nW', built], {encoding:'utf8', env:{...process.env, LC_ALL:'C'}});
+                if (/x86 ISA needed:[^\n]*\bx86-64-v[234]\b/.test(notes))
+                    throw new Error('Linux x64 mutool requires a newer CPU. Build with an x86-64-baseline toolchain and static libraries.');
+            }
         }
         execFileSync(built, ['-v'], {stdio:'inherit'});
         await fs.mkdir(bin, {recursive:true});

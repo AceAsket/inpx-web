@@ -52,14 +52,33 @@ async function testReaderBookReplacement() {
         worker.checkMyState = () => {};
         worker.readingListStore = store;
         worker.getBookRecordByUid = async bookUid => bookUid === 'new' || bookUid === 'occupied'
-            ? {_uid: bookUid, title: 'Книга', ext: 'fb2'} : bookUid === 'epub' ? {ext: 'epub'} : null;
+            ? {_uid: bookUid, title: 'Книга', author: 'Автор', ext: 'fb2'}
+            : bookUid === 'epub'
+                ? {_uid: 'epub', title: 'Книга EPUB', author: 'Автор EPUB', ext: 'epub'}
+                : bookUid === 'pdf'
+                    ? {_uid: 'pdf', title: 'Книга PDF', ext: 'pdf'}
+                    : null;
         const source = await store.updateReaderProgress(uid, 'missing', {percent: 0.52, sectionId: 'old-section',
-            pageIndex: 52, textOffset: 8000, textSnippet: 'Место чтения', baseRevision: 0});
+            pageIndex: 52, textOffset: 8000, textSnippet: 'Место чтения',
+            bookTitle: 'Старая книга', bookAuthor: 'Старый автор', bookSeries: 'Старая серия', bookExt: 'fb2', baseRevision: 0});
         await store.addReaderBookmark(uid, 'missing', {title: 'Закладка', note: 'Сохранить заметку', percent: 0.4, sectionId: 'old-section'});
         await store.audioPosition(uid, 'missing', 'voice', {chapter: 2, time: 43, baseRevision: 0});
+        const shelf = await store.createList(uid, 'Избранная полка');
+        await store.setBookMembership(uid, shelf.id, 'missing', true, {title: 'Старая книга', author: 'Старый автор', ext: 'fb2'});
+        await store.setBookRead(uid, shelf.id, 'missing', true);
         await store.updateReaderProgress(other.id, 'missing', {percent: 0.2, baseRevision: 0});
         await store.updateReaderProgress(uid, 'occupied', {percent: 0.1, baseRevision: 0});
-        await assert.rejects(() => worker.relinkReaderBook(uid, 'missing', 'epub', source.revision), /FB2/);
+        {
+            const {user} = await store.resolveUser(uid);
+            const libBefore = await worker.getUserReadingLibrary(user, {state: 'all'});
+            const unavailableItem = libBefore.items.find(book => book.bookUid === 'missing');
+            assert.strictEqual(unavailableItem.unavailable, true);
+            assert.strictEqual(unavailableItem.title, 'Старая книга');
+            assert.strictEqual(unavailableItem.author, 'Старый автор');
+            assert.strictEqual(unavailableItem.series, 'Старая серия');
+            assert.strictEqual(unavailableItem.ext, 'fb2');
+        }
+        await assert.rejects(() => worker.relinkReaderBook(uid, 'missing', 'pdf', source.revision), /FB2/);
         await assert.rejects(() => worker.relinkReaderBook(uid, 'new', 'occupied', 0), /доступна/);
         await assert.rejects(() => worker.relinkReaderBook(uid, 'missing', 'new', source.revision + 1), /изменился/);
         await assert.rejects(() => worker.relinkReaderBook(uid, 'missing', 'occupied', source.revision), /уже есть/);
@@ -73,6 +92,7 @@ async function testReaderBookReplacement() {
         const state = await reopened.getReaderState(uid, 'new');
         assert.strictEqual(state.progress.percent, 0.52);
         assert.strictEqual(state.progress.textSnippet, 'Место чтения');
+        assert.strictEqual(state.progress.bookTitle, 'Книга');
         assert.strictEqual(state.progress.sectionId, '');
         assert.strictEqual(state.progress.pageIndex, 0);
         assert.strictEqual(state.progress.textOffset, -1);
@@ -83,13 +103,19 @@ async function testReaderBookReplacement() {
         const stale = await reopened.updateReaderProgress(uid, 'missing', {percent: 0.8, hidden: false, force: true});
         assert.strictEqual(stale.conflict, true);
         assert.strictEqual((await reopened.getReaderState(other.id, 'missing')).progress.percent, 0.2);
-        assert.strictEqual((await reopened.audioPosition(uid, 'missing', 'voice')).time, 43);
-        assert.strictEqual((await reopened.audioPosition(uid, 'new', 'voice')).revision, 0);
+        assert.strictEqual((await reopened.audioPosition(uid, 'missing', 'voice')).revision, 0);
+        assert.strictEqual((await reopened.audioPosition(uid, 'new', 'voice')).time, 43);
+        const relinkedShelf = await reopened.getList(uid, shelf.id);
+        assert.deepStrictEqual(relinkedShelf.books.map(entry => ({bookUid: entry.bookUid, read: entry.read})), [{bookUid: 'new', read: true}]);
         const {user} = await reopened.resolveUser(uid);
         const library = await worker.getUserReadingLibrary(user, {state: 'all'});
         assert.strictEqual(library.counters.all, 2);
         assert.deepStrictEqual(library.items.map(book => book.bookUid).sort(), ['new', 'occupied']);
         assert.strictEqual(library.items.find(book => book.bookUid === 'new').revision, 1);
+        const epubSource = await store.updateReaderProgress(uid, 'missing-epub', {percent: 0.35, baseRevision: 0});
+        const epubMoved = await worker.relinkReaderBook(uid, 'missing-epub', 'epub', epubSource.revision);
+        assert.strictEqual(epubMoved.bookUid, 'epub');
+        assert.strictEqual(epubMoved.progress.percent, 0.35);
         await store.updateReaderProgress(uid, 'another-missing', {baseRevision: 0});
         worker.getBookRecordByUid = async bookUid => bookUid === 'notes-only' ? {ext: 'fb2'} : null;
         await store.addReaderBookmark(uid, 'notes-only', {note: 'Не перезаписывать'});
@@ -226,7 +252,7 @@ async function testFolderBootAndFailedRefreshKeepsIndex() {
         worker.wState = {set:patch => {state = {...state, ...patch};}, get:() => state};
         worker.logServerStats = () => {};
         worker.inpxHashCreator = new (require('../server/core/InpxHashCreator'))(config);
-        const readBooks = async () => worker.db.booksByIds(await worker.db.catalogueBookIds());
+        const readBooks = async() => worker.db.booksByIds(await worker.db.catalogueBookIds());
         try {
             const boot = new AbortController();
             const setState = worker.wState.set;
@@ -483,7 +509,348 @@ async function testOverviewPinnedShelvesAreOrderedBoundedAndPrivate() {
     });
 }
 
-module.exports = [testReadingAndAudioRevisionConflicts, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate];
+async function testCatalogRandomBookRespectsFiltersUnreadAndExclusions() {
+    const CatalogDiscovery = require('../server/core/CatalogDiscovery');
+    const rows = [
+        {id: 1, _uid: 'u1', title: 'Сказка', author: 'Автор', genre: 'children', ext: 'fb2', del: 0, librate: 5},
+        {id: 2, _uid: 'u2', title: 'Космос', author: 'Автор', genre: 'sf', ext: 'epub', del: 0, librate: 4},
+        {id: 3, _uid: 'u3', title: 'Удалена', author: 'Автор', genre: 'sf', ext: 'fb2', del: 1, librate: 5},
+    ];
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const worker = {
+        db: {
+            catalogueBookIds: async() => [1, 2, 3],
+            booksByIds: async(ids) => ids.map(id => byId.get(id)).filter(Boolean),
+        },
+        dbSearcher: {
+            selectBookIds: async(query) => rows
+                .filter(row => !row.del && (!query.ext || query.ext.split('|').includes(row.ext)) && (!query.genre || row.genre === query.genre)
+                    && (!query.librate || query.librate.split(',').includes(String(row.librate)))
+                    && (!query.date || (row.date >= query.date.split(',')[0] && row.date <= query.date.split(',')[1])))
+                .map(row => row.id),
+        },
+        applyMetadataOverridesToSearchResult: async(res) => res,
+    };
+    const discovery = new CatalogDiscovery(worker);
+    const epubPick = await discovery.randomBook({filters: {ext: 'epub'}}, null, null);
+    assert.strictEqual(epubPick.book._uid, 'u2');
+    assert.strictEqual(epubPick.totalCandidates, 1);
+    rows[0].date = '2026-10-10';
+    rows[1].date = '2026-10-11';
+    const rated = await discovery.randomBook({filters: {ext:'fb2,epub', librate:5}}, null, null);
+    assert.strictEqual(rated.totalCandidates, 1);
+    assert.strictEqual(rated.book._uid, 'u1');
+    const recent = await discovery.randomBook({filters: {ext:'fb2|epub', librate:4, date:'2026-10-11,2026-10-11'}}, null, null);
+    assert.strictEqual(recent.totalCandidates, 1);
+    assert.strictEqual(recent.book._uid, 'u2');
+
+    const unreadPick = await discovery.randomBook(
+        {unreadOnly: true},
+        {readerProgress: {u2: {percent: 1, hidden: false}}},
+        null,
+    );
+    assert.strictEqual(unreadPick.book._uid, 'u1');
+
+    const excludedPick = await discovery.randomBook({filters: {ext: 'epub'}, excludeUids: ['u2']}, null, null);
+    assert.strictEqual(excludedPick.book, null);
+
+    const restrictedPick = await discovery.randomBook({}, null, {mode: 'allow', genres: ['children'], child: true});
+    assert.strictEqual(restrictedPick.book._uid, 'u1');
+
+    // Regression: rare unread match beyond 20,000 candidates (1 unread of 20,001) must still be discovered
+    const largeRows = Array.from({length: 20001}, (_, index) => ({
+        id: index + 1,
+        _uid: index === 20000 ? 'u-rare' : `u-read-${index}`,
+        title: `Книга ${index}`,
+        author: 'Автор',
+        genre: 'sf',
+        ext: 'fb2',
+        del: 0,
+        librate: 5,
+    }));
+    const largeById = new Map(largeRows.map(row => [row.id, row]));
+    const largeProgress = {};
+    for (const row of largeRows) {
+        if (row._uid !== 'u-rare')
+            largeProgress[row._uid] = {percent: 1, hidden: false};
+    }
+    const largeDiscovery = new CatalogDiscovery({
+        db: {
+            catalogueBookIds: async() => largeRows.map(row => row.id),
+            booksByIds: async(ids) => ids.map(id => largeById.get(id)).filter(Boolean),
+        },
+        dbSearcher: {
+            selectBookIds: async() => largeRows.map(row => row.id),
+        },
+        applyMetadataOverridesToSearchResult: async(res) => res,
+    });
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const rarePick = await largeDiscovery.randomBook({unreadOnly: true}, {readerProgress: largeProgress}, null);
+        assert.strictEqual(rarePick.book?._uid, 'u-rare');
+    }
+}
+
+async function testShareLinksHttpGenreFilterAndRangeQuota() {
+    const express = require('express');
+    const http = require('http');
+    const zlib = require('zlib');
+    const ShareLinksStore = require('../server/core/ShareLinksStore');
+    const ShareLinksHttp = require('../server/core/ShareLinksHttp');
+    const profileGenreFilter = require('../shared/ProfileGenreFilter');
+
+    await temporary(async dir => {
+        const bookDir = path.join(dir, 'books');
+        await fs.ensureDir(bookDir);
+        const rawPayload = Buffer.from('<FictionBook><body><section><p>' + 'Тестовый текст для докачки. '.repeat(20) + '</p></section></body></FictionBook>', 'utf8');
+        const cacheName = 'deadbeef01234567';
+        await fs.writeFile(path.join(bookDir, cacheName), zlib.gzipSync(rawPayload));
+        await fs.writeFile(path.join(bookDir, `${cacheName}.raw`), rawPayload);
+        await fs.writeJson(path.join(bookDir, `${cacheName}.d.json`), {
+            downFileName: 'cosmos.fb2',
+            size: rawPayload.length,
+        });
+
+        const readingListStore = new ReadingListStore({dataDir: dir, adminPassword: 'fixture-admin-password'});
+        const alice = await readingListStore.createUser({
+            name: 'Алиса', login: 'alice', passwordHash: 'fixture-hash',
+        });
+        const admin = (await readingListStore.load()).users.find(user => user.isAdmin);
+        assert(admin, 'Admin user must exist');
+
+        const shareStore = new ShareLinksStore(dir);
+        const bookRow = {
+            _uid: 'uid-sf-1',
+            title: 'Космический роман',
+            author: 'Иван Авторов',
+            genre: 'sf',
+            ext: 'fb2',
+            size: rawPayload.length,
+            lang: 'ru',
+            del: 0,
+        };
+        const webWorker = {
+            readingListStore,
+            getShareLinksStore: () => shareStore,
+            getBookRecordByUid: async(uid) => (uid === bookRow._uid ? {...bookRow} : null),
+            getBookLink: async(uid, restriction) => {
+                if (uid !== bookRow._uid) throw new Error('Not found');
+                if (!profileGenreFilter.allowsBook(restriction, bookRow)) {
+                    throw new Error(profileGenreFilter.RESTRICTED_BOOK_ERROR);
+                }
+                return {link: `/book/${cacheName}`};
+            },
+            applyMetadataOverridesToSearchResult: async(res) => res,
+        };
+
+        const app = express();
+        const security = {
+            clientIp: (req) => String(req.headers['x-test-client-ip'] || '127.0.0.1'),
+        };
+        ShareLinksHttp.register(
+            app,
+            {rootPathStatic: '/reader', bookDir},
+            webWorker,
+            () => 'application/x-fictionbook+xml',
+            security,
+        );
+
+        const server = http.createServer(app);
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        const baseUrl = `http://127.0.0.1:${server.address().port}`;
+        try {
+            // 1. P1 regression: valid link must return 200 and reflect owner genreFilter updates immediately
+            const link = await shareStore.create({
+                ownerId: alice.id, kind: 'book', targetId: bookRow._uid, title: bookRow.title,
+                ttlHours: 24, maxDownloads: 0, prefix: '/reader',
+            });
+            const okLanding = await fetch(`${baseUrl}${link.url}`);
+            assert.strictEqual(okLanding.status, 200);
+            assert((await okLanding.text()).includes('Космический роман'));
+
+            await readingListStore.setUserGenreFilter(admin.id, alice.id, {
+                mode: 'allow', genres: ['children'],
+            });
+            const blockedLanding = await fetch(`${baseUrl}${link.url}`);
+            assert.strictEqual(blockedLanding.status, 404);
+            const blockedDownload = await fetch(`${baseUrl}${link.url}/download`, {
+                headers: {'accept-encoding': 'identity'},
+            });
+            assert.strictEqual(blockedDownload.status, 404);
+
+            await readingListStore.setUserGenreFilter(admin.id, alice.id, {
+                mode: 'none', genres: [],
+            });
+            const restoredLanding = await fetch(`${baseUrl}${link.url}`);
+            assert.strictEqual(restoredLanding.status, 200);
+
+            // 2. P1 regression: first non-zero Range request must STILL consume quota (no bypass)
+            const bypassLink = await shareStore.create({
+                ownerId: alice.id, kind: 'book', targetId: bookRow._uid, title: bookRow.title,
+                ttlHours: 24, maxDownloads: 1, prefix: '/reader',
+            });
+            const partialFirst = await fetch(`${baseUrl}${bypassLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=1-20', 'x-test-client-ip': '10.0.0.1'},
+            });
+            assert.strictEqual(partialFirst.status, 206);
+            await partialFirst.arrayBuffer();
+            const afterPartialFull = await fetch(`${baseUrl}${bypassLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', 'x-test-client-ip': '10.0.0.1'},
+            });
+            assert.strictEqual(afterPartialFull.status, 410);
+
+            // 3. P1 regression: legitimate Range resume after last quota slot succeeds for same client, fails for others/new GET
+            const resumeLink = await shareStore.create({
+                ownerId: alice.id, kind: 'book', targetId: bookRow._uid, title: bookRow.title,
+                ttlHours: 24, maxDownloads: 1, prefix: '/reader',
+            });
+            const chunk1 = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=0-31', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(chunk1.status, 206);
+            const chunk1Etag = chunk1.headers.get('etag');
+            assert(chunk1Etag && chunk1Etag.startsWith('"'), 'Share download must expose a strong ETag');
+            assert.strictEqual((await chunk1.arrayBuffer()).byteLength, 32);
+
+            const chunk2SameIp = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': chunk1Etag,
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(chunk2SameIp.status, 206);
+            assert.strictEqual((await chunk2SameIp.arrayBuffer()).byteLength, 32);
+
+            // Malformed/multi-range/weak If-Range must NEVER slip through as 200 OK without quota
+            const invertedRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=32-10', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(invertedRange.status, 410);
+
+            const multiRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=32-40, 0-10', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(multiRange.status, 410);
+
+            const weakIfRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': `W/${chunk1Etag}`,
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(weakIfRange.status, 410);
+
+            const staleIfRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': '"stale-etag"',
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(staleIfRange.status, 410);
+
+            // RFC 9110 §13.1.5: HTTP-date If-Range must match Last-Modified exactly (later/earlier dates fail)
+            const lastModified = chunk1.headers.get('last-modified');
+            assert(lastModified, 'Share download must expose Last-Modified');
+            const exactDateResume = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': lastModified,
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(exactDateResume.status, 206);
+            await exactDateResume.arrayBuffer();
+
+            const laterDate = new Date(Date.parse(lastModified) + 60000).toUTCString();
+            const laterDateIfRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': laterDate,
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(laterDateIfRange.status, 410);
+
+            const earlierDate = new Date(Date.parse(lastModified) - 60000).toUTCString();
+            const earlierDateIfRange = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {
+                    'accept-encoding': 'identity',
+                    range: 'bytes=32-63',
+                    'if-range': earlierDate,
+                    'x-test-client-ip': '10.0.0.2',
+                },
+            });
+            assert.strictEqual(earlierDateIfRange.status, 410);
+
+            const chunk2OtherIp = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'x-test-client-ip': '10.0.0.99'},
+            });
+            assert.strictEqual(chunk2OtherIp.status, 410);
+
+            const freshGetSameIp = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(freshGetSameIp.status, 410);
+
+            // File version change invalidates resume grant (cannot resume new file version under old quota)
+            const updatedRaw = Buffer.concat([rawPayload, Buffer.from('<!-- v2 -->', 'utf8')]);
+            await fs.writeFile(path.join(bookDir, `${cacheName}.raw`), updatedRaw);
+            await fs.writeJson(path.join(bookDir, `${cacheName}.d.json`), {
+                downFileName: 'cosmos.fb2',
+                size: updatedRaw.length,
+            });
+            const changedFileResume = await fetch(`${baseUrl}${resumeLink.url}/download`, {
+                headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'x-test-client-ip': '10.0.0.2'},
+            });
+            assert.strictEqual(changedFileResume.status, 410);
+        } finally {
+            await new Promise(resolve => server.close(resolve));
+        }
+    });
+}
+
+async function testShareLinksStoreLifecycle() {
+    const ShareLinksStore = require('../server/core/ShareLinksStore');
+    await temporary(async dir => {
+        const store = new ShareLinksStore(dir);
+        const link = await store.create({
+            ownerId: 'u1', kind: 'book', targetId: 'book-uid-1', title: 'Дюна',
+            ttlHours: 24, maxDownloads: 2, prefix: '/reader',
+        });
+        assert.strictEqual(link.kind, 'book');
+        assert.strictEqual(link.url, `/reader/s/${link.token}`);
+        assert(await store.resolve(link.token));
+        assert.strictEqual(await store.resolve('wrong-token-12345678901234567890'), null);
+
+        const listOwner = await store.list('u1', false, false, '/reader');
+        assert.strictEqual(listOwner.length, 1);
+        const listOther = await store.list('u2', false, false, '/reader');
+        assert.strictEqual(listOther.length, 0);
+        const listAdminAll = await store.list('admin', true, true, '/reader');
+        assert.strictEqual(listAdminAll.length, 1);
+
+        assert.strictEqual((await store.consumeDownload(link.token)).status, 'allowed');
+        assert.strictEqual((await store.consumeDownload(link.token)).status, 'allowed');
+        assert.strictEqual((await store.consumeDownload(link.token)).status, 'limit_reached');
+
+        assert.strictEqual(await store.revoke('u2', false, link.id), false);
+        assert.strictEqual(await store.revoke('u1', false, link.id), true);
+        assert.strictEqual(await store.resolve(link.token), null);
+
+        const controller = require('../server/controllers/WebSocketController').prototype;
+        assert.strictEqual(controller.isCsrfProtectedAction('create-share-link'), true);
+        assert.strictEqual(controller.isCsrfProtectedAction('revoke-share-link'), true);
+    });
+}
+
+module.exports = [testReadingAndAudioRevisionConflicts, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions, testShareLinksStoreLifecycle, testShareLinksHttpGenreFilterAndRangeQuota];
 if (require.main === module) {
     require('../server/core/Logger');
     (async() => {

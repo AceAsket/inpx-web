@@ -53,38 +53,35 @@ export function wordEnding(num, type = 0) {
     }
 }
 
-export function fallbackCopyTextToClipboard(text) {
-    let textArea = document.createElement('textarea');
+export function fallbackCopyTextToClipboard(text, container = document.body) {
+    const previousFocus = document.activeElement;
+    const textArea = document.createElement('textarea');
     textArea.value = text;
-    document.body.appendChild(textArea);
-    textArea.focus();
-    textArea.select();
-
-    let result = false;
+    textArea.readOnly = true;
+    textArea.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+    (container || document.body).appendChild(textArea);
     try {
-         result = document.execCommand('copy');
-    } catch (e) {
-        console.error(e);
+        textArea.focus({preventScroll: true});
+        textArea.select();
+        return document.execCommand('copy');
+    } catch {
+        return false;
+    } finally {
+        textArea.remove();
+        previousFocus?.focus?.({preventScroll: true});
     }
-
-    document.body.removeChild(textArea);
-    return result;
 }
 
-export async function copyTextToClipboard(text) {
-    if (!navigator.clipboard) {
-        return fallbackCopyTextToClipboard(text);
+export async function copyTextToClipboard(text, container) {
+    if (navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch {
+            // Browser permissions can disable the async API inside a dialog.
+        }
     }
-
-    let result = false;
-    try {
-        await navigator.clipboard.writeText(text);
-        result = true;
-    } catch (e) {
-        console.error(e);
-    }
-
-    return result;
+    return fallbackCopyTextToClipboard(text, container);
 }
 
 export function isDigit(c) {

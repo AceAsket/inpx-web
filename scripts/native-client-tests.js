@@ -162,7 +162,10 @@ async function testDiscoveryConcurrentLoadsShareWorkAndReturnIndependentValues()
 }
 
 async function testConnectionQrPreservesHttpHttpsAndRootWithoutCredentials(){
-    const {serverUrl,qrPayload,downloadUrl}=require('../shared/AppConnection');
+    const {serverUrl,connectionUrls,opdsUrl,qrPayload,downloadUrl}=require('../shared/AppConnection');
+    assert.equal(opdsUrl('https://books.example/library/', '/library', '/opds'), 'https://books.example/opds');
+    assert.equal(opdsUrl('https://books.example/library/', '/library', '/library/opds'), 'https://books.example/library/opds');
+    assert.equal(opdsUrl('https://books.example/proxy/library/', '/library/', '/opds'), 'https://books.example/proxy/opds');
     const downloadSvg=await require('qrcode').toString(downloadUrl,{type:'svg',width:288,margin:4,errorCorrectionLevel:'M'});
     const storedSvg=await require('fs-extra').readFile(require('path').join(__dirname,'../client/assets/inpx-reader-download-qr.svg'),'utf8');
     assert.equal(storedSvg.replace(/\r\n/g,'\n'),downloadSvg.replace(/\r\n/g,'\n'),
@@ -174,6 +177,18 @@ async function testConnectionQrPreservesHttpHttpsAndRootWithoutCredentials(){
         assert.strictEqual(payload.searchParams.size,2);
         const png=await require('qrcode').toDataURL(payload.href,{width:240});assert(png.startsWith('data:image/png;base64,'));
     }
+    const options={addresses:['192.168.10.2','10.1.1.1','fd00::4']};
+    for(const host of ['0.0.0.0','127.0.0.1','127.0.1.1','localhost','[::]','[::1]','[::ffff:127.0.0.1]']){
+        const origin='http://'+host+':12380';
+        assert.throws(()=>qrPayload(origin));
+        assert.deepEqual(connectionUrls(origin,'/library',options),[
+            'http://192.168.10.2:12380/library/','http://10.1.1.1:12380/library/','http://[fd00::4]:12380/library/',
+        ]);
+        assert.deepEqual(connectionUrls(origin,'/library',{loopbackOnly:true}),[]);
+        assert.deepEqual(connectionUrls(origin,'/library',{}),[]);
+    }
+    assert.deepEqual(connectionUrls('https://books.example:9443','/proxy',options),['https://books.example:9443/proxy/']);
+    assert.deepEqual(connectionUrls('http://localhost:12380','/library',{url:'https://public.example/app'}),['https://public.example/app/']);
     for(const value of ['https://user:password@books.example/','https://books.example/?token=secret','file:///etc/passwd'])
         assert.throws(()=>qrPayload(value));
 }

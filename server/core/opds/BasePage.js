@@ -4,6 +4,7 @@ const utils = require('../utils');
 
 const WebWorker = require('../WebWorker');//singleton
 const XmlParser = require('../xml/XmlParser');
+const inlinePreviews = require('./InlinePreviews');
 const {match: catalogMatch} = require('../../../shared/CatalogSearch');
 
 const spaceChar = String.fromCodePoint(0x00B7);
@@ -16,6 +17,8 @@ const enru = new Set(enruArr);
 const ruOnly = new Set(ruAlphabet.split(''));
 
 class BasePage {
+    static atomEntryType = 'application/atom+xml;type=entry;profile=opds-catalog';
+
     constructor(config) {        
         this.config = config;
 
@@ -48,8 +51,14 @@ class BasePage {
 
     makeBookEntry(book, entry) {
         const result = this.makeEntry(entry);
-        if (this.config?.opdsVersion === 2) result[require('./JsonFeed').bookRecord] = book;
+        result[require('./JsonFeed').bookRecord] = book;
+        if (this.config?.opdsVersion !== 2 && book && entry.link) result.link = [].concat(entry.link, this.atomEntryLink(entry.id));
         return result;
+    }
+
+    atomEntryLink(uid, req, rel = 'alternate') {
+        return this.makeLink({href:this.scopedHref(this.opdsRoot + '/book/entry', req, {uid}),
+            rel, type:BasePage.atomEntryType});
     }
 
     myEntry(req = null) {
@@ -158,11 +167,38 @@ class BasePage {
         return result;
     }
 
-    makeBody(content, req, legacy = false) {
+    pageSize(req, fallback) {
+        return inlinePreviews.isAtom(this.config) ? inlinePreviews.pageSize : fallback;
+    }
+
+    addPageLinks(links, entries, current, more, hrefFor) {
+        for (const [show, number, rel, title] of [
+            [current > 1, current - 1, 'previous', '[Предыдущая страница]'],
+            [more, current + 1, 'next', '[Следующая страница]'],
+        ]) {
+            if (!show) continue;
+            const href = hrefFor(number);
+            links.push(this.navLink({href, hrefAsIs:true, rel}));
+            // Only old Atom clients need the same target as a browsable folder.
+            if (inlinePreviews.isAtom(this.config) && this.config.opds?.pageEntries === true)
+                entries.push(this.makeEntry({id:rel, title, link:this.navLink({href, hrefAsIs:true})}));
+        }
+    }
+
+    makeBody(content, req) {
+        if (inlinePreviews.isAtom(this.config) && this.id !== 'book'
+            && typeof this.webWorker?.getGenreTree === 'function'
+            && content.entry?.some(entry => entry[require('./JsonFeed').bookRecord])) {
+            return inlinePreviews.prepare(content, req, this).then(prepared => this.renderBody(prepared, req));
+        }
+        return this.renderBody(content, req);
+    }
+
+    renderBody(content, req, legacy = false) {
         if (!legacy) {
             const native = require('./RustFeed');
             if (req?.[native.requested]) {
-                const fallback = ()=>this.makeBody(content,req,true);
+                const fallback = ()=>this.renderBody(content,req,true);
                 if (this.config?.opdsVersion === 2) {
                     const base = this.makeEntry({id:this.id,title:this.title});
                     return native.prepare(Object.assign(base,content),req,this,fallback);
@@ -196,13 +232,18 @@ class BasePage {
     }
 
     atomDocument(content,req) {
-        const base = this.makeEntry({id:this.id,title:this.title});
-        base['*ATTRS'] = {
+        const namespaces = {
             'xmlns': 'http://www.w3.org/2005/Atom',
             'xmlns:dc': 'http://purl.org/dc/terms/',
             'xmlns:opds': 'http://opds-spec.org/2010/catalog',
         };
 
+        if (this.rootTag === 'entry') {
+            if (!content.entry.length) throw Object.assign(new Error('Книга не найдена'), {status:404});
+            return {entry:{'*ATTRS':namespaces, ...content.entry[0]}};
+        }
+        const base = this.makeEntry({id:this.id,title:this.title});
+        base['*ATTRS'] = namespaces;
         if (!content.link)
             base.link = this.baseLinks(req);
 
@@ -432,6 +473,11 @@ class BasePage {
         }
 
         return '';
+    }
+
+    authorNames(value) {
+        return (Array.isArray(value) ? value : String(value || '').split(','))
+            .map(name => String(name || '').trim()).filter(Boolean);
     }
 
     async getGenres(restriction = null) {

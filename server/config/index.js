@@ -16,7 +16,7 @@ function normalizeVersion(value = '') {
 }
 
 function isRcVersion(value = '') {
-    return /-rc(?:[.\-]?\d+)?$/i.test(normalizeVersion(value));
+    return /-rc(?:[.-]?\d+)?$/i.test(normalizeVersion(value));
 }
 
 function resolveUpdateChannel(config = {}) {
@@ -145,10 +145,24 @@ class ConfigManager {
         this.inited = true;
     }
 
+    async prepareTempDir(override, dataDir) {
+        if (override !== undefined && (typeof override !== 'string' || !override.trim()))
+            throw new Error('Missing value for --temp-dir');
+        const configured = override || this._config.tempDir;
+        const dir = configured === '${OS}' ? path.join(os.tmpdir(), this._config.name)
+            : path.resolve(configured || path.join(dataDir, 'tmp'));
+        await ensureWritableDir(dir);
+        // A custom directory can contain other applications’ data.
+        if (!configured) await fs.emptyDir(dir);
+        this.runtimeTempDir = dir;
+        return dir;
+    }
+
     get config() {
         if (!this.inited)
             throw new Error('not inited');
         const result = _.cloneDeep(this._config);
+        if (this.runtimeTempDir) result.tempDir = this.runtimeTempDir;
         Object.assign(result, require('../../shared/TelegramNetwork').environmentPatch(process.env));
         result.conversionConcurrency = require('../core/ResourceRuntime').settings.limits.conversions;
         result.conversionTimeoutMs = require('../core/ResourceRuntime').settings.taskTimeoutMs;
@@ -163,7 +177,8 @@ class ConfigManager {
     }
 
     set config(value) {
-        Object.assign(this._config, value);
+        // Keep the relative setting or the OS placeholder on disk, even after an admin save.
+        Object.assign(this._config, this.runtimeTempDir ? _.omit(value, 'tempDir') : value);
     }
 
     async load() {
@@ -180,11 +195,13 @@ class ConfigManager {
                 if (Object.prototype.hasOwnProperty.call(config, 'telegramIpFamily'))
                     config.telegramIpFamily = require('../../shared/TelegramNetwork').normalizeIpFamily(config.telegramIpFamily);
                 Object.assign(config,require('../../shared/TelegramNetwork').normalizeProxyConfig({...this._config,...config}));
+                // Keep the historical fallback for existing installations.
+                this._config.resourceProfileDefault = config.resourceProfileDefault === 'auto' ? 'auto' : 'unlimited';
                 this.config = config;
                 this._config.discovery = discovery;
             }
             require('../core/ResourceRuntime').configure(require('../core/ResourcePolicy').resolve(
-                process.env, undefined, this._config.resourceProfile
+                process.env, undefined, this._config.resourceProfile, this._config.resourceProfileDefault, this._config.resourceCustomLimits
             ));
             this._config.updateChannel = resolveUpdateChannel(this._config);
             this._config.installMode = await resolveInstallMode(this._config);

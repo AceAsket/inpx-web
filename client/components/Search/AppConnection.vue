@@ -23,8 +23,21 @@
                         <q-btn no-caps :unelevated="mode === 'connect'" :outline="mode !== 'connect'" :color="mode === 'connect' ? 'primary' : undefined" :aria-pressed="mode === 'connect'" label="Подключить к серверу" @click="selectMode('connect')" />
                     </div>
                     <p v-if="mode === 'download'">Отсканируйте код камерой телефона, чтобы открыть загрузку приложения для Android.</p>
-                    <p v-else>В приложении откройте подключение к серверу и нажмите «Сканировать QR».</p>
-                    <div class="app-connect-code">
+                    <template v-else-if="address">
+                        <q-select v-if="addresses.length > 1" class="app-connect-selector" outlined dense
+                            label="Адрес в сети телефона" :options="addresses" :model-value="address"
+                            @update:model-value="selectAddress" />
+                        <div class="app-connect-targets" role="group" aria-label="Что открыть">
+                            <q-btn v-for="target in targets" :key="target.value" dense no-caps
+                                :label="target.label" :unelevated="kind === target.value" :flat="kind !== target.value"
+                                :color="kind === target.value ? 'primary' : undefined" :aria-pressed="kind === target.value"
+                                @click="selectKind(target.value)" />
+                        </div>
+                        <p v-if="kind === 'reader'">В INPX Reader нажмите «Сканировать QR».</p>
+                        <p v-else-if="kind === 'opds'">Добавьте этот адрес в OPDS-клиент.</p>
+                        <p v-else>Отсканируйте код камерой телефона.</p>
+                    </template>
+                    <div v-if="mode === 'download' || image || !error" class="app-connect-code">
                         <img v-if="mode === 'download'" :src="downloadImage" width="240" height="240" alt="QR-код скачивания INPX Reader для Android" />
                         <img v-else-if="image" :src="image" width="240" height="240" alt="QR-код адреса сервера INPX" />
                         <q-spinner v-else-if="!error" size="36px" color="primary" aria-label="Подготовка QR-кода" />
@@ -34,10 +47,10 @@
                         <q-btn no-caps unelevated color="primary" :href="downloadUrl" target="_blank" rel="noopener noreferrer" label="Открыть загрузки Android" />
                         <p class="app-connect-hint">После установки выберите «Подключить к серверу».</p>
                     </template>
-                    <template v-else>
-                        <div class="app-connect-address">{{ address }}</div>
+                    <template v-else-if="address">
+                        <div class="app-connect-address">{{ displayUrl }}</div>
                         <p v-if="address.startsWith('http:')" class="app-connect-warning">HTTP: соединение не зашифровано. Подключайтесь в доверенной сети.</p>
-                        <p class="app-connect-hint">Код заполнит адрес сервера. Затем войдите в свой профиль.</p>
+                        <p class="app-connect-hint">В коде только адрес библиотеки. Войдите в свой профиль после подключения.</p>
                     </template>
                 </q-card-section>
             </q-card>
@@ -46,26 +59,66 @@
 </template>
 
 <script>
-const {serverUrl,qrPayload,downloadUrl}=require('../../../shared/AppConnection');
+const {connectionUrls,opdsUrl,qrPayload,downloadUrl}=require('../../../shared/AppConnection');
 export default {
     name:'AppConnection',
     emits:['hide-promo'],
     props:{rootPath:{type:String,default:''},variant:{type:String,default:'button'},buttonLabel:{type:String,default:''}},
-    data(){return {visible:false,mode:'connect',image:'',error:'',address:'',generation:0,downloadUrl};},
-    computed:{downloadImage(){return String(this.rootPath || '').replace(/\/$/,'')+'/inpx-reader-download-qr.svg';}},
+    data(){return {visible:false,mode:'connect',kind:'reader',image:'',error:'',address:'',addresses:[],opdsRoot:null,generation:0,downloadUrl};},
+    computed:{
+        downloadImage(){return String(this.rootPath || '').replace(/\/$/,'')+'/inpx-reader-download-qr.svg';},
+        targets(){
+            const targets=[{label:'INPX Reader',value:'reader'},{label:'Браузер',value:'web'}];
+            if(this.opdsRoot)targets.push({label:'OPDS',value:'opds'});
+            return targets;
+        },
+        displayUrl(){
+            if(!this.address || this.kind!=='opds')return this.address;
+            return opdsUrl(this.address,this.rootPath,this.opdsRoot);
+        },
+    },
     beforeUnmount(){this.generation++;},
     methods:{
-    open(mode='connect'){this.visible=true;this.selectMode(mode);},
-    async selectMode(mode){
-        this.mode=mode==='download'?'download':'connect';this.image='';this.error='';const generation=++this.generation;
-        if(this.mode==='download')return;
-        try {
-            this.address=serverUrl(window.location.origin,this.rootPath);
-            const payload=qrPayload(this.address),module=await import('qrcode');
-            const image=await (module.default||module).toDataURL(payload,{width:288,margin:4,errorCorrectionLevel:'M'});
-            if(generation===this.generation&&this.visible)this.image=image;
-        } catch(error){if(generation===this.generation)this.error='Не удалось подготовить QR-код. Используйте адрес сервера ниже.';}
-    }},
+        open(mode='connect'){this.visible=true;this.selectMode(mode);},
+        async selectMode(mode){
+            const generation=++this.generation;
+            this.mode=mode==='download'?'download':'connect';
+            this.image=this.error=this.address='';
+            this.kind='reader';
+            if(this.mode==='download')return;
+            try {
+                const config=this.$store.state.config;
+                const options=config.clientApi?.features?.includes('appConnection')
+                    ? await this.$root.api.request({action:'get-app-connection'},10) : {};
+                if(generation!==this.generation || !this.visible)return;
+                this.opdsRoot=options.opdsRoot;
+                this.addresses=connectionUrls(window.location.origin,this.rootPath,options);
+                if(!this.addresses.length){
+                    this.error=options.loopbackOnly
+                        ? 'Сервер принимает подключения только с этого компьютера. Для доступа с телефона настройте прослушивание локальной сети или укажите адрес прокси.'
+                        : 'Откройте библиотеку по сетевому адресу или укажите адрес для телефона в настройках сервера «Подключение по QR-коду».';
+                    return;
+                }
+                this.selectAddress(this.addresses[0]);
+            } catch {
+                if(generation===this.generation)this.error='Не удалось получить адрес библиотеки. Откройте её по сетевому адресу и попробуйте снова.';
+            }
+        },
+        selectAddress(address){this.address=address;this.renderCode();},
+        selectKind(kind){this.kind=kind;this.renderCode();},
+        async renderCode(){
+            const generation=++this.generation;
+            this.image=this.error='';
+            try {
+                const payload=this.kind==='reader'?qrPayload(this.address):this.displayUrl;
+                const module=await import('qrcode');
+                const image=await (module.default||module).toDataURL(payload,{width:288,margin:4,errorCorrectionLevel:'M'});
+                if(generation===this.generation && this.visible)this.image=image;
+            } catch {
+                if(generation===this.generation)this.error='Не удалось подготовить QR-код. Используйте адрес сервера ниже.';
+            }
+        },
+    },
 };
 </script>
 
@@ -78,6 +131,9 @@ export default {
 .app-connect-choices{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:18px;}
 .app-connect-choices .q-btn{border-radius:10px;font-size:12px;line-height:1.4;min-height:46px;}
 .app-connect-body{text-align:center;padding-top:0;}
+.app-connect-selector{text-align:left;margin-bottom:12px;}
+.app-connect-targets{display:flex;gap:4px;padding:4px;border-radius:12px;background:var(--app-surface-2);}
+.app-connect-targets .q-btn{flex:1;min-width:0;font-size:12px;border-radius:8px;min-height:36px;}
 .app-connect-body p{line-height:1.5;}
 .app-connect-code{min-height:240px;display:flex;align-items:center;justify-content:center;margin:12px auto;background:white;border-radius:12px;}
 .app-connect-code img{max-width:100%;height:auto;display:block;}

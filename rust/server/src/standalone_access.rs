@@ -22,6 +22,7 @@ use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::http::{Body, error};
+use crate::opds::signed_covers::SignedCovers;
 use crate::opds::standalone::Opds;
 use crate::request_access::{Admission, Live, ProfileTransport, trim_js};
 use crate::standalone_browser::{Identity, Sessions};
@@ -49,6 +50,7 @@ pub(crate) struct Access {
     profile_security: Mutex<ProfileSecurity>,
     kosync: Mutex<KoSync>,
     attempts: Mutex<LoginRate>,
+    pub(crate) login_slots: Arc<crate::standalone::resources::AdmissionSlots>,
     opds_auth_cache: Mutex<OpdsAuthCache>,
     totp: Mutex<TotpAttempts>,
     pub(crate) sessions: Sessions,
@@ -57,11 +59,16 @@ pub(crate) struct Access {
 
 pub(crate) struct LiveOpds {
     pub(crate) route: Option<Opds>,
+    pub(crate) signed_covers: Option<Arc<SignedCovers>>,
     shared: Option<SharedPassword>,
 }
 
 impl LiveOpds {
-    pub(crate) fn new(route: Option<Opds>, settings: &Value) -> inpx_catalog::Result<Self> {
+    pub(crate) fn new(
+        route: Option<Opds>,
+        settings: &Value,
+        signed_covers: Option<SignedCovers>,
+    ) -> inpx_catalog::Result<Self> {
         let shared = if route.is_some() {
             SharedPassword::new(
                 settings["user"].as_str().unwrap_or_default(),
@@ -70,7 +77,11 @@ impl LiveOpds {
         } else {
             None
         };
-        Ok(Self { route, shared })
+        Ok(Self {
+            route,
+            shared,
+            signed_covers: signed_covers.map(Arc::new),
+        })
     }
 }
 
@@ -284,6 +295,11 @@ impl Access {
         run(&reader, &stamp)
     }
 
+    pub(crate) fn profile_changed(&self, access: &BrowserAccess) -> bool {
+        self.profile_stamp()
+            .is_ok_and(|stamp| stamp != access.stamp)
+    }
+
     fn profile_stamp(&self) -> inpx_catalog::Result<String> {
         Ok(self
             .profiles
@@ -350,6 +366,7 @@ impl Access {
         kosync_enabled: bool,
         opds: LiveOpds,
         request_access: Arc<Live>,
+        login_limit: usize,
         on_lease_lost: Option<inpx_catalog::catalogue_lock::OnLost>,
     ) -> inpx_catalog::Result<Self> {
         let minutes = &config["accessTimeout"];
@@ -397,6 +414,7 @@ impl Access {
             profile_security: Mutex::new(ProfileSecurity::default()),
             kosync: Mutex::new(KoSync::new(data, kosync_enabled)),
             attempts: Mutex::new(LoginRate::default()),
+            login_slots: crate::standalone::resources::AdmissionSlots::new(login_limit),
             opds_auth_cache: Mutex::new(OpdsAuthCache::default()),
             totp: Mutex::new(TotpAttempts::default()),
             sessions: Sessions::new(config["server"]["root"].as_str().unwrap_or_default())?,
@@ -409,12 +427,7 @@ impl Access {
         query: BrowserProfileRequest<'_>,
         run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<Value>,
     ) -> inpx_catalog::Result<Value> {
-        let (owner, stamp) = self.authorize_browser_profile(query, false)?;
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        run(&reader, &owner, &stamp)
+        self.with_reader_profile(query, false, run)
     }
 
     pub(super) fn backup<T>(
@@ -485,6 +498,9 @@ impl Access {
         headers: &HeaderMap,
         admission: &Admission,
     ) -> Result<(), Rejection> {
+        if !self.http_library_allowed(headers, admission.cookie_port) {
+            return Err(Rejection::Unauthorized);
+        }
         if !self.profile_transport(admission).permits(true) {
             return Err(Rejection::ProxyScope);
         }
@@ -513,16 +529,27 @@ impl Access {
         }
     }
 
-    pub(crate) fn with_personal_profile(
+    pub(crate) fn with_personal_profile<T>(
         &self,
         query: BrowserProfileRequest<'_>,
-        run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<Value>,
-    ) -> inpx_catalog::Result<Value> {
-        let (owner, stamp) = self.authorize_browser_profile(query, true)?;
+        run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<T>,
+    ) -> inpx_catalog::Result<T> {
+        self.with_reader_profile(query, true, run)
+    }
+
+    fn with_reader_profile<T>(
+        &self,
+        query: BrowserProfileRequest<'_>,
+        personal: bool,
+        run: impl FnOnce(&ReaderState, &str, &str) -> inpx_catalog::Result<T>,
+    ) -> inpx_catalog::Result<T> {
+        // Get the current authorization and stamp after waiting for any pending
+        // reader write. A settings save can replace the file while we queue.
         let reader = self
             .reader
             .lock()
             .map_err(|_| "Хранилище профилей недоступно")?;
+        let (owner, stamp) = self.authorize_browser_profile(query, personal)?;
         run(&reader, &owner, &stamp)
     }
 
@@ -673,6 +700,36 @@ impl Access {
             .unwrap_or_default())
     }
 
+    pub(crate) fn signed_cover_filter(
+        &self,
+        profile: &str,
+        admission: &Admission,
+    ) -> Result<GenreFilter, Rejection> {
+        let transport = self.profile_transport(admission);
+        let profiles = self
+            .profiles
+            .lock()
+            .map_err(|_| Rejection::Unavailable)?
+            .browser_profiles(&self.file)
+            .map_err(report)?;
+        // A shared OPDS login has no personal scope and uses the guest filter.
+        let owner = if profile.is_empty() {
+            "default"
+        } else {
+            profile
+        };
+        profiles
+            .users
+            .into_iter()
+            .find(|user| {
+                user.id == owner
+                    && (profile.is_empty() || user.opds_enabled)
+                    && transport.permits(user.is_admin)
+            })
+            .map(|user| user.genre_filter)
+            .ok_or(Rejection::Blocked)
+    }
+
     pub(crate) fn download_genre_filter(&self, grant: &Grant) -> Result<GenreFilter, Rejection> {
         if let Some(scope) = &grant.scope {
             return Ok(scope.genre_filter.clone());
@@ -707,6 +764,58 @@ impl Access {
             .find(|profile| profile.id == owner)
             .map(|profile| profile.genre_filter.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn share_owner(&self, owner: &str) -> Option<(GenreFilter, bool)> {
+        if owner.is_empty() {
+            return None;
+        }
+        let mut store = self.profiles.lock().ok()?;
+        let profiles = store.browser_profiles(&self.file).ok()?;
+        profiles
+            .users
+            .iter()
+            .find(|profile| profile.id == owner)
+            .map(|profile| (profile.genre_filter.clone(), profile.is_admin))
+    }
+
+    pub(crate) fn shared_shelf_page(
+        &self,
+        owner: &str,
+        shelf_id: &str,
+        offset: usize,
+        limit: usize,
+        catalogue: &std::sync::RwLock<Option<inpx_catalog::standalone_catalogue::Catalogue>>,
+    ) -> inpx_catalog::Result<Value> {
+        let stamp = self.profile_stamp()?;
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?;
+        let guard = catalogue.read().expect("open catalogue");
+        let catalogue = guard
+            .as_ref()
+            .ok_or("Каталог недоступен. Перезапустите сервер.")?;
+        reader.shared_shelf_page(owner, &stamp, shelf_id, offset, limit, catalogue)
+    }
+
+    pub(crate) fn shared_shelf_contains(
+        &self,
+        owner: &str,
+        shelf_id: &str,
+        book_uid: &str,
+        catalogue: &std::sync::RwLock<Option<inpx_catalog::standalone_catalogue::Catalogue>>,
+    ) -> inpx_catalog::Result<bool> {
+        let stamp = self.profile_stamp()?;
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?;
+        let guard = catalogue.read().expect("open catalogue");
+        let catalogue = guard
+            .as_ref()
+            .ok_or("Каталог недоступен. Перезапустите сервер.")?;
+        reader.shared_shelf_contains(owner, &stamp, shelf_id, book_uid, catalogue)
     }
 
     pub(crate) fn catalogue_reading(
@@ -889,6 +998,10 @@ impl Access {
         user: &str,
         key: &str,
     ) -> Result<Session, Rejection> {
+        let _permit = self
+            .login_slots
+            .take_interactive()
+            .ok_or(Rejection::Unavailable)?;
         let client = peer.to_string();
         let rate = self.login_rate_policy();
         let retry = self
@@ -1164,6 +1277,11 @@ impl Access {
         otp: String,
         trust: Option<(&str, bool)>,
     ) -> BrowserLogin {
+        // Each scrypt verification needs 16 MiB. Queue before reserving a
+        // rate-limit attempt and before locking the profile store.
+        let Some(_permit) = self.login_slots.take_interactive() else {
+            return BrowserLogin::Unavailable;
+        };
         let client = admission.client.to_string();
         let rate = self.login_rate_policy();
         let request = profile_login::Request::browser(
@@ -1476,6 +1594,12 @@ impl Access {
                     return Ok(grant);
                 }
             }
+            // A cached OPDS grant needs no password work. For misses, share
+            // the same scrypt capacity with logins from the web and reader.
+            let _permit = self
+                .login_slots
+                .take_interactive()
+                .ok_or(Rejection::Unavailable)?;
             let retry = self
                 .attempts
                 .lock()

@@ -51,13 +51,36 @@ async function connect(base, root = '', cookie) {
     socket.on('message',raw=>{
         const value = JSON.parse(raw);
         if (value.type==='client-event') events.push(value);
-        else if (!value._rok) pending.get(value.requestId)?.(value);
+        else {
+            const request = pending.get(value.requestId);
+            if (!request) return;
+            if (value._rok) request.acknowledged = true;
+            else request.finish(null, value);
+        }
     });
+    const disconnect = error => {
+        for (const request of pending.values()) request.finish(error);
+    };
+    socket.on('error', disconnect);
+    socket.on('close', code => disconnect(new Error('WebSocket closed ('+code+')')));
     const send = (action, fields = {})=>new Promise((resolve,reject)=>{
+        if (socket.readyState !== WebSocket.OPEN) return reject(new Error('WebSocket is not open'));
         const requestId = String(++sequence);
-        const timer = setTimeout(()=>{pending.delete(requestId);reject(new Error('No reply to '+action));},10000);
-        pending.set(requestId,value=>{clearTimeout(timer);pending.delete(requestId);resolve(value);});
-        socket.send(JSON.stringify({action,requestId,csrfToken,...fields}));
+        const payload = JSON.stringify({action,requestId,csrfToken,...fields});
+        const request = {
+            acknowledged: false,
+            finish(error, value) {
+                clearTimeout(timer);
+                pending.delete(requestId);
+                if (error) reject(error);
+                else resolve(value);
+            }
+        };
+        const timer = setTimeout(()=>request.finish(new Error(
+            'No reply to '+action+' (ack='+request.acknowledged+', state='+socket.readyState+')'
+        )),10000);
+        pending.set(requestId,request);
+        socket.send(payload,error=>{if(error)request.finish(error);});
     });
     const config = await send('get-config');
     csrfToken = config.csrfToken;
@@ -78,6 +101,38 @@ async function signIn(client, login = 'admin', secret = password) {
     const reply = await client.send('login-user-profile',{login,password:secret});
     assert(reply.profileAccessToken,reply.error);
     return {userId:reply.userId,profileAccessToken:reply.profileAccessToken};
+}
+
+async function verifyInbox(admin, reader, secondReader) {
+    assert(admin.config.clientApi.features.includes('notificationInbox'));
+    const owner = await signIn(admin);
+    const user = await signIn(reader,'other-reader','events-other-fixture');
+    const second = await signIn(secondReader,'other-reader','events-other-fixture');
+    const inbox = (client, identity, options = {}) => client.send('get-notifications',{...identity,...options});
+    const change = (client, identity, operation, payload) => client.send('change-notifications',{...identity,operation,payload});
+    const personal = await inbox(reader,user);
+    assert.equal(personal.admin,false,personal.error);
+    assert(personal.categories.every(c => c.scope === 'personal'));
+    const body = 'Проверка уведомлений мобильного клиента';
+    const sent = await change(admin,owner,'announce',{body,recipient:user.userId});
+    assert.equal(sent.admin,true,sent.error);
+    assert(sent.notifications.every(item => item.body !== body));
+    const summary = await inbox(secondReader,second,{summary:true});
+    assert.equal(summary.notificationCount,personal.notificationCount + 1);
+    assert.deepEqual(summary.notifications,[]);
+    const item = (await inbox(reader,user)).notifications.find(row => row.body === body);
+    assert.equal(item?.kind,'announcement');
+    const marked = await change(reader,user,'seen',{ids:[item.id]});
+    assert.equal(marked.notificationCount,personal.notificationCount,marked.error);
+    assert.equal((await inbox(secondReader,second,{summary:true})).notificationCount,personal.notificationCount);
+    const category = reply => reply.categories.find(row => row.kind === 'announcement').enabled;
+    const muted = await change(secondReader,second,'settings',{kind:'announcement',enabled:false,ignored:{ids:[item.id]}});
+    assert.equal(category(muted),false);
+    assert.equal(category(await inbox(reader,user)),false);
+    assert.equal(category(await inbox(admin,owner)),true);
+    const invalid = await change(reader,user,'seen',{ids:[{id:item.id}]});
+    assert(invalid.error);
+    assert.equal(category(await change(reader,user,'settings',{kind:'announcement',enabled:true})),true);
 }
 
 async function verify(base, root = '') {
@@ -101,6 +156,7 @@ async function verify(base, root = '') {
         const created = await send('create-user-profile',{profile:{name:'Отдельный читатель',login:'other-reader',password:'events-other-fixture'}});
         assert(created.user?.id,created.error);
         const other = await open(), otherIdentity = await signIn(other,'other-reader','events-other-fixture');
+        await verifyInbox(await open(),await open(),await open());
         const anon = await open();
         assert.equal((await anon.send('subscribe-client-events',{userId:'admin'})).error,'need_profile_login');
         assert.equal((await observer.send('subscribe-client-events',{...watching,csrfToken:''})).error,'bad_csrf_token');

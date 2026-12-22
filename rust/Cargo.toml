@@ -1,6 +1,11 @@
 [workspace]
 members = ["auth-state", "catalog", "inpx", "server"]
+exclude = ["vendor/ppmd-rust"]
 resolver = "3"
+
+[patch.crates-io]
+# Keep PPMd model sizes intact without eagerly touching the whole dictionary.
+ppmd-rust = { path = "vendor/ppmd-rust" }
 
 [profile.release]
 lto = "thin"

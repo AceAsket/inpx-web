@@ -316,6 +316,362 @@ async function testLibraryBookActionsHideUnsupportedReadingAndUnknownSize() {
     assert.equal(value.markedRead, true); assert.deepEqual(events, ['updated']); assert.equal(errors.length, 1);
 }
 
+async function testUiThemesContrastModesAndReaderPreferences() {
+    const uiThemes = require('../shared/UiThemes');
+    const ReadingListStore = require('../server/core/ReadingListStore');
+
+    assert.equal(uiThemes.UI_THEMES.length, 6);
+    for (const theme of uiThemes.UI_THEMES) {
+        for (const isDark of [false, true]) {
+            const resolved = uiThemes.resolveThemeTokens(theme.id, isDark, '');
+            assert.equal(resolved.id, theme.id);
+            assert(uiThemes.contrastRatio(resolved.palette.text, resolved.palette.bg) >= 7,
+                `${theme.id} (${isDark ? 'dark' : 'light'}) text must have high contrast on bg`);
+            for (const accent of [...uiThemes.ACCENT_PRESETS.map(item => item.hex), '#ffee00', '#111830', '#777777']) {
+                const {palette, accentInfo} = uiThemes.resolveThemeTokens(theme.id, isDark, accent);
+                const ratios = [palette.bg, palette.surface, palette.surface2, palette.surface3, palette.fieldBg]
+                    .filter(Boolean).map(bg => uiThemes.contrastRatio(palette.primary, bg));
+                assert.equal(accentInfo.finalRatio, Math.min(...ratios));
+                assert(accentInfo.finalRatio >= 4.5, `${theme.id}, dark=${isDark}, accent=${accent}: ${ratios}`);
+                assert(uiThemes.contrastRatio(palette.onPrimary, palette.primary) >= 4.5);
+            }
+        }
+    }
+
+    const lightYellow = uiThemes.resolveThemeTokens('emerald', false, '#ffee00');
+    assert.equal(lightYellow.accentInfo.adjusted, true);
+    assert(lightYellow.accentInfo.finalRatio >= 4.5, 'Low-contrast light accent must be auto-adjusted to >= 4.5:1');
+    const darkNavy = uiThemes.resolveThemeTokens('oled', true, '#111830');
+    assert.equal(darkNavy.accentInfo.adjusted, true);
+    assert(darkNavy.accentInfo.finalRatio >= 4.5, 'Low-contrast dark accent must be auto-adjusted to >= 4.5:1');
+    const goodAccent = uiThemes.resolveThemeTokens('emerald', false, '#005148');
+    assert.equal(goodAccent.accentInfo.adjusted, false);
+    assert(goodAccent.accentInfo.finalRatio >= 4.5);
+
+    assert.equal(uiThemes.resolveEffectiveDark('', false, true), false);
+    assert.equal(uiThemes.resolveEffectiveDark('', true, false), true);
+    assert.equal(uiThemes.resolveEffectiveDark('auto', false, true), true);
+    assert.equal(uiThemes.resolveEffectiveDark('auto', true, false), false);
+    assert.equal(uiThemes.resolveEffectiveDark('light', true, true), false);
+    assert.equal(uiThemes.resolveEffectiveDark('dark', false, false), true);
+
+    assert.equal(uiThemes.resolveStartPath('overview', '/my-books'), '/overview');
+    assert.equal(uiThemes.resolveStartPath('catalog', '/my-books'), '/books');
+    assert.equal(uiThemes.resolveStartPath('my-books', '/books'), '/my-books');
+    assert.equal(uiThemes.resolveStartPath('last', '/my-books'), '/my-books');
+    assert.equal(uiThemes.resolveStartPath('last', '/evil'), '/overview');
+    assert.equal(uiThemes.normalizeBookClickAction('reader'), 'reader');
+    assert.equal(uiThemes.normalizeBookClickAction('details'), 'details');
+    assert.equal(uiThemes.normalizeBookClickAction('invalid'), 'actions');
+
+    const readerModes = {
+        emerald: ['light', 'dark'], graphite: ['light', 'dark'], indigo: ['light', 'dark'],
+        sepia: ['sepia', 'warm-dark'], oled: ['light', 'oled'], eink: ['eink', 'eink'],
+    };
+    for (const {id} of uiThemes.UI_THEMES) {
+        for (const saved of uiThemes.READER_THEMES) {
+            for (const dark of [false, true]) {
+                assert.equal(uiThemes.resolveReaderThemeForApp(saved, true, dark, id), readerModes[id][Number(dark)]);
+                assert.equal(uiThemes.resolveReaderThemeForApp(saved, false, dark, id), saved);
+            }
+        }
+    }
+
+    const store = Object.create(ReadingListStore.prototype);
+    const oledPrefs = store.normalizeReaderPreferences({theme: 'oled', followAppTheme: true});
+    assert.equal(oledPrefs.theme, 'oled');
+    assert.equal(oledPrefs.followAppTheme, true);
+    const warmPrefs = store.normalizeReaderPreferences({theme: 'warm-dark'});
+    assert.equal(warmPrefs.theme, 'warm-dark');
+    assert.equal(warmPrefs.followAppTheme, false);
+    const invalidPrefs = store.normalizeReaderPreferences({theme: 'neon'});
+    assert.equal(invalidPrefs.theme, 'dark');
+
+    // Reader 2.0 extended typography preferences (defaults, zero preservation, clamping)
+    assert.equal(invalidPrefs.textAlign, 'justify');
+    assert.equal(invalidPrefs.hyphens, false);
+    assert.equal(invalidPrefs.letterSpacing, 0);
+    assert.equal(invalidPrefs.paragraphIndent, 0);
+    assert.equal(invalidPrefs.paragraphSpacing, 0.8);
+    const typoPrefs = store.normalizeReaderPreferences({
+        textAlign: 'left',
+        hyphens: true,
+        letterSpacing: 0.064,
+        paragraphIndent: 1.5,
+        paragraphSpacing: 0,
+    });
+    assert.equal(typoPrefs.textAlign, 'left');
+    assert.equal(typoPrefs.hyphens, true);
+    assert.equal(typoPrefs.letterSpacing, 0.06);
+    assert.equal(typoPrefs.paragraphIndent, 1.5);
+    assert.equal(typoPrefs.paragraphSpacing, 0);
+    const clampedTypo = store.normalizeReaderPreferences({
+        textAlign: 'center',
+        letterSpacing: -2,
+        paragraphIndent: 9,
+        paragraphSpacing: 5,
+    });
+    assert.equal(clampedTypo.textAlign, 'justify');
+    assert.equal(clampedTypo.letterSpacing, -0.04);
+    assert.equal(clampedTypo.paragraphIndent, 3);
+    assert.equal(clampedTypo.paragraphSpacing, 2);
+
+    // Reader 2.0 bookmark highlight color + updateReaderBookmark lifecycle
+    const fs = require('node:fs/promises');
+    const os = require('node:os');
+    const path = require('node:path');
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-reader2-'));
+    try {
+        const liveStore = new ReadingListStore({dataDir: tempDir});
+        const added = await liveStore.addReaderBookmark('default', 'book-r2', {
+            title: 'Глава 1',
+            excerpt: 'Важная цитата',
+            note: 'Первая мысль',
+            color: 'Green',
+            textOffset: 340,
+            length: 13,
+            percent: 0.2,
+            sectionId: 'sec-1',
+        });
+        assert.equal(added.length, 1);
+        assert.equal(added[0].color, 'green');
+        assert.equal(added[0].textOffset, 340);
+        assert.equal(added[0].length, 13);
+
+        const updated = await liveStore.updateReaderBookmark('default', 'book-r2', added[0].id, {
+            note: 'Уточнённая мысль',
+            color: 'purple',
+        });
+        assert.equal(updated.length, 1);
+        assert.equal(updated[0].note, 'Уточнённая мысль');
+        assert.equal(updated[0].color, 'purple');
+        assert.equal(updated[0].excerpt, 'Важная цитата');
+        assert.equal(updated[0].textOffset, 340);
+
+        const clearedColor = await liveStore.updateReaderBookmark('default', 'book-r2', added[0].id, {
+            color: '',
+        });
+        assert.equal(clearedColor[0].color, undefined);
+    } finally {
+        await fs.rm(tempDir, {recursive: true, force: true});
+    }
+
+    // Reader 2.0 layout signature & Markdown export
+    const {loadClient} = require('./catalog-list-filter-tests');
+    const readerRoot = path.resolve(__dirname, '../client/components/Reader');
+    const {layoutSignatureForPreferences} = loadClient(path.join(readerRoot, 'readerProgressUtils.js'));
+    const sigBase = layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7});
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, textAlign: 'left'}), sigBase);
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, hyphens: true}), sigBase);
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, letterSpacing: 0.05}), sigBase);
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, paragraphIndent: 1.5}), sigBase);
+    assert.notEqual(layoutSignatureForPreferences({fontSize: 18, lineHeight: 1.7, paragraphSpacing: 0.4}), sigBase);
+
+    const {formatBookmarksMarkdown, sanitizeMarkdownFilename} = loadClient(path.join(readerRoot, 'readerBookmarksExport.js'));
+    const md = formatBookmarksMarkdown({
+        title: 'Дюна',
+        author: 'Фрэнк Герберт',
+        series: 'Хроники Дюны #1',
+        contents: [{id: 'ch1', title: 'Глава 1'}],
+        bookmarks: [
+            {id: '2', sectionId: 'ch1', title: 'Глава 1', excerpt: 'Страх убивает разум.', note: 'Литания', color: 'yellow', percent: 0.12, createdAt: '2026-04-01T10:00:00Z'},
+            {id: '1', sectionId: 'ch1', title: 'Глава 1', excerpt: 'Вода принадлежит племени.', note: '', color: 'blue', percent: 0.45, createdAt: '2026-04-01T11:00:00Z'},
+        ],
+    });
+    assert(md.startsWith('# Дюна\n'));
+    assert(md.includes('**Автор:** Фрэнк Герберт'));
+    assert(md.includes('## Глава 1'));
+    assert(md.includes('> Страх убивает разум.'));
+    assert(md.includes('Литания'));
+    assert(md.includes('🟡 Жёлтый'));
+    assert(md.includes('🔵 Синий'));
+    assert(md.indexOf('Страх убивает разум.') < md.indexOf('Вода принадлежит племени.'), 'Markdown export sorts in reading order');
+    assert.equal(sanitizeMarkdownFilename('Книга: "Тест"?'), 'Книга Тест -notes.md'.replace(' -notes.md', '-notes.md'));
+}
+
+async function testReaderHighlightsDisambiguateRepeatedPhrasesAndPages() {
+    const path = require('path');
+    const {loadClient} = require('./catalog-list-filter-tests');
+    const readerRoot = path.resolve(__dirname, '../client/components/Reader');
+    const {
+        selectHighlightMatch,
+        computePagedHighlightBaseOffsets,
+    } = loadClient(path.join(readerRoot, 'readerHighlightsUtils.js'));
+
+    // 1. Scroll mode: repeated phrase highlights ONLY the targeted second occurrence
+    const scrollText = 'Вступление. Важная фраза. Длинный промежуточный абзац без повторений и с разными словами для дистанции. Финал. Важная фраза.';
+    const firstPos = scrollText.indexOf('Важная фраза');
+    const secondPos = scrollText.lastIndexOf('Важная фраза');
+    assert(secondPos > firstPos + 80);
+
+    const pickSecond = selectHighlightMatch(scrollText, 'Важная фраза', {
+        textOffset: secondPos,
+        length: 'Важная фраза'.length,
+        paged: false,
+        baseOffset: 0,
+    });
+    assert.deepEqual(pickSecond, {start: secondPos, end: secondPos + 'Важная фраза'.length});
+
+    const pickFirst = selectHighlightMatch(scrollText, 'Важная фраза', {
+        textOffset: firstPos,
+        length: 'Важная фраза'.length,
+        paged: false,
+        baseOffset: 0,
+    });
+    assert.deepEqual(pickFirst, {start: firstPos, end: firstPos + 'Важная фраза'.length});
+
+    // 2. Paged mode: highlight on page 2 must NOT duplicate onto page 1 even if the same phrase appears on both pages
+    const page0 = 'Первая страница текста. Повторяемая цитата здесь.';
+    const page1 = 'Вторая страница текста. Повторяемая цитата здесь.';
+    const docText = `${page0} ${page1}`;
+    assert.deepEqual(computePagedHighlightBaseOffsets('Chapter 1 Body Chapter 1', ['', 'Chapter 1', 'Body Chapter 1']), [0, 0, 10]);
+    const baseOffsets = computePagedHighlightBaseOffsets(docText, [page0, page1]);
+    assert.deepEqual(baseOffsets, [0, page0.length + 1]);
+    const streamed = {};
+    computePagedHighlightBaseOffsets(docText, [page0], streamed);
+    computePagedHighlightBaseOffsets(docText, [''], streamed);
+    assert.deepEqual(computePagedHighlightBaseOffsets(docText, [page1], streamed),
+        computePagedHighlightBaseOffsets(docText, [page0, '', page1]));
+
+    const localOnPage1 = page1.indexOf('Повторяемая цитата');
+    const globalOnPage1 = baseOffsets[1] + localOnPage1;
+
+    const matchOnPage0 = selectHighlightMatch(page0, 'Повторяемая цитата', {
+        textOffset: globalOnPage1,
+        length: 'Повторяемая цитата'.length,
+        paged: true,
+        baseOffset: baseOffsets[0],
+    });
+    assert.equal(matchOnPage0, null, 'Page 0 must not highlight a quote whose offset belongs to page 1');
+
+    const matchOnPage1 = selectHighlightMatch(page1, 'Повторяемая цитата', {
+        textOffset: globalOnPage1,
+        length: 'Повторяемая цитата'.length,
+        paged: true,
+        baseOffset: baseOffsets[1],
+    });
+    assert.deepEqual(matchOnPage1, {
+        start: localOnPage1,
+        end: localOnPage1 + 'Повторяемая цитата'.length,
+    });
+
+    // 3. Legacy bookmark without offset respects sectionId filtering
+    const wrongSection = selectHighlightMatch(page0, 'Повторяемая цитата', {
+        textOffset: -1,
+        paged: true,
+        sectionMismatch: true,
+    });
+    assert.equal(wrongSection, null);
+
+    const scopedScroll = selectHighlightMatch(scrollText, 'Важная фраза', {
+        textOffset: -1,
+        paged: false,
+        sectionRange: {start: secondPos - 10, end: scrollText.length},
+    });
+    assert.deepEqual(scopedScroll, {start: secondPos, end: secondPos + 'Важная фраза'.length});
+
+    // 4. Regression (Chromium repro 26 -> 7): quote split across page boundary must NOT jump to an earlier occurrence
+    const splitDoc = 'Начало важная фраза. Ещё. важная фраза. Конец.';
+    assert.equal(splitDoc.indexOf('важная фраза'), 7);
+    assert.equal(splitDoc.lastIndexOf('важная фраза'), 26);
+    const splitPage0 = 'Начало важная фраза. Ещё. важная';
+    const splitPage1 = 'фраза. Конец.';
+    const splitOffsets = computePagedHighlightBaseOffsets(splitDoc, [splitPage0, splitPage1]);
+    assert.deepEqual(splitOffsets, [0, 33]);
+
+    const splitOnPage0 = selectHighlightMatch(splitPage0, 'важная фраза', {
+        textOffset: 26,
+        length: 'важная фраза'.length,
+        paged: true,
+        baseOffset: splitOffsets[0],
+    });
+    assert.deepEqual(splitOnPage0, {start: 26, end: splitPage0.length}, 'Must highlight split tail at 26, never jump back to 7');
+
+    const splitOnPage1 = selectHighlightMatch(splitPage1, 'важная фраза', {
+        textOffset: 26,
+        length: 'важная фраза'.length,
+        paged: true,
+        baseOffset: splitOffsets[1],
+    });
+    assert.deepEqual(splitOnPage1, {start: 0, end: 'фраза'.length}, 'Must highlight continuation head on page 1');
+
+    // 5. Regression: short repeated word right at page boundary must NOT cause an extra/wrong highlight
+    const shortPage0 = 'да д';
+    const shortPage1 = 'а конец';
+    assert.deepEqual(
+        selectHighlightMatch(shortPage0, 'да', {textOffset: 3, length: 2, paged: true, baseOffset: 0}),
+        {start: 3, end: 4},
+        'Split short repeat must highlight tail at offset 3, not the earlier "да" at offset 0',
+    );
+    assert.deepEqual(
+        selectHighlightMatch(shortPage1, 'да', {textOffset: 3, length: 2, paged: true, baseOffset: 4}),
+        {start: 0, end: 1},
+    );
+
+    const adjPage0 = 'текст да';
+    const adjPage1 = 'да текст';
+    assert.deepEqual(
+        selectHighlightMatch(adjPage0, 'да', {textOffset: 6, length: 2, paged: true, baseOffset: 0}),
+        {start: 6, end: 8},
+    );
+    assert.equal(
+        selectHighlightMatch(adjPage1, 'да', {textOffset: 6, length: 2, paged: true, baseOffset: 9}),
+        null,
+        'Adjacent short repeat on next page must not be highlighted',
+    );
+
+    // 6. Regression: long 799-char selection whose saved excerpt is truncated to 600 chars
+    const longPrefix = 'Начало главы перед длинной цитатой. ';
+    const longBody = Array.from({length: 40}, (_, idx) => `Слово${String(idx).padStart(2, '0')} длинный текст`).join(' ');
+    const longQuote = longBody.slice(0, 799);
+    assert.equal(longQuote.length, 799);
+    const truncatedExcerpt = longQuote.slice(0, 600);
+    const longSuffix = ' Финальное предложение после выделения.';
+    const longDoc = `${longPrefix}${longQuote}${longSuffix}`;
+    const longOffset = longPrefix.length;
+
+    // 6a. Scroll mode must highlight the full 799-char span, not 599/600 chars
+    const longScroll = selectHighlightMatch(longDoc, truncatedExcerpt, {
+        textOffset: longOffset,
+        length: 799,
+        paged: false,
+        baseOffset: 0,
+    });
+    assert.deepEqual(longScroll, {start: longOffset, end: longOffset + 799});
+
+    // 6b. Paged mode split across 2 pages before char 600 (both with and without documentText)
+    const splitAt350 = longOffset + 350;
+    const longPageA0 = longDoc.slice(0, splitAt350).trimEnd();
+    const longPageA1 = longDoc.slice(splitAt350).trimStart();
+    const longOffsetsA = computePagedHighlightBaseOffsets(longDoc, [longPageA0, longPageA1]);
+    for (const docOpt of [longDoc, '']) {
+        const hitA0 = selectHighlightMatch(longPageA0, truncatedExcerpt, {
+            textOffset: longOffset, length: 799, paged: true, baseOffset: longOffsetsA[0], documentText: docOpt,
+        });
+        assert.deepEqual(hitA0, {start: longOffset, end: longPageA0.length});
+        const hitA1 = selectHighlightMatch(longPageA1, truncatedExcerpt, {
+            textOffset: longOffset, length: 799, paged: true, baseOffset: longOffsetsA[1], documentText: docOpt,
+        });
+        assert.deepEqual(hitA1, {start: 0, end: longOffset + 799 - longOffsetsA[1]});
+    }
+
+    // 6c. Paged mode split across 2 pages AFTER char 600 (tail past truncated excerpt)
+    const splitAt650 = longOffset + 650;
+    const longPageB0 = longDoc.slice(0, splitAt650).trimEnd();
+    const longPageB1 = longDoc.slice(splitAt650).trimStart();
+    const longOffsetsB = computePagedHighlightBaseOffsets(longDoc, [longPageB0, longPageB1]);
+    for (const docOpt of [longDoc, '']) {
+        const hitB0 = selectHighlightMatch(longPageB0, truncatedExcerpt, {
+            textOffset: longOffset, length: 799, paged: true, baseOffset: longOffsetsB[0], documentText: docOpt,
+        });
+        assert.deepEqual(hitB0, {start: longOffset, end: longPageB0.length});
+        const hitB1 = selectHighlightMatch(longPageB1, truncatedExcerpt, {
+            textOffset: longOffset, length: 799, paged: true, baseOffset: longOffsetsB[1], documentText: docOpt,
+        });
+        assert.deepEqual(hitB1, {start: 0, end: longOffset + 799 - longOffsetsB[1]});
+    }
+}
+
 module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndependently, testLibraryHomeCoalescesConcurrentRefreshes,
     testLibraryHomeClearsPrivateDataAndRejectsLateProfileResponses, testLibraryHomeProtectsProfileSwitchBeforeNewConfigArrives,
     testLibraryHomeFallbackDoesNotOpenLoginAndKeepsHistoryWhenListsFail, testLibraryHomeRetainsCachedShelvesOnFailureAndAllowsRetry,
@@ -325,4 +681,5 @@ module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndepe
     testLibraryBooksUseStructuredProgressStableIdsAndRealAvailability,
     testLibrarySearchPreservesMatchingModesAndNeverSearchesBlankWildcards, testOverviewSearchUsesEffectiveCatalogLanguageScope,
     testLibraryDialogsSupportLazyInitialOpening,
-    testLibraryPaginationHandlesLargeCatalogsWithoutUnboundedButtons, testLibraryBookActionsHideUnsupportedReadingAndUnknownSize];
+    testLibraryPaginationHandlesLargeCatalogsWithoutUnboundedButtons, testLibraryBookActionsHideUnsupportedReadingAndUnknownSize,
+    testUiThemesContrastModesAndReaderPreferences, testReaderHighlightsDisambiguateRepeatedPhrasesAndPages];

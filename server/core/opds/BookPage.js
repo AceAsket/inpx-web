@@ -6,15 +6,17 @@ const Fb2Parser = require('../fb2/Fb2Parser');
 const {safeHtml} = require('../../../shared/safeHtml');
 const he = require('he');
 const acquisitionLinks = require('./AcquisitionLinks');
+const {year} = require('../../../shared/BookPreview');
 
 const navigationType = 'application/atom+xml;profile=opds-catalog;kind=navigation';
 
 class BookPage extends BasePage {
-    constructor(config) {
+    constructor(config, rootTag = 'feed') {
         super(config);
 
         this.id = 'book';
         this.title = 'Книга';
+        this.rootTag = rootTag;
 
     }
 
@@ -131,11 +133,6 @@ class BookPage extends BasePage {
         return `<a href="${this.escape(href)}" type="${navigationType}">${this.escape(String(label || value))}</a>`;
     }
 
-    authorNames(value) {
-        return (Array.isArray(value) ? value : String(value || '').split(','))
-            .map(name => String(name || '').trim()).filter(Boolean);
-    }
-
     authorsHtml(value, req) {
         return this.authorNames(value).map(name => this.catalogAnchor('author', name, name, req)).join(', ');
     }
@@ -180,8 +177,7 @@ class BookPage extends BasePage {
             let bookInfo;
             if (directDownload) {
                 await this.webWorker.applyMetadataOverridesToSearchResult({books: [record]});
-                // EPUB metadata is already in INPX. Preparing the book and
-                // loading reviews here can time out before Kindle gets a link.
+                // Keep the acquisition links independent of full reader preparation and reviews.
                 bookInfo = {book: record, cover: '', fb2: false};
             } else if (record) {
                 const cardOptions = {
@@ -212,7 +208,7 @@ class BookPage extends BasePage {
                     e.author = atomAuthors(bookInfo.book.author);
                 }
 
-                e['dc:language'] = bookInfo.book.lang;
+                e['dc:language'] = this.escape(bookInfo.book.lang || '');
                 if (ext === 'fb2')
                     e['dc:format'] = 'application/fb2+xml';
                 else if (ext === 'epub')
@@ -220,7 +216,7 @@ class BookPage extends BasePage {
                 else if (ext === 'mobi')
                     e['dc:format'] = 'application/x-mobipocket-ebook';
                 else
-                    e['dc:format'] = `application/${ext}`;
+                    e['dc:format'] = `application/${this.escape(ext)}`;
 
                 //genre
                 const genre = String(bookInfo.book.genre || '').split(',');
@@ -230,7 +226,7 @@ class BookPage extends BasePage {
                         if (!e.category)
                             e.category = [];
                         e.category.push({
-                            '*ATTRS': {term: genreName, label: genreName},
+                            '*ATTRS': {term: this.escape(genreName), label: this.escape(genreName)},
                         });
                     }
                 }
@@ -238,11 +234,14 @@ class BookPage extends BasePage {
                 let content = '';
                 let ann = '';
                 let info = '';
+                let issued = year(bookInfo.book.publishedYear) || year(bookInfo.book.year);
                 const collections = new Map();
                 //fb2 info
                 if (bookInfo.fb2) {
                     const parser = new Fb2Parser(bookInfo.fb2);
                     const infoObj = parser.bookInfo();
+                    issued = year(infoObj.publishInfo?.year) || year(parser.attrs('/description/title-info/date')?.value)
+                        || year(infoObj.titleInfo?.date) || issued;
 
                     if (infoObj.titleInfo) {
                         for (const series of infoObj.titleInfo.sequence || []) {
@@ -279,6 +278,18 @@ class BookPage extends BasePage {
                     }
                 }
 
+                if (String(ext).toLowerCase() === 'epub' && !this.webWorker.remoteLib) {
+                    try {
+                        const {bookPreview} = await this.webWorker.getBookPreview(bookUid, restriction);
+                        issued = year(bookPreview.publishedYear) || issued;
+                        if (bookPreview.annotation) {
+                            ann = bookPreview.annotation.split(/\n+/).map(line => `<p>${this.escape(line)}</p>`).join('');
+                        }
+                    } catch (error) {
+                        if (error.code !== 'INPX_RESOURCE_IO_QUEUE_FULL') throw error;
+                    }
+                }
+
                 //content
                 info += this.htmlInfo('Inpx инфо', this.inpxInfo(bookInfo.book), (rec, part) => {
                     if (part.name === 'titleInfo' && rec.name === 'author')
@@ -289,6 +300,10 @@ class BookPage extends BasePage {
                 });
 
                 content = `${ann}${info}`;
+                if (issued && this.config.opdsVersion !== 2) {
+                    e['dc:issued'] = issued;
+                    content = `<p>Год: ${issued}</p>${content}`;
+                }
                 for (const [kind, label] of [['reviews', 'Отзывы'], ['authors', 'Об авторах']]) {
                     const href = this.scopedHref(`${this.opdsRoot}/book/${kind}`, req, {uid:bookUid});
                     content += `<p><a href="${this.escape(href)}">${label}</a></p>`;
@@ -304,6 +319,8 @@ class BookPage extends BasePage {
                 e.link = [];
                 for (const item of links)
                     e.link.push(this.downLink(item));
+                if (this.config.opdsVersion !== 2)
+                    e.link.push(this.atomEntryLink(bookUid, req, this.rootTag === 'entry' ? 'self' : 'alternate'));
                 for (const [kind, title] of [['reviews', 'Отзывы'], ['authors', 'Об авторах']]) {
                     e.link.push(this.makeLink({href:this.scopedHref(`${this.opdsRoot}/book/${kind}`, req, {uid:bookUid}),
                         rel:'related', type:navigationType, title}));

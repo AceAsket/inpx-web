@@ -20,14 +20,21 @@ pub(crate) struct Prepared {
 }
 
 pub(crate) fn normalize(source: &Path) -> Result<Option<Prepared>> {
-    normalize_bytes(source, &fs::read(source)?)
+    normalize_bounded(source, u64::MAX)
 }
 
 pub(crate) fn normalize_bytes(source: &Path, input: &[u8]) -> Result<Option<Prepared>> {
     normalize_bounded_bytes(source, input, u64::MAX)
 }
 
+mod stream;
 pub(crate) fn normalize_bounded(source: &Path, limit: u64) -> Result<Option<Prepared>> {
+    if fs::metadata(source)?.len() >= 256 * 1024 || {
+        let mut head = [0; 2];
+        std::io::Read::read(&mut File::open(source)?, &mut head)? == 2 && head == [0x1f, 0x8b]
+    } {
+        return stream::normalize(source, limit);
+    }
     normalize_bounded_bytes(source, &fs::read(source)?, limit)
 }
 

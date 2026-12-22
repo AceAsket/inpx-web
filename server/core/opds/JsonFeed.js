@@ -92,6 +92,7 @@ function makeFeed(content, req, page) {
         return publication(publications[0],req,page);
     }
     const metadata = {title:text(content.title || page.title || 'Каталог')};
+    if (content.subtitle) metadata.description = text(content.subtitle);
     if (content.updated) metadata.modified = text(content.updated);
     const result = {metadata, links};
     // Alphabetic author/series pages can hold many publications. Keep each JSON

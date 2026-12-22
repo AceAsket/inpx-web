@@ -160,7 +160,9 @@ impl Conversion {
         let fbc = Fb2cng::new(config, tool)?;
         let Some(path) = &fbc.yaml else { return Ok(()) };
         bounded_config(path)?;
-        let output = tempfile::tempdir()?;
+        let output = crate::scratch::custom().map_or_else(tempfile::tempdir, |dir| {
+            crate::scratch::workspace(".fb2cng-", dir)
+        })?;
         let mut command = fbc
             .tool
             .command(path.parent().ok_or("Некорректный путь YAML")?);
@@ -342,7 +344,7 @@ impl Conversion {
         log::debug!(target: "inpx::conversion", "format={} phase=start queue_ms={}",
             format.extension(), queued.elapsed().as_millis());
         let deadline = started + self.timeout;
-        let directory = workspace(cache)?;
+        let directory = crate::scratch::workspace(".conversion-", cache)?;
         let dir = directory.path();
         let result = match format {
             Format::Mobi => {
@@ -741,6 +743,12 @@ impl Tool {
     pub(crate) fn command(&self, directory: &Path) -> Command {
         let mut command = Command::new(&self.0);
         command.current_dir(directory);
+        if let Some(temp) = crate::scratch::custom() {
+            command
+                .env("TMPDIR", temp)
+                .env("TEMP", temp)
+                .env("TMP", temp);
+        }
         command
     }
 
@@ -881,17 +889,6 @@ impl Drop for Ticket<'_> {
             .remove(self.path);
         self.queue.shared.changed.notify_all();
     }
-}
-
-fn workspace(cache: &Path) -> Result<tempfile::TempDir> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".conversion-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    Ok(builder.tempdir_in(cache)?)
 }
 
 fn raw_input(cache: &Path, book: &Cached, dir: &Path, source: &str) -> Result<PathBuf> {

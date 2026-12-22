@@ -82,6 +82,8 @@ module.exports = {
 
     maxPayloadSize: 500,//in MB
     resourceProfile: null,
+    resourceProfileDefault: 'auto',
+    resourceCustomLimits: null,
     isbnThreads: null,
     wsMessageLimitMb: numberFromEnv('INPX_WS_MESSAGE_LIMIT_MB', 1),
     importLimitMb: numberFromEnv('INPX_IMPORT_LIMIT_MB', 16),
@@ -127,6 +129,9 @@ module.exports = {
         user: '',
         password: '',
         root: '/opds',
+        listAnnotations: true,
+        pageEntries: false,
+        listAnnotationsTimeoutMs: require('../../shared/BookPreview').defaultListTimeoutMs,
         compatibility: process.env.INPX_OPDS_COMPATIBILITY === 'tolino' ? 'tolino' : 'standard',
     },
 

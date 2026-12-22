@@ -16,17 +16,17 @@ use super::{
     admin_cache::Cache,
     delivery::{self, Channels, Delivery},
 };
-use crate::opds::standalone::Opds;
+use crate::opds::{signed_covers::SignedCovers, standalone::Opds};
 use crate::request_access::{BrowserConnection, LIVE_FIELDS, split_proxy_cidrs};
 use crate::standalone_access::LiveOpds;
 
-const EXPORT: &str = "libDir inpx librarySources inpxFilterFile extendedSearch bookReadLink isbnThreads
+const EXPORT: &str = "libDir inpx librarySources inpxFilterFile extendedSearch bookReadLink appConnectionUrl isbnThreads
     loggingEnabled logServerStats logQueries logLevel logToFile loginRateLimitEnabled loginRateLimitWindowMs loginRateLimitMaxAttempts
     requireAuth allowAnonymousAccess proxyBindProfile authMode trustProxy proxyAuthHeader trustedProxyCidrs adminDirectOnly adminAllowedCidrs authExemptHealth
     metricsEnabled metricsPath metricsExemptAuth dbCacheSize dbCacheBudgetMb queryCacheMemMb queryCacheDiskMb
     maxFilesDirSize bookCacheSize coverCacheSize queryCacheEnabled queryCacheMemSize queryCacheDiskSize
     cacheCleanInterval cacheCleanSchedule cacheCleanTargetRatio adminEventLogEnabled adminEventLogSize inpxCheckInterval
-    lowMemoryMode fullOptimization fb2cngArgs fb2cngConfigPath bookTitleTemplate mobiEnabled
+    lowMemoryMode readerCacheMiB fullOptimization fb2cngArgs fb2cngConfigPath bookTitleTemplate mobiEnabled
     server opds telegramShareEnabled telegramBotEnabled telegramApiMode telegramApiUrl
     telegramIpFamily telegramProxyMode telegramProxyProtocol telegramProxyHost telegramProxyPort telegramProxyUsername
     telegramChatId telegramCaptionTemplate emailShareEnabled smtpHost smtpPort smtpSecure smtpUser emailFrom emailTo
@@ -80,10 +80,17 @@ pub(super) struct Settings {
     pub(super) index_interval: tokio::sync::watch::Sender<Option<Duration>>,
 }
 
+pub(super) fn low_memory(config: &Value, profile: &str) -> bool {
+    super::env_bool("INPX_LOW_MEMORY_MODE")
+        .or_else(|| config["lowMemoryMode"].as_bool())
+        .unwrap_or(profile == "economy")
+}
+
 impl Settings {
     pub(super) fn index_files(
         &self,
         config: &Value,
+        profile: &str,
     ) -> inpx_catalog::standalone_catalogue::CatalogueFiles {
         inpx_catalog::standalone_catalogue::CatalogueFiles {
             data: self.data.clone(),
@@ -91,8 +98,7 @@ impl Settings {
                 .as_str()
                 .filter(|path| !path.is_empty())
                 .map_or_else(|| self.file.with_file_name("filter.json"), PathBuf::from),
-            low_memory: super::env_bool("INPX_LOW_MEMORY_MODE")
-                .unwrap_or(config["lowMemoryMode"] == true),
+            low_memory: low_memory(config, profile),
         }
     }
 
@@ -209,9 +215,18 @@ impl Settings {
                 options[field] = config[field].as_str().unwrap_or_default().into();
             }
         }
-        Ok(Arc::new(library_sources::resolve(serde_json::from_value(
-            options,
-        )?)?))
+        let mut sources = library_sources::resolve(serde_json::from_value(options)?)?;
+        if let Some(exe) = self.portable_root() {
+            super::portable::label_sources(&mut sources, exe, config);
+        }
+        Ok(Arc::new(sources))
+    }
+
+    fn portable_root(&self) -> Option<&Path> {
+        self.source_options["execDir"]
+            .as_str()
+            .map(Path::new)
+            .filter(|_| self.source_options["portable"] == true)
     }
 
     fn source_override(&self, config: &Value) -> Option<&str> {
@@ -251,6 +266,9 @@ impl Settings {
 
     pub(super) fn build_opds(&self, config: &Value, formats: &[&str]) -> Result<LiveOpds> {
         let opds = &config["opds"];
+        let timeout = Duration::from_millis(list_annotations_timeout_ms(opds)?);
+        let list_annotations = opds_flag(opds, "listAnnotations", true)?;
+        let page_entries = opds_flag(opds, "pageEntries", false)?;
         let tolino = match std::env::var("INPX_OPDS_COMPATIBILITY") {
             Ok(value) if value == "tolino" => true,
             Ok(value) if value == "standard" => false,
@@ -274,13 +292,18 @@ impl Settings {
             Opds::new(
                 opds["root"].as_str().unwrap_or("/opds"),
                 &self.prefix,
-                &format!("{}/book", self.prefix),
                 tolino,
+                page_entries,
+                list_annotations.then_some(timeout),
                 formats,
                 feeds,
             )
         });
-        LiveOpds::new(route, opds)
+        let (enabled, ttl) = signed_cover_settings(opds)?;
+        let signed_covers = (enabled && route.is_some())
+            .then(|| SignedCovers::open(&self.data, ttl))
+            .transpose()?;
+        LiveOpds::new(route, opds, signed_covers)
     }
 
     pub(super) fn dispatch(
@@ -403,7 +426,20 @@ impl Settings {
                             .get("profile")
                             .filter(|value| value.is_null() || value.is_string())
                             .ok_or("Выберите профиль сервера")?;
-                        json!({"resourceProfile":profile})
+                        let mut patch = json!({"resourceProfile":profile});
+                        if let Some(limits) = request.get("limits") {
+                            if profile != "custom" {
+                                return Err(
+                                    "Лимиты можно сохранить только для своего режима".into()
+                                );
+                            }
+                            let limits = super::resources::Limits::custom(
+                                limits,
+                                state.resources.policy().hard_max,
+                            )?;
+                            patch["resourceCustomLimits"] = json!(limits);
+                        }
+                        patch
                     }
                     "set-admin-isbn-threads" => {
                         let value = request.get("workers").ok_or("Укажите число потоков ISBN")?;
@@ -435,6 +471,9 @@ impl Settings {
                         .unwrap_or_default();
                     merged.extend(defaults.clone());
                     patch["uiDefaults"] = Value::Object(merged);
+                }
+                if let Some(exe) = self.portable_root() {
+                    super::portable::paths(&mut patch, exe);
                 }
                 let mut next = current.clone();
                 let fields = patch.as_object().expect("settings patch");
@@ -681,11 +720,29 @@ impl Settings {
                 if let Some((fb2, conversion)) = media {
                     state.downloads.configure_media(fb2, conversion);
                 }
-                if fields
-                    .keys()
-                    .any(|key| super::runtime::COVER_KEYS.contains(&key.as_str()))
+                let memory_changed =
+                    resource_policy.is_some() || fields.contains_key("lowMemoryMode");
+                if memory_changed
+                    || fields
+                        .keys()
+                        .any(|key| super::runtime::COVER_KEYS.contains(&key.as_str()))
                 {
-                    state.downloads.configure_names_and_covers(&current);
+                    let policy = resource_policy
+                        .clone()
+                        .unwrap_or_else(|| state.resources.policy());
+                    let compact = low_memory(&current, policy.selected.id);
+                    state
+                        .downloads
+                        .configure_names_and_covers(&current, compact);
+                    if memory_changed {
+                        super::resources::configure_memory_pages(
+                            compact || policy.selected.id == "balanced",
+                        );
+                        inpx_catalog::book_archive::set_low_memory_temp_dir(
+                            compact.then(|| super::temp_directory(&self.data)),
+                        );
+                        state.configure_admission(&current, &policy);
+                    }
                 }
                 if let Some(speech) = speech {
                     state.speech.configure(speech);
@@ -694,8 +751,6 @@ impl Settings {
                     let limits = policy.selected.limits;
                     state.resources.configure(policy);
                     state.downloads.set_resource_limits(limits);
-                    state.socket.previews.resize(limits.reviews);
-                    state.download_slots.resize(limits.total.max(4));
                 }
                 if let Some(opds) = opds {
                     state.access.set_opds(opds);
@@ -708,7 +763,17 @@ impl Settings {
                 if let Some(channels) = channels {
                     Delivery::configure(state, channels, telegram_changed);
                 }
+                if fields.contains_key("readerCacheMiB") {
+                    state.downloads.local_books.configure_reader_cache(
+                        state.downloads.cache(),
+                        current["readerCacheMiB"].as_u64(),
+                    );
+                }
                 if fields.keys().any(|key| cache_key(key)) {
+                    state.downloads.local_books.previews.set_epub_directory(
+                        (super::admin_cache::book_size(&current) > 0.0)
+                            .then(|| state.downloads.cache()),
+                    );
                     state.admin_cache.changed.notify_one();
                 }
                 if let Some(access) = access {
@@ -811,7 +876,10 @@ fn resolve_opds_feeds_in_data(data: &Path, raw: &str) -> Result<PathBuf> {
 }
 fn cache_key(key: &str) -> bool {
     key.starts_with("cacheClean")
-        || matches!(key, "bookCacheSize" | "coverCacheSize" | "maxFilesDirSize")
+        || matches!(
+            key,
+            "bookCacheSize" | "coverCacheSize" | "maxFilesDirSize" | "readerCacheMiB"
+        )
 }
 fn live_access_patch(value: &Value) -> Result<Value> {
     let fields = value.as_object().ok_or("Укажите настройки доступа")?;
@@ -930,10 +998,61 @@ pub(super) fn diagnose(source: &Value) -> Result<Value> {
     Ok(result)
 }
 
+const DEFAULT_LIST_ANNOTATIONS_TIMEOUT_MS: u64 = 4000;
+
+fn list_annotations_timeout_ms(opds: &Value) -> Result<u64> {
+    let Some(value) = opds.get("listAnnotationsTimeoutMs") else {
+        return Ok(DEFAULT_LIST_ANNOTATIONS_TIMEOUT_MS);
+    };
+    value
+        .as_u64()
+        .filter(|ms| (100..=30_000).contains(ms))
+        .ok_or_else(|| {
+            "Ожидание аннотаций OPDS должно быть целым числом от 100 до 30 000 мс".into()
+        })
+}
+
+const SIGNED_COVERS_ENV: &str = "INPX_OPDS_SIGNED_COVERS";
+const COVER_TTL_ENV: &str = "INPX_OPDS_SIGNED_COVERS_TTL_SECONDS";
+const DEFAULT_COVER_TTL: u64 = 86_400;
+const COVER_TTL_RANGE: std::ops::RangeInclusive<u64> = 1..=604_800;
+
+fn cover_ttl(opds: &Value) -> Result<u64> {
+    match opds.get("signedCoversTtlSeconds") {
+        None => Ok(DEFAULT_COVER_TTL),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| COVER_TTL_RANGE.contains(n))
+            .ok_or_else(|| "opds.signedCoversTtlSeconds: целое число от 1 до 604800".into()),
+    }
+}
+
+fn signed_cover_settings(opds: &Value) -> Result<(bool, u64)> {
+    let enabled = match std::env::var(SIGNED_COVERS_ENV) {
+        Ok(value) if value == "true" => true,
+        Ok(value) if value == "false" => false,
+        Err(std::env::VarError::NotPresent) => opds_flag(opds, "signedCovers", false)?,
+        _ => return Err(format!("{SIGNED_COVERS_ENV}: true или false").into()),
+    };
+    let ttl = match std::env::var(COVER_TTL_ENV) {
+        Err(std::env::VarError::NotPresent) => cover_ttl(opds)?,
+        value => value
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| COVER_TTL_RANGE.contains(n))
+            .ok_or_else(|| format!("{COVER_TTL_ENV}: целое число от 1 до 604800"))?,
+    };
+    Ok((enabled, ttl))
+}
+
 pub(super) fn opds_view(opds: &Value, placeholder: bool) -> Value {
     let password = !str_value(opds, "password").is_empty();
     let mut result = json!({"enabled":opds["enabled"]!=false,"root":opds["root"].as_str().unwrap_or("/opds"),
-        "user":str_value(opds,"user"),"passwordSet":password});
+        "user":str_value(opds,"user"),"passwordSet":password,"listAnnotations":opds["listAnnotations"]!=false,
+        "pageEntries":opds["pageEntries"]==true,
+        "signedCovers":opds["signedCovers"]==true,
+        "signedCoversTtlSeconds":cover_ttl(opds).unwrap_or(DEFAULT_COVER_TTL),
+        "listAnnotationsTimeoutMs":list_annotations_timeout_ms(opds).unwrap_or(DEFAULT_LIST_ANNOTATIONS_TIMEOUT_MS)});
     if let Some(mode) = opds.get("compatibility") {
         result["compatibility"] = mode.clone();
     }
@@ -947,6 +1066,12 @@ pub(super) fn admin_opds(config: &Value) -> Value {
     let compatibility = std::env::var("INPX_OPDS_COMPATIBILITY").ok();
     let feeds = std::env::var("INPX_OPDS_FEEDS_FILE").ok();
     let mut view = opds_view(&config["opds"], true);
+    if let Ok((enabled, ttl)) = signed_cover_settings(&config["opds"]) {
+        view["signedCovers"] = enabled.into();
+        view["signedCoversTtlSeconds"] = ttl.into();
+    }
+    view["signedCoversLocked"] = std::env::var_os(SIGNED_COVERS_ENV).is_some().into();
+    view["signedCoversTtlLocked"] = std::env::var_os(COVER_TTL_ENV).is_some().into();
     view["compatibility"] = compatibility
         .as_deref()
         .unwrap_or(
@@ -964,6 +1089,15 @@ pub(super) fn admin_opds(config: &Value) -> Value {
     view
 }
 
+fn opds_flag(opds: &Value, key: &str, default: bool) -> Result<bool> {
+    match opds.get(key) {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("opds.{key}: true или false").into()),
+        None => Ok(default),
+    }
+}
+
 fn opds_patch(current: &Value, patch: &Value) -> Result<Value> {
     let mut next = if current.is_object() {
         current.clone()
@@ -972,6 +1106,28 @@ fn opds_patch(current: &Value, patch: &Value) -> Result<Value> {
     };
     if let Some(enabled) = patch.get("enabled") {
         next["enabled"] = (enabled != false).into();
+    }
+    for (key, env) in [
+        ("signedCovers", SIGNED_COVERS_ENV),
+        ("signedCoversTtlSeconds", COVER_TTL_ENV),
+    ] {
+        if patch.get(key).is_some()
+            && std::env::var_os(env).is_some()
+            && current.get(key) != patch.get(key)
+        {
+            return Err(format!("Параметр задан через {env}").into());
+        }
+    }
+    for key in ["listAnnotations", "pageEntries", "signedCovers"] {
+        if patch.get(key).is_some() {
+            next[key] = opds_flag(patch, key, false)?.into();
+        }
+    }
+    if patch.get("listAnnotationsTimeoutMs").is_some() {
+        next["listAnnotationsTimeoutMs"] = list_annotations_timeout_ms(patch)?.into();
+    }
+    if patch.get("signedCoversTtlSeconds").is_some() {
+        next["signedCoversTtlSeconds"] = cover_ttl(patch)?.into();
     }
     if let Some(root) = patch.get("root") {
         let input = root
@@ -1353,6 +1509,66 @@ fn valid_discovery_object(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_covers_default_to_off_and_validate_saved_settings() {
+        let defaults = opds_view(&json!({}), false);
+        assert_eq!(defaults["signedCovers"], false);
+        assert_eq!(defaults["signedCoversTtlSeconds"], 86400);
+        let patch = json!({"signedCovers":true,"signedCoversTtlSeconds":3600});
+        let imported = import(&json!({}), &json!({"settings":{"opds":patch}}), 65536).unwrap();
+        let saved = opds_view(&imported["opds"], false);
+        assert_eq!(saved["signedCovers"], true);
+        assert_eq!(saved["signedCoversTtlSeconds"], 3600);
+        assert!(opds_patch(&json!({}), &json!({"signedCovers":"true"})).is_err());
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(604801),
+            json!("60"),
+            Value::Null,
+        ] {
+            assert!(opds_patch(&json!({}), &json!({"signedCoversTtlSeconds":invalid})).is_err());
+        }
+    }
+
+    #[test]
+    fn opds_page_entries_are_opt_in_and_survive_import() {
+        assert_eq!(admin_opds(&json!({}))["pageEntries"], false);
+        let patch = json!({"pageEntries":true});
+        let imported = import(&json!({}), &json!({"settings":{"opds":patch}}), 65536).unwrap();
+        assert_eq!(admin_opds(&imported)["pageEntries"], true);
+        assert!(opds_patch(&json!({}), &json!({"pageEntries":"false"})).is_err());
+    }
+
+    #[test]
+    fn opds_list_timeout_defaults_round_trips_and_rejects_bad_imports() {
+        assert_eq!(admin_opds(&json!({}))["listAnnotationsTimeoutMs"], 4000);
+        for ms in [100, 250, 4000, 30_000] {
+            let patch = json!({"listAnnotationsTimeoutMs":ms});
+            let opds = opds_patch(&json!({}), &patch).unwrap();
+            let disabled = opds_patch(&opds, &json!({"listAnnotations":false})).unwrap();
+            assert_eq!(opds_view(&disabled, false)["listAnnotationsTimeoutMs"], ms);
+            assert_eq!(list_annotations_timeout_ms(&disabled).unwrap(), ms as u64);
+            let imported = import(&json!({}), &json!({"settings":{"opds":patch}}), 65536).unwrap();
+            assert_eq!(admin_opds(&imported)["listAnnotationsTimeoutMs"], ms);
+        }
+        for invalid in [
+            json!(-1),
+            json!(0),
+            json!(99),
+            json!(30001),
+            json!(250.5),
+            json!(null),
+            json!("1000"),
+        ] {
+            let patch = json!({"listAnnotationsTimeoutMs":invalid});
+            assert!(list_annotations_timeout_ms(&patch).is_err());
+            assert!(opds_patch(&json!({}), &patch).is_err());
+            assert!(import(&json!({}), &json!({"settings":{"opds":patch}}), 65536).is_err());
+        }
+    }
 
     #[test]
     fn opds_feeds_resolution_enforces_data_dir_and_symlink_containment() {

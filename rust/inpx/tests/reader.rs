@@ -15,6 +15,31 @@ fn index(entries: &[(&str, &[u8])]) -> Cursor<Vec<u8>> {
 }
 
 #[test]
+fn legacy_sidecar_does_not_change_input_count_or_scan() {
+    let mut bytes = index(&[("é.txt", b"info"), ("books.inp", b"\x04\x04Title\n")]).into_inner();
+    let offsets: Vec<_> = bytes
+        .windows(6)
+        .enumerate()
+        .filter_map(|(i, name)| (name == "é.txt".as_bytes()).then_some(i))
+        .collect();
+    assert_eq!(offsets.len(), 2);
+    for offset in offsets {
+        bytes[offset..offset + 2].copy_from_slice(&[0x9f, 0xef]);
+    }
+    let mut archive = Archive::open(Cursor::new(bytes)).unwrap();
+    assert_eq!(archive.input_files(), 1);
+    assert_eq!(
+        archive
+            .records(|row| {
+                assert_eq!(row["title"], "Title");
+                Ok(())
+            })
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn keeps_archive_order_custom_fields_and_record_ids() {
     let line = " Толстой, Лев :Тургенев:\x04:prose::classic:\x04Книга\x04 -42mb\x041880\x04";
     let second = "\x04sf:\x04Другая\x04+15\x042000\x04explicit.7z";

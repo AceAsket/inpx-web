@@ -1,3 +1,5 @@
+mod compact_browse;
+
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -20,6 +22,7 @@ use crate::catalog_entity::{
 use crate::catalog_files::{FileCounter, FileTotals};
 use crate::catalog_query::{Copies, Filter, merged_key, title_copy_key};
 use crate::facets::{Facet, Label, Postings};
+use crate::index::ReadDatabase;
 use crate::isbn_revision::{IsbnInputBuilder, IsbnInputs};
 use crate::lookup::{LookupIndex, Table as LookupTable};
 use crate::lookup_discovery::{BrowseFilter, SelectedBooks};
@@ -189,6 +192,10 @@ impl<'a> BookStoreWriter<'a> {
         self.original.is_some()
     }
 
+    pub fn has_uid(&self, uid: &str) -> Result<bool> {
+        Ok(self.uids.get(uid)?.is_some())
+    }
+
     fn replace(&mut self, id: u32) -> Result<()> {
         if let Some(old) = self.books.get(id)?
             && !old.value().is_empty()
@@ -214,6 +221,16 @@ impl<'a> BookStoreWriter<'a> {
         record: &str,
         projection: &impl Serialize,
     ) -> Result<()> {
+        self.add_bytes(id, uid, record.as_bytes(), projection)
+    }
+
+    pub fn add_bytes(
+        &mut self,
+        id: u32,
+        uid: &str,
+        data: &[u8],
+        projection: &impl Serialize,
+    ) -> Result<()> {
         if uid.is_empty() || uid.encode_utf16().count() > 100 {
             return Err("invalid book UID length".into());
         }
@@ -222,7 +239,6 @@ impl<'a> BookStoreWriter<'a> {
             self.replace(id)?;
         }
         self.row.clear();
-        let data = record.as_bytes();
         self.row
             .extend_from_slice(&u32::try_from(data.len())?.to_le_bytes());
         self.row.extend_from_slice(data);
@@ -362,7 +378,7 @@ pub(crate) fn write_store<T>(
     }
     let mut builder = Database::builder();
     if low_memory {
-        builder.set_cache_size(REDUCED_CACHE_BYTES);
+        builder.set_cache_size(crate::index::LOW_MEMORY_WRITE_CACHE_BYTES);
     }
     let db = builder.open(path)?;
     let previous_read = db.begin_read()?;
@@ -405,23 +421,99 @@ fn check_snapshot(
     Ok(())
 }
 
+// One catalogue budget, including the optional patch and cached query results.
+// The lookup and data stores have independent redb page caches.
+pub(crate) struct ReadBudget {
+    base: usize,
+    patch: usize,
+    lookup: usize,
+    pub(crate) search: usize,
+    pub(crate) opds: usize,
+}
+
+impl ReadBudget {
+    fn new(bytes: usize, patched: bool) -> Self {
+        let bytes = bytes.clamp(MIN_READ_CACHE_BYTES, MAX_READ_CACHE_BYTES);
+        let search = (bytes / 8).min(16 * MIB);
+        let opds = (bytes / 16).min(2 * MIB);
+        let lookup = (bytes / 3).min(32 * MIB);
+        let books = bytes - search - opds - lookup;
+        let patch = if patched { (books / 4).max(MIB) } else { 0 };
+        Self {
+            base: books - patch,
+            patch,
+            lookup,
+            search,
+            opds,
+        }
+    }
+}
+
 pub struct BookStore {
-    base: ReadOnlyDatabase,
-    patch: Option<ReadOnlyDatabase>,
+    base: ReadDatabase,
+    patch: Option<ReadDatabase>,
     directory: PathBuf,
     facets: [OnceCell<Postings>; Facet::Source as usize + 1],
     active_books: OnceCell<SelectedBooks>,
     wide_order: Mutex<Option<(String, Arc<WideOrder>)>>,
-    lookup: OnceCell<LookupIndex>,
+    lookup: OnceCell<Arc<LookupIndex>>,
+    pub(crate) budget: ReadBudget,
 }
 
 impl BookStore {
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub(crate) fn release_idle_views(&mut self, lookup: &mut Arc<LookupIndex>, close: bool) {
+        if close {
+            self.base.release();
+            if let Some(patch) = &mut self.patch {
+                patch.release();
+            }
+        }
+        for facet in &mut self.facets {
+            facet.take();
+        }
+        self.active_books.take();
+        self.wide_order = Mutex::default();
+        self.with_exclusive_lookup(lookup, |index| index.release_idle_views(close));
+    }
+
+    pub(crate) fn trim_read_cache(&mut self, lookup: &mut Arc<LookupIndex>) {
+        self.base.trim();
+        if let Some(patch) = &mut self.patch {
+            patch.trim();
+        }
+        self.with_exclusive_lookup(lookup, LookupIndex::trim_read_cache);
+    }
+
+    // The catalogue and store share one lookup. Do not disturb any other readers.
+    fn with_exclusive_lookup(
+        &mut self,
+        lookup: &mut Arc<LookupIndex>,
+        visit: impl FnOnce(&mut LookupIndex),
+    ) {
+        if self
+            .lookup
+            .get()
+            .is_some_and(|index| Arc::ptr_eq(index, lookup))
+        {
+            self.lookup.take();
+            if let Some(index) = Arc::get_mut(lookup) {
+                visit(index);
+            }
+            self.lookup = OnceCell::with_value(lookup.clone());
+        }
+    }
+
     pub fn read_cache_bytes(&self) -> usize {
-        self.base.cache_stats().used_bytes()
+        self.base.cache_bytes()
             + self
-                .patch
-                .as_ref()
-                .map_or(0, |db| db.cache_stats().used_bytes())
+                .lookup
+                .get()
+                .map_or(0, |index| index.read_cache_bytes())
+            + self.patch.as_ref().map_or(0, ReadDatabase::cache_bytes)
     }
 }
 
@@ -552,14 +644,14 @@ pub struct BookGroup {
 #[derive(Serialize)]
 pub struct Match {
     id: u32,
-    author: String,
-    series: String,
-    title: String,
+    author: Box<str>,
+    series: Box<str>,
+    title: Box<str>,
     serno: f64,
     order: usize,
     score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    copy: Option<String>,
+    copy: Option<Box<str>>,
 }
 
 impl Match {
@@ -609,12 +701,22 @@ struct SearchRow<'a> {
     title: String,
     serno: f64,
     del: Option<i64>,
-    #[serde(default, rename = "sourceId")]
-    source: String,
+    #[serde(default, rename = "sourceId", borrow)]
+    source: Cow<'a, str>,
+    #[serde(default, rename = "sourceLibDir", borrow)]
+    source_lib_dir: Cow<'a, str>,
+    #[serde(default, borrow)]
+    ext: Cow<'a, str>,
+    #[serde(default, borrow)]
+    folder: Cow<'a, str>,
+    #[serde(default, borrow)]
+    file: Cow<'a, str>,
     #[serde(default, borrow)]
     lang: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     keywords: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    isbn: Option<&'a RawValue>,
 }
 
 impl SearchRow<'_> {
@@ -630,9 +732,9 @@ impl SearchRow<'_> {
             id,
             order,
             score,
-            author: self.author,
-            title: self.title,
-            series: self.series,
+            author: self.author.into_boxed_str(),
+            title: self.title.into_boxed_str(),
+            series: self.series.into_boxed_str(),
             serno: self.serno,
             copy: None,
         }
@@ -647,12 +749,12 @@ struct SearchRank {
 
 #[derive(Default)]
 struct CopyGroups {
-    first: HashMap<String, usize>,
+    first: HashMap<Box<str>, usize>,
     repeats: HashMap<usize, Vec<usize>>,
 }
 
 impl CopyGroups {
-    fn add(&mut self, key: String, position: usize) {
+    fn add(&mut self, key: Box<str>, position: usize) {
         use std::collections::hash_map::Entry;
         match self.first.entry(key) {
             Entry::Vacant(entry) => {
@@ -683,24 +785,28 @@ impl CopyGroups {
             })
             .collect()
     }
-}
-
-type SourceMatches = HashMap<String, HashMap<String, Match>>;
-
-fn merge_source_matches(destination: &mut SourceMatches, sources: SourceMatches) {
-    use std::collections::hash_map::Entry;
-
-    for (source, books) in sources {
-        match destination.entry(source) {
-            Entry::Vacant(entry) => {
-                entry.insert(books);
-            }
-            Entry::Occupied(mut entry) => {
-                for (key, book) in books {
-                    book.retain_best(key, entry.get_mut());
+    fn ranked_with_groups(
+        self,
+        books: &[Match],
+        rows: &mut [compact_browse::Row],
+    ) -> Vec<Vec<u32>> {
+        drop(self.first);
+        self.repeats
+            .into_values()
+            .map(|mut group| {
+                let first = group[0] as u32;
+                for &index in &group {
+                    rows[index].physical = first;
                 }
-            }
-        }
+                group.sort_unstable_by(|&a, &b| {
+                    books[b]
+                        .score
+                        .total_cmp(&books[a].score)
+                        .then_with(|| books[a].id.cmp(&books[b].id))
+                });
+                group.into_iter().map(|index| books[index].id).collect()
+            })
+            .collect()
     }
 }
 
@@ -708,40 +814,6 @@ fn language_prefix(language: &str) -> Option<&str> {
     language
         .get(..2)
         .filter(|prefix| prefix.bytes().all(|byte| byte.is_ascii_lowercase()))
-}
-
-fn scoped_active_orders(sources: &SourceMatches) -> crate::catalogue_browse_cache::ActiveOrders {
-    let mut orders = crate::catalogue_browse_cache::ActiveOrders::default();
-    let multiple = sources.len() > 1;
-    let mut combined = HashMap::<&str, (&Match, usize)>::new();
-    for (source, books) in sources {
-        let mut ranked: Vec<_> = books.values().collect();
-        ranked.sort_unstable_by(|a, b| a.catalogue_order(b));
-        orders.by_source.insert(
-            source.clone(),
-            ranked.into_iter().map(|book| book.id).collect(),
-        );
-        if multiple {
-            for (key, book) in books {
-                combined
-                    .entry(key)
-                    .and_modify(|(best, first)| {
-                        *first = (*first).min(book.order);
-                        if book.preferred_over(best) {
-                            *best = book;
-                        }
-                    })
-                    .or_insert((book, book.order));
-            }
-        }
-    }
-    let mut ranked: Vec<_> = combined.into_values().collect();
-    ranked.sort_unstable_by(|(left, left_order), (right, right_order)| {
-        left.catalogue_fields_order(right)
-            .then_with(|| left_order.cmp(right_order))
-    });
-    orders.combined = ranked.into_iter().map(|(book, _)| book.id).collect();
-    orders
 }
 
 fn project(record: &[u8], fields: Option<&[String]>) -> Result<Box<RawValue>> {
@@ -770,43 +842,6 @@ impl BookStore {
         rows.into_iter()
             .map(|row| Ok(serde_json::from_str(row.get())?))
             .collect()
-    }
-
-    pub(crate) fn opds_ranked(
-        &self,
-        generation: &str,
-        ids: Vec<u32>,
-        field: &str,
-        term: &str,
-        limit: usize,
-    ) -> Result<Vec<u32>> {
-        if ids.is_empty() {
-            return Ok(ids);
-        }
-        let StoreResponse::Matches(mut matches) = self.query(StoreRequest {
-            generation: generation.into(),
-            query: StoreQuery::Search {
-                ids,
-                terms: [vec![], vec![], vec![]],
-                deleted: Some(0),
-                source: None,
-                filters: vec![Filter::Contains {
-                    field: field.into(),
-                    value: term.into(),
-                    special: false,
-                }],
-                copies: Copies::Physical,
-            },
-        })?
-        else {
-            unreachable!("search returns ranked candidates");
-        };
-        matches.sort_unstable_by(Match::catalogue_order);
-        Ok(matches
-            .into_iter()
-            .take(limit)
-            .map(|book| book.id)
-            .collect())
     }
 
     pub fn open(directory: &Path) -> Result<Self> {
@@ -841,12 +876,12 @@ impl BookStore {
     }
 
     pub fn open_with_cache(directory: &Path, cache_bytes: usize) -> Result<Self> {
-        let cache_bytes = cache_bytes.clamp(MIN_READ_CACHE_BYTES, MAX_READ_CACHE_BYTES);
         let patch = directory.join(PATCH_FILE);
+        let budget = ReadBudget::new(cache_bytes, patch.try_exists()?);
         Ok(Self {
-            base: open_read(&directory.join(BASE_FILE), cache_bytes)?,
-            patch: if patch.try_exists()? {
-                Some(open_read(&patch, cache_bytes)?)
+            base: ReadDatabase::open(&directory.join(BASE_FILE), budget.base)?,
+            patch: if budget.patch > 0 {
+                Some(ReadDatabase::open(&patch, budget.patch)?)
             } else {
                 None
             },
@@ -855,6 +890,7 @@ impl BookStore {
             active_books: OnceCell::new(),
             wide_order: Mutex::default(),
             lookup: OnceCell::new(),
+            budget,
         })
     }
 
@@ -871,7 +907,7 @@ impl BookStore {
         self.visit_rows(Some(generation), candidates, visitor)
     }
 
-    fn visit_rows(
+    pub(crate) fn visit_rows(
         &self,
         generation: Option<&str>,
         candidates: Option<&[u32]>,
@@ -892,7 +928,7 @@ impl BookStore {
         let patch = self
             .patch
             .as_ref()
-            .map(ReadableDatabase::begin_read)
+            .map(ReadDatabase::begin_read)
             .transpose()?;
         if let Some(generation) = generation {
             check_snapshot(&base, patch.as_ref(), generation)?;
@@ -1085,72 +1121,35 @@ impl BookStore {
         Ok(sorted_ids(ranked))
     }
 
-    pub(crate) fn active_browser_orders(
-        &self,
-        generation: &str,
-    ) -> Result<crate::catalogue_browse_cache::ActiveBrowseOrders> {
-        let mut by_language = HashMap::<String, SourceMatches>::new();
-        self.visit_browser_matches(
-            generation,
-            None,
-            None,
-            |_, del, _| Ok(del == Some(0)),
-            false,
-            |source, lang, key, book| {
-                let sources = by_language
-                    .entry(crate::catalog_text::lower(lang).into_owned())
-                    .or_default();
-                book.retain_best(key, sources.entry(source).or_default());
-            },
-        )?;
-        let mut prefix_counts = HashMap::<String, usize>::new();
-        for lang in by_language.keys().filter_map(|lang| language_prefix(lang)) {
-            *prefix_counts.entry(lang.to_owned()).or_default() += 1;
-        }
-        let mut all_sources = SourceMatches::new();
-        let mut exact = HashMap::with_capacity(by_language.len());
-        let mut variants = HashMap::<String, SourceMatches>::new();
-        for (lang, sources) in by_language {
-            let orders = scoped_active_orders(&sources);
-            // Filter by language before choosing the best physical copy. The same
-            // file can have catalogue rows with different language metadata.
-            if let Some(prefix) = language_prefix(&lang).filter(|prefix| prefix_counts[*prefix] > 1)
-            {
-                merge_source_matches(variants.entry(prefix.to_owned()).or_default(), sources);
-            } else {
-                merge_source_matches(&mut all_sources, sources);
-            }
-            exact.insert(lang, orders);
-        }
-        let mut prefixes = HashMap::with_capacity(variants.len());
-        for (prefix, sources) in variants {
-            prefixes.insert(prefix, scoped_active_orders(&sources));
-            merge_source_matches(&mut all_sources, sources);
-        }
-        Ok(crate::catalogue_browse_cache::ActiveBrowseOrders {
-            all: scoped_active_orders(&all_sources),
-            languages: crate::catalogue_browse_cache::LanguageOrders { exact, prefixes },
-        })
-    }
-
-    pub(crate) fn active_facet_order(
+    pub(crate) fn active_browse_and_facet(
         &self,
         generation: &str,
     ) -> Result<(
+        crate::catalogue_browse_cache::ActiveBrowseOrders,
         crate::catalogue_browse_cache::FacetOrder,
         crate::catalogue_browse_cache::KeywordPostings,
         IsbnInputs,
     )> {
         use crate::catalogue_browse_cache::{FacetOrder, KeywordPostings};
         let mut books = Vec::<Match>::new();
+        let mut rows = Vec::<compact_browse::Row>::new();
+        let mut languages = HashMap::<String, compact_browse::Sources>::new();
         let mut physical = CopyGroups::default();
-        let mut merged = CopyGroups::default();
         let mut keywords = KeywordPostings::default();
         let mut isbn = IsbnInputBuilder::default();
         self.visit_stored_rows(Some(generation), None, |id, bytes| {
             let (record, projection) = decode(bytes)?;
             let row: SearchRow = serde_json::from_slice(record)?;
-            isbn.add(id, row.del.unwrap_or_default() != 0, record)?;
+            isbn.add(
+                id,
+                row.del.unwrap_or_default() != 0,
+                &row.ext,
+                &row.folder,
+                &row.file,
+                &row.source,
+                &row.source_lib_dir,
+                row.isbn,
+            );
             if let Some(raw) = row
                 .keywords
                 .filter(|value| value.get().len() > 2 && value.get().starts_with('"'))
@@ -1160,27 +1159,54 @@ impl BookStore {
             if row.del == Some(0) {
                 let rank: SearchRank = serde_json::from_slice(projection)?;
                 let position = books.len();
-                physical.add(rank.physical, position);
-                merged.add(row.merged_key(record)?, position);
-                books.push(row.rank(id, position, rank.score));
+                let pos_u32 = u32::try_from(position)?;
+                rows.push(compact_browse::Row {
+                    score: rank.score,
+                    id,
+                    physical: pos_u32,
+                    rank: 0,
+                });
+                physical.add(rank.physical.into_boxed_str(), position);
+                compact_browse::push_language(
+                    &mut languages,
+                    row.lang.as_deref().unwrap_or_default(),
+                    &row.source,
+                    pos_u32,
+                );
+                let key = row.merged_key(record)?.into_boxed_str();
+                let mut book = row.rank(id, position, rank.score);
+                book.copy = Some(key);
+                books.push(book);
             }
             Ok(())
         })?;
-        let physical_copies = physical.ranked(&books);
+        let physical_copies = physical.ranked_with_groups(&books, &mut rows);
+        let mut merged = CopyGroups::default();
+        for (position, book) in books.iter_mut().enumerate() {
+            merged.add(book.copy.take().expect("prepared edition key"), position);
+        }
         let merged_copies = Some(merged.ranked(&books));
         books.sort_unstable_by(Match::catalogue_order);
         let mut ties = Vec::new();
+        let mut ids = Vec::with_capacity(books.len());
         let mut start = 0;
         for group in books.chunk_by(|a, b| a.catalogue_fields_order(b).is_eq()) {
             let end = start + group.len();
+            for book in group {
+                rows[book.order].rank = start as u32;
+                ids.push(book.id);
+            }
             if group.len() > 1 {
                 ties.push([start, end]);
             }
             start = end;
         }
+        drop(books);
+        let orders = compact_browse::orders(languages, &rows);
         Ok((
+            orders,
             FacetOrder {
-                rows: books.into_iter().map(|book| book.id).collect(),
+                rows: ids,
                 physical_copies,
                 ties,
                 merged_copies,
@@ -1197,7 +1223,7 @@ impl BookStore {
         selection: Option<&SelectedBooks>,
         matches: impl Fn(&[u8], Option<i64>, &str) -> Result<bool>,
         merge: bool,
-        mut visit: impl FnMut(String, &str, String, Match),
+        mut visit: impl FnMut(&str, &str, String, Match),
     ) -> Result<()> {
         let mut order = 0;
         self.visit_stored_rows(Some(generation), candidates, |id, bytes| {
@@ -1215,9 +1241,11 @@ impl BookStore {
             } else {
                 rank.physical
             };
+            let source = std::mem::take(&mut row.source);
+            let lang = row.lang.take();
             visit(
-                std::mem::take(&mut row.source),
-                row.lang.take().as_deref().unwrap_or_default(),
+                source.as_ref(),
+                lang.as_deref().unwrap_or_default(),
                 key,
                 row.rank(id, order, rank.score),
             );
@@ -1259,11 +1287,15 @@ impl BookStore {
         Ok(candidates)
     }
 
+    pub(crate) fn lookup_index(&self) -> Result<&Arc<LookupIndex>> {
+        self.lookup.get_or_try_init(|| {
+            LookupIndex::open_with_cache(&self.directory.join("lookup.redb"), self.budget.lookup)
+                .map(Arc::new)
+        })
+    }
+
     fn with_lookup<T>(&self, read: impl FnOnce(&LookupIndex) -> Result<T>) -> Result<T> {
-        let lookup = self
-            .lookup
-            .get_or_try_init(|| LookupIndex::open(&self.directory.join("lookup.redb")))?;
-        read(lookup)
+        read(self.lookup_index()?)
     }
 
     fn entity_rows(
@@ -1324,7 +1356,7 @@ impl BookStore {
         let patch = self
             .patch
             .as_ref()
-            .map(ReadableDatabase::begin_read)
+            .map(ReadDatabase::begin_read)
             .transpose()?;
         check_snapshot(&base, patch.as_ref(), &request.generation)?;
         let records = base.open_table(RECORDS)?;
@@ -1552,14 +1584,14 @@ impl BookStore {
                         id,
                         order,
                         score: fields.score,
-                        author: book.author,
-                        title: book.title,
-                        series: book.series,
+                        author: book.author.into_boxed_str(),
+                        title: book.title.into_boxed_str(),
+                        series: book.series.into_boxed_str(),
                         serno: book.serno,
                         copy: full
                             .as_ref()
                             .filter(|_| copies == Copies::Ranked)
-                            .map(merged_key),
+                            .map(|row| merged_key(row).into_boxed_str()),
                     };
                     let key = if copies == Copies::Merge {
                         merged_key(full.as_ref().expect("complete row when merging copies"))
@@ -1576,7 +1608,19 @@ impl BookStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{BookStore, GIB, MIB};
+    use super::{BookStore, GIB, MIB, ReadBudget};
+
+    #[test]
+    fn shares_read_budget_with_and_without_updates() {
+        for mb in [4, 8, 16, 32, 96, 1024] {
+            for patched in [true, false] {
+                let b = ReadBudget::new(mb * MIB, patched);
+                assert_eq!(b.base + b.patch + b.lookup + b.search + b.opds, mb * MIB);
+                assert_eq!(b.patch > 0, patched);
+                assert!(b.base > 0 && b.lookup > 0);
+            }
+        }
+    }
 
     #[test]
     fn read_cache_scales_with_memory_low_memory_and_budget() {

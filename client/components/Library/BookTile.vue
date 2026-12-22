@@ -1,10 +1,11 @@
 <template>
     <article class="book-tile" :class="{'book-tile--actions': quickActions}">
-        <button type="button" class="book-tile__open" :aria-label="`Открыть карточку: ${book.title}`" @click="library.openCard(book)">
+        <button type="button" class="book-tile__open" :aria-label="library.cardLabel(book)" @click="library.openCard(book)">
             <BookCover :book="book" />
             <span class="book-tile__title">{{ book.title || 'Без названия' }}</span>
             <span class="book-tile__author">{{ book.author || 'Автор не указан' }}</span>
             <span v-if="percent !== null" class="book-tile__progress">{{ Math.round(percent * 100) }}% прочитано</span>
+            <span v-else-if="book.seriesTotal > 0" class="book-tile__progress">Серия: {{ book.seriesRead || 0 }}/{{ book.seriesTotal }}</span>
             <span v-else class="book-tile__format">{{ book.discoveryMissingLocal ? 'Внешняя подборка' : (book.ext || '').toUpperCase() }}</span>
         </button>
         <div v-if="quickActions" class="book-tile__toolbar" role="group" :aria-label="'Действия с книгой: ' + book.title">
@@ -12,11 +13,11 @@
             <q-btn v-if="canRead || (available && config.bookReadLink)" flat dense icon="la la-book-open"
                 aria-label="Читать" title="Читать" :loading="opening" @click="read" />
             <BookQuickMenu :book="book" :history-generation="historyGeneration" compact>
-                <q-item v-close-popup clickable role="menuitem" @click="library.openCard(book)">
+                <q-item v-close-popup clickable role="menuitem" @click="library.openActions(book)">
                     <q-item-section avatar><q-icon name="la la-info-circle" /></q-item-section><q-item-section>Открыть карточку</q-item-section>
                 </q-item>
-                <q-item v-if="available" v-close-popup clickable role="menuitem" @click="library.openLists(book)">
-                    <q-item-section avatar><q-icon name="la la-bookmark" /></q-item-section><q-item-section>Добавить на полку</q-item-section>
+                <q-item v-if="available || (book.unavailable && config.profileAuthorized && !book.discoveryMissingLocal)" v-close-popup clickable role="menuitem" @click="library.openLists(book)">
+                    <q-item-section avatar><q-icon name="la la-bookmark" /></q-item-section><q-item-section>{{ book.unavailable ? 'Полки (убрать с полки)' : 'Добавить на полку' }}</q-item-section>
                 </q-item>
             </BookQuickMenu>
         </div>

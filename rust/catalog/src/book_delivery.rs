@@ -17,6 +17,14 @@ use crate::{Result, book_names, book_source, crypto_support, fb2_prepare, jemba_
 const ASSET_VERSION: &str = "rust-original-v1";
 const MAX_FB2: u64 = 500 * 1024 * 1024;
 
+fn asset_version(extension: &str) -> &'static str {
+    if extension.eq_ignore_ascii_case("epub") {
+        "rust-epub-v2"
+    } else {
+        ASSET_VERSION
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Book {
@@ -103,13 +111,13 @@ pub(crate) fn book_source<'a>(
 ) -> Option<&'a Source> {
     if !id.is_empty() {
         return sources.iter().find(|source| {
-            source.id == id && (directory.is_empty() || source.lib_dir == Path::new(directory))
+            source.id == id && (directory.is_empty() || source.index_dir() == Path::new(directory))
         });
     }
     if !directory.is_empty() {
         return sources
             .iter()
-            .find(|source| source.lib_dir == Path::new(directory));
+            .find(|source| source.index_dir() == Path::new(directory));
     }
     match sources {
         [source] => Some(source),
@@ -208,9 +216,21 @@ struct LocalEntry {
 #[derive(Default)]
 pub struct LocalBooks {
     shards: [Mutex<VecDeque<LocalEntry>>; 32],
+    pub(crate) reader_images: std::sync::Arc<crate::reader_document::ReaderImages>,
+    pub previews: crate::book_preview::AnnotationCache,
 }
 
 impl LocalBooks {
+    pub fn release_idle(&self) {
+        self.previews.release_idle();
+        self.reader_images.release_idle();
+        for shard in &self.shards {
+            if let Ok(mut entries) = shard.try_lock() {
+                *entries = VecDeque::new();
+            }
+        }
+    }
+
     pub fn prepare(
         &self,
         directory: &Path,
@@ -219,9 +239,33 @@ impl LocalBooks {
         decoder: &crate::legacy_library_files::Covers,
         limit: Option<u64>,
     ) -> Result<Cached> {
+        self.prepare_inner(directory, book, source, decoder, limit, false)?
+            .ok_or_else(|| Failure::Missing.into())
+    }
+
+    pub fn prepare_for_cover(
+        &self,
+        directory: &Path,
+        book: &Book,
+        source: &Source,
+        decoder: &crate::legacy_library_files::Covers,
+    ) -> Result<Option<Cached>> {
+        self.prepare_inner(directory, book, source, decoder, None, true)
+    }
+
+    fn prepare_inner(
+        &self,
+        directory: &Path,
+        book: &Book,
+        source: &Source,
+        decoder: &crate::legacy_library_files::Covers,
+        limit: Option<u64>,
+        cover_only: bool,
+    ) -> Result<Option<Cached>> {
         const MAX_BOOK: u64 = 2 * 1024 * 1024 * 1024;
         let extension = book.extension().ok_or(Failure::InvalidType)?;
         let fb2 = extension.eq_ignore_ascii_case("fb2");
+        let epub = extension.eq_ignore_ascii_case("epub");
         let cap = limit.unwrap_or(if fb2 { MAX_FB2 } else { MAX_BOOK });
         let mut key = DefaultHasher::new();
         book.uid.hash(&mut key);
@@ -230,8 +274,8 @@ impl LocalBooks {
             .map_err(|_| "Book cache unavailable")?;
         let lib_file = format!("{}.{extension}", book.file);
         let input = book_source::resolve(&source.lib_dir, &book.folder, &lib_file)?;
-        let (covers, images) = if fb2 {
-            book_source::fb2_inputs(&source.lib_dir, &book.folder, &book.file, &input)?
+        let (covers, images) = if fb2 || epub {
+            book_source::sidecar_inputs(&source.lib_dir, &book.folder, &book.file, &input)?
         } else {
             (vec![], vec![])
         };
@@ -257,21 +301,27 @@ impl LocalBooks {
             }
             let entry = entries.remove(i).expect("existing cached book");
             entries.push_front(entry);
-            return Ok(hit);
+            return Ok(Some(hit));
         }
-        let temp = tempfile::Builder::new()
-            .prefix(".extract-")
-            .tempdir_in(directory)?;
+        let temp = crate::scratch::workspace(".extract-", directory)?;
         let raw = temp.path().join("book");
         let mut output = BufWriter::new(File::create_new(&raw)?);
-        extract_input(input, &mut output, cap)?;
+        if cover_only && fb2 {
+            if !self.previews.extract_for_cover(input, &mut output, cap)? {
+                return Ok(None);
+            }
+        } else {
+            extract_input(input, &mut output, cap)?;
+        }
         output.flush()?;
         let extracted_size = output.get_ref().metadata()?.len();
         drop(output);
         if fb2 && fb2_prepare::normalize_bounded(&raw, cap)?.is_none() {
             return Err(Failure::Unsupported.into());
         }
-        if fb2 && (!covers.is_empty() || !images.is_empty()) {
+        if epub {
+            crate::epub_prepare::restore(&raw, decoder, directory, covers, images, cap)?;
+        } else if fb2 && (!covers.is_empty() || !images.is_empty()) {
             crate::fb2_sidecars::restore(&raw, decoder, directory, covers, images, cap)?;
         }
         let result = publish(directory, book, source, &raw)?;
@@ -283,7 +333,7 @@ impl LocalBooks {
             extracted_size,
         });
         entries.truncate(16);
-        Ok(result)
+        Ok(Some(result))
     }
 }
 
@@ -297,9 +347,7 @@ pub fn prepare_remote(
     source: &Source,
     download: impl FnOnce(&Path, &dyn Fn(&str) -> bool) -> Result<String>,
 ) -> Result<Cached> {
-    let temporary = tempfile::Builder::new()
-        .prefix(".remote-")
-        .tempdir_in(directory)?;
+    let temporary = crate::scratch::workspace(".remote-", directory)?;
     let check = |hash: &str| {
         cached(directory, hash)
             .ok()
@@ -323,12 +371,12 @@ fn publish(directory: &Path, book: &Book, source: &Source, raw: &Path) -> Result
         lib_folder: book.folder.clone(),
         lib_file: format!("{}.{extension}", book.file),
         source_lib_dir: source
-            .lib_dir
+            .index_dir()
             .to_str()
             .ok_or("Invalid library directory")?
             .into(),
         down_file_name: book_names::filename(book, "", extension)?,
-        asset_version: ASSET_VERSION.into(),
+        asset_version: asset_version(extension).into(),
         size: 0,
     };
     let token = crypto_support::hex(&crypto_support::random::<16>()?);
@@ -351,6 +399,14 @@ impl Cached {
     }
 
     pub fn reader_file(&self, directory: &Path, extension: &str) -> Result<PathBuf> {
+        self.document_file(directory, extension, false)
+    }
+
+    pub fn online_reader_file(&self, directory: &Path, extension: &str) -> Result<PathBuf> {
+        self.document_file(directory, extension, true)
+    }
+
+    fn document_file(&self, directory: &Path, extension: &str, online: bool) -> Result<PathBuf> {
         let raw = self.file(directory, "", Representation::Raw)?;
         if extension.eq_ignore_ascii_case("fb2") {
             return Ok(raw);
@@ -359,34 +415,44 @@ impl Cached {
             return Err(Failure::Unsupported.into());
         }
         let target = directory.join(format!("{}.reader-epub-fb2-v1.fb2", self.hash));
-        if book_cache::regular_file(&target, true)?.is_some() {
-            return Ok(target);
+        let partial =
+            online.then(|| directory.join(format!("{}.partial-epub-fb2-v1.fb2", self.hash)));
+        let existing = || -> Result<Option<PathBuf>> {
+            for path in std::iter::once(&target).chain(&partial) {
+                if book_cache::regular_file(path, true)?.is_some() {
+                    return Ok(Some(path.clone()));
+                }
+            }
+            Ok(None)
+        };
+        if let Some(path) = existing()? {
+            return Ok(path);
         }
         let source = book_cache::regular_file(&raw, false)?.ok_or(Failure::Missing)?;
         let token = crypto_support::hex(&crypto_support::random::<16>()?);
-        match book_cache::convert_epub(
+        match book_cache::render_epub(
             std::io::BufReader::new(source),
             &target,
             &token,
             crate::epub_fb2::MAX_OUTPUT,
+            partial.as_deref(),
         ) {
             Err(error)
                 if error
                     .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == ErrorKind::AlreadyExists)
-                    && book_cache::regular_file(&target, true)?.is_some() => {}
-            result => {
-                result?;
+                    .is_some_and(|error| error.kind() == ErrorKind::AlreadyExists) =>
+            {
+                existing()?.ok_or(error)
             }
+            result => result,
         }
-        Ok(target)
     }
 
     pub fn matches(&self, book: &Book, source: &Source) -> bool {
-        self.descriptor.asset_version == ASSET_VERSION
+        self.descriptor.asset_version == asset_version(&book.ext)
             && self.uid() == book.uid
             && self.descriptor.lib_folder == book.folder
-            && Path::new(&self.descriptor.source_lib_dir) == source.lib_dir
+            && Path::new(&self.descriptor.source_lib_dir) == source.index_dir()
             && book
                 .extension()
                 .is_some_and(|ext| self.descriptor.lib_file == format!("{}.{ext}", book.file))
@@ -420,10 +486,22 @@ pub enum DownloadError {
     Limit,
     Unsupported,
     DecoderMemory,
+    StorageFull,
     Internal,
 }
 
+pub const STORAGE_FULL: &str = "На диске сервера не хватает места для подготовки книги. Попросите администратора освободить место в каталоге данных или временных файлов.";
+
 pub fn classify(error: &(dyn std::error::Error + 'static)) -> DownloadError {
+    if error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded))
+    {
+        return DownloadError::StorageFull;
+    }
+    if error.is::<crate::epub_prepare::OutputLimit>() {
+        return DownloadError::Limit;
+    }
     if error.is::<crate::epub_fb2::Invalid>() {
         return DownloadError::Unsupported;
     }

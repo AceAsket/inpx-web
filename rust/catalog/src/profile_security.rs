@@ -60,18 +60,24 @@ impl ReaderState {
         stamp: &str,
         browser: &str,
         request: &Value,
+        permitted: bool,
     ) -> Result<ProfileChange> {
         let mut snapshot = self.snapshot(stamp)?;
         let global = profile_decode::auth_policy(&snapshot.data["profileAuthPolicy"]).otp_required;
         let payload = &request["payload"];
         let login = profiles::login(&payload["login"]);
-        let user = snapshot.data["users"]
+        let password = string(&payload["password"]);
+        let Some(user) = snapshot.data["users"]
             .as_array_mut()
             .into_iter()
             .flatten()
-            .find(|user| user["blocked"] != true && !login.is_empty() && user["login"] == login)
-            .ok_or(INVALID_CREDENTIALS)?;
-        let password = string(&payload["password"]);
+            .find(|user| {
+                permitted && user["blocked"] != true && !login.is_empty() && user["login"] == login
+            })
+        else {
+            profile_password::dummy_verify(password.as_bytes());
+            return Err(INVALID_CREDENTIALS.into());
+        };
         verify_password(user, password)?;
         if !(global || user["otpRequired"] == true) || factor(user).is_some() {
             return Err("Войдите в профиль заново".into());

@@ -2,7 +2,7 @@
     <section aria-label="Новое у любимых">
         <LibraryNotice v-if="!authorized || loginRequired" title="Войдите в свой профиль" message="Здесь появятся новые книги авторов и серий, за которыми вы следите." action-label="Войти в профиль" @action="library.login" />
         <template v-else>
-            <div class="favorite-books__actions">
+            <div class="favorite-books__actions favorite-books__toolbar" role="group" aria-label="Действия с новинками">
                 <q-btn flat no-caps icon="la la-star" label="Управление подписками" @click="library.openFollows()" />
                 <q-btn flat no-caps icon="la la-sync" label="Проверить новинки" :disable="busy" @click="load(0, true)" />
                 <q-btn flat no-caps icon="la la-check" label="Отметить показанные просмотренными" :disable="busy || !books.length" @click="markSeen" />
@@ -108,10 +108,16 @@ onBeforeUnmount(() => {request++;});
 
 <style scoped>
 .favorite-books__actions {display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 20px;}
+.favorite-books__toolbar :deep(.q-btn__content) {display: grid; grid-template-columns: 20px minmax(0, 1fr); column-gap: 10px; text-align: start; line-height: 1.4;}
+.favorite-books__toolbar :deep(.q-icon) {margin: 0; font-size: 20px;}
 .favorite-books__results {min-height: 260px;}
 .favorite-books__grid {display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 28px 24px; margin-bottom: 20px;}
 .favorite-books__grid :deep(.book-cover) {max-height: 230px;}
 .favorite-books__placeholder {aspect-ratio: 2 / 3; max-height: 230px; border-radius: 9px; background: var(--app-surface-3);}
-@media (max-width: 599px) {.favorite-books__grid {gap: 24px 18px; grid-template-columns: repeat(3, minmax(0, 1fr));}}
+@media (max-width: 599px) {
+    .favorite-books__toolbar {display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; padding: 4px; background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 12px;}
+    .favorite-books__toolbar .q-btn {min-height: 44px; padding: 8px 12px; border-radius: 8px;}
+    .favorite-books__grid {gap: 24px 18px; grid-template-columns: repeat(3, minmax(0, 1fr));}
+}
 @media (max-width: 359px) {.favorite-books__grid {grid-template-columns: repeat(2, minmax(0, 1fr));} .favorite-books__placeholder:nth-child(3) {display: none;}}
 </style>

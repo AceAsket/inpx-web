@@ -55,13 +55,35 @@ async function testBookPreviewChangingBookProfileAndClosingRejectsLateAnnotation
     assert.equal(value.annotationText,'');assert.equal(value.annotationLoading,false);assert(value.searchDisposed,'Inherited list cleanup is preserved');
 }
 
-async function testBookPreviewApiAbortsWithoutLateAuthenticationDialogsOrRetry() {
+function previewApi(socket) {
     const file=path.resolve(__dirname,'../client/components/Api/Api.vue'),source=parse(fs.readFileSync(file,'utf8')).descriptor.script.content;
     const body=source.slice(source.indexOf('class Api {'),source.indexOf('export default'));
+    const Type=new Function('require','componentOptions','wsc','utils',body+';return Api;')(require('module').createRequire(file),{},socket,{});
+    const api=new Type();api.$store={state:{settings:{},config:{}}};
+    return api;
+}
+
+async function testSilentConnectionRetriesOnlyOneSafeRead() {
+    const sent=[];
+    let recover=true;
+    const api=previewApi({
+        send:async payload=>sent.push(payload.action),
+        message:async id=>{
+            if(recover && id===2)return preview('one','Recovered');
+            throw Object.assign(new Error('timeout'),{code:'WS_SILENT'});
+        },
+    });
+    assert.deepEqual(await api.getBookPreview('one'),preview('one','Recovered'));
+    assert.deepEqual(sent,['get-book-preview','get-book-preview']);
+    recover=false;
+    await assert.rejects(api.request({action:'get-admin-dashboard'}),/timeout/);
+    await assert.rejects(api.request({action:'update-reader-progress'}),/timeout/);
+    assert.deepEqual(sent.slice(2),['get-admin-dashboard','get-admin-dashboard','update-reader-progress']);
+}
+
+async function testBookPreviewApiAbortsWithoutLateAuthenticationDialogsOrRetry() {
     const response=deferred();let sent=0,prompts=0;
-    const Type=new Function('require','componentOptions','wsc','utils',body+';return Api;')(require('module').createRequire(file),{},
-        {send:async()=>++sent,message:()=>response.promise},{});
-    const api=new Type();api.$store={state:{settings:{},config:{}}};api.showPasswordDialog=()=>{prompts++;};
+    const api=previewApi({send:async()=>++sent,message:()=>response.promise});api.showPasswordDialog=()=>{prompts++;};
     const controller=new AbortController(),request=api.getBookPreview('one',{signal:controller.signal});
     controller.abort(new Error('closed view'));await assert.rejects(request,/closed view/);
     response.resolve({error:'need_access_token'});await tick();assert.equal(prompts,0);assert.equal(sent,1);
@@ -80,6 +102,6 @@ async function testBookPreviewMetadataShowsGenresPublicationYearAndSafeKeywords(
 
 module.exports=[testBookPreviewAuthorSeriesAndFullCardRetainScopeAndWholeNames,testBookPreviewLoadsOnlyBoundedAnnotationAndPreservesStatuses,
     testBookPreviewChangingBookProfileAndClosingRejectsLateAnnotations,testBookPreviewApiAbortsWithoutLateAuthenticationDialogsOrRetry,
-    testBookPreviewMetadataShowsGenresPublicationYearAndSafeKeywords];
+    testSilentConnectionRetriesOnlyOneSafeRead,testBookPreviewMetadataShowsGenresPublicationYearAndSafeKeywords];
 if(require.main===module)(async()=>{for(const test of module.exports){await test();console.log('ok '+test.name);}})()
     .catch(error=>{console.error(error);process.exitCode=1;});

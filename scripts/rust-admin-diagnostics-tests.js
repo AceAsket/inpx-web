@@ -57,7 +57,7 @@ async function fixture(directory) {
 }
 
 function command(client, identity) {
-    return async (name, fields = {}) => {
+    return async(name, fields = {}) => {
         const result = await client.send(name,{...identity,...fields});
         assert.equal(result.error || '', '', name+': '+result.error);
         return result;
@@ -153,7 +153,22 @@ async function verify(base) {
         assert((await admin.send('set-admin-resource-profile',{...identity,profile:'unknown'})).error);
         assert.equal((await admin.send('set-admin-resource-profile',{...identity,profile:'economy',csrfToken:'bad'})).error,'bad_csrf_token');
         assert.equal((await performance()).settings.requested,'unlimited');
+        const limits = {total:Math.min(4,pending.settings.hardMax),images:1,reviews:2,conversions:1,background:2};
+        const custom = {profile:'custom',limits};
+        assert((await admin.send('set-admin-resource-profile',{...identity,profile:'custom'})).error);
+        assert((await guest.send('set-admin-resource-profile',{...reader,...custom})).error);
+        for (const background of [0,1.5,undefined,limits.total+1]) {
+            assert((await admin.send('set-admin-resource-profile',{...identity,...custom,limits:{...limits,background}})).error);
+        }
+        assert.equal((await performance()).settings.requested,'unlimited');
+        await send('set-admin-resource-profile',custom);
+        const manual = (await performance()).settings;
+        assert.equal(manual.selected,'custom');
+        assert.deepEqual(manual.limits,limits);
+        assert.deepEqual(manual.customLimits,limits);
+        assert.deepEqual(manual.profiles,pending.settings.profiles);
         await send('set-admin-resource-profile',{profile:null});
+        assert.deepEqual((await performance()).settings.customLimits,limits);
         assert.equal((await performance()).settings.requested,pending.settings.requested);
         assert.match((await admin.send('start-admin-benchmark',{...identity,options:{mode:'profile',profileId:'missing'}})).error,/профиль/);
         assert.match((await admin.send('start-admin-benchmark',{...identity,options:{mode:'custom',limits:{total:2,images:1,reviews:3,conversions:1}}})).error,/лимит/);
@@ -162,9 +177,43 @@ async function verify(base) {
         const completed = await waitFor(performance,row=>row.job?.state==='completed','No benchmark report',500);
         assert.equal(completed.report.rows.length,3);
         assert.equal(completed.report.engine,'rust');
+        assert.equal(completed.report.warmupRounds,1);
+        assert.equal(completed.report.scenarioVersion,2);
+        const readers=Math.max(4,...start.job.candidates.map(item=>item.limits.total));
+        assert.equal(completed.report.parallelReaders,readers);
+        assert.deepEqual(completed.report.rows.map(row=>row.profile),['economy','balanced','performance']);
+        assert(completed.report.privateReadCacheBytes > 0);
+        assert.equal(completed.report.testedGroups,new Set(completed.report.rows.map(row=>row.measuredAs)).size);
+        for(const row of completed.report.rows) {
+            const measured=completed.report.rows.find(r=>r.profile===row.measuredAs);
+            assert.equal(row.rounds,6);
+            assert.equal(row.probeSamples,12);
+            assert.equal(row.readers,readers);
+            assert.equal(row.coverChecks,readers*row.rounds);
+            assert.equal(row.tasksPerPass,readers+4);
+            assert.deepEqual(row.limits,start.job.candidates.find(item=>item.id===row.profile).limits);
+            assert.equal(row.coversFound,0);
+            assert.equal(row.coverMs,null);
+            assert.equal(row.opdsDownloads,6);
+            assert(row.opdsBytes>0);
+            assert.equal(row.opdsBytes,measured.opdsBytes);
+            assert.equal(row.roundTimesMs.length,6);
+            assert(row.roundTimesMs.every(ms=>ms>0));
+            assert(row.memoryAfter>0 && row.peakMemory>=row.memoryAfter);
+            for(const metric of ['overviewMs','searchMs','wideSearchMs','bookMs','cardMs','opdsMs']){
+                assert(Number.isFinite(row[metric]) && row[metric]>=0,metric);
+                assert(Number.isFinite(row.cold[metric]) && row.cold[metric]>=0,metric);
+            }
+            assert(row.peakMemory>=row.memoryBefore);
+            assert.equal(row.memoryDelta,row.peakMemory-row.memoryBefore);
+            assert.equal(row.elapsedMs,measured.elapsedMs);
+            assert.equal(row.cpuTimeMs,measured.cpuTimeMs);
+        }
         assert.equal(completed.report.stale,false);
         assert.equal(completed.report.source.id,sourceId);
-        assert(completed.report.coverage.includes('Проверка содержимого FB2/EPUB'));
+        assert(completed.report.coverage.includes('Чтение FB2/EPUB'));
+        assert(completed.report.coverage.includes('Загрузка оригинала OPDS'));
+        assert.equal(new Set(completed.report.rows.map(row=>row.opdsBytes)).size,1);
         assert(completed.report.rows.every(row=>row.completed && row.elapsedMs>0 && row.probeSamples>=5 && row.probeP95Ms>=0 && row.peakMemory>0));
         await send('start-admin-benchmark',{options:{sourceId,mode:'custom',limits:{total:2,images:1,reviews:2,conversions:1}}});
         assert.equal((await send('cancel-admin-benchmark')).job.state,'cancelling');
@@ -213,6 +262,7 @@ async function restart(base) {
         assert.equal(loaded.report.rows.length,3);
         assert.equal(loaded.report.stale,false);
         assert.equal(loaded.job,null);
+        assert.deepEqual(loaded.settings.customLimits,{total:Math.min(4,loaded.settings.hardMax),images:1,reviews:2,conversions:1,background:2});
         await send('update-admin-event-log',{options:{enabled:true,maxSize:23}});
         console.log('ok journal policy and benchmark report survive restart');
     } finally { client.close(); }
@@ -233,9 +283,11 @@ async function browser(base) {
         await page.getByRole('button',{name:'OK',exact:true}).click();
         await page.locator('.profile-bottom .profile-logout').waitFor();
         await page.locator('.library-shell__header').getByRole('button',{name:'Настройки библиотеки',exact:true}).click();
-        await page.getByRole('button',{name:/^Администрирование/}).click();
+        await page.getByRole('tab',{name:'Управление сервером'}).click();
+        await page.getByRole('button',{name:'Производительность',exact:true}).click();
         await page.getByRole('heading',{name:'Производительность',exact:true}).waitFor();
         await page.getByTestId('performance-active').waitFor();
+        await page.locator('.performance-check > summary').click();
         await page.getByTestId('performance-result').waitFor();
         await page.getByText('Ресурсы и лимиты',{exact:true}).click();
         await page.getByText('RSS Rust',{exact:false}).waitFor();

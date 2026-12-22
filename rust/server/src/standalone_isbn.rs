@@ -29,15 +29,7 @@ impl Progress {
 
 pub(super) fn capacity(cpu: usize, memory: Option<u64>) -> usize {
     #[cfg(windows)]
-    let memory = memory.or_else(|| {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut status = MEMORYSTATUSEX {
-            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        // The Windows API writes into the initialized, correctly sized structure.
-        (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys)
-    });
+    let memory = memory.or_else(super::metrics::process::physical_memory);
     cpu.min(memory.map_or(4, |bytes| (bytes / (512 << 20)) as usize))
         .clamp(1, 32)
 }
@@ -196,6 +188,9 @@ fn run(
             log::debug!(target: "inpx::isbn", "job={} phase=checkpoint saved_id={}", build.revision(), build.last_id());
         }
         if next.is_none() {
+            // Release archive readers and portable stamps before the final
+            // signature pass reopens the inventories.
+            drop(reader);
             let lock = state.index.catalogue.read().expect("open catalogue");
             let current = lock
                 .as_ref()

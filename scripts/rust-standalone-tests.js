@@ -20,9 +20,34 @@ const readJson = async file=>JSON.parse(await fs.readFile(file,'utf8'));
 const bytes = async response=>Buffer.from(await response.arrayBuffer());
 
 function checkedBrowseCache(content) {
-    const payload = content.subarray(32);
-    assert.deepEqual(content.subarray(0,32),createHash('sha256').update(payload).digest());
-    return JSON.parse(payload.toString('utf8'));
+    assert.equal(content.toString('ascii', 0, 4), 'BCV2');
+    const isbnOffset = Number(content.readBigUInt64LE(68));
+    assert(isbnOffset > 76 && isbnOffset < content.length);
+    const sha = bytes => createHash('sha256').update(bytes).digest();
+    assert.deepEqual(content.subarray(4,36), sha(content.subarray(76,isbnOffset)));
+    assert.deepEqual(content.subarray(36,68), sha(content.subarray(isbnOffset)));
+
+    let pos = 76;
+    const u32 = () => { const value = content.readUInt32LE(pos); pos += 4; return value; };
+    const text = () => {
+        const length = u32();
+        const value = content.toString('utf8',pos,pos+length);
+        pos += length;
+        return value;
+    };
+    const list = read => Array.from({length:u32()},read);
+    const map = read => Object.fromEntries(list(() => [text(),read()]));
+    const ids = () => list(u32);
+    const orders = () => ({combined:ids(),by_source:map(ids)});
+    const generation = text(), active = orders(), genres = list(text), facets = [list(text),list(text)];
+    const authors = JSON.parse(text()), series = JSON.parse(text());
+    const languages = {exact:map(orders),prefixes:map(orders)};
+    const facet_order = {rows:ids(),physical_copies:list(ids),ties:list(() => [u32(),u32()]),merged_copies:list(ids)};
+    const keywords = map(ids);
+    assert.equal(pos,isbnOffset);
+    const isbn_inputs = {books:text(),locations:list(() => [text(),text(),text()])};
+    assert.equal(pos,content.length);
+    return {generation,active,genres,facets,authors,series,languages,facet_order,keywords,isbn_inputs};
 }
 
 async function zip(entries) {
@@ -46,8 +71,10 @@ async function bundle(file) {
 
 function environment() {
     const env = {...process.env};
+    delete env.INPX_OPDS_SIGNED_COVERS;
+    delete env.INPX_OPDS_SIGNED_COVERS_TTL_SECONDS;
     for (const name of Object.keys(env))
-        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*|TTS_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
+        if (/^(PATH|INPX_(REQUIRE_AUTH|ALLOW_ANONYMOUS_ACCESS|AUTH_MODE|AUTH_EXEMPT_HEALTH|TRUST_PROXY|TRUSTED_PROXY_CIDRS|PROXY_AUTH_HEADER|PROXY_BIND_PROFILE|LOGIN_RATE_LIMIT_ENABLED|RESOURCE_.*|CONVERSION_CONCURRENCY|RESET_ADMIN_PASSWORD|LIBRARY_SOURCES|OPDS_COMPATIBILITY|OPDS_FEEDS_FILE|KOSYNC_ENABLED|LOG_LEVEL|LOW_MEMORY_MODE|APP_CONNECTION_URL|READER_CACHE_MIB|WS_MESSAGE_LIMIT_MB|IMPORT_LIMIT_MB|BACKUP_(UPLOAD|EXPANDED)_LIMIT_MB|ENABLE_CONVERSION|CONVERSION_FORMATS|ADMIN_.*|METRICS_.*|ABS_.*|RUST_.*|TELEGRAM_.*|TTS_.*)|TELEGRAM_.*|LIBRARY_SOURCES|LIBDIR|INPX)$/i.test(name))
             delete env[name];
     return {...env,PATH:'',INPX_BOOK_FILENAME_TEMPLATE:'[${TITLE}] Тест.${EXT}'};
 }
@@ -83,6 +110,36 @@ async function start(binary,args,environmentOverrides,readinessHeaders,host='127
     } catch (error) {
         await stop();
         throw error;
+    }
+}
+
+async function verifySignedCoverStartup(binary, root) {
+    const library = join(root, 'library'), web = join(root, 'web.json');
+    await createFixture(library);
+    await bundle(web);
+    for (const mode of ['env', 'config', 'portable']) {
+        const portable = mode === 'portable';
+        const data = join(root, mode, portable ? '.inpx-web' : 'data');
+        const program = portable ? join(root, mode, process.platform === 'win32' ? 'inpx-web.exe' : 'inpx-web') : binary;
+        const args = ['--standalone', '--host=127.0.0.1', '--lib-dir='+library, '--web-bundle='+web, '--admin-password=fixture-admin'];
+        if (portable) {
+            await fs.mkdir(dirname(program));
+            await fs.copyFile(binary, program);
+            args.push('--portable');
+        } else {
+            args.push('--data-dir='+data);
+        }
+        if (mode === 'config') {
+            const config = join(root, 'external.json');
+            await fs.writeFile(config, JSON.stringify({opds:{signedCovers:true}}));
+            args.push('--config='+config);
+        }
+        await assert.rejects(fs.stat(data), {code:'ENOENT'});
+        const server = await start(program, args, mode === 'config' ? {} : {INPX_OPDS_SIGNED_COVERS:'true'});
+        try {
+            assert.equal((await fs.stat(join(data, 'opds-cover-secret'))).size, 32);
+        } finally { await server.stop(); }
+        console.log('ok signed OPDS covers on first startup with missing data directory:', mode);
     }
 }
 
@@ -456,6 +513,99 @@ async function verifyEpubReader(binary, root) {
         assert(feed.publications[0].links.some(link=>link.type==='application/fb2+xml'));
     } finally { await override.stop(); }
     console.log('ok standalone EPUB reader conversion, acquisition and original download');
+    await verifyIllustratedBooks(binary, root, args, settings);
+}
+
+async function verifyIllustratedBooks(binary, root, args, settings) {
+    const source = join(root, 'split');
+    const picture = await fs.readFile(join(__dirname, '../client/assets/pwa-icon-192.png'));
+    const entries = [
+        ['1/mimetype', 'application/epub+zip'],
+        ['1/META-INF/container.xml', '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>'],
+        ['1/book.opf', '<package><metadata><title>Illustrated</title></metadata><manifest>'+
+            '<item id="c" href="ch.xhtml" media-type="application/xhtml+xml"/>'+
+            '<item id="img" href="image.png" media-type="image/png"/>'+
+            '<item id="lost" href="absent.xhtml" media-type="application/xhtml+xml"/></manifest>'+
+            '<spine><itemref idref="c"/><itemref idref="lost"/></spine></package>'],
+        ['1/ch.xhtml', '<html><body><h1><div>Heading</h1><p>Chapter text<img src="image.png"/></p></body></html>'],
+        ['1/image.png', ''],
+        ['FLibraryImageIndex.json', JSON.stringify([{id:'cover.png',num:-1},{id:'1/image.png',num:0},{id:'copy.png',num:0}])],
+    ];
+    let inner = await zip(entries);
+    const tool = require('../server/core/ExternalTools').sevenZipCommandCandidates()
+        .find(exe=>spawnSync(exe,['i'],{windowsHide:true,stdio:'ignore'}).status===0);
+    if (tool) {
+        await fs.mkdir(join(source, '1', 'META-INF'), {recursive:true});
+        for (const [file, value] of entries) await fs.writeFile(join(source, file), value);
+        const archive = join(root, 'inner.7z');
+        execFileSync(tool,['a','-t7z','-mmt=1',archive,'1','FLibraryImageIndex.json'],{cwd:source,windowsHide:true,stdio:'ignore'});
+        inner = await fs.readFile(archive);
+    }
+    const row = (id,ext)=>['Test,Author:','prose:','Illustrated '+ext,'','0',id,100,id,0,ext,'2026-11-16','en',0,''].join('\x04');
+    const rows = [row('1','epub'),row('2','fb2')].join('\n')+'\n';
+    const refs = Array.from({length:9},(_,i)=>'<image l:href="#'+i+'"/>').join('');
+    const fb2 = '<FictionBook xmlns:l="http://www.w3.org/1999/xlink"><body><section>'+refs+'</section></body></FictionBook>';
+    await fs.writeFile(join(root,'epub.inpx'),await zip([['collection.info','Pictures'],['epub.inp',rows]]));
+    await fs.writeFile(join(root,'epub.zip'),await zip([['1.epub',inner],['2.fb2',fb2]]));
+    for (const kind of ['covers','images']) await fs.mkdir(join(root,kind));
+    const jxl = require('../server/core/benchmarkFixture');
+    const pictures = Array.from({length:9},(_,i)=>['2/'+i,jxl]);
+    const assets = [['1/0',picture],...pictures];
+    if (tool) {
+        const dir = join(root,'assets');
+        for (const [name,value] of assets) {
+            await fs.mkdir(dirname(join(dir,name)),{recursive:true});
+            await fs.writeFile(join(dir,name),value);
+        }
+        execFileSync(tool,['a','-t7z','-ms=on','-mmt=1',join(root,'images','epub.7z'),'1','2'],{cwd:dir,windowsHide:true,stdio:'ignore'});
+    } else {
+        await fs.writeFile(join(root,'images','epub.zip'),await zip(assets));
+    }
+    const covers = join(root,'covers','epub.zip');
+    await fs.writeFile(covers,await zip([['1',picture]]));
+    await fs.writeFile(join(root,'config.json'),JSON.stringify(settings));
+    // This fixture replaced epub.inpx. A normal restart may serve the previous
+    // catalogue until its asynchronous refresh has finished.
+    const server = await start(binary,[...args,'--recreate'],{INPX_LOW_MEMORY_MODE:'true',INPX_JXL_DECODER:'native'});
+    try {
+        const ws = await wsClient(server.url,await browserCookie(server.url));
+        try {
+            const result = await ws.request({action:'bookSearch',query:{title:'Illustrated',limit:10}});
+            assert.deepEqual(result.found.map(book=>book.ext).sort(),['epub','fb2']);
+            const uid = ext=>result.found.find(book=>book.ext===ext)._uid;
+            const link = async ext=>(await ws.request({action:'get-book-link',bookUid:uid(ext)})).link;
+            const initial = await link('epub');
+            const download = await bytes(await fetch(server.url+initial));
+            assert.equal(download.subarray(0,2).toString(),'PK');
+            const file = join(root,'restored.epub');
+            await fs.writeFile(file,download);
+            const ZipReader = require('node-stream-zip').async;
+            const reader = new ZipReader({file});
+            try {
+                const files = await reader.entries();
+                assert.equal(files.mimetype.offset,0);
+                assert.equal(files.mimetype.method,0);
+                assert(!files['FLibraryImageIndex.json']);
+                for (const name of ['image.png','copy.png','cover.png']) {
+                    assert.deepEqual(await reader.entryData(name),picture);
+                }
+            } finally { await reader.close(); }
+            const doc = await ws.request({action:'get-book-info',bookUid:uid('epub'),readerOnly:true});
+            assert.match(JSON.stringify(doc.bookInfo?.fb2),/Chapter text/,doc.error);
+            assert.match(JSON.stringify(doc.bookInfo.fb2),/В исходном EPUB отсутствует глава/);
+            const query = new URLSearchParams({uid:uid('epub'),format:'fb2'});
+            const strict = await fetch(server.url+'/reader/book/by-uid?'+query);
+            assert.equal(strict.status,415,'An incomplete reading copy must never be exported as a full FB2');
+            await strict.body?.cancel();
+            await fs.writeFile(covers,await zip([['1',await fs.readFile(join(__dirname,'../client/assets/pwa-icon-512.png'))]]));
+            const updated = await link('epub');
+            assert(updated && updated!==initial);
+            const text = await (await fetch(server.url+await link('fb2'))).text();
+            assert.equal((text.match(/<binary /g)||[]).length,9);
+            assert.equal((text.match(/content-type="image\/png"/g)||[]).length,9);
+        } finally { ws.close(); }
+    } finally { await server.stop(); }
+    console.log('ok standalone repacked EPUB, cover invalidation and batched FB2 illustrations');
 }
 
 async function verifyDownloads(url, card, root, archive, loose, folderUid, looseBytes) {
@@ -488,6 +638,13 @@ async function verifyDownloads(url, card, root, archive, loose, folderUid, loose
     assert.equal((await fetch(url+target,{cache:'force-cache',headers:{'if-none-match':etag}})).status,304);
     const rawWhole = await fetch(url+target);
     assert.deepEqual(await bytes(rawWhole),original);
+    // The test server runs one archive task at a time. Send more requests
+    // than download slots so both OPDS acquisition stages have to queue.
+    await Promise.all(Array.from({length:6},async() => {
+        const response = await fetch(url+raw.href);
+        assert.equal(response.status,200);
+        assert.deepEqual(await bytes(response),original);
+    }));
 
     const uid = new URL(target,url).searchParams.get('uid');
     const untyped = await fetch(url+'/reader/book/by-uid?'+new URLSearchParams({uid}),{redirect:'manual'});
@@ -603,7 +760,7 @@ async function assertCatalogue(url, root) {
     assert.equal(posted.status,200);
     assert.equal(await posted.text(),normal);
     const atomBooks = parseXml(normal);
-    assert.equal(atomBooks.filter(tag=>tag.name==='entry').length,100);
+    assert.equal(atomBooks.filter(tag=>tag.name==='entry').length,21); // 20 books and a next-page link
     assert(atomBooks.some(tag=>tag.name==='link'&&tag.attributes.rel==='http://opds-spec.org/acquisition'));
     assert(atomBooks.some(tag=>tag.name==='link'&&tag.attributes.rel===undefined),'Tolino navigation link');
     assert.equal((await fetch(url+jsonRoot,{method:'POST'})).status,405);
@@ -614,7 +771,11 @@ async function assertCatalogue(url, root) {
     const author = authorNames.navigation.find(link=>link.title==='Tester Smoke');
     assert(author,'exact author navigation');
     const byAuthor = await read(author.href);
-    const authorSeries = byAuthor.navigation.find(link=>link.title==='Серия: Маршрут');
+    assert(!byAuthor.publications?.length,'The author menu must not mix books and series');
+    const seriesLink = byAuthor.navigation.find(link=>link.title==='Книги по сериям (2)');
+    assert(seriesLink,'author series navigation');
+    const seriesList = await read(seriesLink.href);
+    const authorSeries = seriesList.navigation.find(link=>link.title==='Серия: Маршрут');
     assert(authorSeries);
     const bySeries = await read(authorSeries.href);
     assert.equal(bySeries.metadata.numberOfItems,105);
@@ -672,7 +833,7 @@ async function verifyCatalogue(binary, root) {
         ['1.fb2','<FictionBook><body><section><p>OPDS fixture</p></section></body></FictionBook>'],
     ]));
     await bundle(web);
-    const opds = {enabled:true,root:'/catalogue',compatibility:'tolino'};
+    const opds = {enabled:true,root:'/catalogue',compatibility:'tolino',pageEntries:true};
     const config = {server:{host:'127.0.0.1',root:'/reader'},opds,librarySources:[{id:'catalogue',inpx}]};
     await fs.writeFile(settings,JSON.stringify(config));
     const data = join(root,'data');
@@ -764,6 +925,8 @@ async function verifyCatalogue(binary, root) {
         } finally { guest.close(); admin.close(); }
     } finally { await server.stop(); }
     console.log('ok standalone OPDS and author/series pages, scope, pagination, progress and guest isolation');
+    // Tolino's link compatibility and the optional page folders are independent.
+    await fs.writeFile(settings,JSON.stringify({...config,opds:{...opds,pageEntries:false}}));
     await verifySharedOpdsShelves(binary,args,data,opds.root);
 
     const release = process.env.INPX_STANDALONE_COMPAT_PACKAGE;
@@ -834,7 +997,12 @@ async function verifySharedOpdsShelves(binary, args, data, root) {
         assert.equal(new Set([plain,page2,page3].flatMap(feed=>feed.publications.map(book=>book.metadata.identifier))).size,105);
         const atom = await (await fetch(server.url+root+'/catalog-shelves?id=routes')).text();
         assert.match(atom,/rel="next"/);
-        assert.equal((atom.match(/<entry>/g) || []).length,51);
+        assert.equal((atom.match(/<entry>/g) || []).length,20);
+        const alReader = await fetch(server.url+root+'/catalog-shelves?id=routes&page=2', {headers:{'user-agent':'AlReaderX/1.33'}});
+        const middle = await alReader.text();
+        assert.match(middle,/rel="previous"/);
+        assert.match(middle,/rel="next"/);
+        assert.equal((middle.match(/<entry>/g) || []).length,20);
         assert.equal((await fetch(server.url+jsonRoot+'/catalog-shelves?id=disabled')).status,404);
 
         const groups = await get(jsonRoot+'/catalog-shelves?id=grouped');
@@ -917,7 +1085,7 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
     const feed = jsonRoot+'?user='+scoped.login;
     const otpFeed = jsonRoot+'?user='+otp.login;
     const byUid = '/reader/book/by-uid?'+new URLSearchParams({uid:new URL(detail,'http://example.invalid').searchParams.get('uid'),format:'raw'});
-    const check = async (server, path, status, options={})=>{
+    const check = async(server, path, status, options={})=>{
         const response = await fetch(server.url+path,options);
         assert.equal(response.status,status,path);
         if (status===401) {
@@ -926,7 +1094,7 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         }
         return response;
     };
-    const privateFeed = async (server, path, id, headers)=>{
+    const privateFeed = async(server, path, id, headers)=>{
         const response = await check(server,path,200,{headers});
         assert.equal(response.headers.get('cache-control'),'private, no-store');
         assert.match(response.headers.get('vary'),/Authorization.*Cookie/i);
@@ -937,9 +1105,11 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         return payload;
     };
 
-    const regular = await start(binary,args);
+    const regular = await start(binary,args,{INPX_OPDS_SIGNED_COVERS:'true'});
     try {
         await check(regular,jsonRoot,200);
+        const anonymous = await (await check(regular,detail,200)).json();
+        assert(!new URL(anonymous.images[0].href,regular.url).searchParams.has('sig'));
         await check(regular,jsonRoot+'?user=missing',404);
         await check(regular,jsonRoot+'?user=blocked-fixture',404);
         await check(regular,feed,401);
@@ -1087,9 +1257,15 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
     } finally { await restricted.stop(); }
 
     await writeSettings({opds:{...settings.opds,user:'shared-reader',password:'shared:fixture'},loginRateLimitMaxAttempts:3});
-    const shared = await start(binary,args);
+    const shared = await start(binary,args,{INPX_OPDS_SIGNED_COVERS:'true'});
     try {
         const sharedHeaders = basic('shared-reader','shared:fixture');
+        const card = await (await check(shared,detail,200,{headers:sharedHeaders})).json();
+        const sharedCover = new URL(card.images[0].href,shared.url);
+        assert(sharedCover.searchParams.has('sig') && !sharedCover.searchParams.has('user'));
+        const lifetime = Number(sharedCover.searchParams.get('exp')) - Math.floor(Date.now()/1000);
+        assert(lifetime > 86340 && lifetime <= 86400);
+        await check(shared,card.images[0].href,200);
         const unpadded = basic('shared-reader','shared:fixture');
         unpadded.authorization = unpadded.authorization.replace(/=+$/,'');
         assert.match((await readJson(config)).opds.password,/^enc:v1:/);
@@ -1160,7 +1336,7 @@ async function verify(binary, root) {
             [doc]:{...legacyProgress,timestamp:123456789,device_id:'before-upgrade'},
         }},
     },books:{}}));
-    const first = await start(binary,args);
+    const first = await start(binary,args,{INPX_RESOURCE_TOTAL:'1'});
     let generation, detail, listId;
     try {
         assert.equal(first.ready.recsLoaded,2);
@@ -1197,6 +1373,8 @@ async function verify(binary, root) {
         assert.match(card.headers.get('content-type'),/^application\/opds-publication\+json/);
         const publication = await card.json();
         assert.equal(publication.metadata.title,'Packaged smoke book');
+        assert(!new URL(publication.images[0].href,first.url).searchParams.has('sig'));
+        await assert.rejects(fs.stat(join(data,'opds-cover-secret')),{code:'ENOENT'});
         await verifySocket(first.url,result.rows[0]._uid);
         listId = await verifyShelves(first.url,result.rows[0]._uid,result.rows[1]._uid);
         await verifyDownloads(first.url,publication,root,archived,loose,result.rows[1]._uid,looseBytes);
@@ -1298,7 +1476,7 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
     const uid = new URL(detail,'http://example.invalid').searchParams.get('uid');
     const env = {INPX_AUTH_MODE:'proxy',INPX_REQUIRE_AUTH:'true',INPX_TRUST_PROXY:'true',
         INPX_PROXY_AUTH_HEADER:'X-Verified-User',INPX_TRUSTED_PROXY_CIDRS:'127.0.0.1/32'};
-    const check = async (server,path,status,options={})=>{
+    const check = async(server,path,status,options={})=>{
         const response = await fetch(server.url+path,options);
         assert.equal(response.status,status,path);
         return response;
@@ -1380,8 +1558,10 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
         } finally { ws.close(); }
     } finally { await gated.stop(); }
 
-    const bound = await start(binary,args,{...env,INPX_REQUIRE_AUTH:'false',INPX_PROXY_BIND_PROFILE:'true',
-        INPX_AUTH_EXEMPT_HEALTH:'true'});
+    const boundEnv = {...env,INPX_REQUIRE_AUTH:'false',INPX_PROXY_BIND_PROFILE:'true',
+        INPX_AUTH_EXEMPT_HEALTH:'true',INPX_OPDS_SIGNED_COVERS:'true',INPX_OPDS_SIGNED_COVERS_TTL_SECONDS:'3600'};
+    let signedCover;
+    const bound = await start(binary,args,boundEnv);
     try {
         await check(bound,'/ready/',200);
         for (const path of ['/reader/','/reader/'+app+'/chunk.js','/catalogue/v2','/reader/kosync/healthcheck','/reader/book/by-uid?uid='+uid])
@@ -1419,7 +1599,34 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
             await check(bound,'/catalogue/v2',403,{headers:{...alice,'X-Verified-User':'blocked'}});
             const reference = new URL(detail,bound.url);
             const book = await (await check(bound,reference.pathname+reference.search,200,{headers:alice})).json();
+            signedCover = book.images[0].href;
+            const image = new URL(signedCover,bound.url);
+            assert.equal(image.pathname,'/reader/cover/by-uid');
+            assert.equal(image.searchParams.get('user'),aliceId);
+            assert.equal(image.searchParams.get('uid'),uid);
+            assert(image.searchParams.has('sig'));
+            const remaining = Number(image.searchParams.get('exp')) - Math.floor(Date.now()/1000);
+            assert(remaining > 3540 && remaining <= 3600);
+            // FBReader uses a separate image client without cookies or proxy credentials.
+            const picture = await check(bound,signedCover,200,{headers:{'User-Agent':'Dalvik/2.1.0'}});
+            assert.equal(picture.headers.get('cache-control'),'private, no-store');
+            assert.equal(picture.headers.get('content-type'),'image/png');
+            assert.deepEqual((await bytes(picture)).subarray(0,4),Buffer.from([137,80,78,71]));
+            await check(bound,image.pathname+'?'+new URLSearchParams({uid,user:aliceId}),401);
+            for (const [key,value] of [['uid','other'],['user','admin'],['user',null],['sig','invalid'],['exp','1'],['sig',null]]) {
+                const altered = new URL(image);
+                if (value===null) altered.searchParams.delete(key);
+                else altered.searchParams.set(key,value);
+                await check(bound,altered.pathname+altered.search,403);
+            }
+            await check(bound,signedCover+'&uid=other',403);
+            await check(bound,signedCover,401,{method:'HEAD'});
+            await check(bound,signedCover,401,{method:'POST'});
+            await check(bound,image.pathname+'/'+image.search,401);
+            await check(bound,'/catalogue/v2/book'+image.search,401);
+            await check(bound,'/reader/book/by-uid'+image.search,401);
             const href = book.links.find(link=>link.type==='application/fb2+xml').href;
+            assert(!new URL(href,bound.url).searchParams.has('sig'));
             const file = await check(bound,href,200,{headers:alice});
             assert.match(await file.text(),/FictionBook/);
             await check(bound,href,401);
@@ -1435,6 +1642,7 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
             const owner = profiles.users.find(profile=>profile.id===aliceId);
             owner.blocked = true;
             await replaceProfiles();
+            await check(bound,signedCover,403);
             assert.equal((await ws.request({action:'get-config'})).error,'Профиль недоступен');
             await check(bound,'/catalogue/v2',403,{headers:alice});
             delete owner.blocked;
@@ -1446,6 +1654,10 @@ async function verifyProxy(binary, args, data, settings, config, detail) {
             await check(bound,'/catalogue/v2',401,{headers:alice});
         } finally { ws.close(); }
     } finally { await bound.stop(); }
+    const restarted = await start(binary,args,boundEnv);
+    try { await check(restarted,signedCover,200); } finally { await restarted.stop(); }
+    const disabled = await start(binary,args,{...boundEnv,INPX_OPDS_SIGNED_COVERS:'false'});
+    try { await check(disabled,signedCover,401); } finally { await disabled.stop(); }
     console.log('ok standalone trusted proxy, HTTPS origin and cookie, SSO profile scope, OPDS, downloads, block and mandatory OTP');
 }
 
@@ -1582,7 +1794,7 @@ async function verifyServiceRoutes(binary, root) {
     const env = {INPX_ABS_ENABLED:'true',INPX_ABS_TOKEN:absToken,INPX_ABS_MAX_RESULTS:'5',
         INPX_ABS_PUBLIC_URL:'https://catalogue.example.invalid/reader/'};
     const args = ['--standalone','--data-dir='+data,'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
-    const check = async (server,path,status,options={})=>{
+    const check = async(server,path,status,options={})=>{
         const response = await fetch(server.url+path,options);
         assert.equal(response.status,status,path);
         return response;
@@ -1595,7 +1807,6 @@ async function verifyServiceRoutes(binary, root) {
         await check(server,metrics,401,{headers:{...proxy,'X-Inpx-Request-Access':'0:http:metrics'}});
         await check(server,metrics,401,{headers:absHeaders});
         await check(server,metrics+'?token='+metricsToken,401,{headers:{Authorization:'Bearer wrong'}});
-        assert.equal((await check(server,metrics+'?token[]='+metricsToken,200)).headers.get('cache-control'),'no-store');
         await check(server,'/reader/',401,{headers:metricsHeaders});
         await check(server,'/catalogue/v2',401,{headers:absHeaders});
         await check(server,abs+'/search?query=Packaged',401,{headers:metricsHeaders});
@@ -1653,6 +1864,14 @@ async function verifyServiceRoutes(binary, root) {
             await bytes(await check(server,link+'/raw',206,{headers:{...get,Range:'bytes=0-4'}}));
             await check(server,link+'/raw',200,{method:'HEAD',headers:get});
             await bytes(await check(server,link+'/raw',200,{headers:get}));
+            // The first successful scrape samples disk sizes for up to 30 s.
+            // Populate both caches first, then verify that downloads still update live.
+            const first = await check(server,metrics+'?token[]='+metricsToken,200);
+            assert.equal(first.headers.get('cache-control'),'no-store');
+            const initial = await first.text();
+            assert.match(initial,/^inpx_web_book_cache_size_bytes [1-9][0-9]*$/m);
+            assert.match(initial,/^inpx_web_cover_cache_files 2$/m);
+            assert.match(initial,/^inpx_web_book_downloads_total\{profile="[a-f0-9]{12}"\} 1$/m);
             await bytes(await check(server,link+'/raw',206,{headers:{...get,Range:'bytes=0-'}}));
             const scrape = await check(server,metrics,200,{headers:metricsHeaders});
             assert.equal(scrape.headers.get('content-type'),'text/plain; version=0.0.4; charset=utf-8');
@@ -1700,7 +1919,7 @@ async function verifyIndexRefresh(binary, root) {
     const archive = join(library,'smoke.inpx');
     const filter = join(root,'filter.json');
     const metadata = ()=>readJson(join(data,'db','catalogue.json'));
-    const cache = join(data,'db','browser-catalogue-v1.cache');
+    const cache = join(data,'db','browser-catalogue-v2.bin');
     async function prepared() {
         const content = await fs.readFile(cache);
         const snapshot = checkedBrowseCache(content);
@@ -1943,13 +2162,15 @@ async function verifyTwoLibraries(binary, root) {
     await bundle(web);
     const args = ['--standalone', '--host=127.0.0.1', '--data-dir=' + join(root, 'data'),
         '--config=' + join(root, 'config.json'), '--web-bundle=' + web, '--admin-password=' + libraries.password];
-    const cache = join(root, 'data', 'db', 'browser-catalogue-v1.cache');
+    const cache = join(root, 'data', 'db', 'browser-catalogue-v2.bin');
+    const legacyCache = join(root, 'data', 'db', 'browser-catalogue-v1.cache');
     for (const phase of ['index', 'restart', 'upgrade', 'repair']) {
         if (phase === 'upgrade') {
-            const saved = JSON.parse((await fs.readFile(cache)).subarray(32).toString('utf8'));
+            const saved = checkedBrowseCache(await fs.readFile(cache));
             delete saved.languages;
             const legacy = Buffer.from(JSON.stringify(saved));
-            await fs.writeFile(cache, Buffer.concat([createHash('sha256').update(legacy).digest(),legacy]));
+            await fs.writeFile(legacyCache, Buffer.concat([createHash('sha256').update(legacy).digest(),legacy]));
+            await fs.unlink(cache);
         }
         if (phase === 'repair') await fs.writeFile(cache, 'partial cache');
         const prior = phase === 'restart' ? await fs.stat(cache) : null;
@@ -1957,7 +2178,8 @@ async function verifyTwoLibraries(binary, root) {
         try {
             const saved = await fs.stat(cache);
             assert(saved.size > 32, 'Default pages and directories are ready before the first request');
-            const prepared = JSON.parse((await fs.readFile(cache)).subarray(32).toString('utf8'));
+            const prepared = checkedBrowseCache(await fs.readFile(cache));
+            if (phase === 'upgrade') await assert.rejects(fs.stat(legacyCache), {code:'ENOENT'});
             assert(prepared.languages.exact.en, 'A legacy cache is refreshed with language orders');
             if (prior) assert.equal(saved.mtimeMs, prior.mtimeMs, 'Restart reuses the prepared catalogue');
             await libraries.verify(server.url, state, phase === 'index');
@@ -1969,7 +2191,7 @@ async function verifyTwoLibraries(binary, root) {
 
 async function verifyLanguageCatalogue(binary, root) {
     const library = join(root,'library'), config = join(root,'config.json'), web = join(root,'web.json');
-    const data = join(root,'data'), cache = join(data,'db','browser-catalogue-v1.cache');
+    const data = join(root,'data'), cache = join(data,'db','browser-catalogue-v2.bin');
     await createFixture(library);
     await bundle(web);
     const archive = join(library,'smoke.inpx');
@@ -2035,14 +2257,16 @@ async function verifyLanguageCatalogue(binary, root) {
         } finally {client.close();}
     } finally {await server.stop();}
 
-    const serializedCache = snapshot=>{
-        const payload = Buffer.from(JSON.stringify(snapshot));
-        return Buffer.concat([createHash('sha256').update(payload).digest(),payload]);
+    const valid = await fs.readFile(cache);
+    const modified = offset => {
+        const copy = Buffer.from(valid);
+        copy[offset] ^= 1;
+        return copy;
     };
-    for (const replacement of [null,Buffer.from('truncated cache'),
-        serializedCache({...prepared,generation:'obsolete-generation'}),
-        serializedCache({...prepared,facet_order:undefined}),
-    ]) {
+    // A valid checksum with a different generation must also trigger a rebuild.
+    const stale = modified(80);
+    createHash('sha256').update(stale.subarray(76, Number(stale.readBigUInt64LE(68)))).digest().copy(stale, 4);
+    for (const replacement of [null, Buffer.from('truncated cache'), stale, modified(4), modified(36)]) {
         if (replacement === null) await fs.unlink(cache);
         else await fs.writeFile(cache,replacement);
         const restarted = await start(binary,args);
@@ -2290,10 +2514,15 @@ async function verifySeriesZip(binary, root) {
     const inpx = join(root,'books.inpx');
     await fs.writeFile(inpx,await zip([['collection.info','Series'],['version.info','20260101'],['books.inp',rows.join('\n')+'\n']]));
     const config = join(root,'config.json'), web = join(root,'web.json');
-    await fs.writeFile(config,JSON.stringify({server:{host:'127.0.0.1',root:'/reader'},librarySources:[{id:'main',inpx}]}));
+    const tempDir = join(root,'Временные файлы'), override = join(root,'Разовый путь');
+    await fs.writeFile(config,JSON.stringify({tempDir,server:{host:'127.0.0.1',root:'/reader'},librarySources:[{id:'main',inpx}]}));
     await bundle(web);
     const password = 'series-zip-fixture';
-    const server = await start(binary,['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password='+password]);
+    const args = ['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password='+password];
+    await fs.mkdir(override);
+    const marker = join(override,'batch-foreign.zip');
+    await fs.writeFile(marker,'keep');
+    const server = await start(binary,[...args,'--temp-dir',override]);
     try {
         const cookie = await browserCookie(server.url);
         const ws = await wsClient(server.url,cookie);
@@ -2308,6 +2537,10 @@ async function verifySeriesZip(binary, root) {
             const progress = [];
             const result = await ws.request(prepare, update=>progress.push(update));
             assert.equal(result.count,201,result.error);
+            assert.equal((await readJson(config)).tempDir, tempDir, 'CLI setting must not persist');
+            assert.equal(await fs.readFile(marker,'utf8'),'keep');
+            assert((await fs.readdir(override)).some(name=>name.startsWith('.batch-')));
+            await assert.rejects(fs.stat(tempDir), {code:'ENOENT'});
             assert.deepEqual(progress[0],{done:0,total:201});
             assert.deepEqual(progress.at(-1),{done:201,total:201});
             assert(progress.every((step,i)=>step.total===201 && (!i || step.done>progress[i-1].done)));
@@ -2324,7 +2557,13 @@ async function verifySeriesZip(binary, root) {
             } finally {await archive.close();}
         } finally {ws.close();}
     } finally {await server.stop();}
-    console.log('ok whole-series ZIP with per-request progress and live resource profile limits');
+    const saved = await start(binary,args);
+    try { assert((await fs.stat(tempDir)).isDirectory()); } finally { await saved.stop(); }
+    const invalid = spawnSync(binary,[...args,'--temp-dir='+marker],{env:environment(),encoding:'utf8',timeout:12000,windowsHide:true});
+    assert.notEqual(invalid.status,0);
+    assert.match(invalid.stderr,/tempDir/);
+    assert.equal(await fs.readFile(marker,'utf8'),'keep');
+    console.log('ok whole-series ZIP, live limits, temporary directory override and restart');
 }
 
 async function verifyMobileEvents(binary, root) {
@@ -2406,10 +2645,38 @@ async function verifyCacheSettings(binary, root) {
     const library = join(root,'library'), data = join(root,'data'), web = join(root,'web.json');
     await createFixture(library);
     await bundle(web);
-    const server = await start(binary,['--standalone','--host=127.0.0.1','--data-dir='+data,
-        '--lib-dir='+library,'--web-bundle='+web,'--admin-password='+test.password], test.env);
+    const args = ['--standalone','--host=127.0.0.1','--data-dir='+data,
+        '--config='+join(root,'config.json'),'--lib-dir='+library,'--web-bundle='+web,'--admin-password='+test.password];
+    const server = await start(binary,args,test.env);
     try { await test.verify(server.url, data); }
     finally { await server.stop(); }
+    const restarted = await start(binary,args,{...test.env, INPX_READER_CACHE_MIB:''});
+    try {
+        const {connect, signIn} = require('./rust-events-tests');
+        const client = await connect(restarted.url);
+        try {
+            const identity = await signIn(client, 'admin', test.password);
+            const view = await client.send('get-admin-dashboard',identity);
+            assert.equal(view.readerCache.limitMiB, 1, 'reader cache limit must survive restart');
+            assert.equal(view.readerCache.locked, false);
+            assert.equal(view.readerCache.hits, 0);
+        } finally { client.close(); }
+    } finally { await restarted.stop(); }
+    const disabled = await start(binary,args,{...test.env, INPX_READER_CACHE_MIB:'0'});
+    try {
+        const {connect, signIn} = require('./rust-events-tests');
+        const client = await connect(disabled.url);
+        try {
+            const identity = await signIn(client, 'admin', test.password);
+            const view = await client.send('get-admin-dashboard',identity);
+            assert.equal(view.readerCache.limitMiB, 0);
+            assert.equal(view.readerCache.locked, true);
+            const {adminRuntime} = await client.send('get-config',identity);
+            assert.equal(adminRuntime.locked.readerCacheMiB, 'INPX_READER_CACHE_MIB');
+            assert.equal(adminRuntime.settings.readerCacheMiB, 0);
+            assert((await client.send('update-admin-cache',{...identity,cache:{readerCacheMiB:128}})).error);
+        } finally { client.close(); }
+    } finally { await disabled.stop(); }
     console.log('ok cache environment defaults, file rotation and live Prometheus limits');
 }
 
@@ -2625,7 +2892,7 @@ async function verifyTelegramApi(binary, root) {
     await bundle(web);
 
     const calls = [];
-    const relay = createServer(async (req,res) => {
+    const relay = createServer(async(req,res) => {
         let length = 0;
         for await (const chunk of req) length += chunk.length;
         calls.push({url:req.url,type:req.headers['content-type'],length});
@@ -2708,6 +2975,13 @@ async function verifyRuntimeSettings(binary, root) {
             const search = () => guest.send('search', {from:'title', query:{title:'', del:'0'}});
             assert.equal(guest.config.adminAccess, undefined);
             assert.equal(guest.config.adminRuntime, undefined);
+            assert(guest.config.clientApi.features.includes('appConnection'));
+            const hints = await guest.send('get-app-connection');
+            assert.deepEqual(hints.addresses, []);
+            assert.equal(hints.loopbackOnly, true);
+            assert.equal(hints.url, null);
+            assert.equal(hints.opdsRoot, '/opds');
+            assert((await guest.send('update-admin-runtime', {settings:{appConnectionUrl:'https://books.example/'}})).error);
             assert((await search()).totalFound > 0);
             assert.match((await guest.send('update-admin-access', {access:{allowAnonymousAccess:false}})).error, /need_profile_login|администратора/);
             assert.match((await update({trustedProxyCidrs:['192.0.2.1/64']})).error, /IPv4\/IPv6/);
@@ -2720,16 +2994,30 @@ async function verifyRuntimeSettings(binary, root) {
             await waitFor(()=>guest.events, events=>events.some(event=>event.kind==='access-policy'), 'Open WebSocket did not receive the policy change');
             assert.equal((await search()).error, 'need_profile_login');
             assert.equal((await guest.send('get-config')).profileLoginRequired, true);
+            assert.equal((await guest.send('get-app-connection')).error, 'need_profile_login');
             assert.equal((await update({allowAnonymousAccess:true})).access.allowAnonymousAccess, true);
             assert((await search()).totalFound > 0);
             const invalid = await admin.send('update-admin-runtime', {...identity, settings:{jxlDecoder:'djxl'}});
             assert.match(invalid.error, /INPX_JXL_DECODER/);
+            const save = settings => admin.send('update-admin-runtime', {...identity, settings});
+            for (const appConnectionUrl of ['http://127.0.0.1','http://u:p@books.example','https://books.example/?token=x'])
+                assert((await save({appConnectionUrl})).error);
+            const appConnectionUrl = 'https://books.example:8443/library/';
+            assert.equal((await save({appConnectionUrl})).runtime.settings.appConnectionUrl, appConnectionUrl);
+            assert.equal((await guest.send('get-app-connection')).url, appConnectionUrl);
+            assert.equal((await readJson(join(data,'config.json'))).appConnectionUrl, appConnectionUrl);
+            assert.equal((await save({appConnectionUrl:''})).runtime.settings.appConnectionUrl, '');
+            assert.equal((await guest.send('get-app-connection')).url, null);
+            assert.equal((await save({lowMemoryMode:true})).runtime.settings.coverMemoryMb, 8);
+            assert.equal((await save({lowMemoryMode:false})).runtime.settings.coverMemoryMb, 64);
+            assert.equal((await save({lowMemoryMode:null})).runtime.settings.coverMemoryMb, 64);
             const changed = await admin.send('update-admin-runtime', {...identity, settings:{
                 inpxCheckInterval:0, isbnMaxBookBytes:4194304, coverMemoryMb:0, conversionEnabled:false,
                 resourceImages:2, ttsModel:'fixture-model', ttsApiKey:'fixture-speech-key',
             }});
             assert.equal(changed.error, undefined);
             assert.equal(changed.runtime.limits.images, 2);
+            assert.equal(changed.runtime.settings.coverMemoryMb, 0);
             assert.equal(changed.runtime.settings.ttsApiKey, '__KEEP__');
             assert.deepEqual((await guest.send('get-config')).conversionFormats, []);
             const disk = await readJson(join(data, 'config.json'));
@@ -2737,7 +3025,6 @@ async function verifyRuntimeSettings(binary, root) {
             assert.equal(disk.ttsModel, 'fixture-model');
             assert.notEqual(disk.ttsApiKey, 'fixture-speech-key');
 
-            const save = settings => admin.send('update-admin-runtime', {...identity, settings});
             const opds = settings => admin.send('update-admin-opds', {...identity, opds:settings});
             assert((await opds({feedsFile:'missing.json'})).error);
             await fs.writeFile(join(data, 'collections.json'), JSON.stringify({version:1, shelves:[]}));
@@ -2759,7 +3046,7 @@ async function verifyRuntimeSettings(binary, root) {
             assert.equal(services.runtime.settings.metricsToken, '__KEEP__');
             assert.equal(services.runtime.settings.absToken, '__KEEP__');
             assert.match((await opds({root:'/observe'})).error, /маршрутом метрик/);
-            const status = async (route, token) => {
+            const status = async(route, token) => {
                 const response = await fetch(server.url+route, {headers:{Authorization:'Bearer '+token}});
                 await response.body.cancel();
                 return response.status;
@@ -2784,10 +3071,25 @@ async function verifyRuntimeSettings(binary, root) {
             assert.match((await save({uiDefaults:{limit:0}})).error, /uiDefaults/);
 
             const logFile = join(data, 'log', 'inpx-web.log');
+            const waitForLogMatch = async(pattern, timeoutMs = 3000) => {
+                const deadline = Date.now() + timeoutMs;
+                let content = '';
+                while (Date.now() < deadline) {
+                    try {
+                        content = await fs.readFile(logFile, 'utf8');
+                    } catch (error) {
+                        if (error.code !== 'ENOENT') throw error;
+                    }
+                    if (pattern.test(content)) return content;
+                    await new Promise(r => setTimeout(r, 50));
+                }
+                assert.match(content, pattern);
+                return content;
+            };
             const logging = await save({logLevel:'info', logToFile:true});
             assert.equal(logging.runtime.logging.effectiveLevel, 'info');
             assert.equal(logging.runtime.logging.fileActive, true);
-            assert.match(await fs.readFile(logFile, 'utf8'), /INFO \[inpx::settings\].*logToFile/);
+            await waitForLogMatch(/INFO \[inpx::settings\].*logToFile/);
             await fs.truncate(logFile, 8 * 1024 * 1024);
             const debugging = await admin.send('update-admin-runtime', {...identity, settings:{}, debugLogging:true});
             assert.equal(debugging.runtime.logging.effectiveLevel, 'debug');
@@ -2801,7 +3103,7 @@ async function verifyRuntimeSettings(binary, root) {
                 headers:{origin:server.url.replace('127.0.0.1','localhost')},
             });
             assert.match((await once(rejectedWs,'error'))[0].message, /403/);
-            assert.match(await fs.readFile(logFile, 'utf8'), /WARN \[inpx::proxy\] foreign-origin/);
+            await waitForLogMatch(/WARN \[inpx::proxy\] foreign-origin/);
 
             const larger = {padding:'x'.repeat(1024*1024)};
             const limits = await save({wsMessageLimitMb:2,importLimitMb:4,backupUploadLimitMb:8,backupExpandedLimitMb:16});
@@ -2815,6 +3117,17 @@ async function verifyRuntimeSettings(binary, root) {
             } finally {reconnected.close();}
 
             const filter = join(data,'test-filter.json');
+            const memory = async() => (await admin.send('get-admin-performance',identity)).indexMemory;
+            assert.equal((await memory()).selected,null);
+            assert.match((await save({lowMemoryMode:'false'})).error,/lowMemoryMode/);
+            assert((await admin.send('set-admin-resource-profile',{...identity,profile:'economy'})).success);
+            assert.deepEqual(await memory(), {active:false,byProfile:true,selected:null,next:true,locked:false});
+            await save({lowMemoryMode:false});
+            assert.equal((await memory()).next,false);
+            assert.equal((await save({lowMemoryMode:null})).runtime.settings.coverMemoryMb, 0);
+            assert.equal((await memory()).next,true);
+            assert((await admin.send('set-admin-resource-profile',{...identity,profile:'balanced'})).success);
+            assert.equal((await memory()).next,false);
             await fs.writeFile(filter, '{');
             assert.match((await save({inpxFilterFile:filter})).error, /Фильтр INPX/);
             await fs.writeFile(filter, JSON.stringify({includeAuthors:['Несуществующий автор для теста']}));
@@ -2827,10 +3140,12 @@ async function verifyRuntimeSettings(binary, root) {
                 config => config.adminRuntime?.indexOptions?.filter === filter
                     && config.adminRuntime.indexOptions.lowMemory && !config.adminRuntime.indexOptions.pending,
                 'The new index options did not become active');
+            assert.deepEqual(await memory(), {active:true,byProfile:false,selected:true,next:true,locked:false});
             assert.equal((await search()).totalFound, 0);
+            assert.equal((await save({appConnectionUrl})).runtime.settings.appConnectionUrl, appConnectionUrl);
         } finally { guest.close(); admin.close(); }
     } finally { await server.stop(); }
-    const lockedLog = await start(binary, [...args,'--log-level=error'], {INPX_LOG_LEVEL:'warn',INPX_WS_MESSAGE_LIMIT_MB:'3'});
+    const lockedLog = await start(binary, [...args,'--log-level=error'], {INPX_LOG_LEVEL:'warn',INPX_WS_MESSAGE_LIMIT_MB:'3',INPX_LOW_MEMORY_MODE:'false',INPX_APP_CONNECTION_URL:'https://proxy.example/inpx/'});
     try {
         const admin = await connect(lockedLog.url);
         try {
@@ -2839,6 +3154,12 @@ async function verifyRuntimeSettings(binary, root) {
             assert.equal(config.adminRuntime.logging.effectiveLevel,'error');
             assert.equal(config.adminRuntime.locked.logLevel,'--log-level');
             assert.equal(config.adminRuntime.settings.wsMessageLimitMb,3);
+            assert.equal(config.adminRuntime.locked.appConnectionUrl,'INPX_APP_CONNECTION_URL');
+            assert.equal((await admin.send('get-app-connection',identity)).url,'https://proxy.example/inpx/');
+            assert.match((await admin.send('update-admin-runtime',{...identity, settings:{appConnectionUrl:''}})).error,/INPX_APP_CONNECTION_URL/);
+            const memory = (await admin.send('get-admin-performance',identity)).indexMemory;
+            assert.deepEqual(memory, {active:false,byProfile:false,selected:true,next:false,locked:true});
+            assert.match((await admin.send('update-admin-runtime',{...identity,settings:{lowMemoryMode:true}})).error,/INPX_LOW_MEMORY_MODE/);
             assert.match((await admin.send('update-admin-runtime',{...identity,settings:{},debugLogging:true})).error,/--log-level/);
         } finally {admin.close();}
     } finally { await lockedLog.stop(); }
@@ -2854,6 +3175,7 @@ async function verifyRuntimeSettings(binary, root) {
             assert.equal(adminRuntime.settings.logToFile,true);
             assert.equal(adminRuntime.logging.fileActive,false);
             assert.equal(adminRuntime.logging.effectiveLevel,'info');
+            assert.equal((await admin.send('get-app-connection',identity)).url,'https://books.example:8443/library/');
         } finally {admin.close();}
     } finally {await consoleOnly.stop();}
     console.log('ok live guest access on the same WebSocket, environment overrides and runtime settings persistence');
@@ -2870,6 +3192,27 @@ async function verifyResourceProfiles(binary, root) {
     const configFile = join(data,'config.json');
     const args = ['--standalone','--host=127.0.0.1','--data-dir='+data,'--config='+configFile,'--lib-dir='+library,
         '--web-bundle='+web,'--admin-password='+probe.password];
+    // A fresh data directory remembers the launch fallback, not an explicit
+    // profile that would shadow later INPX_RESOURCE_PROFILE overrides.
+    for (const [env,expected] of [
+        [{},'auto'],
+        [{INPX_RESOURCE_PROFILE:'performance'},'performance'],
+        [{INPX_RESOURCE_PROFILE:''},'auto'],
+    ]) {
+        const server = await start(binary,args,env);
+        try {
+            const client = await connect(server.url);
+            try {
+                const identity = await signIn(client,'admin',probe.password);
+                const {settings} = await client.send('get-admin-performance',identity);
+                assert.equal(settings.requested,expected);
+                assert.equal(settings.selected,expected==='auto' ? settings.automatic : expected);
+                assert.equal(settings.storedProfile,null);
+                assert.equal((await readJson(configFile)).resourceProfileDefault,'auto');
+            } finally {client.close();}
+        } finally {await server.stop();}
+    }
+    console.log('ok fresh automatic profile, environment precedence and restart');
     for (const [saved, overrides, expected] of [
         [2, {}, null],
         [1, {}, 1],
@@ -2891,7 +3234,7 @@ async function verifyResourceProfiles(binary, root) {
             } finally {client.close();}
         } finally {await server.stop();}
     }
-    const threadStatus = async (client,identity)=>(await client.send('get-background-tasks',identity)).isbnIndex;
+    const threadStatus = async(client,identity)=>(await client.send('get-background-tasks',identity)).isbnIndex;
     for (const restart of [false,true]) {
         const server = await start(binary,args,{INPX_RESOURCE_BACKGROUND:'2'});
         try {
@@ -2917,7 +3260,7 @@ async function verifyResourceProfiles(binary, root) {
     console.log('ok migrated and explicit concurrency limits for the unlimited profile');
     if (process.platform === 'win32') return;
     for (const [profile, total, expected] of [
-        ['economy',6,1],['economy',null,1],['performance',6,3],['performance',1,1],[null,null,null],['unlimited',null,null],[null,2,2],
+        ['economy',6,2],['economy',null,2],['performance',6,6],['performance',1,1],[null,null,null],['unlimited',null,null],[null,2,2],
     ]) {
         const dir = join(root,profile+'-'+total);
         await probe.fixture(dir);
@@ -3002,7 +3345,7 @@ async function verifyReaderTransfer(binary, root) {
     assert.equal(legacyProgress.revision,2);
     const args = ['--standalone','--data-dir='+data,'--config='+config,'--web-bundle='+web,'--admin-password=reader-transfer-admin'];
     let server = await start(binary,args);
-    const open = async () => {
+    const open = async() => {
         const cookie = await browserCookie(server.url), socket = await wsClient(server.url,cookie);
         const {csrfToken} = await socket.request({action:'get-config'});
         return {cookie,socket,csrfToken,send:(action,fields={})=>socket.request({action,csrfToken,userId:'default',...fields})};
@@ -3040,11 +3383,14 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal(previous.preferences.pagePaddingBottom,22);
             assert.equal(previous.preferences.textShadow,false);
             assert.equal(previous.bookmarks[0].note,'Заметка из RC15');
+            const otherFormatUid = await requireBook('Другой формат');
             const search = await send('search-reader-replacement',{author:'Тестов Иван'});
             assert(search.found.some(book=>book._uid===uid),search.error);
-            assert(search.found.every(book=>book.ext==='fb2'));
+            assert(search.found.every(book=>book.ext==='fb2' || book.ext==='epub'));
+            const fb2Only = await send('search-reader-replacement',{author:'Тестов Иван',ext:'fb2'});
+            assert(fb2Only.found.every(book=>book.ext==='fb2'));
             const relink = {bookUid:old,replacementBookUid:uid,baseRevision:previous.progress.revision};
-            assert.match((await send('relink-reader-book',{...relink,replacementBookUid:epubUid})).error,/FB2/);
+            assert.match((await send('relink-reader-book',{...relink,replacementBookUid:otherFormatUid})).error,/FB2/);
             assert.match((await send('relink-reader-book',{...relink,baseRevision:99})).error,/Прогресс изменился/);
             assert.equal((await send('relink-reader-book',{...relink,csrfToken:''})).error,'bad_csrf_token');
             const moved = await send('relink-reader-book',relink);
@@ -3056,18 +3402,51 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal((await send('get-reader-state',{bookUid:uid})).bookmarks[0].sectionId,'');
             assert.equal((await send('update-reader-progress',{bookUid:old,progress:{percent:0.9,baseRevision:0}})).progress.conflict,true);
             assert.match((await send('relink-reader-book',{...relink,bookUid:uid})).error,/Исходная книга доступна/);
+            // Verify relinking to EPUB succeeds and preserves metadata snapshot on unavailable books.
+            const epubSeed = await send('update-reader-progress',{bookUid:'missing-epub-seed',progress:{percent:0.25,bookTitle:'Пропавшая EPUB',bookAuthor:'Автор EPUB',bookExt:'epub',baseRevision:0}});
+            assert.equal(epubSeed.progress.bookTitle,'Пропавшая EPUB');
+            const epubRelink = await send('relink-reader-book',{bookUid:'missing-epub-seed',replacementBookUid:epubUid,baseRevision:epubSeed.progress.revision});
+            assert.equal(epubRelink.bookUid,epubUid,epubRelink.error);
+            assert.equal(epubRelink.progress.percent,0.25);
+            assert.equal(epubRelink.progress.bookExt,'epub');
 
             const largeImage = Buffer.concat([png,Buffer.alloc(1024*1024)]);
             const preferences = (await send('update-reader-preferences',{preferences:{
-                theme:' Sepia ',fontSize:100,pagePaddingTop:5,backgroundImage:'data:image/png;base64,'+largeImage.toString('base64'),
+                theme:' Sepia ',fontSize:100,pagePaddingTop:5,textAlign:'left',hyphens:true,letterSpacing:0.05,paragraphIndent:1.5,paragraphSpacing:0,
+                backgroundImage:'data:image/png;base64,'+largeImage.toString('base64'),
                 regularProfile:{pageOuterGap:32},einkProfile:{fontSize:24,backgroundImage:image},
             }})).preferences;
             assert.equal(preferences?.theme,'sepia');
             assert.equal(preferences.fontSize,30);
+            assert.equal(preferences.textAlign,'left');
+            assert.equal(preferences.hyphens,true);
+            assert.equal(preferences.letterSpacing,0.05);
+            assert.equal(preferences.paragraphIndent,1.5);
+            assert.equal(preferences.paragraphSpacing,0);
             assert.equal(preferences.pagePaddingBottom,22);
             assert.equal(preferences.regularProfile.pageOuterGap,32);
             assert.equal(preferences.regularProfile.pageOuterGapBottom,28);
             assert.equal(preferences.einkProfile.fontSize,24);
+
+            // Verify Reader 2.0 colored highlight creation, update-reader-bookmark, and deletion in Rust standalone.
+            const addedHighlight = await send('add-reader-bookmark',{bookUid:uid,bookmark:{
+                title:'Глава 1',excerpt:'Цветная цитата',note:'Начальная заметка',color:'green',textOffset:120,length:14,percent:0.35,sectionId:'s1',
+            }});
+            const highlight = (addedHighlight.bookmarks || []).find(item=>item.excerpt==='Цветная цитата');
+            assert(highlight,addedHighlight.error);
+            assert.equal(highlight.color,'green');
+            assert.equal(highlight.textOffset,120);
+            assert.equal(highlight.length,14);
+            const editedHighlight = await send('update-reader-bookmark',{bookUid:uid,bookmarkId:highlight.id,bookmark:{
+                color:'purple',note:'Обновлённая заметка',
+            }});
+            const updatedHighlight = (editedHighlight.bookmarks || []).find(item=>item.id===highlight.id);
+            assert(updatedHighlight,editedHighlight.error);
+            assert.equal(updatedHighlight.color,'purple');
+            assert.equal(updatedHighlight.note,'Обновлённая заметка');
+            assert.equal(updatedHighlight.excerpt,'Цветная цитата');
+            const deletedHighlight = await send('delete-reader-bookmark',{bookUid:uid,bookmarkId:highlight.id});
+            assert(!(deletedHighlight.bookmarks || []).some(item=>item.id===highlight.id));
             imageLink = preferences.backgroundImage;
             assert.match(imageLink,/^\/reader\/reader-background\/default\/[a-f0-9]{64}\.png$/);
             const picture = await fetch(server.url+imageLink,{headers:{cookie}});
@@ -3091,6 +3470,8 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal(result.user.audioProgress['audio:fixture'].time,42);
             assert.equal(result.user.readerPreferences.einkProfile.backgroundImage,image);
             assert.equal(result.user.readerPreferences.backgroundImage,'data:image/png;base64,'+largeImage.toString('base64'));
+            assert(!Object.hasOwn(result.user.readerBookmarks,old));
+            assert.deepEqual(result.user.readerBookmarks[uid].map(mark=>mark.note),['Заметка из RC15']);
             assert(!Object.hasOwn(result.user,'passwordHash'));
             const shelf = result.lists.find(row=>row.name==='Полка RC15');
             assert.equal(shelf.visibility,'private');
@@ -3104,8 +3485,8 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal(denied.error,'need_profile_login');
             const restored = await admin('import-reading-lists',{data:exported});
             assert.equal(restored.importedLists,2,restored.error);
-            assert.equal(restored.importedProgress,2);
-            assert.equal(restored.importedBookmarks,2);
+            assert.equal(restored.importedProgress,4);
+            assert.equal(restored.importedBookmarks,1);
             const repeated = await admin('import-reading-lists',{data:exported});
             assert.equal(repeated.importedLists,0,repeated.error);
             assert.equal(repeated.importedBooks,0);
@@ -3113,8 +3494,11 @@ async function verifyReaderTransfer(binary, root) {
             const roundTrip = await admin('export-reading-lists');
             assert.equal(roundTrip.user.opdsEnabled,false);
             assert.equal(roundTrip.user.readerPreferences.backgroundImage,result.user.readerPreferences.backgroundImage);
+            assert.deepEqual(roundTrip.user.readerBookmarks,result.user.readerBookmarks);
             assert.deepEqual(roundTrip.user.overviewShelfNames,result.user.overviewShelfNames);
             assert.equal(roundTrip.user.readerProgress[uid].revision,2);
+            assert.equal(roundTrip.user.readerProgress['missing-epub-seed'].bookTitle,'Пропавшая EPUB');
+            assert.equal(roundTrip.user.readerProgress[epubUid].bookExt,'epub');
             assert.equal((await fetch(server.url+imageLink,{headers:{cookie,'x-inpx-profile-token':login.profileAccessToken}})).status,403);
             const failed = await admin('import-reading-lists',{data:{lists:[{name:'Новая'},{name:''}]}});
             assert.match(failed.error,/Название списка/);
@@ -3141,7 +3525,7 @@ async function verifyReaderTransfer(binary, root) {
             assert.equal((await forget(hidden.progress.revision)).success,true);
             assert((await admin('get-reader-state',{bookUid:old})).bookmarks.some(mark=>mark.title==='Другая книга'));
             const clear = await admin('clear-reader-progress');
-            assert.equal(clear.count,1,clear.error);
+            assert.equal(clear.count,3,clear.error);
             assert.equal(clear.generation,1);
             const reset = await admin('update-reader-progress',{bookUid:old,progress:{baseRevision:0,generation:0,percent:0.75,updatedAt:oldTime}});
             assert.equal(reset.progress.reset,true);
@@ -3618,7 +4002,7 @@ async function verifyOpenAiSpeech(binary, root) {
     };
     const server = await start(binary,args,env);
     let ws;
-    const waitStatus = async (send, jobId, predicate, label) => {
+    const waitStatus = async(send, jobId, predicate, label) => {
         const deadline = Date.now() + 15000;
         while (Date.now() < deadline) {
             const status = await send('get-reader-audio-status',{jobId});
@@ -3783,7 +4167,7 @@ async function verifyAdminBackupHttpUpload(binary, root) {
         admin = await connect(server.url, '/reader');
         assert(admin.config.clientApi.features.includes('adminBackupHttpUpload'));
         const identity = await signIn(admin, 'admin', password);
-        const send = async (action, fields) => {
+        const send = async(action, fields) => {
             const result = await admin.send(action, {...identity,...fields});
             assert(!result.error, result.error);
             return result;
@@ -3793,7 +4177,7 @@ async function verifyAdminBackupHttpUpload(binary, root) {
             'x-inpx-csrf-token':admin.config.csrfToken,
             'x-inpx-profile-token':identity.profileAccessToken,
         };
-        const makeBackup = async () => {
+        const makeBackup = async() => {
             const {link} = await send('create-admin-backup');
             const response = await fetch(server.url+link, {headers:{cookie:admin.cookie}});
             assert.equal(response.status, 200);
@@ -3812,7 +4196,7 @@ async function verifyAdminBackupHttpUpload(binary, root) {
         const encrypted = await makeBackup();
         assert(encrypted.length > 13*1024*1024);
         const base = server.url+'/reader/admin-backups/';
-        const upload = async (operation, archive, headers, fields = {}, streamed = false) => {
+        const upload = async(operation, archive, headers, fields = {}, streamed = false) => {
             const form = new FormData();
             for (const [name,value] of Object.entries(fields)) form.append(name,value);
             form.append('file', new Blob([archive]), 'backup.zip');
@@ -3978,6 +4362,7 @@ async function verifyReaderBookHttp(binary, root) {
         const endpoint = `${protectedServer.url}/reader/reader-book?uid=${encodeURIComponent(uid)}`;
         const noAccess = await rawGet(endpoint, {'accept-encoding': 'identity'});
         assert.equal(noAccess.status, 401);
+        assert.equal((await rawGet(endpoint + '&image=0&version=test', {})).status, 401);
         assert.equal(JSON.parse(noAccess.body.toString('utf8')).error, 'need_access_token');
 
         const cookie = await browserCookie(protectedServer.url);
@@ -4031,7 +4416,7 @@ async function verifyProfileGenreFilters(binary, root) {
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
     const makeFb2 = title =>
         '<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">'
-        + `<description><title-info><book-title>${title}</book-title><coverpage><image l:href="#cover"/></coverpage><lang>ru</lang></title-info></description>`
+        + `<description><title-info><book-title>${title}</book-title><annotation><p>Описание книги «${title}»</p></annotation><coverpage><image l:href="#cover"/></coverpage><lang>ru</lang></title-info></description>`
         + `<body><section><p>Текст книги ${title}</p></section></body><binary id="cover" content-type="image/png">${png}</binary></FictionBook>`;
     const books = [
         {id: '1', author: 'Сказочник,Иван:', genre: 'child_tale:', title: 'Книга сказок', body: makeFb2('Книга сказок')},
@@ -4040,7 +4425,7 @@ async function verifyProfileGenreFilters(binary, root) {
     ];
     const rows = books.map(book => [
         book.author, book.genre, book.title, '', '0', book.id, String(Buffer.byteLength(book.body)),
-        book.id, '0', 'fb2', '2026-10-10', 'ru', '0', '',
+        book.id, '0', 'fb2', '2026-10-10', 'ru', book.id === '1' ? '4' : '5', '',
     ].join('\x04')).join('\n') + '\n';
     await fs.writeFile(join(library, 'genres.inpx'), await zip([
         ['collection.info', 'Жанровый фильтр\n'],
@@ -4171,12 +4556,58 @@ async function verifyProfileGenreFilters(binary, root) {
         const kidHttpHeaders = {cookie: kidClient.cookie, 'x-inpx-profile-token': kidLogin.profileAccessToken};
         assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
         assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
+        assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(eroticaUid)}&image=0&version=test`, {headers: kidHttpHeaders})).status, 403);
         assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
         assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
         assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
         assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
 
         const kidOpdsAuth = {authorization: 'Basic ' + Buffer.from('kid:kid-password-1').toString('base64')};
+        const readerHeaders = {...kidOpdsAuth, 'user-agent': 'AlReaderX'};
+        const term = 'НИГА';
+        const webPage = await kidClient.send('bookSearch', {query: {title: '*' + term, del: '0'}, ...kidAuth});
+        assert.deepEqual(webPage.found.map(book => book._uid), [childUid]);
+        const searchPathAtom = '/opds/search?' + new URLSearchParams({type: 'title', term, user: 'kid'});
+        const readAtom = async path => {
+            const response = await fetch(server.url + path, {headers: readerHeaders});
+            assert.equal(response.status, 200);
+            const xml = new (require('../server/core/xml/XmlParser'))();
+            xml.fromString(await response.text());
+            return xml;
+        };
+        const invalidTimeout = await adminClient.send('update-admin-opds', {...adminAuth, opds: {listAnnotationsTimeoutMs: 30001}});
+        assert.ok(invalidTimeout.error);
+        const enable = await adminClient.send('update-admin-opds', {...adminAuth, opds: {signedCovers: true, signedCoversTtlSeconds: 1800}});
+        assert.equal(enable.opds?.signedCovers, true, enable.error);
+        assert.equal(enable.opds.signedCoversTtlSeconds, 1800);
+        for (const listAnnotations of [false, true]) {
+            const opds = listAnnotations ? {listAnnotations} : {listAnnotations, listAnnotationsTimeoutMs: 1250};
+            opds.pageEntries = !listAnnotations;
+            const saved = await adminClient.send('update-admin-opds', {...adminAuth, opds});
+            assert.equal(saved.opds?.pageEntries, opds.pageEntries, saved.error);
+            assert.equal(saved.opds?.listAnnotations, listAnnotations, saved.error);
+            assert.equal(saved.opds.listAnnotationsTimeoutMs, 1250);
+            const stored = (await readJson(config)).opds;
+            assert.equal(stored.pageEntries, opds.pageEntries);
+            assert.equal(stored.listAnnotations, listAnnotations);
+            assert.equal(stored.listAnnotationsTimeoutMs, 1250);
+            const feed = await readAtom(searchPathAtom);
+            const pictures = feed.$$array('feed/entry').flatMap(entry => entry.$$array('/link'))
+                .map(link => link.attrs()).filter(link => link.rel?.startsWith('http://opds-spec.org/image'));
+            assert.equal(pictures.length, 2);
+            assert.equal(pictures[0].href, pictures[1].href);
+            const signed = new URL(require('he').decode(pictures[0].href), server.url);
+            assert(signed.searchParams.has('sig'));
+            assert.equal((await fetch(signed)).status, 200);
+            const alternates = feed.$$array('feed/entry').flatMap(entry => entry.$$array('/link'))
+                .map(link => link.attrs()).filter(link => link.rel === 'alternate')
+                .map(link => new URL(require('he').decode(link.href), server.url));
+            assert.deepEqual(alternates.map(link => link.searchParams.get('uid')), webPage.found.map(book => book._uid));
+            assert.equal(alternates[0].searchParams.get('user'), kidId);
+            assert.equal((feed.text('feed/entry/content') || '').includes('Описание книги'), listAnnotations);
+            const full = await readAtom(alternates[0].pathname + alternates[0].search);
+            assert.match(full.text('entry/content'), /Описание книги/);
+        }
         const opdsSearch = await fetch(`${server.url}/opds/v2/search?type=title&term=${encodeURIComponent('Книга')}&user=kid`, {headers: kidOpdsAuth});
         assert.equal(opdsSearch.status, 200);
         const opdsSearchBody = await opdsSearch.json();
@@ -4232,6 +4663,8 @@ async function verifyProfileGenreFilters(binary, root) {
             assert.equal((await received.arrayBuffer()).byteLength,32);
             const imageUrl=new URL(cover.href,server.url);
             assert.equal(imageUrl.searchParams.get('user'),kidId);
+            assert(imageUrl.searchParams.has('sig'));
+            assert.equal((await fetch(imageUrl)).status,200);
             const image=await fetch(imageUrl,{headers:kidOpdsAuth});
             assert.equal(image.status,200);
             assert.equal(image.headers.get('content-type'),'image/png');
@@ -4243,6 +4676,35 @@ async function verifyProfileGenreFilters(binary, root) {
             ...kidAuth,
         });
         assert.match(String(kidTrySelfStrip.error || ''), /администратор/i);
+
+        // Verify catalog-random-book respects profileGenreFilter, excludeUids, and filters.
+        const kidRandom = await kidClient.send('catalog-random-book', {
+            options: {filters: {ext: 'fb2'}},
+            ...kidAuth,
+        });
+        assert(!kidRandom.error, kidRandom.error);
+        assert.equal(kidRandom.book?._uid, childUid);
+        assert.equal(kidRandom.totalCandidates, 1);
+        const kidExcluded = await kidClient.send('catalog-random-book', {
+            options: {filters: {ext: 'fb2'}, excludeUids: [childUid]},
+            ...kidAuth,
+        });
+        assert.equal(kidExcluded.book, null);
+        const adminRandom = await adminClient.send('catalog-random-book', {
+            options: {filters: {ext: 'fb2'}},
+            ...adminAuth,
+        });
+        assert(adminRandom.book && adminRandom.totalCandidates >= 3);
+        const combined = {ext: 'epub|fb2', lang: 'ru,en', genre: 'sf,children', librate: 5, date: '2026-10-10,2026-10-10'};
+        const rated = await adminClient.send('catalog-random-book', {options: {filters: combined}, ...adminAuth});
+        assert.equal(rated.book?._uid, byTitle['Книга звёзд']);
+        assert.equal(rated.totalCandidates, 1);
+        const tooOld = await adminClient.send('catalog-random-book', {
+            options: {filters: {...combined, date: '2026-10-11,2026-10-31'}}, ...adminAuth,
+        });
+        assert.equal(tooOld.totalCandidates, 0);
+        const restrictedRating = await kidClient.send('catalog-random-book', {options: {filters: {librate: 5}}, ...kidAuth});
+        assert.equal(restrictedRating.totalCandidates, 0);
         const kidTryPreset = await kidClient.send('save-genre-filter-preset', {
             preset: {name: 'Взлом', mode: 'exclude', genres: ['sf'], child: false},
             ...kidAuth,
@@ -4255,12 +4717,21 @@ async function verifyProfileGenreFilters(binary, root) {
         const teenSearch = await teenClient.send('bookSearch', {query: {del: '0'}, ...teenAuth});
         assert.deepEqual(teenSearch.found.map(book => book.title).sort(), ['Книга звёзд', 'Книга сказок']);
 
+        const denyChild = await adminClient.send('set-user-genre-filter', {
+            targetUserId: kidId, genreFilter: {mode: 'allow', genres: ['sf'], child: true}, ...adminAuth,
+        });
+        assert(!denyChild.error, denyChild.error);
+        assert.equal((await fetch(server.url+publication.images[0].href)).status, 403);
         const cleared = await adminClient.send('set-user-genre-filter', {
             targetUserId: kidId,
             genreFilter: {mode: 'none', genres: [], child: false},
             ...adminAuth,
         });
         assert(!cleared.error, cleared.error);
+        assert.equal((await fetch(server.url+publication.images[0].href)).status, 200);
+        const disable = await adminClient.send('update-admin-opds', {...adminAuth, opds: {signedCovers: false}});
+        assert.equal(disable.opds?.signedCovers, false, disable.error);
+        assert.equal((await fetch(server.url+publication.images[0].href)).status, 401);
         const kidAfterClear = await kidClient.send('bookSearch', {query: {del: '0'}, ...kidAuth});
         assert.equal(kidAfterClear.found.length, 3);
 
@@ -4279,10 +4750,351 @@ async function verifyProfileGenreFilters(binary, root) {
     console.log('ok per-profile genre filters (allow/exclude, presets, WS, HTTP, OPDS, admin-only enforcement)');
 }
 
+async function verifyUploadAndShareLinks(binary, root) {
+    const {connect} = require('./rust-events-tests');
+    const folderLib = join(root, 'folder-lib'), data = join(root, 'data');
+    const web = join(root, 'web.json'), config = join(root, 'config.json');
+    const adminPassword = 'upload-share-admin-fixture';
+    await fs.mkdir(folderLib, {recursive: true});
+    await bundle(web);
+
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const makeFb2 = (title, genre = 'sf') =>
+        '<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">'
+        + `<description><title-info><genre>${genre}</genre><author><first-name>Иван</first-name><last-name>Авторов</last-name></author>`
+        + `<book-title>${title}</book-title><coverpage><image l:href="#cover"/></coverpage><lang>ru</lang></title-info></description>`
+        + `<body><section><p>Текст книги ${title}</p></section></body><binary id="cover" content-type="image/png">${png}</binary></FictionBook>`;
+
+    await fs.writeFile(join(folderLib, 'tale.fb2'), makeFb2('Стартовая сказка', 'child_tale'));
+    await fs.writeFile(join(folderLib, 'space.fb2'), makeFb2('Стартовый космос', 'sf'));
+
+    // Bulk INPX source with 205 detective books to test >200 shared shelves, unreadOnly smart shelves, and random-book sampling
+    const bulkDir = join(root, 'bulk');
+    await fs.mkdir(bulkDir, {recursive: true});
+    const bulkZipEntries = [];
+    const bulkInpRows = [];
+    for (let index = 1; index <= 205; index++) {
+        const padded = String(index).padStart(3, '0');
+        const title = `Детектив ${padded}`;
+        const content = Buffer.from(makeFb2(title, 'detective'), 'utf8');
+        bulkZipEntries.push([`${index}.fb2`, content]);
+        bulkInpRows.push(
+            ['Авторов, Иван:', 'detective:', title, '', '0', String(index), String(content.length), String(10000 + index), '0', 'fb2', '2026-09-14', 'ru', '0', ''].join('\x04')
+        );
+    }
+    await fs.writeFile(join(bulkDir, 'bulk.zip'), await zip(bulkZipEntries));
+    const bulkInpx = join(bulkDir, 'bulk.inpx');
+    await fs.writeFile(bulkInpx, await zip([['bulk.inp', Buffer.from(bulkInpRows.join('\n') + '\n', 'utf8')]]));
+
+    await fs.writeFile(config, JSON.stringify({
+        server: {host: '127.0.0.1', root: '/reader'},
+        librarySources: [
+            {id: 'own', name: 'Моя папка', type: 'folder', libDir: folderLib, enabled: true},
+            {id: 'bulk', name: 'Детективы', inpx: bulkInpx, enabled: true},
+        ],
+    }));
+
+    const args = [
+        '--standalone', '--config=' + config, '--data-dir=' + data,
+        '--web-bundle=' + web, '--admin-password=' + adminPassword,
+    ];
+    const server = await start(binary, args);
+    let adminClient, kidClient;
+    try {
+        adminClient = await connect(server.url, '/reader');
+        assert(adminClient.config.clientApi.features.includes('adminBookUploadHttp'));
+        assert(adminClient.config.clientApi.features.includes('shareLinks'));
+        const adminLogin = await adminClient.send('login-user-profile', {login: 'admin', password: adminPassword});
+        assert.equal(adminLogin.userId, 'admin', adminLogin.error);
+        const adminAuth = {userId: 'admin', profileAccessToken: adminLogin.profileAccessToken};
+
+        const createdKid = await adminClient.send('create-user-profile', {
+            profile: {
+                name: 'Ребёнок',
+                login: 'kid',
+                password: 'kid-password-1',
+                genreFilter: {mode: 'allow', genres: ['child_tale'], child: true},
+            },
+            ...adminAuth,
+        });
+        assert(!createdKid.error, createdKid.error);
+        const kidId = createdKid.user.id;
+        kidClient = await connect(server.url, '/reader');
+        const kidLogin = await kidClient.send('login-user-profile', {login: 'kid', password: 'kid-password-1'});
+        assert.equal(kidLogin.userId, kidId, kidLogin.error);
+        const kidAuth = {userId: kidId, profileAccessToken: kidLogin.profileAccessToken};
+
+        const uploadUrl = `${server.url}/reader/admin-upload`;
+        const rejectedUpload = (headers, size = 512, type = 'multipart/form-data; boundary=fixture') => new Promise((resolve, reject) => {
+            const request = httpRequest(uploadUrl, {
+                method: 'POST',
+                signal: AbortSignal.timeout(10000),
+                headers: {...headers, expect: '100-continue', 'content-type': type, 'content-length': size},
+            }, response => {
+                response.resume();
+                resolve(response.statusCode);
+                request.destroy();
+            });
+            request.on('error', reject);
+            request.flushHeaders();
+        });
+        const postUpload = async(headers, fileName, bytes, extra = {}) => {
+            const form = new FormData();
+            for (const [key, value] of Object.entries(extra))
+                form.append(key, String(value));
+            form.append('file', new Blob([bytes]), fileName);
+            const encoded = new Request(uploadUrl, {method: 'POST', body: form});
+            const payload = Buffer.from(await encoded.arrayBuffer());
+            return await fetch(uploadUrl, {
+                method: 'POST',
+                headers: {...headers, 'content-type': encoded.headers.get('content-type')},
+                body: payload,
+            });
+        };
+        const adminHeaders = {
+            cookie: adminClient.cookie,
+            'x-inpx-csrf-token': adminClient.config.csrfToken,
+            'x-inpx-profile-token': adminLogin.profileAccessToken,
+        };
+        const kidHeaders = {
+            cookie: kidClient.cookie,
+            'x-inpx-csrf-token': kidClient.config.csrfToken,
+            'x-inpx-profile-token': kidLogin.profileAccessToken,
+        };
+
+        const newFb2 = Buffer.from(makeFb2('Загруженный роман', 'sf'), 'utf8');
+        assert.equal(await rejectedUpload({}), 401);
+        assert.equal(await rejectedUpload({cookie: adminClient.cookie}), 403);
+        assert.equal(await rejectedUpload(kidHeaders), 403);
+        assert.equal(await rejectedUpload(adminHeaders, 7, 'text/plain'), 415);
+        assert.equal((await postUpload(adminHeaders, 'bad.pdf', Buffer.from('pdf'))).status, 400);
+        assert.equal((await postUpload(adminHeaders, 'bad.fb2', Buffer.from('not xml'))).status, 400);
+        assert.equal((await postUpload(adminHeaders, 'novel.fb2', newFb2, {subfolder: '../escape'})).status, 400);
+
+        const uploaded1 = await postUpload(adminHeaders, 'Novel.fb2', newFb2, {
+            sourceId: 'own', subfolder: 'Новое', autoReindex: 'false',
+        });
+        assert.equal(uploaded1.status, 200, uploaded1.status === 200 ? '' : await uploaded1.text());
+        const upBody1 = await uploaded1.json();
+        assert.equal(upBody1.uploaded.sourceId, 'own');
+        assert.equal(upBody1.uploaded.relativePath, 'Новое/Novel.fb2');
+        assert.equal(upBody1.reindexStarted, false);
+
+        const zippedFb2 = await zip([['inner.fb2', makeFb2('Архивная книга', 'sf')]]);
+        const uploaded2 = await postUpload(adminHeaders, 'Archived.fb2.zip', zippedFb2, {
+            sourceId: 'own', autoReindex: 'true',
+        });
+        assert.equal(uploaded2.status, 200, uploaded2.status === 200 ? '' : await uploaded2.text());
+        const upBody2 = await uploaded2.json();
+        assert.equal(upBody2.uploaded.relativePath, 'Archived.fb2');
+        assert.equal(upBody2.reindexStarted, true);
+
+        let indexedUploaded = null;
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+            const res = await adminClient.send('bookSearch', {query: {title: 'Архивная книга', del: '0'}, ...adminAuth});
+            if (res.found && res.found.length) {
+                indexedUploaded = res.found[0];
+                break;
+            }
+            await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        assert(indexedUploaded, 'Uploaded book should appear in catalogue after autoReindex');
+
+        const allBooks = await adminClient.send('bookSearch', {query: {del: '0', sourceId: 'own', limit: 50}, ...adminAuth});
+        const byTitle = Object.fromEntries(allBooks.found.map(book => [book.title, book._uid]));
+        const taleUid = byTitle['Стартовая сказка'];
+        const spaceUid = byTitle['Стартовый космос'];
+        assert(taleUid && spaceUid);
+
+        // Single-book share link with maxDownloads=2
+        const createdBookLink = await adminClient.send('create-share-link', {
+            kind: 'book', targetId: spaceUid, ttlHours: 24, maxDownloads: 2, ...adminAuth,
+        });
+        assert(!createdBookLink.error, createdBookLink.error);
+        const bookShare = createdBookLink.link;
+        assert(bookShare.url.startsWith('/reader/s/'));
+
+        const landing = await fetch(server.url + bookShare.url);
+        assert.equal(landing.status, 200);
+        assert.equal(landing.headers.get('x-robots-tag'), 'noindex, nofollow');
+        assert.equal(landing.headers.get('referrer-policy'), 'no-referrer');
+        assert.match(landing.headers.get('cache-control') || '', /no-store/);
+        assert.match(landing.headers.get('content-security-policy') || '', /default-src 'none'/);
+        const landingHtml = await landing.text();
+        assert(landingHtml.includes('Стартовый космос'));
+
+        const coverRes = await fetch(server.url + bookShare.url + '/cover');
+        assert.equal(coverRes.status, 200);
+        assert.equal(coverRes.headers.get('content-type'), 'image/png');
+        assert.equal(coverRes.headers.get('referrer-policy'), 'no-referrer');
+
+        const dl1 = await fetch(server.url + bookShare.url + '/download');
+        assert.equal(dl1.status, 200);
+        assert((await dl1.text()).includes('Стартовый космос'));
+        const dl2 = await fetch(server.url + bookShare.url + '/download');
+        assert.equal(dl2.status, 200);
+        const dl3 = await fetch(server.url + bookShare.url + '/download');
+        assert.equal(dl3.status, 410);
+
+        // P1 regression: first partial Range request must NOT bypass maxDownloads quota
+        const rangeBypassLink = await adminClient.send('create-share-link', {
+            kind: 'book', targetId: spaceUid, ttlHours: 24, maxDownloads: 1, ...adminAuth,
+        });
+        assert(!rangeBypassLink.error, rangeBypassLink.error);
+        const partialFirst = await fetch(server.url + rangeBypassLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity', range: 'bytes=1-20'},
+        });
+        assert.equal(partialFirst.status, 206);
+        await partialFirst.arrayBuffer();
+        const afterPartial = await fetch(server.url + rangeBypassLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity'},
+        });
+        assert.equal(afterPartial.status, 410);
+
+        // P1 regression: legitimate Range continuation succeeds even after the last quota slot was consumed
+        const rangeResumeLink = await adminClient.send('create-share-link', {
+            kind: 'book', targetId: spaceUid, ttlHours: 24, maxDownloads: 1, ...adminAuth,
+        });
+        assert(!rangeResumeLink.error, rangeResumeLink.error);
+        const resumePart1 = await fetch(server.url + rangeResumeLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity', range: 'bytes=0-31'},
+        });
+        assert.equal(resumePart1.status, 206);
+        const resumeEtag = resumePart1.headers.get('etag');
+        assert(resumeEtag, 'Share download must expose ETag for resume version check');
+        assert.equal((await resumePart1.arrayBuffer()).byteLength, 32);
+        const resumePart2 = await fetch(server.url + rangeResumeLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'if-range': resumeEtag},
+        });
+        assert.equal(resumePart2.status, 206);
+        assert.equal((await resumePart2.arrayBuffer()).byteLength, 32);
+        const resumeStaleIfRange = await fetch(server.url + rangeResumeLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity', range: 'bytes=32-63', 'if-range': '"stale-version"'},
+        });
+        assert.equal(resumeStaleIfRange.status, 410, 'Mismatched If-Range falling back to 200 OK must not bypass exhausted quota');
+        const resumeFreshGet = await fetch(server.url + rangeResumeLink.link.url + '/download', {
+            headers: {'accept-encoding': 'identity'},
+        });
+        assert.equal(resumeFreshGet.status, 410);
+
+        // P2 regression: shared shelf with >200 books (pagination + item #205 download/cover) & unreadOnly smart shelf + rare random book
+        const bulkSearch = await adminClient.send('bookSearch', {
+            query: {del: '0', genre: 'detective', limit: 250}, ...adminAuth,
+        });
+        assert.equal(bulkSearch.found.length, 205);
+        const firstBulkUid = bulkSearch.found[0]._uid;
+        const lastBulkBook = bulkSearch.found[bulkSearch.found.length - 1];
+        const lastBulkUid = lastBulkBook._uid;
+
+        const largeSmartShelf = await adminClient.send('create-reading-list', {
+            name: 'Все детективы', visibility: 'private', filters: {genre: 'detective'}, ...adminAuth,
+        });
+        assert(!largeSmartShelf.error, largeSmartShelf.error);
+        const largeShelfLink = await adminClient.send('create-share-link', {
+            kind: 'shelf', targetId: largeSmartShelf.list.id, ttlHours: 24, maxDownloads: 0, ...adminAuth,
+        });
+        assert(!largeShelfLink.error, largeShelfLink.error);
+        const largePage1 = await (await fetch(server.url + largeShelfLink.link.url)).text();
+        assert(largePage1.includes('книг: 205') && largePage1.includes('?offset=100'));
+        const largePage3 = await (await fetch(server.url + largeShelfLink.link.url + '?offset=200')).text();
+        assert(largePage3.includes(lastBulkBook.title));
+        const item205Dl = await fetch(server.url + largeShelfLink.link.url + '/book/' + encodeURIComponent(lastBulkUid) + '/download');
+        assert.equal(item205Dl.status, 200);
+        const item205Cover = await fetch(server.url + largeShelfLink.link.url + '/book/' + encodeURIComponent(lastBulkUid) + '/cover');
+        assert.equal(item205Cover.status, 200);
+
+        const markedRead = await adminClient.send('mark-reader-books-read', {
+            bookUids: bulkSearch.found.slice(0, 204).map(book => book._uid),
+            read: true,
+            ...adminAuth,
+        });
+        assert(!markedRead.error, markedRead.error);
+        const unreadSmartShelf = await adminClient.send('create-reading-list', {
+            name: 'Непрочитанные детективы', visibility: 'private', filters: {genre: 'detective', unreadOnly: true}, ...adminAuth,
+        });
+        assert(!unreadSmartShelf.error, unreadSmartShelf.error);
+        const unreadShelfLink = await adminClient.send('create-share-link', {
+            kind: 'shelf', targetId: unreadSmartShelf.list.id, ttlHours: 24, maxDownloads: 0, ...adminAuth,
+        });
+        assert(!unreadShelfLink.error, unreadShelfLink.error);
+        const unreadHtml = await (await fetch(server.url + unreadShelfLink.link.url)).text();
+        assert(unreadHtml.includes(lastBulkBook.title), 'unreadOnly smart shelf must not be empty when unread book is past first 200 matches');
+        const unreadAllowedDl = await fetch(server.url + unreadShelfLink.link.url + '/book/' + encodeURIComponent(lastBulkUid) + '/download');
+        assert.equal(unreadAllowedDl.status, 200);
+        const readRejectedDl = await fetch(server.url + unreadShelfLink.link.url + '/book/' + encodeURIComponent(firstBulkUid) + '/download');
+        assert.equal(readRejectedDl.status, 404);
+
+        const randomUnread = await adminClient.send('catalog-random-book', {
+            options: {filters: {genre: 'detective'}, unreadOnly: true}, ...adminAuth,
+        });
+        assert(!randomUnread.error, randomUnread.error);
+        assert.equal(randomUnread.book?._uid, lastBulkUid, 'Random book must find the sole unread match beyond 96 samples');
+
+        // Shelf share link (only books on shelf are downloadable)
+        const shelf = await adminClient.send('create-reading-list', {name: 'Для друзей', visibility: 'private', ...adminAuth});
+        assert(!shelf.error, shelf.error);
+        const shelfId = shelf.list.id;
+        const added = await adminClient.send('update-reading-list-book', {
+            listId: shelfId, bookUid: taleUid, enabled: true, ...adminAuth,
+        });
+        assert(!added.error, added.error);
+        const createdShelfLink = await adminClient.send('create-share-link', {
+            kind: 'shelf', targetId: shelfId, ttlHours: 24, maxDownloads: 0, ...adminAuth,
+        });
+        assert(!createdShelfLink.error, createdShelfLink.error);
+        const shelfShare = createdShelfLink.link;
+        const shelfHtml = await (await fetch(server.url + shelfShare.url)).text();
+        assert(shelfHtml.includes('Для друзей') && shelfHtml.includes('Стартовая сказка'));
+        const shelfBookDl = await fetch(server.url + shelfShare.url + '/book/' + encodeURIComponent(taleUid) + '/download');
+        assert.equal(shelfBookDl.status, 200);
+        const offShelfDl = await fetch(server.url + shelfShare.url + '/book/' + encodeURIComponent(spaceUid) + '/download');
+        assert.equal(offShelfDl.status, 404);
+
+        // Kid profile genre filter enforcement and owner block invalidation
+        const kidForbidden = await kidClient.send('create-share-link', {
+            kind: 'book', targetId: spaceUid, ttlHours: 24, ...kidAuth,
+        });
+        assert.match(String(kidForbidden.error || ''), /фильтр/i);
+        const kidAllowed = await kidClient.send('create-share-link', {
+            kind: 'book', targetId: taleUid, ttlHours: 24, ...kidAuth,
+        });
+        assert(!kidAllowed.error, kidAllowed.error);
+        assert.equal((await fetch(server.url + kidAllowed.link.url)).status, 200);
+
+        // Kid cannot revoke admin's share link
+        const kidRevokeAdmin = await kidClient.send('revoke-share-link', {linkId: shelfShare.id, ...kidAuth});
+        assert.equal(kidRevokeAdmin.revoked, false);
+        assert.equal((await fetch(server.url + shelfShare.url)).status, 200);
+
+        // Blocking creator immediately invalidates their share link
+        const blocked = await adminClient.send('set-user-profile-blocked', {
+            targetUserId: kidId, blocked: true, ...adminAuth,
+        });
+        assert(!blocked.error, blocked.error);
+        assert.equal((await fetch(server.url + kidAllowed.link.url)).status, 404);
+
+        // Admin revokes shelf link
+        const listed = await adminClient.send('list-share-links', {all: true, ...adminAuth});
+        assert(listed.links.some(item => item.id === shelfShare.id));
+        const revoked = await adminClient.send('revoke-share-link', {linkId: shelfShare.id, ...adminAuth});
+        assert.equal(revoked.revoked, true);
+        assert.equal((await fetch(server.url + shelfShare.url)).status, 404);
+    } finally {
+        kidClient?.close();
+        adminClient?.close();
+        await server.stop();
+    }
+    console.log('ok admin HTTP book upload (fb2, fb2.zip, autoReindex, auth/CSRF/validation) and public share links (book, shelf, maxDownloads, genreFilter, block & revoke)');
+}
+
 (async()=>{
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        await verifySignedCoverStartup(binary,join(root,'signed-cover-startup'));
+        await require('./rust-portable-tests').verifyPortable(binary,await fs.realpath(root),{start,bundle});
+        await verifyUploadAndShareLinks(binary,join(root,'upload-share'));
         await verifyProfileGenreFilters(binary,join(root,'genre-filters'));
         await verifyAdminBackupHttpUpload(binary,join(root,'backup-upload'));
         await verifyReaderBookHttp(binary,join(root,'reader-book-http'));

@@ -17,20 +17,21 @@ function cleanupPlan(tags, {oldRc = true, lite = false} = {}) {
         const numbers = match.slice(1, 5).map(Number);
         versions.set(numbers.join('.'), numbers);
     }
-    const newest = [...versions.values()].sort((a, b) => {
+    const ordered = [...versions.values()].sort((a, b) => {
         for (let index = 0; index < 4; index++) {
             if (a[index] !== b[index]) return b[index] - a[index];
         }
         return 0;
-    }).slice(0, 2);
-    const keepVersions = new Set(newest.map(version => `${version.slice(0, 3).join('.')}-rc.${version[3]}`));
-    for (const version of oldRc && newest.length === 2 ? keepVersions : []) {
-        if (!tags.some(tag => tag.name === version))
-            throw new Error(`Main image missing for retained RC: ${version}`);
-    }
+    }).map(version => `${version.slice(0, 3).join('.')}-rc.${version[3]}`);
+    const names = new Set(tags.map(tag => tag.name));
+    // The newest RC may still be publishing. Older sidecars from cancelled builds
+    // must not displace a usable rollback image.
+    if (oldRc && ordered.length >= 2 && !names.has(ordered[0]))
+        throw new Error(`Main image missing for retained RC: ${ordered[0]}`);
+    const keepVersions = new Set(ordered.filter(version => names.has(version)).slice(0, 2));
     const remove = tags.filter(({name}) => {
         if (lite && (name === 'lite' || name.endsWith('-lite'))) return true;
-        return oldRc && newest.length === 2 && rcTag.test(name) && name !== compatibilityImage
+        return oldRc && keepVersions.size === 2 && rcTag.test(name) && name !== compatibilityImage
             && !keepVersions.has(name.replace(/-(?:rust|silero)$/, ''));
     }).map(tag => tag.name);
     return {keep: tags.filter(tag => !remove.includes(tag.name)).map(tag => tag.name), remove};

@@ -60,6 +60,10 @@ impl Cache {
                 }
             }
         }
+        if let Some(mib) = patch.get("readerCacheMiB") {
+            result["readerCacheMiB"] =
+                super::runtime::patch(&json!({"readerCacheMiB":mib}))?["readerCacheMiB"].clone();
+        }
         if let Some(value) = numeric(&patch["cacheCleanIntervalMinutes"]) {
             result["cacheCleanInterval"] = value.round().max(0.0).into();
         }
@@ -81,7 +85,7 @@ impl Cache {
         kind: &str,
         force: bool,
     ) -> Result<Value> {
-        if !matches!(kind, "all" | "book" | "cover") {
+        if !matches!(kind, "all" | "book" | "cover" | "reader") {
             return Err("Неизвестный кэш для очистки".into());
         }
         let _guard = match self.cleaning.try_lock() {
@@ -93,6 +97,15 @@ impl Cache {
         };
         let legacy = downloads.legacy_covers();
         let book_directory = downloads.cache();
+        let clean_reader = || {
+            checked_directory(book_directory)?;
+            downloads
+                .local_books
+                .clean_reader_cache(book_directory, force)
+        };
+        if kind == "reader" {
+            return clean_reader();
+        }
         let ratio = ratio(config);
         let mut cleaned = Vec::new();
         let mut rotate = |id, title, directory: &Path, maximum: f64, filter: fn(&str) -> bool| {
@@ -141,6 +154,13 @@ impl Cache {
             if force {
                 downloads.clear_cover_lookup();
             }
+        }
+        if kind == "all" {
+            let mut reader =
+                clean_reader().unwrap_or_else(|error| json!({"error":error.to_string()}));
+            reader["id"] = "reader".into();
+            reader["title"] = "Кэш читалки".into();
+            cleaned.push(reader);
         }
         Ok(json!({"cleaned":cleaned}))
     }

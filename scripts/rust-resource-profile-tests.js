@@ -60,7 +60,7 @@ async function verify(base, directory, {libraryDir, profile, expected, conversio
                     return '';
                 });
                 const started = lines.trim().split('\n').filter(line=>line==='start').length;
-                if (switchToUnlimited && started && !switched) {
+                if (switchToUnlimited && started >= expected && !switched) {
                     assert.equal(started,expected);
                     const change = await client.send('set-admin-resource-profile',{...identity,profile:'unlimited'});
                     assert.equal(change.success,true,change.error);

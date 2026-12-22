@@ -1,5 +1,5 @@
 <template>
-    <details class="server-section">
+    <details v-if="section === 'access'" class="server-section">
         <summary><q-icon name="la la-shield-alt" />Доступ и прокси</summary>
         <div class="server-form">
             <q-checkbox :model-value="access.allowAnonymousAccess && !access.localLoginForced" label="Разрешить гостевой доступ"
@@ -50,7 +50,7 @@
             </div>
         </div>
     </details>
-    <details v-for="group in groups" :key="group.id" class="server-section">
+    <details v-for="group in visibleGroups" :key="group.id" class="server-section">
         <summary><q-icon :name="group.icon" />{{ group.title }}</summary>
         <div class="server-form">
             <div v-if="group.id === 'conversion'">
@@ -60,15 +60,18 @@
                     inline :disable="isLocked('conversionFormats')" />
                 <small v-if="isLocked('conversionFormats')" class="hint">{{ locked.conversionFormats }} · окружение</small>
             </div>
+            <p v-if="group.id === 'webDefaults'" class="hint">
+                Расширенный поиск действует для всей библиотеки. Размер страницы, язык, вид каталога и тема задают начальные настройки веб-клиента.
+            </p>
             <p v-if="group.id === 'covers'" class="hint">djxl · {{ runtime.djxl ? 'найден' : 'недоступен' }}</p>
-            <p v-if="group.id === 'limits'" class="hint">{{ effectiveLimits }}</p>
-            <p v-if="group.id === 'speech'" class="hint">Silero · {{ runtime.ttsActive ? 'включён в настройках' : 'выключен' }}</p>
+            <p v-if="group.id === 'speech'" class="hint">{{ runtime.settings.ttsProvider === 'openai' ? 'OpenAI-совместимый API' : 'Silero' }} · {{ runtime.ttsActive ? 'озвучка включена' : 'озвучка выключена' }}</p>
             <p v-if="group.id === 'logging' && runtime.settings?.logToFile && runtime.logging?.fileActive === false" class="hint">
                 Файловый журнал недоступен. Записи идут в консоль.
             </p>
             <p v-if="group.id === 'maintenance' && runtime.indexOptions" class="hint">
                 Действует · {{ runtime.indexOptions.filter }} · {{ runtime.indexOptions.lowMemory ? 'экономия памяти' : 'обычный режим' }}
                 <span v-if="runtime.indexOptions.pending"> · Применится после переиндексации</span>
+                <br />Режим экономии памяти можно изменить в разделе «Производительность».
             </p>
             <div class="server-fields">
                 <div v-for="field in group.fields" :key="field.key" class="server-field">
@@ -96,7 +99,7 @@
             </div>
         </div>
     </details>
-    <details v-if="config.adminLaunch" class="server-section">
+    <details v-if="section === 'service' && config.adminLaunch" class="server-section">
         <summary><q-icon name="la la-terminal" />Параметры запуска</summary>
         <dl class="launch-parameters">
             <dt>Адрес и порт</dt><dd><code>{{ config.adminLaunch.address }}</code></dd>
@@ -121,84 +124,82 @@ const accessFields = [
     {...toggle('authExemptHealth', 'Разрешить публичную проверку состояния'), env: 'INPX_AUTH_EXEMPT_HEALTH'},
 ];
 const groups = [
-    {id: 'logging', title: 'Логирование', icon: 'la la-file-alt', fields: [
+    {id: 'logging', section: 'service', title: 'Журнал сервера', icon: 'la la-file-alt', fields: [
         {key: 'logLevel', label: 'Уровень', options: ['error', 'warn', 'info']},
         toggle('logToFile', 'Сохранять журнал в файл'),
     ]},
-    {id: 'webDefaults', title: 'Поиск и настройки по умолчанию', icon: 'la la-search', fields: [
+    {id: 'webDefaults', section: 'library', title: 'Поиск и настройки каталога', icon: 'la la-search', fields: [
         toggle('extendedSearch', 'Расширенный поиск'),
-        {key: 'bookReadLink', label: 'Ссылка на внешнюю читалку', hint: 'Можно использовать ${DOWNLOAD_LINK} или ${DOWNLOAD_URI}'},
         {...number('defaultLimit', 'Книг на странице', 1, 120), defaultKey: 'limit', fallback: 20},
         {key: 'defaultLanguage', label: 'Язык книг', hint: 'Код языка, например ru. Пусто — все языки', defaultKey: 'langDefault', fallback: ''},
         {key: 'defaultCardView', label: 'Вид книг', defaultKey: 'bookCardView', fallback: 'cards', options: [
             {label: 'Карточки', value: 'cards'}, {label: 'Список', value: 'list'},
         ]},
-        {...toggle('defaultDarkTheme', 'Ночная тема'), defaultKey: 'darkTheme', fallback: false},
+        {...toggle('defaultDarkTheme', 'Тёмная тема'), defaultKey: 'darkTheme', fallback: false},
     ]},
-    {id: 'maintenance', title: 'Проверка INPX и ISBN', icon: 'la la-barcode', fields: [
+    {id: 'maintenance', section: 'library', title: 'Индексация INPX и ISBN', icon: 'la la-barcode', fields: [
         {key: 'inpxFilterFile', label: 'JSON-файл фильтра INPX', hint: 'Пусто — filter.json рядом с конфигурацией'},
-        toggle('lowMemoryMode', 'Экономить память при переиндексации'),
         number('inpxCheckInterval', 'Проверять изменения INPX каждые, мин', 0, 10080, '0 отключает проверку'),
         number('isbnMaxBookMb', 'Максимальный размер книги для ISBN, МиБ', 1, 16384, 'Применится при следующей подготовке в разделе «Задачи → Индекс ISBN»'),
     ]},
-    {id: 'conversion', title: 'Чтение и конвертация', icon: 'la la-exchange-alt', fields: [
+    {id: 'conversion', section: 'reading', title: 'Читалка и форматы книг', icon: 'la la-exchange-alt', fields: [
         toggle('onlineReaderEnabled', 'Онлайн-читалка'),
+        {key: 'bookReadLink', label: 'Ссылка на внешнюю читалку', hint: 'Можно использовать ${DOWNLOAD_LINK} или ${DOWNLOAD_URI}'},
         toggle('conversionEnabled', 'Разрешить конвертацию'),
         toggle('mobiEnabled', 'Разрешить MOBI'),
-        number('conversionQueueLimit', 'Мест в очереди', 0, 256),
+        number('conversionQueueLimit', 'Мест в очереди конвертации', 0, 256, 'Число ожидающих заданий. Одновременные конвертации задаются в разделе «Производительность».'),
         number('conversionQueueTimeoutMs', 'Ожидание в очереди, мс', 1000, 3600000),
         number('conversionTimeoutMs', 'Время конвертации, мс', 1000, 3600000),
         {key: 'bookFilenameTemplate', label: 'Шаблон имени файла'},
         {key: 'bookTitleTemplate', label: 'Шаблон названия книги'},
     ]},
-    {id: 'fb2cng', title: 'Дополнительные настройки fb2cng', icon: 'la la-file-code', fields: [
+    {id: 'fb2cng', section: 'reading', title: 'Дополнительные настройки fb2cng', icon: 'la la-file-code', fields: [
         {key: 'fb2cngConfigPath', label: 'YAML-конфигурация', hint: 'Путь к файлу на сервере'},
         {key: 'fb2cngArgs', label: 'Аргументы fb2cng', type: 'textarea', hint: 'Каждый аргумент с новой строки'},
     ]},
-    {id: 'kosync', title: 'Синхронизация KOReader', icon: 'la la-sync', fields: [
+    {id: 'kosync', section: 'integrations', title: 'Синхронизация KOReader', icon: 'la la-sync', fields: [
         toggle('kosyncEnabled', 'Разрешить синхронизацию для всей библиотеки'),
     ]},
-    {id: 'loginRate', title: 'Ограничение попыток входа', icon: 'la la-user-lock', fields: [
+    {id: 'appConnection', section: 'access', title: 'Подключение по QR-коду', icon: 'la la-qrcode', fields: [
+        {key: 'appConnectionUrl', label: 'Адрес библиотеки для телефона', type: 'url',
+            hint: 'Например, https://books.example/library/. Оставьте пустым для автоматического выбора. Адрес прослушивания не изменится.'},
+    ]},
+    {id: 'loginRate', section: 'access', title: 'Ограничение попыток входа', icon: 'la la-user-lock', fields: [
         toggle('loginRateLimitEnabled', 'Ограничивать попытки входа'),
         number('loginRateLimitMaxAttempts', 'Попыток за период', 1, 1000),
         number('loginRateLimitWindowMinutes', 'Период, мин', 1, 1440),
     ]},
-    {id: 'abs', title: 'Audiobookshelf', icon: 'la la-headphones', fields: [
+    {id: 'abs', section: 'integrations', title: 'Audiobookshelf', icon: 'la la-headphones', fields: [
         toggle('absEnabled', 'Опубликовать провайдер метаданных'),
         {key: 'absPublicUrl', label: 'Публичный URL библиотеки', type: 'url', hint: 'Пусто — использовать адрес запроса'},
         {key: 'absToken', label: 'Токен Audiobookshelf', type: 'password'},
         number('absMaxResults', 'Максимум результатов', 1, 20),
     ]},
-    {id: 'metrics', title: 'Prometheus', icon: 'la la-chart-line', fields: [
+    {id: 'metrics', section: 'service', title: 'Prometheus', icon: 'la la-chart-line', fields: [
         toggle('metricsEnabled', 'Опубликовать метрики'),
         {key: 'metricsPath', label: 'Путь метрик'},
         {key: 'metricsToken', label: 'Токен метрик', type: 'password'},
         toggle('metricsExemptAuth', 'Разрешить сбор без входа через SSO'),
     ]},
-    {id: 'covers', title: 'Обложки', icon: 'la la-image', fields: [
+    {id: 'covers', section: 'reading', title: 'Обложки и кэш в памяти', icon: 'la la-image', fields: [
         {key: 'jxlDecoder', label: 'Декодер JPEG XL', options: [
             {label: 'Нативный, с резервным djxl', value: 'native'},
             {label: 'Только djxl', value: 'djxl'},
         ]},
         number('coverMemoryMb', 'Кэш обложек в памяти, МиБ', 0, 1024, '0 отключает хранение изображений в памяти'),
     ]},
-    {id: 'limits', title: 'Лимиты очередей', icon: 'la la-tachometer-alt', fields: [
-        number('resourceTotal', 'Всего задач', 1, 16, 'Пусто — по профилю ресурсов'),
-        number('resourceImages', 'Обложки', 1, 16),
-        number('resourceReviews', 'Обзоры и предпросмотр', 1, 16),
-        number('resourceConversions', 'Конвертации', 1, 16),
-        number('resourceBackground', 'Фоновые задачи', 1, 16),
+    {id: 'limits', section: 'performance', title: 'Ожидание ресурсов и параметры теста', icon: 'la la-sliders-h', fields: [
         number('resourceTaskTimeoutMs', 'Ожидание ресурсов, мс', 1000, 3600000),
         toggle('resourceBenchEnabled', 'Разрешить тест производительности'),
         number('resourceBenchTimeoutMs', 'Длительность теста, мс', 10000, 180000),
     ]},
-    {id: 'transferLimits', title: 'Размер запросов и резервных копий', icon: 'la la-file-archive', fields: [
+    {id: 'transferLimits', section: 'service', title: 'Размер запросов и резервных копий', icon: 'la la-file-archive', fields: [
         number('wsMessageLimitMb', 'Обычный запрос WebSocket, МиБ', 1, 16, 'Увеличение действует после переподключения'),
         number('importLimitMb', 'Импорт настроек и списков, МиБ', 1, 64),
         number('backupUploadLimitMb', 'Архив резервной копии, МиБ', 1, 128),
         number('backupExpandedLimitMb', 'Распакованная резервная копия, МиБ', 1, 256),
     ]},
-    {id: 'speech', title: 'Озвучка Silero', icon: 'la la-headphones', fields: [
+    {id: 'speech', section: 'integrations', title: 'Озвучка книг', icon: 'la la-headphones', fields: [
         toggle('ttsEnabled', 'Включить серверную озвучку'),
         {key: 'ttsUrl', label: 'URL сервиса', type: 'url'},
         {key: 'ttsModel', label: 'Модель'},
@@ -216,7 +217,8 @@ const formKey = key => Object.keys(units).find(field => units[field][0] === key)
 const secretKeys = groups.flatMap(group => group.fields.filter(field => field.type === 'password').map(field => field.key));
 
 export default {
-    props: {config: {type: Object, required: true}},
+    props: {config: {type: Object, required: true}, section: {type: String, required: true}},
+    emits: ['runtime-updated'],
     data() {
         return {
             access: {...this.config.adminAccess},
@@ -243,10 +245,8 @@ export default {
             return Object.entries(toolLabels).map(([key, label]) => label + ' ' +
                 (this.runtime.tools[key] ? 'найден' : 'отсутствует')).join(' · ');
         },
-        effectiveLimits() {
-            const {total, images, conversions, background} = this.runtime.limits;
-            const current = value => value ?? 'без лимита';
-            return `Сейчас действует · всего ${current(total)} · обложки ${current(images)} · конвертации ${current(conversions)} · фон ${current(background)}`;
+        visibleGroups() {
+            return this.groups.filter(group => group.section === this.section);
         },
         accessPatch() {
             const patch = {};
@@ -351,8 +351,9 @@ export default {
             try {
                 const {runtime} = await this.$root.api.saveAdminRuntime({}, enabled);
                 this.syncRuntime(runtime);
+                this.$emit('runtime-updated', runtime);
             } catch (error) {
-                this.$root.stdDialog.alert(error.message, 'Логирование');
+                this.$root.stdDialog.alert(error.message, 'Журнал сервера');
             } finally {
                 this.saving = '';
             }
@@ -377,6 +378,7 @@ export default {
             try {
                 const {runtime} = await this.$root.api.saveAdminRuntime(this.groupPatch(group));
                 this.syncRuntime(runtime, group.id);
+                this.$emit('runtime-updated', runtime, group.id);
                 this.$root.notify.success('Настройки применены');
             } catch (error) {
                 this.$root.notify.error(error.message);
@@ -389,11 +391,17 @@ export default {
 </script>
 
 <style scoped>
-.server-section {border: 1px solid var(--app-border); border-radius: 14px; background: var(--app-surface); margin-bottom: 10px;}
-.server-section > summary {cursor: pointer; padding: 13px 16px; list-style: none; display: flex; align-items: center; gap: 10px; font-weight: 600;}
+.server-section {min-width: 0; border: 1px solid var(--app-border); border-radius: 12px; background: var(--app-surface);}
+.server-section > summary {box-sizing: border-box; cursor: pointer; min-height: 48px; padding: 10px 14px; list-style: none; display: flex; align-items: center; gap: 12px; font-weight: 600;}
+.server-section > summary .q-icon {color: var(--app-primary); font-size: 20px;}
+.server-section > summary:hover {background: var(--app-surface-2); border-radius: inherit;}
+.server-section > summary:focus-visible {outline: 2px solid var(--app-link); outline-offset: 1px;}
 .server-section > summary::-webkit-details-marker {display: none;}
-.server-section > summary::after {content: '›'; margin-inline-start: auto; color: var(--app-muted); font-size: 1.3em;}
-.server-section[open] > summary::after {transform: rotate(90deg);}
+.server-section > summary::after {
+    content: ''; width: 8px; height: 8px; margin: 0 5px 3px auto; flex-shrink: 0;
+    border: solid var(--app-muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
+.server-section[open] > summary::after {transform: rotate(225deg); margin-bottom: -4px;}
 .server-form {padding: 0 16px 16px; display: grid; gap: 10px;}
 .server-fields {display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px;}
 .server-actions {display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 4px;}
@@ -401,5 +409,9 @@ export default {
 .server-field > small {display: block; margin-top: 3px; overflow-wrap: anywhere;}
 .launch-parameters {display:grid; grid-template-columns:auto minmax(0, 1fr); gap:8px 16px; margin:0; padding:0 16px 16px;}
 .launch-parameters dt {color:var(--app-muted);}
-.launch-parameters dd {margin:0; overflow-wrap:anywhere;}
+.launch-parameters dd {margin:0; min-width:0; overflow-wrap:anywhere;}
+@media (max-width: 480px) {
+    .launch-parameters {grid-template-columns: minmax(0, 1fr);}
+    .server-form {padding: 0 10px 12px;}
+}
 </style>

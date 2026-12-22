@@ -17,7 +17,9 @@ use crate::book_delivery::Book;
 use crate::book_metadata::Format;
 use crate::book_source::{Folder, member_name};
 use crate::crypto_support::{hex, random};
-use crate::library_sources::Source;
+use crate::file_stamp::{FileStamp, path_stamp};
+use crate::library_sources::{Kind, Source};
+use crate::portable_stamps::IsbnStamps;
 use crate::standalone_catalogue::Catalogue;
 
 const READY: &str =
@@ -299,6 +301,7 @@ impl IsbnBuild {
     pub fn reader(&self) -> BookIsbnReader {
         BookIsbnReader {
             archive: IsbnReader::default(),
+            portable: IsbnStamps::default(),
             limit: self.book_limit,
         }
     }
@@ -318,7 +321,7 @@ impl IsbnBuild {
             Unread,
         }
         let mut records = Vec::with_capacity(rows.len());
-        let mut groups = HashMap::<(_, String), (&str, Vec<IsbnMember>)>::new();
+        let mut groups = HashMap::<(_, String), (&Source, Vec<IsbnMember>)>::new();
         for (row_index, row) in rows.into_iter().enumerate() {
             let id = row["id"]
                 .as_u64()
@@ -343,7 +346,7 @@ impl IsbnBuild {
                 {
                     groups
                         .entry((&source.lib_dir, book.folder))
-                        .or_insert_with(|| (&source.id, Vec::new()))
+                        .or_insert_with(|| (source, Vec::new()))
                         .1
                         .push(IsbnMember {
                             row: row_index,
@@ -368,15 +371,17 @@ impl IsbnBuild {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
+            let mut identify = |path: &Path| {
+                CacheSource::read(path, source, &resolved, index, &mut reader.portable)
+            };
             if resolved.archived {
-                let source_key = resolved.path.as_os_str().as_encoded_bytes();
-                let stamp = path_source_stamp(&resolved.path);
-                let uncached = if let Some(stamp) = stamp {
+                let identity = identify(&resolved.path);
+                let uncached = if let Some(meta) = &identity {
                     let queries: Vec<_> = members
                         .iter()
                         .map(|member| SourceCacheQuery {
-                            source_key,
-                            stamp,
+                            source_key: &meta.key,
+                            stamp: meta.stamp,
                             member: member.name.as_str(),
                             format: format_tag(member.format),
                             limit: reader.limit,
@@ -400,7 +405,7 @@ impl IsbnBuild {
                 if uncached.is_empty() {
                     continue;
                 }
-                reading(source, archive_name);
+                reading(&source.id, archive_name);
                 let mut parsed = Vec::new();
                 let _ = reader.archive.read_group(
                     &resolved,
@@ -413,9 +418,9 @@ impl IsbnBuild {
                         parsed.push((row, numbers));
                     },
                 );
-                if let Some(stamp) = stamp
+                if let Some(meta) = identity
                     && !parsed.is_empty()
-                    && path_source_stamp(&resolved.path) == Some(stamp)
+                    && meta.unchanged(&resolved.path)
                 {
                     let by_row: HashMap<usize, (&str, u8)> = uncached
                         .iter()
@@ -427,8 +432,8 @@ impl IsbnBuild {
                             && seen.insert(member)
                         {
                             self.pending_cache.push(SourceCacheWrite {
-                                source_key: source_key.to_vec(),
-                                stamp,
+                                source_key: meta.key.clone(),
+                                stamp: meta.stamp,
                                 member: member.to_owned(),
                                 format,
                                 limit: reader.limit,
@@ -443,16 +448,16 @@ impl IsbnBuild {
                     let meta = resolved
                         .loose_path(&member.name)
                         .ok()
-                        .and_then(|path| path_source_stamp(&path).map(|stamp| (path, stamp)));
+                        .and_then(|path| identify(&path).map(|identity| (path, identity)));
                     loose_meta.push(meta);
                 }
                 let mut queries = Vec::new();
                 let mut query_slots = Vec::new();
                 for (pos, (member, meta)) in members.iter().zip(&loose_meta).enumerate() {
-                    if let Some((path, stamp)) = meta {
+                    if let Some((_, identity)) = meta {
                         queries.push(SourceCacheQuery {
-                            source_key: path.as_os_str().as_encoded_bytes(),
-                            stamp: *stamp,
+                            source_key: &identity.key,
+                            stamp: identity.stamp,
                             member: "",
                             format: format_tag(member.format),
                             limit: reader.limit,
@@ -474,9 +479,9 @@ impl IsbnBuild {
                 let mut uncached_meta = HashMap::new();
                 for (pos, (member, meta)) in members.into_iter().zip(loose_meta).enumerate() {
                     if !cached_pos.contains(&pos) {
-                        if let Some((path, stamp)) = meta {
+                        if let Some((path, identity)) = meta {
                             let format = format_tag(member.format);
-                            uncached_meta.insert(member.row, (path, stamp, format));
+                            uncached_meta.insert(member.row, (path, identity, format));
                         }
                         uncached.push(member);
                     }
@@ -484,7 +489,7 @@ impl IsbnBuild {
                 if uncached.is_empty() {
                     continue;
                 }
-                reading(source, archive_name);
+                reading(&source.id, archive_name);
                 let mut parsed = Vec::new();
                 let _ = reader.archive.read_group(
                     &resolved,
@@ -499,13 +504,13 @@ impl IsbnBuild {
                 );
                 let mut seen = HashSet::<&Path>::new();
                 for (row, numbers) in parsed {
-                    if let Some((path, stamp, format)) = uncached_meta.get(&row)
-                        && path_source_stamp(path) == Some(*stamp)
+                    if let Some((path, identity, format)) = uncached_meta.get(&row)
+                        && identity.unchanged(path)
                         && seen.insert(path.as_path())
                     {
                         self.pending_cache.push(SourceCacheWrite {
-                            source_key: path.as_os_str().as_encoded_bytes().to_vec(),
-                            stamp: *stamp,
+                            source_key: identity.key.clone(),
+                            stamp: identity.stamp,
                             member: String::new(),
                             format: *format,
                             limit: reader.limit,
@@ -537,7 +542,25 @@ impl IsbnBuild {
 
 pub struct BookIsbnReader {
     archive: IsbnReader,
+    portable: IsbnStamps,
     limit: u64,
+}
+
+fn on_original_volume(source: &Source) -> bool {
+    let Some(label) = source.index_dir.as_deref() else {
+        return false;
+    };
+    if label == source.lib_dir {
+        return true;
+    }
+    // After a CMD launch the working directory may contain 8.3 aliases.
+    // A relative portable label or two failed lookups do not prove identity.
+    cfg!(windows)
+        && label.is_absolute()
+        && matches!(
+            (label.canonicalize(), source.lib_dir.canonicalize()),
+            (Ok(old), Ok(current)) if old == current
+        )
 }
 
 impl Catalogue {
@@ -560,12 +583,36 @@ impl Catalogue {
             .isbn_revision_check
             .lock()
             .expect("ISBN revision check");
-        if let Some(inputs) = self
-            .prepared_browse
-            .as_ref()
-            .and_then(|browse| browse.isbn_inputs.as_ref())
-        {
-            let signature = inputs.signature(sources);
+        if let Some(inputs) = self.isbn_inputs.as_ref() {
+            let data = self
+                .isbn_index
+                .as_ref()
+                .and_then(|index| index.file.parent());
+            let signature = inputs.signature(sources, data);
+            // Only the original volume can prove the RC22 path + inode + ns
+            // signature. Upgrade once, before copying, never on a mere size match.
+            if let Some(index) = &self.isbn_index
+                && self.isbn_revision.lock().expect("ISBN revision").is_none()
+                && index.has_saved()
+                && sources.iter().any(on_original_volume)
+            {
+                let limit = index.book_limit.load(Ordering::Relaxed);
+                let next = index_signature(&signature, limit);
+                let saved = index.store.lock().expect("ISBN store").load(&index.file);
+                if let Ok(Some(saved)) = saved
+                    && saved.signature != next
+                    && saved.signature == index_signature(&inputs.signature(sources, None), limit)
+                {
+                    let shared = index.shared.lock().expect("ISBN job");
+                    if shared.build.is_none() {
+                        index.store.lock().expect("ISBN store").migrate_signature(
+                            &index.file,
+                            &saved,
+                            &next,
+                        )?;
+                    }
+                }
+            }
             *self.isbn_revision.lock().expect("ISBN revision") = Some(signature.clone());
             return Ok(signature);
         }
@@ -589,9 +636,18 @@ impl Catalogue {
     }
 
     pub fn source_book_batch(&self, after: Option<u32>) -> Result<(Vec<Value>, Option<u32>)> {
+        self.source_book_sample(after, 250)
+    }
+
+    pub fn source_book_sample(
+        &self,
+        after: Option<u32>,
+        limit: usize,
+    ) -> Result<(Vec<Value>, Option<u32>)> {
+        self.check_lease()?;
         let crate::StoreResponse::Page { rows, after } =
             self.store.query(serde_json::from_value(json!({
-                "op":"scan","generation":self.generation,"after":after,"limit":250,
+                "op":"scan","generation":self.generation,"after":after,"limit":limit,
                 "fields":["id","_uid","title","folder","file","ext","sourceId","sourceLibDir","isbn","del"],
             }))?)?
         else {
@@ -625,14 +681,63 @@ fn format_tag(format: Format) -> u8 {
     }
 }
 
-fn path_source_stamp(path: &Path) -> Option<SourceStamp> {
-    crate::file_stamp::path_stamp(path)
-        .ok()
-        .map(|stamp| SourceStamp {
-            inode: stamp.inode,
-            len: stamp.len,
-            modified_ns: stamp.modified_ns,
+struct CacheSource {
+    key: Vec<u8>,
+    stamp: SourceStamp,
+    raw: FileStamp,
+}
+
+impl CacheSource {
+    fn read(
+        path: &Path,
+        source: &Source,
+        folder: &Folder,
+        index: &IsbnIndex,
+        portable: &mut IsbnStamps,
+    ) -> Option<Self> {
+        let raw = path_stamp(path).ok()?;
+        let (key, inode, modified_ns) = if let Some(base) = &source.index_dir {
+            let label = base.join(folder.relative_file(path)?);
+            // Folder sources inventory the whole tree under one label. INPX
+            // sources may instead reference independent loose directories.
+            let directory;
+            let root = if folder.archived {
+                None
+            } else if source.kind == Some(Kind::Folder) {
+                Some(base.as_path())
+            } else {
+                directory = folder.stamp_label(base);
+                Some(directory.as_path())
+            };
+            let token = portable.fingerprint(index.file.parent()?, &label, path, &raw, root)?;
+            // Separate portable entries from ordinary absolute paths, including
+            // legacy labels that still contain the original drive letter.
+            let mut key = b"\0portable\0".to_vec();
+            key.extend_from_slice(label.as_os_str().as_encoded_bytes());
+            (key, 0, token)
+        } else {
+            (
+                path.as_os_str().as_encoded_bytes().to_vec(),
+                raw.inode,
+                raw.modified_ns,
+            )
+        };
+        Some(Self {
+            key,
+            stamp: SourceStamp {
+                inode,
+                len: raw.len,
+                modified_ns,
+            },
+            raw,
         })
+    }
+
+    fn unchanged(&self, path: &Path) -> bool {
+        // A portable identity is for reuse across scans only. Do not mask a
+        // concurrent replacement of the actual file being decoded.
+        path_stamp(path).is_ok_and(|stamp| stamp == self.raw)
+    }
 }
 
 fn millis() -> u64 {
@@ -682,6 +787,183 @@ mod tests {
         })
     }
 
+    fn portable_source(lib: &Path) -> Source {
+        Source {
+            kind: None,
+            id: "lib".into(),
+            name: "Lib".into(),
+            enabled: true,
+            inpx: PathBuf::new(),
+            inpx_file: PathBuf::new(),
+            lib_dir: lib.to_owned(),
+            index_dir: Some(PathBuf::from("../Books")),
+            remote: false,
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn portable_isbn_migration_needs_the_same_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = root.path().join("Мои книги");
+        std::fs::create_dir(&lib).unwrap();
+        let mut source = portable_source(&lib);
+        assert!(!on_original_volume(&source));
+        // Force different spellings even on a volume without 8.3 aliases.
+        source.index_dir = Some(lib.canonicalize().unwrap());
+        assert!(on_original_volume(&source));
+        source.index_dir = Some(root.path().to_owned());
+        assert!(!on_original_volume(&source));
+        source.index_dir = Some(root.path().join("missing-old"));
+        source.lib_dir = root.path().join("missing-new");
+        assert!(!on_original_volume(&source));
+    }
+
+    #[test]
+    fn portable_folder_reuses_root_stamps_for_nested_books() -> Result<()> {
+        use crate::isbn_revision::IsbnInputs;
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let lib = dir.path().join("lib");
+        fs::create_dir_all(lib.join("sub/deeper"))?;
+        let mut source = portable_source(&lib);
+        source.kind = Some(Kind::Folder);
+        let folders = [".", "sub", "sub/deeper"];
+        for folder in folders {
+            fs::write(lib.join(folder).join("book.fb2"), fb2("0-306-40615-2"))?;
+        }
+        let inputs = IsbnInputs {
+            books: "test".into(),
+            locations: folders
+                .map(|name| ("lib".into(), String::new(), name.to_owned()))
+                .into(),
+        };
+        inputs.signature(std::slice::from_ref(&source), Some(dir.path()));
+        let index = IsbnIndex::new(dir.path().join("isbn-index.json"), 1024 * 1024);
+        let mut stamps = IsbnStamps::default();
+        let read = |folder: &str, stamps: &mut IsbnStamps| -> Result<_> {
+            let folder = Folder::resolve(&lib, folder)?;
+            let path = folder.loose_path("book.fb2")?;
+            Ok(CacheSource::read(&path, &source, &folder, &index, stamps)
+                .unwrap()
+                .stamp)
+        };
+        let original = read(".", &mut stamps)?;
+        assert_eq!(read("sub", &mut stamps)?, original);
+        assert_eq!(read("sub/deeper", &mut stamps)?, original);
+        assert_eq!(stamps.loose_hashes, 0);
+
+        fs::write(lib.join("sub/book.fb2"), fb2(""))?;
+        assert_ne!(read("sub", &mut stamps)?, original);
+        assert_eq!(stamps.loose_hashes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn portable_isbn_update_reuses_moved_files_and_invalidates_edits() {
+        use crate::isbn_revision::IsbnInputs;
+        use std::{fs, time::SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let new = dir.path().join("copy");
+        let data = dir.path().join("data");
+        for path in [&old, &new, &data] {
+            fs::create_dir(path).unwrap();
+        }
+        let index = IsbnIndex::new(data.join("isbn-index.json"), 1024 * 1024);
+        let scan = |lib: &Path, rows: Vec<Value>| {
+            let sources = [portable_source(lib)];
+            let inputs = IsbnInputs {
+                books: "test".into(),
+                locations: rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            "lib".into(),
+                            String::new(),
+                            row["folder"].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect(),
+            };
+            let signature = inputs.signature(&sources, Some(&data));
+            let mut build = index
+                .start(signature.clone(), rows.len() as u64, false)
+                .unwrap()
+                .unwrap();
+            let mut reader = build.reader();
+            let mut reads = Vec::new();
+            build
+                .record_batch(
+                    &index,
+                    rows,
+                    &sources,
+                    &mut reader,
+                    |_| Vec::<()>::new(),
+                    |_, name| reads.push(name.to_owned()),
+                )
+                .unwrap();
+            assert_eq!(index.finish(build, Ok(true)), "ready");
+            (signature, reads)
+        };
+
+        write_zip(&old.join("a.zip"), &[("1.fb2", &fb2("0-306-40615-2"))]);
+        fs::write(old.join("2.fb2"), fb2("0-8044-2957-X")).unwrap();
+        let mut rows = vec![book_row(1, "a.zip", "1"), book_row(2, "", "2")];
+        let (original, reads) = scan(&old, rows.clone());
+        assert_eq!(reads.len(), 2);
+        // The root inventory must use the same stamp file as the catalogue.
+        let label = Path::new("../Books");
+        let root_file = format!(
+            "{}.json",
+            hex(&Sha256::digest(label.as_os_str().as_encoded_bytes()))
+        );
+        assert!(data.join("portable-stamps-v1").join(root_file).is_file());
+        for name in ["a.zip", "2.fb2"] {
+            let path = new.join(name);
+            fs::copy(old.join(name), &path).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1700000000))
+                .unwrap();
+        }
+        let old_inputs = IsbnInputs {
+            books: "test".into(),
+            locations: ["a.zip", ""]
+                .map(|name| ("lib".into(), String::new(), name.to_owned()))
+                .into(),
+        };
+        assert_eq!(
+            old_inputs.signature(&[portable_source(&new)], Some(&data)),
+            original
+        );
+        write_zip(&new.join("b.zip"), &[("3.fb2", &fb2("0-131-10362-8"))]);
+        rows.push(book_row(3, "b.zip", "3"));
+        let (signature, reads) = scan(&new, rows.clone());
+        assert_eq!(reads, ["b.zip"]);
+        assert_eq!(
+            index.select(&signature, "9780306406157").unwrap(),
+            HashSet::from([1])
+        );
+        assert_eq!(
+            index.select(&signature, "9780804429573").unwrap(),
+            HashSet::from([2])
+        );
+
+        // A same-size edit after the move must not inherit the previous ISBN.
+        fs::write(new.join("2.fb2"), fb2("0-306-40615-2")).unwrap();
+        let (signature, reads) = scan(&new, rows);
+        assert_eq!(reads, [""]);
+        assert_eq!(
+            index.select(&signature, "9780306406157").unwrap(),
+            HashSet::from([1, 2])
+        );
+    }
+
     #[test]
     fn incremental_build_skips_unchanged_archives_and_force_rescans_all() {
         let dir = tempfile::tempdir().unwrap();
@@ -703,6 +985,7 @@ mod tests {
             inpx_file: PathBuf::new(),
             lib_dir: lib.clone(),
             enabled: true,
+            index_dir: None,
             remote: false,
         }];
         let index = IsbnIndex::new(dir.path().join("isbn-index.json"), 1024 * 1024);

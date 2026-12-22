@@ -134,15 +134,18 @@ pub(crate) enum ServiceAccess {
     Exempt,
     Metrics,
     Metadata,
+    Share,
     SignedCover(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServiceRoute {
     Other,
+    OpdsCover,
     Health,
     Metrics,
     Metadata,
+    Share,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -892,7 +895,9 @@ impl Policy {
                 return Ok(deny(Denial::UntrustedPeer));
             }
             let user = read_header(headers, self.proxy_header.as_ref().ok_or(Forward)?)?;
-            if user.trim().is_empty() {
+            // Only the dedicated cover handler can consume a signed URL.
+            // Keep the trusted peer requirement even without a proxy identity.
+            if user.trim().is_empty() && route != Some(ServiceRoute::OpdsCover) {
                 return Ok(deny(Denial::MissingProxyUser));
             }
         }
@@ -911,7 +916,9 @@ impl Policy {
                     self.settings.revision
                 ))
                 .expect("valid signed cover approval"),
-                ServiceAccess::Exempt | ServiceAccess::None => self.http_approval.clone(),
+                ServiceAccess::Exempt | ServiceAccess::Share | ServiceAccess::None => {
+                    self.http_approval.clone()
+                }
             }
         };
         Ok(Decision::Allow {
@@ -966,6 +973,16 @@ impl Policy {
         on_metrics: bool,
         route: Option<ServiceRoute>,
     ) -> Result<ServiceAccess, Forward> {
+        if protocol == Protocol::Http
+            && (route == Some(ServiceRoute::Share)
+                || (route.is_none()
+                    && path
+                        .strip_prefix(&self.settings.root)
+                        .is_some_and(|suffix| suffix.starts_with("/s/"))))
+            && matches!(*request.method(), Method::GET | Method::HEAD)
+        {
+            return Ok(ServiceAccess::Share);
+        }
         if protocol == Protocol::Http
             && route.is_none_or(|route| route == ServiceRoute::Metadata)
             && matches!(*request.method(), Method::GET | Method::HEAD)
@@ -1232,6 +1249,41 @@ impl Denial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_share_exemption_is_confined_to_its_root_and_read_methods() {
+        let policy = Policy::new(Settings {
+            revision: 1,
+            require_proxy: true,
+            proxy_header: "remote-user".into(),
+            trust_proxy: true,
+            express_trust_proxy: false,
+            trusted_ranges: vec![],
+            auth_exempt_health: false,
+            root: "/library".into(),
+            metrics: None,
+            metadata_service: None,
+        });
+        for (method, path, expected) in [
+            ("GET", "/library/s/link/cover", true),
+            ("HEAD", "/library/s/link/download", true),
+            ("POST", "/library/s/link/download", false),
+            ("GET", "/library/settings", false),
+            ("GET", "/s/link/cover", false),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(())
+                .unwrap();
+            let service = policy.service_access(&req, path, Protocol::Http, false, None);
+            assert_eq!(
+                matches!(service, Ok(ServiceAccess::Share)),
+                expected,
+                "{method} {path}"
+            );
+        }
+    }
 
     #[test]
     fn ipv6_proxy_networks_match_prefixes_and_single_hosts() {

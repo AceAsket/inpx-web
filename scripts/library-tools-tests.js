@@ -138,6 +138,56 @@ async function testLibraryFavoriteNewsCountsUniqueAvailableBooksAndMarksOnlyShow
     });
 }
 
+function testInboxHidesRevokedAdminEventsAndDetectsEphemeralMounts() {
+    const inbox = require('../shared/NotificationInbox');
+    const stored = {events:[{id:'secret',kind:'security',title:'Только администратору'}]};
+    assert.equal(inbox({stored,admin:true}).view.notificationCount,1);
+    const regular = inbox({stored,admin:false});
+    assert.equal(regular.view.notificationCount,0);
+    assert(!JSON.stringify(regular.view).includes('secret'));
+    const awards = {badges:[['first','Первая книга']],earned:{first:{at:1700000000}}};
+    assert.equal(inbox(awards).view.notificationCount,0);
+    assert.equal(inbox({...awards,operation:'settings',payload:{kind:'achievement',enabled:true}}).view.notificationCount,1);
+    const {mountWarning} = require('../server/core/DataStorageWarning');
+    assert.equal(mountWarning('48 26 0:44 / / rw - overlay overlay rw','48').filesystem,'overlay');
+    assert.equal(mountWarning('48 26 0:44 /data / rw - ext4 d rw','48'),null);
+}
+
+async function testProfileNotificationsRespectRolesAndRecipients() {
+    await fixture(async worker => {
+        const store = worker.readingListStore;
+        const hash = await require('../server/core/ProfilePassword').hash('fixture');
+        const alice = await store.createUser({name:'Алиса',login:'alice',passwordHash:hash});
+        const bob = await store.createUser({name:'Боб',login:'bob',passwordHash:hash});
+        const admin = (await store.loadSnapshot()).users.find(user => user.isAdmin);
+        const tokens = new Map([alice,bob,admin].map(user => [user.id,worker.createProfileSession(user.id)]));
+        const request = (user,operation='list',payload={}) => worker.profileNotifications({action:operation==='list'?'get-notifications':'change-notifications',
+            userId:user.id,profileAccessToken:tokens.get(user.id),operation,payload});
+        worker.indexFailureAt = 'fixture';
+        assert((await request(admin)).categories.some(c=>c.kind==='security'));
+        assert(!(await request(alice)).categories.some(c=>c.kind==='security'));
+        await assert.rejects(request(alice,'announce',{body:'Подмена',recipient:'*'}));
+        await assert.rejects(request(admin,'append',{kind:'security'}));
+        await assert.rejects(request(admin,'announce',{body:'Личное',recipient:'unknown'}));
+        await request(admin,'announce',{body:'Личное',recipient:alice.id});
+        const personal = await request(alice);
+        assert.equal(personal.notificationCount,1);
+        assert.equal(personal.notifications[0].body,'Личное');
+        assert.equal(personal.recipients,undefined);
+        assert.equal((await request(bob)).notificationCount,0);
+        await request(alice,'seen',{ids:[personal.notifications[0].id]});
+        assert.equal((await request(alice)).notificationCount,0);
+        await request(admin,'settings',{kind:'index',enabled:false});
+        await store.recordAdminNotification('Правила изменены');
+        assert.deepEqual((await request(admin)).notifications.map(n=>n.kind),['security']);
+        await assert.rejects(request(bob,'settings',{kind:'security',enabled:true}));
+        await request(admin,'announce',{recipient:'*',body:'Всем'});
+        assert.deepEqual((await request(bob)).notifications.map(n=>n.kind),['announcement']);
+        const wrongToken = {action:'get-notifications',userId:admin.id,profileAccessToken:tokens.get(alice.id)};
+        await assert.rejects(worker.profileNotifications(wrongToken),/need_profile_login/);
+    });
+}
+
 async function testLibraryToolsRequireProfileAndAdminForAudit() {
     await fixture(async worker => {
         const passwordHash = await require('../server/core/ProfilePassword').hash('fixture');
@@ -275,7 +325,7 @@ async function testVoteSearchWaitsForReadinessWithShortSharedRequests() {
     await api.waitForRatingIndex({ratingCount:'10..'});
 }
 
-module.exports = [testVisibleSpeechAnchorIgnoresOffscreenTextAndFindsRepeatedParagraphs,
+module.exports = [testInboxHidesRevokedAdminEventsAndDetectsEphemeralMounts,testProfileNotificationsRespectRolesAndRecipients,testVisibleSpeechAnchorIgnoresOffscreenTextAndFindsRepeatedParagraphs,
     testVoteSearchWaitsForReadinessWithShortSharedRequests,testBackgroundTaskVisibilityAndIndexReadiness,testLibraryFollowsDetectOnlyNewBooksAndSurviveBackup,
     testLibraryFavoriteNewsCountsUniqueAvailableBooksAndMarksOnlyShown,
     testLibraryToolsRequireProfileAndAdminForAudit,testLibraryAuditFindsMissingAndBrokenBooksWithoutChangingSources,
