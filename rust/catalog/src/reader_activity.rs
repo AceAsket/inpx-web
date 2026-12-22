@@ -3,20 +3,7 @@ use crate::{Result, genre_filter::GenreFilter, standalone_catalogue::Catalogue};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-const HISTORY_LIMIT: usize = 5000;
-
-fn add(user: &mut Value, channel: &str, entries: &[(String, String)], at: &str) {
-    let old = user["deliveryHistory"].take();
-    let mut rows: Vec<Value> = entries
-        .iter()
-        .map(|(uid, format)| json!({"uid":uid,"channel":channel,"format":format,"at":at}))
-        .collect();
-    if let Value::Array(previous) = old {
-        rows.extend(previous);
-    }
-    rows.truncate(HISTORY_LIMIT);
-    user["deliveryHistory"] = rows.into();
-}
+use crate::delivery_journal::{History, LIMIT as HISTORY_LIMIT};
 
 pub(super) fn allowed(user: &Value) -> GenreFilter {
     GenreFilter::from_stored(&user["genreFilter"], profiles::is_admin(user))
@@ -142,39 +129,89 @@ fn annual(user: &Value, cat: &Catalogue, filter: &GenreFilter) -> Result<Value> 
     Ok(json!({"items":items}))
 }
 
+pub struct ActivityView {
+    filter: GenreFilter,
+    user: Value,
+    deliveries: Option<History>,
+}
+
+impl ActivityView {
+    pub fn render(mut self, cat: &Catalogue, request: &Value) -> Result<Value> {
+        if let Some(history) = self.deliveries {
+            self.user["deliveryHistory"] = history.rows()?.into();
+        }
+        let user = &self.user;
+        match string(&request["operation"]) {
+            "history" => history(user, cat, &self.filter, request),
+            "series" => series(user, cat, &self.filter, string(&request["name"])),
+            "annual" => annual(user, cat, &self.filter),
+            "collections" => super::collections::view(user, cat, &self.filter),
+            _ => Err("Неизвестная операция".into()),
+        }
+    }
+}
+
 impl ReaderState {
     pub fn record_deliveries(
         &self,
-        stamp: &str,
         owner: &str,
         channel: &str,
         entries: &[(String, String)],
     ) -> Result<()> {
-        let mut snapshot = self.snapshot(stamp)?;
-        let user = transfer::user_mut(&mut snapshot.data, owner)?;
-        if profiles::anonymous(user) || user["blocked"] == true || entries.is_empty() {
+        if entries.is_empty() {
             return Ok(());
         }
-        add(user, channel, entries, &now());
-        self.publish(snapshot, stamp)
+        let at = now();
+        let rows: Vec<_> = entries
+            .iter()
+            .take(HISTORY_LIMIT)
+            .map(|(uid, format)| json!({"uid":uid,"channel":channel,"format":format,"at":at}))
+            .collect();
+        self.deliveries.append(owner, &rows)
     }
 
-    pub fn library_activity(
+    pub fn activity_view(&self, stamp: &str, owner: &str, operation: &str) -> Result<ActivityView> {
+        let mut snapshot = self.snapshot(stamp)?;
+        let profile = transfer::user_mut(&mut snapshot.data, owner)?;
+        let filter = allowed(profile);
+        let mut user = json!({});
+        let deliveries = if matches!(operation, "history" | "series") {
+            user["deliveryRecommendations"] = profile["deliveryRecommendations"].take();
+            self.deliveries.snapshot(owner)?
+        } else {
+            None
+        };
+        if matches!(operation, "series" | "annual") {
+            user["readerProgress"] = profile["readerProgress"].take();
+        }
+        if operation == "annual" {
+            user["readingGoals"] = profile["readingGoals"].take();
+        }
+        if operation == "collections" {
+            user["liveCollections"] = profile["liveCollections"].take();
+        }
+        Ok(ActivityView {
+            filter,
+            user,
+            deliveries,
+        })
+    }
+
+    pub fn change_library_activity(
         &self,
         stamp: &str,
         owner: &str,
         cat: &Catalogue,
         request: &Value,
     ) -> Result<Value> {
+        if request["operation"] == "clear" {
+            self.deliveries.clear(owner)?;
+            return Ok(json!({"success":true}));
+        }
         let mut snapshot = self.snapshot(stamp)?;
         let user = transfer::user_mut(&mut snapshot.data, owner)?;
         let filter = allowed(user);
         match string(&request["operation"]) {
-            "history" => return history(user, cat, &filter, request),
-            "series" => return series(user, cat, &filter, string(&request["name"])),
-            "annual" => return annual(user, cat, &filter),
-            "collections" => return super::collections::view(user, cat, &filter),
-            "clear" => user["deliveryHistory"] = json!([]),
             "recommend" => user["deliveryRecommendations"] = (request["enabled"] == true).into(),
             "saveCollection" | "removeCollection" | "removeWaiting" | "selectEdition" => {
                 super::collections::change(user, cat, &filter, request)?
@@ -183,25 +220,5 @@ impl ReaderState {
         }
         self.publish(snapshot, stamp)?;
         Ok(json!({"success":true}))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn history_keeps_channels_and_leaves_progress_alone() {
-        let mut user = json!({"readerProgress":{"x":{"percent":0.12}}});
-        for channel in ["web", "email", "telegram"] {
-            add(
-                &mut user,
-                channel,
-                &[("x".into(), "epub".into())],
-                "2026-01-02",
-            );
-        }
-        assert_eq!(user["deliveryHistory"][0]["channel"], "telegram");
-        assert_eq!(user["deliveryHistory"][2]["format"], "epub");
-        assert_eq!(user["readerProgress"]["x"]["percent"], 0.12);
     }
 }

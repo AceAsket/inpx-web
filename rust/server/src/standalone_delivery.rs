@@ -302,9 +302,7 @@ fn attachment_format(name: &str, original: &str) -> String {
 
 impl State {
     pub(super) fn delivered(&self, owner: &str, channel: &str, entries: &[(String, String)]) {
-        if let Err(e) = self.access.write_background(|store, stamp| {
-            store.record_deliveries(stamp, owner, channel, entries)
-        }) {
+        if let Err(e) = self.access.record_deliveries(owner, channel, entries) {
             log::warn!(target:"inpx::delivery","Не удалось сохранить историю выдачи: {e}");
         }
     }

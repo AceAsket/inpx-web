@@ -105,7 +105,7 @@ async function send() {
     try {
         if (owner !== config.value.currentUserId) throw new Error('Профиль изменился');
         if (dest === 'archive') {
-            await root.api.downloadBatch({bookUids:batch.map(g => g.uid)}, row => { progress.value = row.done / row.total; });
+            await root.api.downloadBatch({bookUids:batch.map(g => g.uid)}, row => { progress.value = row.total > 0 ? row.done / row.total : 0; });
             status.value = 'Архив подготовлен для скачивания';
             return;
         }

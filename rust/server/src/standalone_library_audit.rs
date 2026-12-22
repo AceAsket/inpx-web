@@ -138,7 +138,28 @@ pub(super) fn probe(state: &State) -> Result<Value> {
                         if let Ok(cover) = state.downloads.book_cover(&book, &sources) {
                             item["cover"] = cover.is_some().into();
                         }
-                        if let Ok(Some(card)) = state.downloads.book_info_stream(
+                        if book.ext.eq_ignore_ascii_case("epub") {
+                            let _archive = state
+                                .resources
+                                .acquire(crate::standalone::resources::Kind::Archives)?;
+                            let preview = state.downloads.local_books.previews.read_web(
+                                &book.uid,
+                                Some(&book),
+                                &sources,
+                            );
+                            let preview = &preview["bookPreview"];
+                            item["annotation"] = match preview["annotationStatus"].as_str() {
+                                Some("empty") => false.into(),
+                                Some("ready" | "limited")
+                                    if preview["annotation"]
+                                        .as_str()
+                                        .is_some_and(|s| !s.trim().is_empty()) =>
+                                {
+                                    true.into()
+                                }
+                                _ => Value::Null,
+                            };
+                        } else if let Ok(Some(card)) = state.downloads.book_info_stream(
                             &book.uid,
                             &state.index.catalogue,
                             &sources,

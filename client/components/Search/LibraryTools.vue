@@ -265,7 +265,7 @@ export default {
                 ready:'Готово',completed:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',
                 'timed-out':'Истекло время','memory-pressure':'Недостаточно памяти'}[state] || state;
         },
-        stopPolling() {clearTimeout(this.pollTimer); this.generation++;},
+        stopPolling() {clearTimeout(this.pollTimer); this.generation++; this.probing = false;},
         openTasks() {
             if (!this.authorized || !this.$store.state.config.currentUserProfile?.isAdmin) return;
             this.taskAction = '';
@@ -297,7 +297,7 @@ export default {
                 if (generation === this.generation) this.sources = result.sources;
             } catch (e) {
                 if (generation === this.generation) this.probeError = e.message;
-            } finally { this.probing = false; }
+            } finally { if (generation === this.generation) this.probing = false; }
         },
         asset(value) { return value == null ? 'не проверена' : value ? 'найдена' : 'отсутствует у этой книги'; },
         archives(n, location) {

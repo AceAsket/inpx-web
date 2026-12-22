@@ -37,6 +37,7 @@ pub mod catalogue_lock;
 pub mod configuration;
 pub mod credentials;
 mod crypto_support;
+mod delivery_journal;
 pub mod directory_diagnostics;
 pub mod ebook_text;
 mod epub_fb2;

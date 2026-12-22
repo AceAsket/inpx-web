@@ -283,6 +283,27 @@ impl Access {
         false
     }
 
+    pub(super) fn record_deliveries(
+        &self,
+        owner: &str,
+        channel: &str,
+        entries: &[(String, String)],
+    ) -> inpx_catalog::Result<()> {
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?;
+        let allowed = self
+            .profiles
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?
+            .can_record_delivery(&self.file, owner)?;
+        if allowed {
+            reader.record_deliveries(owner, channel, entries)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn write_background<T>(
         &self,
         run: impl FnOnce(&ReaderState, &str) -> inpx_catalog::Result<T>,
@@ -1096,7 +1117,7 @@ impl Access {
             Some(uid) => book(uid).map_err(map_err)?,
             None => None,
         };
-        // A delivery can checkpoint reading-lists.json during catalogue or FB2 I/O.
+        // Other profile edits can checkpoint reading-lists.json during catalogue or FB2 I/O.
         // Revalidate the account and read the latest position under the same lock
         // as background writers. Never hold that lock during archive extraction.
         let current_profile = || {
@@ -1137,11 +1158,12 @@ impl Access {
                 let _ = KoSync::build_anchor(prepared.index_file(), &source, request.document);
             }
         };
-        KoSync::require_profile_stamp_at(&self.file, profile.stamp()).map_err(map_err)?;
         let saved_reader = if let (Some(linked), Some(patch)) = (&linked, request.patch) {
             if let Some(patch_data) =
                 KoSync::compute_reader_patch(&prepared, &profile, patch, &current, anchor.as_ref())
             {
+                // Check the authorization snapshot immediately before the conditional write.
+                KoSync::require_profile_stamp_at(&self.file, profile.stamp()).map_err(map_err)?;
                 Some(
                     reader
                         .request(
@@ -1841,13 +1863,15 @@ mod tests {
                         data["users"][1]["blocked"] = true.into();
                         fs::write(&access.file, data.to_string())?;
                     } else {
+                        let before = access.profile_stamp()?;
+                        access.record_deliveries("alice", "web", &[(uid.into(), "epub".into())])?;
+                        assert_eq!(
+                            access.profile_stamp()?,
+                            before,
+                            "OPDS cache key must stay valid"
+                        );
                         access.write_background(|reader, stamp| {
-                            reader.record_deliveries(
-                                stamp,
-                                "alice",
-                                "web",
-                                &[(uid.into(), "epub".into())],
-                            )
+                            reader.record_notification(stamp, "alice", json!({"id":"test"}))
                         })?;
                     }
                     Ok(Some(serde_json::from_value(json!({
@@ -1866,7 +1890,8 @@ mod tests {
             .write_background(|reader, stamp| reader.request("alice", stamp, "book", None))?;
         assert_eq!(position["progress"]["percent"], 0.3);
         let profiles: Value = serde_json::from_slice(&fs::read(&access.file)?)?;
-        assert_eq!(profiles["users"][1]["deliveryHistory"][0]["uid"], "book");
+        assert!(profiles["users"][1].get("deliveryHistory").is_none());
+        assert!(data.join("delivery-history.log").is_file());
         assert!(
             sync(1.0, false).is_ok(),
             "completion must survive a checkpoint"

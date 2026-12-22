@@ -318,8 +318,9 @@ impl Backup {
             validate_totp(data, key)?;
             if !preview {
                 prepare_profiles(data, &old_profiles, profile, &restored_prefix)?;
+                crate::delivery_journal::stage(dir, data)?;
                 write_json(&dir.join(Entry::Profiles.name()), data)?;
-                files.push(Entry::Profiles);
+                files.extend([Entry::Profiles, Entry::Deliveries]);
             }
         } else if includes_key {
             validate_totp(&old_profiles, key)?;
@@ -335,7 +336,11 @@ impl Backup {
             }
             return Ok(inspection);
         }
-        let restored = files.iter().map(|entry| entry.name()).collect::<Vec<_>>();
+        let restored = files
+            .iter()
+            .filter(|entry| **entry != Entry::Deliveries)
+            .map(|entry| entry.name())
+            .collect::<Vec<_>>();
         BackupTransaction::new(&self.data, &self.config).restore(dir, files)?;
         Ok(
             json!({"success":true,"restored":restored,"restartRecommended":true,
@@ -363,6 +368,37 @@ fn copy_optional(source: &Path, target: &Path) -> Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Early RC2 builds kept deliveries inline. Install the two files as one
+/// recoverable transaction before accepting requests. Preserve journaled progress.
+pub fn migrate_delivery_history(data: &Path, config: &Path) -> Result<()> {
+    let path = data.join(Entry::Profiles.name());
+    let Some(stamp) = crate::atomic_file::current_stamp(&path)? else {
+        return Ok(());
+    };
+    let bytes = fs::read(&path)?;
+    if memchr::memmem::find(&bytes, br#""deliveryHistory""#).is_none() {
+        return Ok(());
+    }
+    drop(bytes);
+    let mut profiles = ReaderState::new(data).checkpointed_profiles(&stamp)?;
+    if !profiles["users"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|u| u.get("deliveryHistory").is_some())
+    {
+        return Ok(());
+    }
+    let folder = tempfile::tempdir_in(data)?;
+    crate::delivery_journal::stage(folder.path(), &mut profiles)?;
+    write_json(&folder.path().join(Entry::Profiles.name()), &profiles)?;
+    if crate::atomic_file::current_stamp(&path)?.as_deref() != Some(&stamp) {
+        return Err("Профили изменились во время переноса истории".into());
+    }
+    BackupTransaction::new(data, config)
+        .restore(folder.path(), vec![Entry::Profiles, Entry::Deliveries])
 }
 
 fn read_json(file: &Path) -> Result<Option<Value>> {

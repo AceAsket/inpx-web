@@ -465,6 +465,8 @@ async function verifyReaderActivity(binary, root) {
             const bookUid = initial.items[0].uid;
             const disabled = await ws.request({action:'external-reviews',bookUid,provider:'fantlab',userId:'admin',profileAccessToken});
             assert.match(disabled.error,/отключены/);
+            const unknown = await ws.request({action:'external-reviews',bookUid,provider:'enabled',userId:'admin',profileAccessToken});
+            assert.match(unknown.error,/Неизвестный источник/);
             const probe = (await send('probe-library-sources')).sources[0];
             assert.equal(probe.count,2);
             assert.equal(probe.opened,true,JSON.stringify(probe));
@@ -489,6 +491,8 @@ async function verifyReaderActivity(binary, root) {
             const account = {login:'device', password:'fixture-reader'};
             const {user} = await send('create-user-profile',{profile:{...account,name:'Ридер',opdsEnabled:true,opdsAuthEnabled:true}});
             const basic = {authorization:'Basic '+Buffer.from('device:fixture-reader').toString('base64')};
+            const profiles = join(root,'data','reading-lists.json');
+            const prior = await fs.stat(profiles,{bigint:true});
             const opds = await fetch(url+'&user='+user.id,{headers:basic});
             assert.equal(opds.status,200);
             await opds.arrayBuffer();
@@ -503,6 +507,9 @@ async function verifyReaderActivity(binary, root) {
                     userId:login.userId,profileAccessToken:login.profileAccessToken});
                 assert.equal(reader.total,1,reader.error);
                 assert.equal(reader.items[0].channel,'opds');
+                const after = await fs.stat(profiles,{bigint:true});
+                assert.deepEqual([after.ino,after.size,after.mtimeNs],[prior.ino,prior.size,prior.mtimeNs],
+                    'OPDS downloads must preserve the profile stamp used by the Basic-auth cache');
                 assert.equal((await activity('history',{channel:'opds'})).total,0);
             } finally { guest.close(); }
             const similar = async() => (await send('get-discovery-shelves',{recommendationsOnly:true})).shelves
@@ -588,6 +595,10 @@ async function verifyEpubReader(binary, root) {
         try {
             const config = await ws.request({action:'get-config'});
             assert.deepEqual(config.conversionFormats,['fb2']);
+            const {csrfToken} = config;
+            const auth = await ws.request({action:'login-user-profile',csrfToken,login:'admin',password:'fixture-admin'});
+            const probe = await ws.request({action:'probe-library-sources',csrfToken,userId:auth.userId,profileAccessToken:auth.profileAccessToken});
+            assert.equal(probe.sources?.[0]?.annotation,true,JSON.stringify(probe));
             const response = await ws.request({action:'get-book-info',bookUid:uid,readerOnly:true});
             const info = response.bookInfo;
             assert(info,response.error);
@@ -5235,6 +5246,7 @@ async function verifyUploadAndShareLinks(binary, root) {
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
         await verifyReaderActivity(binary,join(root,'reader-activity'));
+        await verifyEpubReader(binary,join(root,'epub-reader'));
         if (process.argv[3] === '--activity-only') return;
         await verifySignedCoverStartup(binary,join(root,'signed-cover-startup'));
         await require('./rust-portable-tests').verifyPortable(binary,await fs.realpath(root),{start,bundle});
@@ -5246,7 +5258,6 @@ async function verifyUploadAndShareLinks(binary, root) {
         await verifyDirectAdmin(binary,join(root,'direct-admin'));
         await verify(binary,root);
         await verifyCatalogue(binary,join(root,'opds'));
-        await verifyEpubReader(binary,join(root,'epub-reader'));
         await verifyLibraryPassword(binary,join(root,'library-password'));
         await verifyServiceRoutes(binary,join(root,'services'));
         await verifyIndexRefresh(binary,join(root,'reindex'));

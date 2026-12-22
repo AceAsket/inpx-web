@@ -521,11 +521,28 @@ impl Socket {
                 .and_then(|owner| state.refresh_collections(Some(&owner)))
                 .map(|_| json!({"success":true}))
                 .unwrap_or_else(|e| fault(&e.to_string())),
+            "library-activity"
+                if matches!(
+                    text(&request, "operation"),
+                    "history" | "series" | "annual" | "collections"
+                ) =>
+            {
+                state
+                    .access
+                    .with_personal_profile(profile_request, |store, owner, stamp| {
+                        store.activity_view(stamp, owner, text(&request, "operation"))
+                    })
+                    .and_then(|view| {
+                        let catalogue = state.index.catalogue.read().expect("open catalogue");
+                        view.render(catalogue.as_ref().ok_or("Каталог недоступен")?, &request)
+                    })
+                    .unwrap_or_else(|e| fault(&e.to_string()))
+            }
             "library-activity" => state
                 .access
                 .with_personal_profile(profile_request, |store, owner, stamp| {
                     let catalogue = state.index.catalogue.read().expect("open catalogue");
-                    store.library_activity(
+                    store.change_library_activity(
                         stamp,
                         owner,
                         catalogue.as_ref().ok_or("Каталог недоступен")?,

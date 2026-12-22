@@ -264,9 +264,10 @@ impl ReaderState {
         user["liveCollections"] = job["after"].clone();
         if job["added"].as_u64().unwrap_or_default() > 0 {
             let at = now();
+            let id = crypto_support::hex(&crypto_support::random::<16>()?);
             super::notifications::append(
                 user,
-                &json!({"id":format!("collection:{at}"),"at":at,"kind":"collection",
+                &json!({"id":format!("collection:{id}"),"at":at,"kind":"collection",
                 "title":"Обновились живые подборки","body":format!("Новых совпадений — {}. Откройте список ожидания.",job["added"])}),
             );
         }

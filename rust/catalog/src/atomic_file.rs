@@ -31,10 +31,20 @@ pub(crate) fn publish(
     path: &Path,
     expected: Option<&str>,
 ) -> Result<Option<File>> {
+    publish_checked(temp, path, expected, || Ok(()))
+}
+
+pub(crate) fn publish_checked(
+    temp: NamedTempFile,
+    path: &Path,
+    expected: Option<&str>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<Option<File>> {
     temp.as_file().sync_all()?;
     if current_stamp(path)?.as_deref() != expected {
         return Ok(None);
     }
+    check()?;
     let installed = if expected.is_some() {
         temp.persist(path)?
     } else {

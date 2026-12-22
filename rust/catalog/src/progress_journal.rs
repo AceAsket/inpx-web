@@ -248,6 +248,14 @@ pub(crate) fn replay(
 
 impl ProgressJournal {
     fn append(&self, record: JournalAppend) -> Result<Box<RawValue>> {
+        self.append_checked(record, || Ok(()))
+    }
+
+    pub(crate) fn append_checked(
+        &self,
+        record: JournalAppend,
+        check_profile: impl FnOnce() -> Result<()>,
+    ) -> Result<Box<RawValue>> {
         let JournalAppend {
             checkpoint,
             expected,
@@ -275,7 +283,9 @@ impl ProgressJournal {
             temp.write_all(checkpoint.as_bytes())?;
             temp.write_all(b"\n")?;
             temp.write_all(line)?;
-            let Some(persisted) = atomic_file::publish(temp, file, expected)? else {
+            let Some(persisted) =
+                atomic_file::publish_checked(temp, file, expected, check_profile)?
+            else {
                 return encode(JournalResponse::Changed);
             };
             return self.remember(persisted, checkpoint, written);
@@ -324,9 +334,11 @@ impl ProgressJournal {
             if delimiter != *b"\n" {
                 return encode(JournalResponse::Changed);
             }
-            if current.len != offset as u64 {
-                handle.set_len(offset as u64)?;
-            }
+        }
+        // Revalidate after opening and positioning the journal, before any mutation.
+        check_profile()?;
+        if current.len != offset as u64 {
+            handle.set_len(offset as u64)?;
         }
         handle.write_all(line)?;
         handle.sync_all()?;
@@ -350,5 +362,36 @@ impl ProgressJournal {
             offset,
         });
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revoked_profile_cannot_publish_or_extend_the_journal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(FILE_NAME);
+        let journal = ProgressJournal::new(&path);
+        let record = |offset, expected| JournalAppend {
+            checkpoint: "a".repeat(CHECKPOINT_BYTES),
+            expected,
+            offset,
+            line: "[\"alice\",\"book\",{},\"date\"]\n".into(),
+        };
+        let denied = || -> Result<()> { Err("need_profile_login".into()) };
+        assert!(journal.append_checked(record(0, None), denied).is_err());
+        assert!(!path.exists());
+        journal.append(record(0, None))?;
+        let old = std::fs::read(&path)?;
+        let expected = atomic_file::current_stamp(&path)?;
+        assert!(
+            journal
+                .append_checked(record(old.len(), expected), denied)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(path)?, old);
+        Ok(())
     }
 }

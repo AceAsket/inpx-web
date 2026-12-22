@@ -14,6 +14,7 @@ use crate::{Result, atomic_file, crypto_support};
 
 #[path = "reader_activity.rs"]
 mod activity;
+pub use activity::ActivityView;
 #[path = "reader_bookmarks.rs"]
 mod bookmarks;
 #[path = "reader_collections.rs"]
@@ -59,6 +60,7 @@ pub struct ReaderState {
     file: PathBuf,
     progress_file: PathBuf,
     journal: ProgressJournal,
+    deliveries: crate::delivery_journal::Journal,
     write_lock: Mutex<()>,
     follow_checks: Mutex<HashMap<String, String>>,
     metadata: RefCell<Option<(String, Arc<Value>)>>,
@@ -82,6 +84,7 @@ impl ReaderState {
         Self {
             file: data.join("reading-lists.json"),
             journal: ProgressJournal::new(&progress_file),
+            deliveries: crate::delivery_journal::Journal::new(data),
             progress_file,
             write_lock: Mutex::new(()),
             follow_checks: Mutex::default(),
@@ -115,10 +118,17 @@ impl ReaderState {
         Ok(shelves::discovery_scores(&self.snapshot(stamp)?.data))
     }
 
-    pub(crate) fn backup_profiles(&self, stamp: &str) -> Result<Value> {
+    pub(crate) fn checkpointed_profiles(&self, stamp: &str) -> Result<Value> {
         let mut data = self.snapshot(stamp)?.data;
+        data.as_object_mut()
+            .ok_or("Некорректный файл профилей")?
+            .remove(progress_journal::CHECKPOINT_FIELD);
+        Ok(data)
+    }
+
+    pub(crate) fn backup_profiles(&self, stamp: &str) -> Result<Value> {
+        let mut data = self.checkpointed_profiles(stamp)?;
         let fields = data.as_object_mut().ok_or("Некорректный файл профилей")?;
-        fields.remove(progress_journal::CHECKPOINT_FIELD);
         for user in fields
             .get_mut("users")
             .and_then(Value::as_array_mut)
@@ -126,6 +136,11 @@ impl ReaderState {
         {
             let fields = user.as_object_mut().ok_or("Некорректный профиль")?;
             fields.remove("profileTrustedDevices");
+            if let Some(owner) = fields.get("id").and_then(Value::as_str)
+                && let Some(history) = self.deliveries.snapshot(owner)?
+            {
+                fields.insert("deliveryHistory".into(), history.rows()?.into());
+            }
             if let Some(owner) = fields.get("id").and_then(Value::as_str).map(str::to_owned)
                 && let Some(preferences) = fields.get_mut("readerPreferences")
             {
@@ -264,6 +279,9 @@ impl ReaderState {
             .and_then(|users| users.iter().position(|profile| profile["id"] == owner))
             .ok_or("need_profile_login")?;
         let user = &snapshot.data["users"][index];
+        if user["blocked"] == true {
+            return Err("need_profile_login".into());
+        }
         let Some(patch) = patch else {
             return Ok(reader_state(user, uid));
         };
@@ -281,17 +299,20 @@ impl ReaderState {
         let goal_boundary = goals::transition(&mut snapshot.data["users"][index], uid, &progress);
         if can_append && !goal_boundary {
             let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if atomic_file::current_stamp(&self.file)?.as_deref() != Some(expected) {
-                return Err("Файл профилей изменился, повторите запрос".into());
-            }
-            let saved = self.journal.query(JournalRequest::Append {
-                record: JournalAppend {
+            let saved = self.journal.append_checked(
+                JournalAppend {
                     checkpoint: snapshot.checkpoint,
                     expected: snapshot.journal_stamp,
                     offset: snapshot.offset,
                     line,
                 },
-            })?;
+                || {
+                    if atomic_file::current_stamp(&self.file)?.as_deref() != Some(expected) {
+                        return Err("Файл профилей изменился, повторите запрос".into());
+                    }
+                    Ok(())
+                },
+            )?;
             let saved: Value = serde_json::from_str(saved.get())?;
             if saved["state"] != "written" {
                 return Err("Журнал прогресса изменился, повторите запрос".into());

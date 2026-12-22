@@ -16,6 +16,8 @@ pub enum Entry {
     Secret,
     #[serde(rename = "reading-lists.json")]
     Profiles,
+    #[serde(rename = "delivery-history.log")]
+    Deliveries,
     #[serde(rename = "discovery-cache.json")]
     Discovery,
     #[serde(rename = "backup-vault.json")]
@@ -23,10 +25,11 @@ pub enum Entry {
 }
 
 impl Entry {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Config,
         Self::Secret,
         Self::Profiles,
+        Self::Deliveries,
         Self::Discovery,
         Self::Vault,
     ];
@@ -36,6 +39,7 @@ impl Entry {
             Self::Config => "config.json",
             Self::Secret => "secret.key",
             Self::Profiles => "reading-lists.json",
+            Self::Deliveries => "delivery-history.log",
             Self::Discovery => "discovery-cache.json",
             Self::Vault => "backup-vault.json",
         }

@@ -123,7 +123,22 @@ pub struct BrowserProfiles {
     pub stamp: String,
 }
 
+fn anonymous_profile(user: &Account) -> bool {
+    user.id == "default" && !user.is_admin && user.password_hash.is_empty() && user.login.is_empty()
+}
+
 impl Store {
+    /// Use the cached profile projection without constructing every browser profile.
+    pub fn can_record_delivery(&mut self, path: &Path, owner: &str) -> Result<bool> {
+        let Snapshot::Ready(document, _) = self.snapshot(path)? else {
+            return Err("Файл профилей недоступен".into());
+        };
+        Ok(document
+            .users
+            .iter()
+            .any(|(_, user)| user.id == owner && !user.blocked && !anonymous_profile(user)))
+    }
+
     pub fn browser_profiles(&mut self, path: &Path) -> Result<BrowserProfiles> {
         let Snapshot::Ready(document, stamp) = self.snapshot(path)? else {
             return Err("Файл профилей недоступен".into());
@@ -133,10 +148,7 @@ impl Store {
             .users
             .iter()
             .map(|(_, user)| {
-                let anonymous_profile = user.id == "default"
-                    && !user.is_admin
-                    && user.password_hash.is_empty()
-                    && user.login.is_empty();
+                let anonymous_profile = anonymous_profile(user);
                 BrowserProfile {
                     id: user.id.clone(),
                     login: user.login.clone(),

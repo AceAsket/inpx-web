@@ -490,6 +490,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         );
     }
 
+    inpx_catalog::backup_snapshot::migrate_delivery_history(&data, &file)?;
     let app_directory: &str = serde_json::from_str(include_str!("../app-directory.json"))?;
     let public_dir = data.join("public");
     if let Some(bundle) = args.get("--web-bundle") {

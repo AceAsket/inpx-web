@@ -111,6 +111,9 @@ impl ReaderState {
             .ok_or("need_profile_login")?;
         let mut prefs = preferences(&user["discoveryPreferences"]);
         if user["deliveryRecommendations"] != false {
+            if let Some(history) = self.deliveries.snapshot(owner)? {
+                user["deliveryHistory"] = history.rows()?.into();
+            }
             let mut ids = HashSet::new();
             prefs["deliveries"] = user["deliveryHistory"]
                 .as_array()

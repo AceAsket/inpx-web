@@ -24,6 +24,11 @@ pub(super) fn providers(state: &State) -> Result<Value> {
 
 pub(super) fn lookup(state: &State, request: &Value, restriction: &GenreFilter) -> Result<Value> {
     let provider = request["provider"].as_str().unwrap_or_default();
+    let fantlab = match provider {
+        "fantlab" => true,
+        "litres" => false,
+        _ => return Err("Неизвестный источник".into()),
+    };
     if providers(state)?[provider] != true {
         return Err("Внешние отзывы отключены администратором".into());
     }
@@ -39,11 +44,6 @@ pub(super) fn lookup(state: &State, request: &Value, restriction: &GenreFilter) 
     }
     let id = request["workId"].as_u64().filter(|n| *n > 0);
     let page = request["page"].as_u64().unwrap_or(1).clamp(1, 100);
-    let fantlab = match request["provider"].as_str() {
-        Some("fantlab") => true,
-        Some("litres") => false,
-        _ => return Err("Неизвестный источник".into()),
-    };
     let q = percent_encoding::utf8_percent_encode(title, percent_encoding::NON_ALPHANUMERIC);
     let url = match (fantlab, id) {
         (true, None) => format!("https://api.fantlab.ru/search-works.json?q={q}"),

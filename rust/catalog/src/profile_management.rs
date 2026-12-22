@@ -253,6 +253,12 @@ impl ReaderState {
             _ => return Err("Неизвестная команда профиля".into()),
         };
         self.publish(snapshot, stamp)?;
+        // A cleanup error must not suppress session revocation after a committed deletion.
+        if action == "delete-user-profile"
+            && let Err(error) = self.deliveries.clear(target)
+        {
+            eprintln!("Не удалось очистить историю удалённого профиля: {error}");
+        }
         Ok(result)
     }
 }
