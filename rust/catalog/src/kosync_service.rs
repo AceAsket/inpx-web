@@ -54,6 +54,13 @@ impl ProfileSnapshot {
         &self.stamp
     }
 
+    pub fn same_reader(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.login == other.login
+            && self.password_hash == other.password_hash
+            && self.reader_progress_generation == other.reader_progress_generation
+    }
+
     fn account_name(&self) -> &str {
         if self.login.is_empty() {
             &self.id

@@ -1028,6 +1028,10 @@ impl Access {
                 return Ok(None);
             }
             let Some(profile) = ({
+                let _reader = self
+                    .reader
+                    .lock()
+                    .map_err(|_| "Хранилище профилей недоступно")?;
                 let mut profiles = self
                     .profiles
                     .lock()
@@ -1071,16 +1075,20 @@ impl Access {
                 report(error)
             }
         };
-        let profile = {
+        let read_profile = || {
             let mut profiles = self.profiles.lock().map_err(|_| Rejection::Unavailable)?;
             KoSync::find_personal_by_id(&mut profiles, &self.file, request.session.owner())
                 .map_err(map_err)?
-                .ok_or(Rejection::Unauthorized)?
+                .ok_or(Rejection::Unauthorized)
+        };
+        let original = {
+            let _reader = self.reader.lock().map_err(|_| Rejection::Unavailable)?;
+            read_profile()?
         };
         let prepared = {
             let mut kosync = self.kosync.lock().map_err(|_| Rejection::Unavailable)?;
             kosync
-                .prepare_progress(&profile, &request)
+                .prepare_progress(&original, &request)
                 .map_err(map_err)?
                 .ok_or(Rejection::Unauthorized)?
         };
@@ -1088,55 +1096,52 @@ impl Access {
             Some(uid) => book(uid).map_err(map_err)?,
             None => None,
         };
-        let position = match &linked {
-            Some(book) => {
-                let reader = self.reader.lock().map_err(|_| Rejection::Unavailable)?;
-                Some(
-                    reader
-                        .request(profile.id(), profile.stamp(), &book.uid, None)
-                        .map_err(map_err)?,
-                )
+        // A delivery can checkpoint reading-lists.json during catalogue or FB2 I/O.
+        // Revalidate the account and read the latest position under the same lock
+        // as background writers. Never hold that lock during archive extraction.
+        let current_profile = || {
+            let profile = read_profile()?;
+            if !original.same_reader(&profile) {
+                return Err(Rejection::Unauthorized);
             }
-            None => None,
+            Ok(profile)
         };
-        let current = position
-            .as_ref()
-            .map_or(&Value::Null, |value| &value["progress"]);
-        let anchor = if let Some(book) = linked.as_ref().filter(|_| prepared.is_fb2()) {
-            let cached = {
-                let mut kosync = self.kosync.lock().map_err(|_| Rejection::Unavailable)?;
-                kosync
-                    .lookup_anchor(&prepared, request.patch, current)
-                    .ok()
-                    .flatten()
+        let mut build = Some(fb2);
+        let (reader, profile, current, anchor) = loop {
+            let reader = self.reader.lock().map_err(|_| Rejection::Unavailable)?;
+            let profile = current_profile()?;
+            let Some(book) = &linked else {
+                break (reader, profile, Value::Null, None);
             };
-            match cached {
-                Some(value) => Some(value),
-                None => {
-                    // Build FB2 index outside all Access mutexes.
-                    if let Ok(Some(source)) = fb2(book)
-                        && KoSync::build_anchor(prepared.index_file(), &source, request.document)
-                            .is_ok()
-                    {
-                        let mut kosync = self.kosync.lock().map_err(|_| Rejection::Unavailable)?;
-                        kosync
-                            .lookup_anchor(&prepared, request.patch, current)
-                            .ok()
-                            .flatten()
-                    } else {
-                        None
-                    }
-                }
+            let current = reader
+                .request(profile.id(), profile.stamp(), &book.uid, None)
+                .map_err(map_err)?["progress"]
+                .take();
+            if !prepared.is_fb2() {
+                break (reader, profile, current, None);
             }
-        } else {
-            None
+            let anchor = self
+                .kosync
+                .lock()
+                .map_err(|_| Rejection::Unavailable)?
+                .lookup_anchor(&prepared, request.patch, &current)
+                .ok()
+                .flatten();
+            if anchor.is_some() || build.is_none() {
+                break (reader, profile, current, anchor);
+            }
+            drop(reader);
+            if let Some(extract) = build.take()
+                && let Ok(Some(source)) = extract(book)
+            {
+                let _ = KoSync::build_anchor(prepared.index_file(), &source, request.document);
+            }
         };
         KoSync::require_profile_stamp_at(&self.file, profile.stamp()).map_err(map_err)?;
         let saved_reader = if let (Some(linked), Some(patch)) = (&linked, request.patch) {
             if let Some(patch_data) =
-                KoSync::compute_reader_patch(&prepared, &profile, patch, current, anchor.as_ref())
+                KoSync::compute_reader_patch(&prepared, &profile, patch, &current, anchor.as_ref())
             {
-                let reader = self.reader.lock().map_err(|_| Rejection::Unavailable)?;
                 Some(
                     reader
                         .request(
@@ -1153,6 +1158,12 @@ impl Access {
         } else {
             None
         };
+        // A completed book can checkpoint the profile instead of appending to the journal.
+        let profile = if saved_reader.is_some() {
+            current_profile()?
+        } else {
+            profile
+        };
         let (reply, changed) = {
             let mut kosync = self.kosync.lock().map_err(|_| Rejection::Unavailable)?;
             kosync
@@ -1161,12 +1172,13 @@ impl Access {
                     prepared,
                     &request,
                     linked.is_some(),
-                    current,
+                    &current,
                     anchor,
                     saved_reader.as_ref(),
                 )
                 .map_err(map_err)?
         };
+        drop(reader);
         if changed && let Some(book) = &linked {
             notify(profile.id(), &book.uid);
         }
@@ -1771,6 +1783,100 @@ mod tests {
     use inpx_catalog::opds_access::{Grant, Resource, Scope};
 
     use super::{OPDS_AUTH_CACHE_MAX_ENTRIES, OPDS_AUTH_CACHE_TTL, OpdsAuthCache, opds_cache_key};
+
+    #[test]
+    fn kosync_progress_during_delivery() -> inpx_catalog::Result<()> {
+        use super::{Access, LiveOpds, ProgressRequest, Rejection};
+        use crate::request_access::{Live, Services, Standalone};
+        use serde_json::{Value, json};
+        use std::{fs, sync::Arc};
+
+        let dir = tempfile::tempdir()?;
+        let data = dir.path();
+        let config = json!({});
+        let policy = Standalone::new(&config, "", Services::new(&config, ""))?;
+        let access = Access::new(
+            data,
+            &config,
+            true,
+            LiveOpds::new(None, &config, None)?,
+            Arc::new(Live::new(policy)),
+            2,
+            None,
+        )?;
+        let user = json!({"id":"alice","login":"alice","passwordHash":"hash"});
+        let admin = json!({"id":"admin","login":"admin","passwordHash":"hash","isAdmin":true,"opdsEnabled":false});
+        fs::write(&access.file, json!({"users":[admin, user]}).to_string())?;
+        let key = "1234567890abcdef1234567890abcdef";
+        let document = "0123456789abcdef0123456789abcdef";
+        // Legacy KOSync fixture stores SHA-256 of the supplied device key.
+        let verifier = "cc75443d8979fe5cdbdf2de55b822ec8b63bc55348c2e451b46b19f4746885ca";
+        fs::write(
+            data.join("kosync.json"),
+            json!({
+                "accounts":{"alice":{"verifier":verifier}},
+                "books":{(document):{"bookUid":"book","ext":"epub"}}
+            })
+            .to_string(),
+        )?;
+        let session = access
+            .kosync_auth("127.0.0.1".parse()?, "alice", key)
+            .ok()
+            .expect("authenticated KOReader");
+        let sync = |percentage: f64, blocked: bool| {
+            let patch = serde_json::from_value(json!({
+                "document":document,"progress":"page 3","percentage":percentage,"device":"test"
+            }))
+            .unwrap();
+            access.kosync_progress(
+                ProgressRequest {
+                    session: &session,
+                    document,
+                    patch: Some(&patch),
+                },
+                |uid| {
+                    // Commit the concurrent write after authorization but before reading progress.
+                    if blocked {
+                        let mut data: Value = serde_json::from_slice(&fs::read(&access.file)?)?;
+                        data["users"][1]["blocked"] = true.into();
+                        fs::write(&access.file, data.to_string())?;
+                    } else {
+                        access.write_background(|reader, stamp| {
+                            reader.record_deliveries(
+                                stamp,
+                                "alice",
+                                "web",
+                                &[(uid.into(), "epub".into())],
+                            )
+                        })?;
+                    }
+                    Ok(Some(serde_json::from_value(json!({
+                        "_uid":uid,"folder":"test","file":"1","ext":"epub"
+                    }))?))
+                },
+                |_| unreachable!(),
+                |_, _| {},
+            )
+        };
+        assert!(
+            sync(0.3, false).is_ok(),
+            "KOSync unavailable after delivery"
+        );
+        let position = access
+            .write_background(|reader, stamp| reader.request("alice", stamp, "book", None))?;
+        assert_eq!(position["progress"]["percent"], 0.3);
+        let profiles: Value = serde_json::from_slice(&fs::read(&access.file)?)?;
+        assert_eq!(profiles["users"][1]["deliveryHistory"][0]["uid"], "book");
+        assert!(
+            sync(1.0, false).is_ok(),
+            "completion must survive a checkpoint"
+        );
+        let position = access
+            .write_background(|reader, stamp| reader.request("alice", stamp, "book", None))?;
+        assert_eq!(position["progress"]["percent"], 1.0);
+        assert!(matches!(sync(0.5, true), Err(Rejection::Unauthorized)));
+        Ok(())
+    }
 
     fn sample_grant(id: &str, stamp: &str) -> Grant {
         Grant {
