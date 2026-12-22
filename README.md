@@ -26,7 +26,7 @@
 
 | Редакция | Docker-образ | ZIP и установщик Windows |
 | --- | --- | --- |
-| Rust 2.0.5 · стабильная | `aceasket/inpx-web-7z:2.0.5` или `:latest` | [Скачать Rust 2.0.5](https://github.com/AceAsket/inpx-web/releases/tag/v2.0.5) |
+| Rust 2.0.6 · стабильная | `aceasket/inpx-web-7z:2.0.6` или `:latest` | [Скачать Rust 2.0.6](https://github.com/AceAsket/inpx-web/releases/tag/v2.0.6) |
 | Классический Node.js 1.8.3 · стабильная | `aceasket/inpx-web-7z:1.8.3` | [Скачать Node.js 1.8.3](https://github.com/AceAsket/inpx-web/releases/tag/v1.8.3) |
 
 ## Интерфейс
@@ -150,7 +150,7 @@
 ```yaml
 services:
   inpx-web:
-    image: aceasket/inpx-web-7z:2.0.5
+    image: aceasket/inpx-web-7z:2.0.6
     restart: unless-stopped
     ports:
       - "12380:12380"
