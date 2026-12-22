@@ -936,7 +936,11 @@ impl Speech {
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
-        Ok(Prepared::File { path, headers })
+        Ok(Prepared::File {
+            path,
+            headers,
+            receipt: None,
+        })
     }
 
     fn signature(&self, id: &str, expires: &str) -> String {

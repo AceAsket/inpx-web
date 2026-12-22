@@ -1325,6 +1325,10 @@ class Api {
         return await this.request({action: 'add-series-to-reading-list', listId, series}, 120);
     }
 
+    async activity(operation, data = {}) {
+        return await this.request({action:'library-activity', operation, ...data}, 120);
+    }
+
     async sendBookTelegram(bookUid, format = '') {
         const timeout = this.$store.state.config?.telegramUploadTimeoutSeconds || 300;
         return await this.request({action: 'send-book-telegram', bookUid, format}, timeout);

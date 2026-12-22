@@ -89,6 +89,77 @@ impl Audit {
     }
 }
 
+pub(super) fn probe(state: &State) -> Result<Value> {
+    use inpx_catalog::{book_delivery::Book, library_media, library_sources::Kind};
+    let _permit = state
+        .resources
+        .acquire(crate::standalone::resources::Kind::Background)?;
+    let sources = state.index.sources();
+    let generation = state.index.generation();
+    let settings = state.settings.snapshot();
+    let limit = integer(&settings["auditMaxBookBytes"], 64 * 1024 * 1024)
+        .clamp(1024 * 1024, 256 * 1024 * 1024) as u64;
+    let mut result = Vec::new();
+    for source in sources.iter() {
+        let mut item = json!({"name":source.name,"remote":source.remote,"directory":source.lib_dir.is_dir(),
+            "folder":matches!(source.kind,Some(Kind::Folder)),"inpx":source.inpx_file.is_file() || source.inpx.is_file()});
+        let query =
+            json!({"sourceId":if sources.len()==1 {""} else {&source.id},"del":0,"limit":20});
+        let page = {
+            let cat = state.index.catalogue.read().expect("open catalogue");
+            cat.as_ref()
+                .ok_or("Каталог ещё не готов")?
+                .browser_books(query.as_object().unwrap())?
+        };
+        item["count"] = page["totalFound"].clone();
+        if source.remote {
+            item["message"] = "Проверяйте файлы на сервере этой библиотеки".into();
+        } else if !source.lib_dir.is_dir() {
+            item["message"] =
+                "Папка недоступна. Проверьте путь, подключение диска и права чтения".into();
+        } else {
+            item["assets"] = library_media::source_assets(source);
+            let rows = page["found"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if let Some(row) = rows
+                .iter()
+                .find(|r| matches!(r["ext"].as_str(), Some("fb2" | "epub")))
+                .or_else(|| rows.first())
+            {
+                let book: Book = serde_json::from_value(row.clone())?;
+                item["title"] = book.title.clone().into();
+                item["archive"] = book.folder.clone().into();
+                match book_audit::Reader::default().check(row, &sources, true, limit, || false)? {
+                    book_audit::Outcome::Issue(_, why) => item["message"] = why.into(),
+                    book_audit::Outcome::Valid => {
+                        item["opened"] = true.into();
+                        if let Ok(cover) = state.downloads.book_cover(&book, &sources) {
+                            item["cover"] = cover.is_some().into();
+                        }
+                        if let Ok(Some(card)) = state.downloads.book_info_stream(
+                            &book.uid,
+                            &state.index.catalogue,
+                            &sources,
+                            crate::standalone_download::BookRequest::Card,
+                        ) {
+                            item["annotation"] = json!(card.has_annotation());
+                        }
+                    }
+                }
+            } else {
+                item["message"] = "Нет доступных книг для пробного открытия".into();
+            }
+        }
+        result.push(item);
+    }
+    if generation != state.index.generation() {
+        return Err(SOURCE_CHANGED.into());
+    }
+    Ok(json!({"sources":result}))
+}
+
 fn run(state: &State, job: &Job, generation: u64, deep: bool) -> Result<()> {
     job.ensure(state, generation)?;
     let settings = state.settings.snapshot();

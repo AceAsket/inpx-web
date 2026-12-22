@@ -29,7 +29,7 @@ fn eligible(user: &Value) -> bool {
     user["blocked"] != true && !profiles::anonymous(user)
 }
 
-fn append(user: &mut Value, event: &Value) {
+pub(super) fn append(user: &mut Value, event: &Value) {
     let mut rows = user["notificationInbox"]["events"]
         .as_array()
         .cloned()

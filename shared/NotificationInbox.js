@@ -3,7 +3,7 @@ function notificationInbox({stored = {}, earned = {}, badges = [], signals = [],
     operation = 'list', payload = {}, summary = false}) {
     const categories = {
         announcement:'Сообщения администратора', audio:'Озвучка', archive:'Архивы серий',
-        delivery:'Ошибки отправки', achievement:'Достижения',
+        delivery:'Ошибки отправки', collection:'Живые подборки', achievement:'Достижения',
         index:'Индексация каталога', backup:'Резервные копии', storage:'Хранилище профилей',
         update:'Версии сервера', integration:'Работа интеграций', security:'Изменения правил доступа'
     };

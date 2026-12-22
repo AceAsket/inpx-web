@@ -1,5 +1,5 @@
 <template>
-    <section class="book-sources q-pa-sm">
+    <section v-if="editions || Object.keys(services).length" class="book-sources q-pa-sm">
         <template v-if="editions">
             <p v-if="!loading && !error && !items.length">
                 Других изданий с тем же автором и названием нет.
@@ -29,7 +29,7 @@
                 При поиске сервер передаст название книги выбранному сайту.
             </p>
             <template v-if="selected">
-                <q-btn flat dense no-caps icon="la la-angle-left" label="Выбрать другое произведение" :disable="loading" @click="selected = null; error = ''" />
+                <q-btn flat dense no-caps icon="la la-angle-left" label="Выбрать другое произведение" :disable="loading" @click="forget" />
                 <h3>{{ selected.title || selected.original }} · {{ selected.author }}</h3>
                 <p>{{ rating(selected) }}</p>
                 <details v-for="(item, index) in reviews" :key="page + '-' + index">
@@ -72,8 +72,14 @@
 import {computed, getCurrentInstance, onMounted, ref} from 'vue';
 const props = defineProps({uid:{type:String, required:true}, editions:Boolean});
 defineEmits(['open']);
-const api = getCurrentInstance().proxy.$root.api;
-const services = {fantlab:'FantLab', litres:'ЛитРес'};
+const root = getCurrentInstance().proxy.$root;
+const api = root.api;
+const services = computed(() => Object.fromEntries(Object.entries({fantlab:'FantLab', litres:'ЛитРес'})
+    .filter(([name]) => root.$store.state.config.reviewProviders?.[name])));
+function workKey() {
+    const config = root.$store.state.config;
+    return ['inpx.work', location.pathname.split('/')[1], config.currentUserId, provider.value, props.uid].map(encodeURIComponent).join(':');
+}
 const items = ref([]), reviews = ref([]), provider = ref(''), selected = ref(null);
 const loading = ref(false), limited = ref(false), error = ref(''), page = ref(1);
 const scale = computed(() => provider.value === 'fantlab' ? 10 : 5);
@@ -96,12 +102,27 @@ async function load(params, target) {
     } catch (e) { error.value = e.message; }
     finally { loading.value = false; }
 }
-function search(name) {
+function forget() {
+    selected.value = null;
+    error.value = '';
+    try { localStorage.removeItem(workKey()); } catch { /* private browsing */ }
+}
+async function search(name) {
     provider.value = name;
     selected.value = null;
-    return load({}, items);
+    await load({}, items);
+    if (root.$store.state.config.profileAuthorized) {
+        try {
+            const previous = localStorage.getItem(workKey());
+            const item = items.value.find(row => String(row.id) === previous);
+            if (item) await show(item, 1);
+        } catch { /* private browsing */ }
+    }
 }
 function show(item, number) {
+    if (root.$store.state.config.profileAuthorized) {
+        try { localStorage.setItem(workKey(), String(item.id)); } catch { /* private browsing */ }
+    }
     selected.value = item;
     page.value = number;
     return load({workId:item.id, page:number}, reviews);

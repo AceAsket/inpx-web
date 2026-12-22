@@ -420,6 +420,148 @@ async function verifyShelves(url, readingUid, shelfUid) {
     } finally { guest.close(); admin.close(); }
 }
 
+async function verifyReaderActivity(binary, root) {
+    await fs.mkdir(root);
+    const web = join(root,'web.json');
+    await bundle(web);
+    const config = join(root,'config.json'), archive = join(root,'series.inpx');
+    const fb2 = '<FictionBook><description><title-info><book-title>Том</book-title><annotation><p>Описание</p></annotation></title-info></description><body><section><p>Текст книги.</p></section></body></FictionBook>';
+    const row = n => ['Иванов,Иван:', 'prose:', 'Том '+n, 'Трилогия', String(n), String(n), String(Buffer.byteLength(fb2)), String(n),
+        '0','fb2','2026-11-16','ru','0',''].join('\x04') + '\n';
+    const index = async volumes => fs.writeFile(archive,await zip([
+        ['collection.info','Activity fixture\n'],['series.inp',volumes.map(row).join('')],
+    ]));
+    await index([1,3]);
+    await fs.writeFile(join(root,'series.zip'),await zip([1,2,3].map(n => [n+'.fb2',fb2])));
+    await fs.writeFile(config, JSON.stringify({server:{host:'127.0.0.1',root:'/reader'},opds:{enabled:true,root:'/opds'},librarySources:[{id:'main',inpx:archive}]}));
+    const args = ['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
+    const relay = require('./rust-delivery-tests').service('127.0.0.1',0,0);
+    let server;
+    try {
+        await Promise.all([once(relay.smtp,'listening'),once(relay.telegram,'listening')]);
+        server = await start(binary,args,{INPX_EXTERNAL_REVIEWS:'true',
+            TELEGRAM_BOT_TOKEN:relay.token, INPX_TELEGRAM_API_URL:'http://127.0.0.1:'+relay.telegram.address().port,
+            TELEGRAM_PROXY_MODE:'direct', SMTP_HOST:'127.0.0.1',SMTP_PORT:relay.smtp.address().port,
+            SMTP_SECURE:'false',SMTP_USER:'',SMTP_PASS:'',EMAIL_FROM:'sender@example.test'});
+        const cookie = await browserCookie(server.url);
+        const ws = await wsClient(server.url,cookie);
+        try {
+            const {csrfToken} = await ws.request({action:'get-config'});
+            const {profileAccessToken} = await ws.request({action:'login-user-profile',csrfToken,login:'admin',password:'fixture-admin'});
+            assert(profileAccessToken);
+            const send = async(action, data={}) => {
+                const result = await ws.request({action, ...data, userId:'admin', csrfToken, profileAccessToken});
+                assert(!result.error, action+' '+(data.operation||'')+' '+result.error);
+                return result;
+            };
+            const activity = (operation,data) => send('library-activity',{operation,...data});
+            const current = await send('get-config');
+            assert.equal(current.reviewProviders.fantlab,true);
+            assert(current.clientApi.features.includes('libraryActivity'));
+            await send('update-shared-discovery-config',{discovery:{reviewsFantlab:false}});
+            assert.deepEqual((await send('get-config')).reviewProviders,{enabled:true,fantlab:false,litres:true});
+            const initial = await activity('series',{name:'Трилогия'});
+            assert.deepEqual(initial.items.map(book => book.number),[1,3]);
+            const bookUid = initial.items[0].uid;
+            const disabled = await ws.request({action:'external-reviews',bookUid,provider:'fantlab',userId:'admin',profileAccessToken});
+            assert.match(disabled.error,/отключены/);
+            const probe = (await send('probe-library-sources')).sources[0];
+            assert.equal(probe.count,2);
+            assert.equal(probe.opened,true,JSON.stringify(probe));
+            assert.equal(probe.annotation,true);
+            const url = server.url+'/reader/book/by-uid?'+new URLSearchParams({uid:bookUid,format:'raw'});
+            const headers = {cookie};
+            assert.equal((await fetch(url,{headers,method:'HEAD'})).status,200);
+            const part = await fetch(url,{headers:{...headers,range:'bytes=0-4'}});
+            assert.equal(part.status,206);
+            await part.arrayBuffer();
+            assert.equal((await activity('history')).total,0);
+            const response = await fetch(url,{headers});
+            assert.equal(response.status,200);
+            await response.arrayBuffer();
+            for (let n=0; n<30 && !(await activity('history')).total; n++) await sleep(100);
+            const history = await activity('history');
+            assert.equal(history.total,1);
+            assert.equal(history.items[0].uid,bookUid);
+            assert.equal(history.items[0].format,'fb2');
+            assert.equal(history.items[0].channel,'web');
+            assert.equal((await activity('series',{name:'Трилогия'})).items[0].channels.length,1);
+            const account = {login:'device', password:'fixture-reader'};
+            const {user} = await send('create-user-profile',{profile:{...account,name:'Ридер',opdsEnabled:true,opdsAuthEnabled:true}});
+            const basic = {authorization:'Basic '+Buffer.from('device:fixture-reader').toString('base64')};
+            const opds = await fetch(url+'&user='+user.id,{headers:basic});
+            assert.equal(opds.status,200);
+            await opds.arrayBuffer();
+            const guest = await wsClient(server.url,await browserCookie(server.url));
+            try {
+                const session = await guest.request({action:'get-config'});
+                const unavailable = await guest.request({action:'library-activity',operation:'history',csrfToken:session.csrfToken});
+                assert(unavailable.error && !unavailable.items);
+                const login = await guest.request({action:'login-user-profile',csrfToken:session.csrfToken,...account});
+                assert.equal(login.userId,user.id,login.error);
+                const reader = await guest.request({action:'library-activity',operation:'history',csrfToken:session.csrfToken,
+                    userId:login.userId,profileAccessToken:login.profileAccessToken});
+                assert.equal(reader.total,1,reader.error);
+                assert.equal(reader.items[0].channel,'opds');
+                assert.equal((await activity('history',{channel:'opds'})).total,0);
+            } finally { guest.close(); }
+            const similar = async() => (await send('get-discovery-shelves',{recommendationsOnly:true})).shelves
+                .find(s => s.id==='similar-books')?.items || [];
+            assert.deepEqual((await similar()).map(b => b._uid),[initial.items[1].uid]);
+            await activity('recommend',{enabled:false});
+            assert.deepEqual(await similar(),[]);
+            await send('update-user-profile',{targetUserId:'admin',profile:{telegramChatId:'123',emailTo:'reader@example.test'}});
+            for (const channel of ['telegram','email']) {
+                const command = 'send-book-'+channel;
+                const params = {bookUid,format:'original'};
+                await send(command,params);
+                if (channel==='telegram') relay.state.telegramFailure = 403;
+                else relay.state.smtpFailure = true;
+                const failure = await ws.request({action:command,...params,userId:'admin',csrfToken,profileAccessToken});
+                assert(failure.error);
+                assert.equal((await activity('history',{channel})).total,1);
+            }
+            assert.equal(relay.state.mail.length,1);
+            assert.equal(relay.state.documents.length,1);
+            assert.equal((await activity('history')).recommend,false);
+            const state = await send('get-reader-state',{bookUid});
+            assert.equal(state.progress.percent,0);
+            await send('update-reader-progress',{bookUid,progress:{percent:1,generation:state.progressGeneration,baseRevision:0}});
+            assert.equal((await activity('annual')).items[0].uid,bookUid);
+            await activity('saveCollection',{name:'Трилогия',rows:[{title:'Том 1',uid:bookUid},{title:'Том 2',author:'Иван Иванов'}]});
+            await activity('refresh');
+            const before = (await activity('collections')).items[0];
+            assert.equal(before.rows[1].uid,null);
+            await index([1,2,3]);
+            await send('admin-reindex');
+            let after;
+            for (let i=0;i<80;i++) {
+                await sleep(120);
+                after = (await activity('collections')).items[0];
+                if (after.rows[1].uid) break;
+            }
+            assert(after.rows[1].uid, JSON.stringify(after));
+            assert.equal(after.rows[0].uid,bookUid);
+            assert((await send('get-notifications')).notifications.some(item => item.kind==='collection'));
+            await activity('removeCollection',{id:after.id});
+            for (const title of ['Том 4','Том 5'])
+                await activity('saveCollection',{waiting:true,rows:[{title,author:'Иван Иванов'}]});
+            assert.equal((await activity('collections')).items[0].rows.length,2);
+            await activity('removeWaiting',{id:'waiting',index:0,title:'Том 5',author:'Иван Иванов'});
+            assert.equal((await activity('collections')).items[0].rows[0].title,'Том 4');
+            await activity('removeCollection',{id:'waiting'});
+            assert.equal((await activity('collections')).items.length,0);
+            await activity('clear');
+            assert.equal((await activity('history')).total,0);
+            assert.equal((await activity('annual')).items.length,1);
+        } finally { ws.close(); }
+    } finally {
+        await server?.stop();
+        relay.telegram.close();
+        relay.smtp.close();
+    }
+}
+
 async function verifyEpubReader(binary, root) {
     await fs.mkdir(root);
     const archive = join(root,'epub.inpx');
@@ -5092,6 +5234,8 @@ async function verifyUploadAndShareLinks(binary, root) {
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        await verifyReaderActivity(binary,join(root,'reader-activity'));
+        if (process.argv[3] === '--activity-only') return;
         await verifySignedCoverStartup(binary,join(root,'signed-cover-startup'));
         await require('./rust-portable-tests').verifyPortable(binary,await fs.realpath(root),{start,bundle});
         await verifyUploadAndShareLinks(binary,join(root,'upload-share'));

@@ -22,6 +22,13 @@
             <section class="profile-section profile-links" aria-label="Настройки профиля и библиотеки">
                 <button type="button" @click="openProfileSettings"><q-icon name="la la-users-cog" size="25px" /><span>Профили и личные настройки<small>Вход, синхронизация и получатели книг</small></span><q-icon name="la la-angle-right" /></button>
                 <button type="button" @click="library.openLists()"><q-icon name="la la-bookmark" size="25px" /><span>Полки и списки чтения<small>Ваши подборки и умные полки</small></span><q-icon name="la la-angle-right" /></button>
+                <template v-if="hasActivity">
+                    <button v-for="page in pages" :key="page.id" type="button" aria-haspopup="dialog" @click="showPage(page)">
+                        <q-icon :name="page.icon" size="25px" aria-hidden="true" />
+                        <span>{{ page.title }}<small>{{ page.hint }}</small></span>
+                        <q-icon name="la la-angle-right" aria-hidden="true" />
+                    </button>
+                </template>
                 <button v-if="hasReadingGoals" type="button" aria-haspopup="dialog" @click="goalsOpen = true">
                     <q-icon name="la la-book-open" size="25px" aria-hidden="true" />
                     <span>Мои цели<small>Цели чтения, календарь и достижения</small></span>
@@ -35,6 +42,12 @@
                 </button>
                 <button type="button" @click="library.openSettings()"><q-icon name="la la-sliders-h" size="25px" /><span>Настройки библиотеки<small>{{ config.profileAuthorized && config.currentUserProfile?.isAdmin ? 'Каталог, источники и администрирование' : 'Каталог, карточки и подборки' }}</small></span><q-icon name="la la-angle-right" /></button>
             </section>
+            <DialogSurface v-if="activity && hasActivity" :model-value="true" variant="reading-goals" @update:model-value="activity = null">
+                <template #header>{{ activity.title }}</template>
+                <DeliveryHistory v-if="activity.id === 'history'" @open="showBook" />
+                <YearReport v-if="activity.id === 'annual'" :genres="library.genreMap.value" @open="showBook" />
+                <LiveCollections v-if="activity.id === 'collections'" @open="showBook" />
+            </DialogSurface>
             <ShareLinksManagerDialog v-if="hasShareLinks" v-model="shareLinksOpen" />
             <DialogSurface v-if="hasReadingGoals" v-model="goalsOpen" variant="reading-goals">
                 <template #header>Мои цели</template>
@@ -57,6 +70,9 @@ import ProfileLogout from '../share/ProfileLogout.vue';
 import {useLibraryPage} from './useLibraryPage';
 import profileGenreFilter from '../../../shared/ProfileGenreFilter';
 
+const DeliveryHistory = defineAsyncComponent(() => import('./DeliveryHistory.vue'));
+const YearReport = defineAsyncComponent(() => import('./YearReport.vue'));
+const LiveCollections = defineAsyncComponent(() => import('./LiveCollections.vue'));
 const ReadingGoalsPanel = defineAsyncComponent(() => import('./ReadingGoalsPanel.vue'));
 const ProfileTotpPanel = defineAsyncComponent(() => import('./ProfileTotpPanel.vue'));
 const ShareLinksManagerDialog = defineAsyncComponent(() => import('./ShareLinksManagerDialog.vue'));
@@ -82,9 +98,24 @@ const profileSubtitle = computed(() => {
 });
 const hasReadingGoals = computed(() => config.value.profileAuthorized && config.value.clientApi?.features?.includes('readingGoals'));
 const hasShareLinks = computed(() => config.value.profileAuthorized && config.value.clientApi?.features?.includes('shareLinks'));
+const hasActivity = computed(() => config.value.profileAuthorized && config.value.clientApi?.features?.includes('libraryActivity'));
+const activity = ref(null);
+const pages = [
+    {id:'history', title:'История выдач', hint:'Скачивания и отправки книг', icon:'la la-history'},
+    {id:'collections', title:'Живые подборки', hint:'Список ожидания и новые совпадения', icon:'la la-list'},
+    {id:'annual', title:'Итоги года', hint:'Книги по месяцам, авторы и жанры', icon:'la la-chart-line'},
+];
+function showPage(page) {
+    activity.value = page;
+    if (page.id === 'annual') library.ensureGenres().catch(() => {});
+}
+function showBook(row) {
+    activity.value = null;
+    library.openDetails({...row, _uid:row.uid});
+}
 const goalsOpen = ref(false);
 const shareLinksOpen = ref(false);
-watch([active, hasReadingGoals, hasShareLinks, () => config.value.currentUserId], () => {goalsOpen.value = false; shareLinksOpen.value = false;});
+watch([active, hasReadingGoals, hasShareLinks, () => config.value.currentUserId], () => {activity.value = null; goalsOpen.value = false; shareLinksOpen.value = false;});
 </script>
 
 <style scoped>

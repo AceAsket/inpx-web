@@ -283,6 +283,17 @@ impl Access {
         false
     }
 
+    pub(super) fn write_background<T>(
+        &self,
+        run: impl FnOnce(&ReaderState, &str) -> inpx_catalog::Result<T>,
+    ) -> inpx_catalog::Result<T> {
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?;
+        run(&reader, &self.profile_stamp()?)
+    }
+
     pub(super) fn telegram(
         &self,
         run: impl FnOnce(&ReaderState, &str) -> inpx_catalog::Result<Value>,

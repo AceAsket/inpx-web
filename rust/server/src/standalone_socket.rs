@@ -349,6 +349,7 @@ impl Socket {
                 | "preview-admin-backup"
                 | "import-admin-backup"
                 | "admin-backup-vault"
+                | "probe-library-sources"
                 | "start-library-audit"
                 | "cancel-library-audit"
                 | "start-admin-benchmark"
@@ -382,6 +383,7 @@ impl Socket {
                 | "change-notifications"
                 | "update-discovery-preferences"
                 | "record-discovery-events"
+                | "library-activity"
                 | "reading-goals"
                 | "update-shared-discovery-config"
                 | "update-book-metadata"
@@ -513,6 +515,24 @@ impl Socket {
                     .author(state, text(&request, "author"), id)
                     .unwrap_or_else(|failure| fault(&failure.to_string()))
             }
+            "library-activity" if request["operation"] == "refresh" => state
+                .access
+                .with_personal_profile(profile_request, |_, owner, _| Ok(owner.to_owned()))
+                .and_then(|owner| state.refresh_collections(Some(&owner)))
+                .map(|_| json!({"success":true}))
+                .unwrap_or_else(|e| fault(&e.to_string())),
+            "library-activity" => state
+                .access
+                .with_personal_profile(profile_request, |store, owner, stamp| {
+                    let catalogue = state.index.catalogue.read().expect("open catalogue");
+                    store.library_activity(
+                        stamp,
+                        owner,
+                        catalogue.as_ref().ok_or("Каталог недоступен")?,
+                        &request,
+                    )
+                })
+                .unwrap_or_else(|e| fault(&e.to_string())),
             "get-editions" => {
                 let result = {
                     let catalogue = state.index.catalogue.read().expect("open catalogue");
@@ -587,7 +607,8 @@ impl Socket {
                     .dispatch(state, profile_request, &action, &request, context.limits)
                     .unwrap_or_else(|error| fault(&error.to_string()))
             }
-            "start-library-audit"
+            "probe-library-sources"
+            | "start-library-audit"
             | "cancel-library-audit"
             | "get-admin-dashboard"
             | "get-admin-dashboard-metrics"
@@ -1367,6 +1388,7 @@ impl Socket {
         {
             features.extend(
                 [
+                    "libraryActivity",
                     "profileTotp",
                     "adminProfileTotpReset",
                     "adminProfileBlock",
@@ -1378,6 +1400,12 @@ impl Socket {
             if !binding {
                 features.extend(["adminProfileTotpPolicy", "profileAuthPolicy"].map(Value::from));
             }
+        }
+        if !bare {
+            config.insert(
+                "reviewProviders".into(),
+                super::reviews::providers(state).unwrap_or_else(|_| json!({"enabled":false})),
+            );
         }
         config.insert("canRememberProfileDevice".into(), can_remember.into());
         if can_remember {

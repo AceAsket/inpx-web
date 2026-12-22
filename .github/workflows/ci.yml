@@ -190,6 +190,7 @@ jobs:
         run: node scripts/ebook-tests.js
       - run: npm run test:release
       - run: npm run test:tts
+      - run: node --test scripts/reader-activity-tests.js
       - name: Build Rust HTTP server and authentication state
         run: |
           rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown

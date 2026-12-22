@@ -283,11 +283,32 @@ impl Delivery {
                 "title":format!("Не удалось отправить книгу в {channel}"),"body":book.title,"channel":channel,"bookUid":uid,"format":request["format"]}));
         }
         result?;
+        state.delivered(
+            owner_id,
+            if telegram { "telegram" } else { "email" },
+            &[(uid.to_owned(), attachment_format(&filename, &book.ext))],
+        );
         Ok(json!({"success":true}))
     }
 }
 
+fn attachment_format(name: &str, original: &str) -> String {
+    match name.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("zip") => format!("{original}.zip"),
+        Some(ext) => ext.to_lowercase(),
+        None => original.into(),
+    }
+}
+
 impl State {
+    pub(super) fn delivered(&self, owner: &str, channel: &str, entries: &[(String, String)]) {
+        if let Err(e) = self.access.write_background(|store, stamp| {
+            store.record_deliveries(stamp, owner, channel, entries)
+        }) {
+            log::warn!(target:"inpx::delivery","Не удалось сохранить историю выдачи: {e}");
+        }
+    }
+
     pub(super) fn send_from_chat(
         &self,
         service: &Arc<Telegram>,
@@ -336,7 +357,14 @@ impl State {
             return Err("Настройки отправки изменились. Повторите отправку.".into());
         }
         task.progress("Отправка в Telegram", 0, 0);
-        tokio::runtime::Handle::current().block_on(service.send_book(chat, &book, &path, &filename))
+        tokio::runtime::Handle::current()
+            .block_on(service.send_book(chat, &book, &path, &filename))?;
+        self.delivered(
+            owner,
+            "telegram",
+            &[(uid.to_owned(), attachment_format(&filename, &book.ext))],
+        );
+        Ok(())
     }
 }
 

@@ -254,6 +254,7 @@ impl Diagnostics {
         request: &Value,
     ) -> Result<Value> {
         Ok(match action {
+            "probe-library-sources" => audit::probe(state)?,
             "start-library-audit" => {
                 json!({"audit":self.audit.start(state,owner,request["options"]["deep"] == true)?})
             }

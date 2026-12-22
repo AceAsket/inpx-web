@@ -126,6 +126,7 @@ pub(crate) enum Prepared {
     File {
         path: PathBuf,
         headers: HeaderMap,
+        receipt: Option<(String, String)>,
     },
     Bytes {
         data: Bytes,
@@ -914,6 +915,7 @@ impl Downloads {
             None => Prepared::File {
                 path: file.path,
                 headers,
+                receipt: None,
             },
         })
     }
@@ -1229,7 +1231,20 @@ impl Downloads {
                 log::error!(target: "inpx::kosync", "KOSync download: {error}");
             }
         }
-        Ok(Prepared::File { path, headers })
+        let format = request
+            .format
+            .and_then(Format::extension)
+            .unwrap_or(&book.ext);
+        let format = if request.format == Some(Format::Zip) {
+            format!("{}.zip", book.ext)
+        } else {
+            format.to_owned()
+        };
+        Ok(Prepared::File {
+            path,
+            headers,
+            receipt: Some((book.uid, format)),
+        })
     }
 }
 
@@ -1257,7 +1272,7 @@ pub(crate) async fn respond(
             .header(header::LOCATION, location)
             .body(body(Bytes::new()))
             .expect("ASCII download URL"),
-        Ok(Prepared::File { path, headers }) => {
+        Ok(Prepared::File { path, headers, .. }) => {
             download::send_local(path, headers, conditions, head).await
         }
         Ok(Prepared::Bytes {

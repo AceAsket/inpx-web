@@ -12,8 +12,12 @@ use crate::progress_journal::{self, JournalAppend, JournalRequest, ProgressJourn
 use crate::progress_update::{ProgressDecision, ProgressPolicy};
 use crate::{Result, atomic_file, crypto_support};
 
+#[path = "reader_activity.rs"]
+mod activity;
 #[path = "reader_bookmarks.rs"]
 mod bookmarks;
+#[path = "reader_collections.rs"]
+mod collections;
 #[path = "reader_discovery.rs"]
 mod discovery;
 pub use discovery::shared_discovery;

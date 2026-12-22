@@ -29,11 +29,11 @@ pub(super) struct Downloads {
 }
 
 struct Ticket {
+    entries: Vec<(String, String)>,
     inpx: bool,
     workspace: Option<tempfile::TempDir>,
     owner: String,
     path: PathBuf,
-    count: usize,
     bytes: u64,
     expires: Instant,
 }
@@ -139,6 +139,7 @@ impl Downloads {
         let mut archive = Batch::open(inner, limits, output_budget)?;
         let mut index_bytes = 0u64;
         let mut names = HashSet::new();
+        let mut entries = Vec::new();
         task.progress("Подготовка ZIP", 0, uids.len());
         notify(0, uids.len());
         for (index, uid) in uids.iter().enumerate() {
@@ -149,6 +150,7 @@ impl Downloads {
                 if !restriction.allows_book_genres(&book.genre) {
                     return Err(RESTRICTED_BOOK_ERROR.into());
                 }
+                entries.push((uid.clone(), format!("{}.zip", book.ext)));
                 let file = state
                     .downloads
                     .raw_book(&book, &state.index.sources())
@@ -189,11 +191,11 @@ impl Downloads {
             archive.finish()?
         };
         let ticket = Arc::new(Ticket {
+            entries,
             inpx,
             workspace,
             owner: owner.into(),
             path,
-            count: uids.len(),
             bytes,
             expires: Instant::now() + LIFE,
         });
@@ -284,14 +286,16 @@ impl Downloads {
         let prepared = Prepared::File {
             path: ticket.path.clone(),
             headers,
+            receipt: None,
         };
         let mut response = standalone_download::respond(Ok(prepared), conditions, head).await;
-        if !head && let Some(activity) = &state.metrics.activity {
+        if !head {
             response = super::metrics::track_downloads(
                 response,
-                activity,
+                state,
                 Some(expected_owner),
-                ticket.count as u64,
+                "archive",
+                ticket.entries.clone(),
             );
         }
         response.map(|body| {

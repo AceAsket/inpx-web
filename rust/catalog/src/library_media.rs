@@ -446,6 +446,17 @@ fn entry_key(folder: &str, file: &str) -> String {
     format!("{folder}#{file}")
 }
 
+/// Use the same search roots and filename rules as the actual media readers.
+pub fn source_assets(source: &Source) -> Value {
+    let count = |archives: Result<Vec<Archive>>| match archives {
+        Ok(list) => json!(list.len()),
+        Err(_) => Value::Null,
+    };
+    json!({"reviews":count(review_archives(&source.lib_dir)),
+        "biographies":count(author_archives(std::slice::from_ref(source),false)),
+        "portraits":count(author_archives(std::slice::from_ref(source),true))})
+}
+
 fn review_archives(lib: &Path) -> Result<Vec<Archive>> {
     let mut archives = Vec::new();
     let mut seen = HashSet::new();

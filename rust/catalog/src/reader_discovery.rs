@@ -109,9 +109,22 @@ impl ReaderState {
             .flatten()
             .find(|user| user["id"] == owner)
             .ok_or("need_profile_login")?;
+        let mut prefs = preferences(&user["discoveryPreferences"]);
+        if user["deliveryRecommendations"] != false {
+            let mut ids = HashSet::new();
+            prefs["deliveries"] = user["deliveryHistory"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| ids.insert(string(&row["uid"])))
+                .take(500)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+        }
         Ok(json!({
             "id":owner,"progress":user["readerProgress"].take(),"lists":lists,
-            "preferences":preferences(&user["discoveryPreferences"]),
+            "preferences":prefs,
             "personalRecommendationsEnabled":user["personalRecommendationsEnabled"] != false,
         }))
     }
@@ -178,6 +191,8 @@ pub fn shared_discovery(base: &Value, patch: &Value) -> Value {
         }
     };
     json!({
+        "reviewsFantlab":field("reviewsFantlab")!=false,
+        "reviewsLitres":field("reviewsLitres")!=false,
         "externalSource":if source.is_empty() || source.eq_ignore_ascii_case("none") { "none" } else { "web-page" },
         "externalName":string(field("externalName")).trim(),
         "externalUrl":string(field("externalUrl")).trim(),
@@ -428,6 +443,11 @@ fn record_events(value: &mut Value, input: &Value, now: &str) -> usize {
         let (counter, date) = match kind.as_str() {
             "impression" => ("impressionCount", "lastShownAt"),
             "open" | "save" => ("openCount", "lastOpenedAt"),
+            "download" => {
+                // A click is a metric only. The HTTP stream records completed deliveries.
+                bump_metric(&mut value["metrics"], &kind, &shelf, now);
+                continue;
+            }
             _ => ("startCount", "lastStartedAt"),
         };
         row[counter] = (count(&row[counter], 9999) + 1).into();

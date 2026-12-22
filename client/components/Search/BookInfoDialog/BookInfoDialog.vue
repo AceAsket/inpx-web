@@ -48,6 +48,7 @@
                             <q-tab v-if="fb2.length || detailsLoading" name="fb2" label="Сведения FB2" />
                             <q-tab name="inpx" label="Данные книги" />
                             <q-tab v-if="bookUid" name="editions" label="Издания" />
+                            <q-tab v-if="bookUid && config.profileAuthorized && config.clientApi?.features?.includes('libraryActivity')" name="history" label="Выдачи" />
                             <q-tab v-if="contents.length" name="contents" label="Содержание" />
                             <q-tab v-if="hasAuthorTab" name="author" :label="authorTabLabel" />
                             <q-tab name="reviews" label="Отзывы и оценки" />
@@ -83,6 +84,7 @@
                         </template>
 
                         <BookSources v-else-if="selectedTab === 'editions' && bookUid" :key="bookUid" :uid="bookUid" editions @open="openEdition" />
+                        <DeliveryHistory v-else-if="selectedTab === 'history' && bookUid" :key="bookUid" :uid="bookUid" />
                         <template v-else-if="selectedTab == 'reviews'">
                             <BookSources v-if="bookUid" :key="bookUid" :uid="bookUid" />
                             <div class="reviews-block q-pa-sm" aria-live="polite" :aria-busy="reviewsLoading">
@@ -278,6 +280,7 @@ import vueComponent from '../../vueComponent.js';
 import DialogSurface from '../../share/DialogSurface.vue';
 import BookImageDialog from '../../share/BookImageDialog.vue';
 import BookCover from '../../Library/BookCover.vue';
+import DeliveryHistory from '../../Library/DeliveryHistory.vue';
 import BookSources from './BookSources.vue';
 import {ebookReaderUrl} from '../../Library/libraryModel';
 import LoadingState from '../../share/LoadingState.vue';
@@ -290,6 +293,7 @@ const _ = {cloneDeep};
 const componentOptions = {
     components: {
         BookSources,
+        DeliveryHistory,
         BookImageDialog,
         DialogSurface,
         BookCover,

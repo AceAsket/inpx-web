@@ -8,10 +8,23 @@ const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 static CACHE: Mutex<Vec<(String, Instant, Value)>> = Mutex::new(Vec::new());
 
+pub(super) fn providers(state: &State) -> Result<Value> {
+    let enabled = !std::env::var("INPX_EXTERNAL_REVIEWS").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        )
+    });
+    let settings = state.access.shared_discovery_config()?;
+    Ok(
+        json!({"enabled":enabled,"fantlab":enabled && settings["reviewsFantlab"]!=false,
+        "litres":enabled && settings["reviewsLitres"]!=false}),
+    )
+}
+
 pub(super) fn lookup(state: &State, request: &Value, restriction: &GenreFilter) -> Result<Value> {
-    if std::env::var("INPX_EXTERNAL_REVIEWS")
-        .is_ok_and(|v| matches!(v.as_str(), "0" | "false" | "off"))
-    {
+    let provider = request["provider"].as_str().unwrap_or_default();
+    if providers(state)?[provider] != true {
         return Err("Внешние отзывы отключены администратором".into());
     }
     let book = allowed_book(

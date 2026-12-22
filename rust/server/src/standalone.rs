@@ -659,6 +659,14 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             }
         });
     }
+    if created || args.recreate {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = state.refresh_collections(None) {
+                log::warn!(target:"inpx::index","Не удалось обновить подборки: {e}");
+            }
+        });
+    }
     state.schedule_index_checks(!created && !args.recreate && state.downloads.remote().is_none());
     if state.access.library.protected() {
         let state = state.clone();
@@ -1141,6 +1149,36 @@ impl State {
             Some(false) => return,
         };
         self.diagnostics.log(self, event.0, "index", event.1);
+        if event.0 == "info"
+            && let Err(e) = self.refresh_collections(None)
+        {
+            log::warn!(target:"inpx::index","Не удалось обновить подборки: {e}");
+        }
+    }
+
+    fn refresh_collections(&self, only: Option<&str>) -> inpx_catalog::Result<()> {
+        let jobs = self
+            .access
+            .write_background(|store, stamp| store.pending_collections(stamp, only))?;
+        for mut job in jobs {
+            {
+                let catalogue = self.index.catalogue.read().expect("open catalogue");
+                inpx_catalog::reader_state::ReaderState::resolve_collections(
+                    catalogue.as_ref().ok_or("Каталог недоступен")?,
+                    &mut job,
+                )?;
+            }
+            if let Err(e) = self
+                .access
+                .write_background(|store, stamp| store.apply_collections(stamp, &job))
+            {
+                if only.is_some() {
+                    return Err(e);
+                }
+                log::warn!(target:"inpx::index","Не удалось сохранить подборки: {e}");
+            }
+        }
+        Ok(())
     }
 
     fn schedule_index_checks(self: &Arc<Self>, on_start: bool) {
@@ -1679,7 +1717,7 @@ impl State {
                         grant.scope.as_ref().map(|scope| scope.id.as_str()),
                     )
                 };
-                let owner = (download && state.metrics.activity.is_some())
+                let owner = download
                     .then(|| {
                         state.access.download_profile(
                             request.headers(),
@@ -1688,19 +1726,38 @@ impl State {
                         )
                     })
                     .flatten();
-                Ok((prepared, grant.private(), owner))
+                // A browser session can have a scoped grant too. OPDS acquisition links
+                // carry the selected profile, or the client supplies HTTP credentials.
+                let opds = request.headers().contains_key("authorization")
+                    || url::form_urlencoded::parse(
+                        request.uri().query().unwrap_or_default().as_bytes(),
+                    )
+                    .any(|(key, value)| key == "user" && !value.is_empty());
+                Ok((prepared, grant.private(), owner, opds))
             })
             .await
             .unwrap_or(Err(Rejection::Unavailable));
             return Ok(match prepared {
-                Ok((prepared, private, owner)) => {
+                Ok((mut prepared, private, owner, opds)) => {
+                    let receipt = match &mut prepared {
+                        Ok(standalone_download::Prepared::File { receipt, .. }) if download => {
+                            receipt.take()
+                        }
+                        _ => None,
+                    };
                     let mut response =
                         standalone_download::respond(prepared, conditions, head).await;
                     if private {
                         standalone_access::private(response.headers_mut());
                     }
-                    if download && let Some(activity) = &self.metrics.activity {
-                        response = metrics::track_download(response, activity, owner);
+                    if let Some(row) = receipt {
+                        response = metrics::track_downloads(
+                            response,
+                            self,
+                            owner,
+                            if opds { "opds" } else { "web" },
+                            vec![row],
+                        );
                     }
                     response
                 }

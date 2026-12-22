@@ -489,6 +489,7 @@
                 </details>
 
                 <div v-if="serverPage === 'integrations'" class="settings-page">
+                    <ReviewSettings v-if="config.reviewProviders" :key="JSON.stringify(config.reviewProviders)" :providers="config.reviewProviders" />
                     <div class="admin-mail-box admin-collapse-box">
                         <button class="admin-collapse-head" type="button" :aria-expanded="opdsExpanded" @click="opdsExpanded = !opdsExpanded">
                             <q-icon class="settings-icon" name="la la-rss" />
@@ -713,6 +714,7 @@ import Dialog from '../../share/Dialog.vue';
 import AppConnectionSettings from '../../Library/AppConnectionSettings.vue';
 import StorageWarningBanner from '../../share/StorageWarningBanner.vue';
 import DiscoverySourceDialog from '../DiscoverySourceDialog/DiscoverySourceDialog.vue';
+import ReviewSettings from './ReviewSettings.vue';
 import PerformancePanel from './PerformancePanel.vue';
 import ReaderCachePanel from './ReaderCachePanel.vue';
 import ServerSettingsPanel from './ServerSettingsPanel.vue';
@@ -733,6 +735,7 @@ const componentOptions = {
         StorageWarningBanner,
         DiscoverySourceDialog,
         PerformancePanel,
+        ReviewSettings,
         ReaderCachePanel,
         ServerSettingsPanel,
         BackupPanel,

@@ -668,20 +668,23 @@ impl Monitor {
     }
 }
 
-pub(super) fn track_download(
-    response: Response<Body>,
-    activity: &Arc<Activity>,
-    owner: Option<String>,
-) -> Response<Body> {
-    track_downloads(response, activity, owner, 1)
-}
-
 pub(super) fn track_downloads(
     mut response: Response<Body>,
-    activity: &Arc<Activity>,
+    state: &Arc<super::State>,
     owner: Option<String>,
-    books: u64,
+    channel: &'static str,
+    entries: Vec<(String, String)>,
 ) -> Response<Body> {
+    let books = entries.len() as u64;
+    let state = state.clone();
+    let done = move || {
+        if let Some(activity) = &state.metrics.activity {
+            activity.record(owner.as_deref(), 1, books);
+        }
+        if let Some(owner) = owner {
+            tokio::task::spawn_blocking(move || state.delivered(&owner, channel, &entries));
+        }
+    };
     let whole = response.status() == StatusCode::OK
         || response.status() == StatusCode::PARTIAL_CONTENT
             && response
@@ -695,7 +698,7 @@ pub(super) fn track_downloads(
                 });
     if whole && let Some(length) = response.body().size_hint().exact() {
         if length == 0 {
-            activity.record(owner.as_deref(), 1, books);
+            done();
         } else {
             let body = response.into_parts();
             response = Response::from_parts(
@@ -703,7 +706,7 @@ pub(super) fn track_downloads(
                 Delivery {
                     body: body.1,
                     remaining: length,
-                    count: Some((activity.clone(), owner, books)),
+                    count: Some(Box::new(done)),
                 }
                 .boxed_unsync(),
             );
@@ -715,7 +718,7 @@ pub(super) fn track_downloads(
 struct Delivery {
     body: Body,
     remaining: u64,
-    count: Option<(Arc<Activity>, Option<String>, u64)>,
+    count: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Stream for Delivery {
@@ -732,9 +735,9 @@ impl Stream for Delivery {
         {
             self.remaining = self.remaining.saturating_sub(bytes.len() as u64);
             if self.remaining == 0
-                && let Some((activity, owner, books)) = self.count.take()
+                && let Some(done) = self.count.take()
             {
-                activity.record(owner.as_deref(), 1, books);
+                done();
             }
         }
         frame

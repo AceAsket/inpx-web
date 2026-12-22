@@ -257,6 +257,10 @@ impl Routes {
                 HeaderValue::from_static("nosniff"),
             ),
         ]);
-        Ok(Prepared::File { path, headers })
+        Ok(Prepared::File {
+            path,
+            headers,
+            receipt: None,
+        })
     }
 }

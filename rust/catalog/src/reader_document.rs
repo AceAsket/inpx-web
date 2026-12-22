@@ -168,6 +168,16 @@ pub struct BookInfoResponse {
 }
 
 impl BookInfoResponse {
+    pub fn has_annotation(&self) -> Option<bool> {
+        self.document.as_ref().map(|doc| {
+            doc.root
+                .child("description")
+                .and_then(|node| node.child("title-info"))
+                .and_then(|node| node.child("annotation"))
+                .is_some_and(|node| !node.summary().is_empty())
+        })
+    }
+
     pub fn unsupported(book: Value, card: bool) -> Self {
         Self {
             book,

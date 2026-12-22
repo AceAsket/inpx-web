@@ -122,6 +122,29 @@
                             <p class="task-description">
                                 Проверяет наличие архивов и книг на диске.
                             </p>
+                            <q-btn outline no-caps dense color="primary" icon="la la-clipboard-check" label="Проверить источники"
+                                :loading="probing" :disable="auditRunning" @click="probeSources" />
+                            <p v-if="probeError" role="alert" class="task-error">{{ probeError }}</p>
+                            <div v-for="(source,index) in sources" :key="index" class="source-report">
+                                <b>{{ source.name }} · книг {{ count(source.count) }}</b>
+                                <div v-if="!source.remote">
+                                    Папка {{ source.directory ? 'доступна' : 'недоступна' }}
+                                    <span v-if="!source.folder"> · INPX {{ source.inpx ? 'найден' : 'не найден, проверьте путь' }}</span>
+                                </div>
+                                <template v-if="source.assets">
+                                    <div>Биографии · {{ archives(source.assets.biographies,'authors или etc/authors') }}</div>
+                                    <div>Фото авторов · {{ archives(source.assets.portraits,'authors/pictures') }}</div>
+                                    <div>Отзывы · {{ archives(source.assets.reviews,'reviews или etc/reviews') }}</div>
+                                </template>
+                                <div v-if="source.title" class="q-mt-xs">Пробное открытие · {{ source.title }} · {{ source.archive }}</div>
+                                <div v-if="source.opened">
+                                    Файл проверен · Обложка {{ asset(source.cover) }} · Аннотация {{ asset(source.annotation) }}
+                                </div>
+                                <div v-if="source.message" class="task-error">{{ source.message }}</div>
+                            </div>
+                            <p v-if="sources.length" class="task-description">
+                                Пробное открытие проверяет одну книгу на источник. Архивы дополнительных данных необязательны. Для всех книг запустите полную проверку.
+                            </p>
                             <q-checkbox :model-value="selectedDeep" dense :disable="auditRunning" label="Проверять содержимое FB2 и EPUB" @update:model-value="deep = $event" />
                             <p v-if="selectedDeep" class="task-description">
                                 Чтение файлов займёт больше времени. Книги сверх установленного лимита будут пропущены.
@@ -212,7 +235,7 @@ export default {
     name:'LibraryTools',
     emits:['follow-count'],
     props:{author:{type:String,default:''},series:{type:String,default:''}},
-    data() {return {tasksOpen:false,followsOpen:false,tasks:[],resources:null,audit:null,isAdmin:false,deep:false,
+    data() {return {sources:[],probing:false,probeError:'',tasksOpen:false,followsOpen:false,tasks:[],resources:null,audit:null,isAdmin:false,deep:false,
         isbnIndex:null,taskAction:'',loading:false,error:'',pollTimer:null,generation:0,follows:[],books:[],truncated:false,kind:'author',value:'',busy:false,followError:''};},
     computed:{
         authorized() {return !!this.$store.state.config.profileAuthorized;},
@@ -230,6 +253,7 @@ export default {
     },
     watch:{identity() {
         this.stopPolling(); this.tasksOpen = this.followsOpen = false;
+        this.sources = []; this.probeError = ''; this.probing = false;
         this.tasks = []; this.follows = []; this.books = []; this.audit = null; this.isbnIndex = null; this.taskAction = '';
         this.isAdmin = this.busy = this.loading = false; this.resources = null; this.error = this.followError = '';
     }},
@@ -262,6 +286,23 @@ export default {
             const workers = select.value === 'auto' ? null : Number(select.value);
             await this.runTaskAction('isbn-threads', () => this.$root.api.setIsbnThreads(workers));
             select.value = this.isbnIndex?.workers ?? 'auto';
+        },
+        async probeSources() {
+            const generation = this.generation;
+            this.sources = [];
+            this.probeError = '';
+            this.probing = true;
+            try {
+                const result = await this.$root.api.request({action:'probe-library-sources'}, 300);
+                if (generation === this.generation) this.sources = result.sources;
+            } catch (e) {
+                if (generation === this.generation) this.probeError = e.message;
+            } finally { this.probing = false; }
+        },
+        asset(value) { return value == null ? 'не проверена' : value ? 'найдена' : 'отсутствует у этой книги'; },
+        archives(n, location) {
+            if (n == null) return 'ошибка чтения, проверьте права';
+            return n ? 'архивов — ' + n : 'архивов нет, проверьте ' + location;
         },
         manageAudit(operation) {
             return this.runTaskAction('audit', () => operation === 'start'
@@ -386,4 +427,5 @@ export default {
     .task-panels {grid-template-columns: minmax(0, 1fr); gap: 10px; margin-top: 10px;}
     .task-list__heading {align-items: baseline; flex-wrap: wrap; gap: 4px 8px;}
 }
+.source-report { border-top:1px solid #8884; padding:.75rem 0; font-size:14px; line-height:1.55; overflow-wrap:anywhere; }
 </style>

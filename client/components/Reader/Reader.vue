@@ -1385,6 +1385,7 @@
 
             <div class="reader-dialog-body">
                 <div class="reader-help-intro">{{ readerHelpIntro }}</div>
+                <ReaderShortcuts :key="currentUserId" :user="currentUserId" />
                 <div v-for="item in readerHelpItems" :key="item" class="reader-help-item">{{ item }}</div>
             </div>
         </div>
@@ -1683,6 +1684,7 @@
 
                 <div class="reader-dialog-body">
                     <div class="reader-help-intro">{{ readerHelpIntro }}</div>
+                    <ReaderShortcuts :key="currentUserId" :user="currentUserId" />
                     <div v-for="item in readerHelpItems" :key="item" class="reader-help-item">{{ item }}</div>
                 </div>
             </div>
@@ -1875,6 +1877,8 @@ import he from 'he';
 import ReaderAudio from './ReaderAudio.vue';
 import ReaderBrowserSpeech from './ReaderBrowserSpeech.vue';
 import ReaderSelectionToolbar from './ReaderSelectionToolbar.vue';
+import ReaderShortcuts from './ReaderShortcuts.vue';
+import {shortcut} from './readerKeys';
 import SelectionLookup from './SelectionLookup.vue';
 import {earlierMentions} from './selectionLookup';
 import ReaderFootnotePopup from './ReaderFootnotePopup.vue';
@@ -1936,6 +1940,7 @@ const componentOptions = {
         ReaderBrowserSpeech,
         ReaderSelectionToolbar,
         SelectionLookup,
+        ReaderShortcuts,
         ReaderFootnotePopup,
     },
     watch: {
@@ -9516,6 +9521,22 @@ class Reader {
         if (this.helpDialogOpen)
             return;
 
+        const action = shortcut(this.currentUserId, event);
+        if (action) {
+            if (event.repeat && !['next','back'].includes(action)) return;
+            if (target?.closest?.('button, a, [role="button"], [role="textbox"], [role="slider"]')) return;
+            event.preventDefault();
+            switch (action) {
+                case 'next': this.goToRelativePage(1); break;
+                case 'back': this.goToRelativePage(-1); break;
+                case 'contents': this.toggleContentsDialog(); break;
+                case 'search': this.toggleSearchDialog(); break;
+                case 'bookmarks': this.toggleBookmarksDialog(); break;
+                case 'fullscreen': this.toggleFullscreen(); break;
+                case 'audio': if (this.canUseReaderAudio) this.openReaderAudio(); break;
+            }
+            return;
+        }
         if (key === ' ' || key === 'Spacebar') {
             event.preventDefault();
             this.goToRelativePage(event.shiftKey ? -1 : 1);

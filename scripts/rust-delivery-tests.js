@@ -58,12 +58,12 @@ function multipart(body, contentType) {
     return fields;
 }
 
-function service() {
+function service(host = '0.0.0.0', apiPort = 8080, mailPort = 2525) {
     const state = {documentRequests:0, documents:[], messages:[], mail:[], polls:[], hold:false,
         telegramFailure:0, smtpFailure:false, updates:[]};
     let sequence=100;
     const waiters = [];
-    createServer(async (request, response) => {
+    const telegram = createServer(async(request, response) => {
         try {
             const chunks = [];
             for await (const chunk of request) chunks.push(chunk);
@@ -120,8 +120,8 @@ function service() {
             console.error(error);
             response.writeHead(500).end();
         }
-    }).listen(8080, '0.0.0.0');
-    net.createServer(socket => {
+    }).listen(apiPort, host);
+    const smtp = net.createServer(socket => {
         let buffer = '', data, from, recipients = [];
         const reply = line => socket.write(line + '\r\n');
         socket.setEncoding('utf8');
@@ -152,7 +152,8 @@ function service() {
                 else reply('500 Unsupported');
             }
         });
-    }).listen(2525, '0.0.0.0');
+    }).listen(mailPort, host);
+    return {state, telegram, smtp, token};
 }
 
 async function unpack(buffer) {
@@ -181,13 +182,13 @@ async function verify(base, backend) {
     try {
         const identity = await signIn(client, 'admin', password);
         const request = (action, fields={}) => client.send(action, {...identity,...fields});
-        const send = async (action, fields) => {
+        const send = async(action, fields) => {
             const result = await request(action, fields);
             assert.equal(result.error || '', '', `${action}: ${result.error}`);
             return result;
         };
         const track = promise => { calls.push(promise); promise.catch(()=>{}); return promise; };
-        const mock = async (path, fields) => {
+        const mock = async(path, fields) => {
             const reply = await fetch(backend + path, fields===undefined ? {} : {
                 method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(fields),
             });
@@ -338,6 +339,9 @@ async function verify(base, backend) {
     }
 }
 
-const [mode,arg] = process.argv.slice(2);
-if (mode==='service') service();
-else (mode==='fixture' ? fixture(arg) : verify(mode, arg)).catch(error=>{console.error(error);process.exitCode=1;});
+module.exports = {service};
+if (require.main === module) {
+    const [mode,arg] = process.argv.slice(2);
+    if (mode==='service') service();
+    else (mode==='fixture' ? fixture(arg) : verify(mode, arg)).catch(error=>{console.error(error);process.exitCode=1;});
+}

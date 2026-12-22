@@ -28,6 +28,9 @@
                     <p v-if="!running">
                         Существующие одноимённые полки будут дополнены. Прогресс чтения останется прежним. Статусы сохранятся на отдельных полках.
                     </p>
+                    <p v-if="!running && root.$store.state.config.clientApi?.features?.includes('libraryActivity')">
+                        Живая подборка сохранит и ненайденные книги. До 1000 позиций во всех живых подборках профиля. Следить за ними можно в разделе «Профиль → Живые подборки».
+                    </p>
                     <q-checkbox v-if="rows.some(row => row.rating)" v-model="ratings" label="Создать полки по моим оценкам" />
                     <div v-if="rows.length > 30" class="row items-center justify-between q-my-sm">
                         <q-btn flat dense no-caps label="Назад" :disable="!start" @click="start -= 30" />
@@ -54,6 +57,9 @@
             <q-card-actions v-if="rows.length || error" align="right">
                 <span v-if="error" class="full-width text-negative" role="alert">{{ error }}</span>
                 <q-btn flat no-caps :label="running ? 'Остановить' : 'К выбору'" :disable="saving" @click="reset" />
+                <q-btn v-if="rows.length && root.$store.state.config.clientApi?.features?.includes('libraryActivity')"
+                    no-caps outline color="primary" :disable="running || !name || done !== rows.length || saving || rows.length > 1000"
+                    label="Сохранить живую подборку" @click="saveLive" />
                 <q-btn
                     v-if="rows.length" no-caps color="primary" :disable="running || !selected || !name || done !== rows.length"
                     :loading="saving" label="Добавить на полки" @click="save"
@@ -118,6 +124,17 @@ async function match(label, list) {
         }
     } catch (e) { if (!signal.aborted) error.value = e.message; }
     finally { if (!signal.aborted) running.value = false; }
+}
+async function saveLive() {
+    saving.value = true;
+    try {
+        checkProfile();
+        await root.api.activity('saveCollection', {name:name.value, rows:rows.value.map(({author,title,isbn,uid,choices}) =>
+            ({author,title,isbn,uid,choices:!!choices?.length && !uid}))});
+        root.notify.success('Подборка и список ожидания сохранены в профиле');
+        close();
+    } catch (e) { error.value = e.message; }
+    finally { saving.value = false; }
 }
 async function save() {
     saving.value = true;

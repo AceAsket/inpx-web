@@ -511,6 +511,9 @@ impl Catalogue {
                 row.1 = row.1.max(date);
             }
         };
+        for row in items(&reading.prefs["deliveries"]) {
+            signal(text(row, "uid"), 0.35, text(row, "at"));
+        }
         for (uid, row) in reading.progress.as_object().into_iter().flatten() {
             let percent = number(&row["percent"]);
             let weight = match percent {
