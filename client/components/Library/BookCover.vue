@@ -2,7 +2,8 @@
     <span ref="element" class="book-cover" :style="{'--cover-color': color}">
         <img
             v-if="imageSrc && visible && !failed" :key="imageSrc" :src="imageSrc" :alt="`Обложка: ${book.title || 'Без названия'}`"
-            :class="{'book-cover__page': firstPage}" loading="lazy" decoding="async" @load="loaded" @error="loadFailed"
+            :class="{'book-cover__page': firstPage}" :loading="imageSrc.startsWith('blob:') ? 'eager' : 'lazy'"
+            decoding="async" @load="loaded" @error="loadFailed"
         />
         <span v-else class="book-cover__placeholder" aria-hidden="true">
             <span>{{ letter }}</span><small>{{ (book.ext || 'КНИГА').toUpperCase() }}</small>
