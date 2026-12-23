@@ -223,7 +223,7 @@ impl Context {
         href
     }
 
-    fn cover_link(&self, uid: &str) -> Link {
+    fn cover_link(&self, uid: &str, extension: &str) -> Link {
         let mut href = self.asset_href(format!(
             "{}/cover/by-uid?uid={}",
             self.static_root,
@@ -232,7 +232,11 @@ impl Context {
         if let Some(signer) = &self.signed_covers {
             signer.append(&mut href, uid, &self.scope);
         }
-        Link::new(href, IMAGE, "image/jpeg")
+        let mime = match extension {
+            "pdf" | "djvu" | "djv" => "image/png",
+            _ => "image/jpeg",
+        };
+        Link::new(href, IMAGE, mime)
     }
 
     fn contributor(&self, field: &str, name: String, position: Option<f64>) -> Contributor {
@@ -428,7 +432,7 @@ fn publication(entry: Entry, context: &Context) -> Publication {
             }
         }
         if images.is_empty() && !book.missing_cover && context.fallback_cover.unwrap_or(true) {
-            let mut cover = context.cover_link(&entry.uid);
+            let mut cover = context.cover_link(&entry.uid, &book.extension);
             cover.rel = None;
             images.push(cover);
         }

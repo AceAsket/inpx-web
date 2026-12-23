@@ -569,6 +569,73 @@ async function verifyReaderActivity(binary, root) {
     }
 }
 
+function scannedPdf() {
+    // Two differently oriented pages make rendering the wrong page observable.
+    const stream = '40 50 600 800 re f\n';
+    const objects = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>',
+        ...['1200 1800','1800 1200'].map(size=>'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 '+size+'] /Resources << >> /Contents 5 0 R >>'),
+        '<< /Length '+stream.length+' >>\nstream\n'+stream+'endstream',
+    ];
+    let pdf = '%PDF-1.4\n', xref = '0000000000 65535 f \n';
+    for (const [i,object] of objects.entries()) {
+        xref += String(pdf.length).padStart(10,'0')+' 00000 n \n';
+        pdf += (i+1)+' 0 obj\n'+object+'\nendobj\n';
+    }
+    return Buffer.from(pdf+'xref\n0 6\n'+xref+'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n'+pdf.length+'\n%%EOF\n');
+}
+
+async function verifyScannedCovers(binary, root, bundled) {
+    await fs.mkdir(root);
+    const config = join(root,'config.json'), web = join(root,'web.json');
+    const inpx = join(root,'scans.inpx'), archive = join(root,'scans.zip');
+    // Generated with djvu-rs: a 2400 x 3600 portrait followed by a landscape page.
+    const djvu = Buffer.from('QVQmVEZPUk0AAACgREpWTURJUk0AAAAogQACAAAAQAAAAH7//8iJKoHNSZC4VsyrQ932ximxh5VfjpD1R33neUZPUk0AAAA2REpWVUlORk8AAAAKCWAOEBgALAEWAFNqYnoAAAAX'+
+        'gA6e8ShkygKwIVLLMdsbf//1epR4hHcARk9STQAAACZESlZVSU5GTwAAAAoAtAB4GAAsARYAU2piegAAAAiAyrqN/AEpHw==','base64');
+    const entries = [['1.djvu',djvu],['2.pdf',scannedPdf()],['3.djvu',djvu],['4.djvu','bad'],['5.pdf','%PDF-bad']];
+    const rows = entries.map(([name,data])=>{
+        const [id,ext] = name.split('.');
+        return ['Test,Author:','prose:','Scanned '+id,'','0',id,data.length,id,0,ext,'2026-12-22','ru','0',''].join('\x04')+'\n';
+    });
+    const original = await zip(entries);
+    await fs.writeFile(inpx,await zip([['collection.info','Scans'],['scans.inp',rows.join('')]]));
+    await fs.writeFile(archive,original);
+    const picture = await fs.readFile(join(__dirname,'../client/assets/pwa-icon-192.png'));
+    await fs.mkdir(join(root,'covers'));
+    await fs.writeFile(join(root,'covers','scans.zip'),await zip([['3',picture]]));
+    await bundle(web);
+    await fs.writeFile(config,JSON.stringify({server:{host:'127.0.0.1',root:'/reader'},opds:{enabled:true,root:'/catalogue'},
+        librarySources:[{id:'scans',inpx}],conversionEnabled:false,converterPaths:bundled?{}:{mutool:join(root,'missing-mutool')}}));
+    const server = await start(binary,['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin']);
+    try {
+        const feed = await (await fetch(server.url+'/catalogue/v2/search?query=Scanned')).json();
+        assert.equal(feed.publications.length,entries.length);
+        for (const book of feed.publications) {
+            const title = book.metadata.title.replace(/ \((pdf|djvu)\)$/i,'');
+            const url = new URL(book.images[0].href,server.url);
+            assert.equal(book.images[0].type,'image/png');
+            assert.equal(url.pathname,'/reader/cover/by-uid');
+            const response = await fetch(url);
+            if (['Scanned 4','Scanned 5'].includes(title) || title==='Scanned 2' && !bundled) {
+                assert.equal(response.status,404,title);
+                continue;
+            }
+            assert.equal(response.status,200,title);
+            assert.equal(response.headers.get('content-type'),'image/png');
+            const png = await bytes(response);
+            if (title==='Scanned 3') assert.deepEqual(png,picture);
+            else {
+                const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+                assert(width>0 && width<=512 && height<=768 && width*3===height*2,title+' '+width+'x'+height);
+            }
+            assert.deepEqual(await bytes(await fetch(url)),png);
+        }
+        assert.deepEqual(await fs.readFile(archive),original);
+        console.log('ok scanned covers: DjVu, PDF '+(bundled?'first page':'without MuPDF')+', sidecar and invalid files');
+    } finally { await server.stop(); }
+}
+
 async function verifyEpubReader(binary, root) {
     async function checkProbe(ws,csrfToken,expectedAnnotation) {
         const auth = await ws.request({action:'login-user-profile',csrfToken,login:'admin',password:'fixture-admin'});
@@ -5257,6 +5324,9 @@ async function verifyUploadAndShareLinks(binary, root) {
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        const scanOnly = process.argv[3] === '--scan-covers-only';
+        await verifyScannedCovers(binary,join(root,'scans'),scanOnly);
+        if (scanOnly) return;
         await verifyReaderActivity(binary,join(root,'reader-activity'));
         await verifyEpubReader(binary,join(root,'epub-reader'));
         if (process.argv[3] === '--activity-only') return;

@@ -3,6 +3,7 @@ mod download;
 mod file_conditions;
 mod http;
 mod library_access;
+mod native_djvu;
 mod native_jxl;
 mod opds;
 mod profile_sessions;
@@ -96,6 +97,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(target_os = "linux")]
     inpx_catalog::book_archive::enable_decoder_worker();
+    if let [flag, input, output] = args.as_slice()
+        && flag == inpx_catalog::legacy_library_files::DJVU_WORKER
+    {
+        return native_djvu::worker(input.as_ref(), output.as_ref());
+    }
     if let [flag, directory, count, limit] = args.as_slice()
         && flag == inpx_catalog::legacy_library_files::NATIVE_JXL_BATCH
     {

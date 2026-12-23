@@ -192,6 +192,7 @@ async function main() {
             ...(rust && bundledDjxl ? ['--bundled-djxl'] : []),
             ...(rust ? ['--rust'] : []), ...(rust && converters ? ['--require-converters'] : [])]);
         if (converters) {
+            if (rust) run('rust-standalone-tests.js', [path.join(directory, names[0]), '--scan-covers-only']);
             run('standalone-pdf-test.js', [directory, ...(rust ? [] : ['--node'])]);
             run('fb2cng-integration-tests.js', ['--fbc', path.join(directory, names[1])]);
             run('mobi-integration-tests.js', ['--fbc', path.join(directory, names[1]), '--kindling', path.join(directory, names[2])]);

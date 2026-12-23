@@ -19,6 +19,9 @@ use crate::directory_diagnostics::ordered_entries;
 use crate::library_sources::Source;
 use crate::reader_document::{COVER_LIMIT, Document, Image, fb2_cover};
 
+mod first_page;
+pub use first_page::{DJVU_WORKER, MAX_DJVU_BYTES, PAGE_HEIGHT, PAGE_WIDTH};
+
 const FB2_LIMIT: u64 = 64 * 1024 * 1024;
 pub const NATIVE_JXL_WORKER: &str = "--inpx-native-jxl-worker";
 pub const NATIVE_JXL_BATCH: &str = "--inpx-native-jxl-batch";
@@ -43,6 +46,7 @@ pub fn reader_lab_source(library: &Path, requested: &str) -> io::Result<File> {
 pub struct Covers {
     archives: Mutex<Option<Arc<Archives>>>,
     decoders: Queue,
+    mutool: Option<Tool>,
     webp: Option<Tool>,
     jxl: Option<Tool>,
     native_jxl: Option<PathBuf>,
@@ -96,6 +100,7 @@ impl Covers {
         Self {
             archives: Mutex::new(None),
             decoders: Queue::with_limits(images, 16, queue_timeout),
+            mutool: Tool::find(exec, "mutool", &configured(paths, &["mutool", "mupdf"])),
             webp: Tool::find(exec, "dwebp", &configured(paths, &["dwebp", "webp"])),
             jxl: Tool::find(exec, "djxl", &configured(paths, &["djxl", "jxl"])),
             native_jxl: std::env::current_exe().ok(),

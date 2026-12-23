@@ -1182,12 +1182,12 @@ fn render_atom(
             let uid = urls::component(&book.uid);
             links.extend(acquisition(&context, &uid, &edition.extension));
             if !edition.missing_cover {
-                let cover = context.cover_link(&book.uid);
+                let cover = context.cover_link(&book.uid, &edition.extension);
                 if context.signed_covers.is_some() {
                     links.push(Link::new(
                         cover.href.clone(),
                         "http://opds-spec.org/image/thumbnail",
-                        "image/jpeg",
+                        cover.mime.as_deref().unwrap_or_default(),
                     ));
                 }
                 links.push(cover);

@@ -588,7 +588,7 @@ impl Downloads {
         let mut cover = String::new();
         if !card
             && (document.cover().is_some()
-                || match self.source_cover(&book, sources, || {
+                || match self.source_cover(&book, sources, |_| {
                     self.covers.embedded(&document, &self.cache)
                 }) {
                     Ok(image) => image.is_some(),
@@ -763,14 +763,14 @@ impl Downloads {
         &self,
         book: &Book,
         sources: &[Source],
-        embedded: impl FnOnce() -> CatalogueResult<Option<Image>>,
+        embedded: impl FnOnce(&Source) -> CatalogueResult<Option<Image>>,
     ) -> CatalogueResult<Option<Image>> {
         let Some(source) = book.source(sources) else {
             return Ok(None);
         };
         match self.covers.sidecar(book, source, &self.cache) {
-            Ok(None) => embedded(),
-            Err(error) if error.is::<MissingDecoder>() => match embedded() {
+            Ok(None) => embedded(source),
+            Err(error) if error.is::<MissingDecoder>() => match embedded(source) {
                 Ok(Some(image)) => Ok(Some(image)),
                 _ => Err(error),
             },
@@ -784,10 +784,8 @@ impl Downloads {
         sources: &[Source],
     ) -> CatalogueResult<Option<Image>> {
         let _permit = self.resources.acquire(Kind::Images)?;
-        self.source_cover(book, sources, || {
-            if book.ext.eq_ignore_ascii_case("fb2")
-                && let Some(source) = book.source(sources).filter(|source| !source.remote)
-            {
+        self.source_cover(book, sources, |source| {
+            if book.ext.eq_ignore_ascii_case("fb2") && !source.remote {
                 return self.local_books.fb2_embedded_cover(
                     &self.cache,
                     book,
@@ -799,6 +797,9 @@ impl Downloads {
                 && let Some((path, _)) = self.reader_path(book, sources, true)?
             {
                 return self.covers.embedded_file(&path, &self.cache);
+            }
+            if !source.remote {
+                return self.covers.first_page(book, source, &self.cache);
             }
             Ok(None)
         })
