@@ -217,6 +217,9 @@ async function testLibraryBooksUseStructuredProgressStableIdsAndRealAvailability
     assert.equal(model.readable({bookUid: 'a', ext: 'fb2'}, {onlineReaderEnabled: true}), true);
     assert.equal(model.readable({bookUid: 'a', ext: 'fb2', unavailable: true}, {onlineReaderEnabled: true}), false);
     assert.equal(model.coverUrl({bookUid: 'source:a/b'}, '/library/'), '/library/cover/by-uid?uid=source%3Aa%2Fb&cache=rc13');
+    assert.equal(model.coverUrl({bookUid: 'source:a/b'}, '/library/', 'v1', true),
+        '/library/cover/by-uid?uid=source%3Aa%2Fb&cache=v1&size=thumb');
+    assert.equal(model.coverUrl({discoveryCoverUrl: '/signed?token=x'}, '', '', true), '/signed?token=x');
     const revision = '2026-11-18T10:00:00.000Z';
     assert.equal(model.coverUrl({bookUid: 'source:a/b'}, '/library/', revision),
         '/library/cover/by-uid?uid=source%3Aa%2Fb&cache=' + encodeURIComponent(revision));

@@ -448,6 +448,7 @@ impl Shares {
                 .downloads
                 .cover(
                     &uid,
+                    inpx_catalog::legacy_library_files::CoverSize::Full,
                     &state.index.catalogue,
                     state.index.generation(),
                     &state.index.sources(),

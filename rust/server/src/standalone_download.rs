@@ -11,7 +11,7 @@ use inpx_catalog::Result as CatalogueResult;
 use inpx_catalog::book_conversion::{Conversion, Error as ConversionError, Format as Converted};
 use inpx_catalog::book_delivery::{self, Book, DownloadError, Representation};
 use inpx_catalog::genre_filter::GenreFilter;
-use inpx_catalog::legacy_library_files::{Covers, MissingDecoder};
+use inpx_catalog::legacy_library_files::{CoverSize, Covers, MissingDecoder, PageSource};
 use inpx_catalog::library_sources::Source;
 use inpx_catalog::reader_document::{Document, Image};
 use inpx_catalog::standalone_catalogue::Catalogue;
@@ -310,7 +310,7 @@ impl Downloads {
         let book: Book = serde_json::from_value(row.clone())?;
         let mut removed = 0;
         let mut rebuilt = false;
-        if let Some(image) = self.book_cover(&book, sources)? {
+        if let Some((image, _)) = self.sized_cover(&book, sources, CoverSize::Full, true)? {
             removed += usize::from(image.rebuild(&self.cache)?);
             rebuilt = true;
         }
@@ -750,12 +750,24 @@ impl Downloads {
             })
     }
 
-    pub(crate) fn cover_request(&self, request: &Request<Incoming>) -> Option<String> {
+    pub(crate) fn cover_request(&self, request: &Request<Incoming>) -> Option<(String, CoverSize)> {
         (request.uri().path().trim_end_matches('/') == self.cover_root).then(|| {
-            url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+            let query =
+                url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes());
+            let uid = query
+                .clone()
                 .find(|(key, _)| key == "uid")
                 .map(|(_, uid)| uid.trim().to_owned())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let size = if query
+                .into_iter()
+                .any(|(key, value)| key == "size" && value == "thumb")
+            {
+                CoverSize::Thumbnail
+            } else {
+                CoverSize::Full
+            };
+            (uid, size)
         })
     }
 
@@ -783,8 +795,21 @@ impl Downloads {
         book: &Book,
         sources: &[Source],
     ) -> CatalogueResult<Option<Image>> {
+        Ok(self
+            .sized_cover(book, sources, CoverSize::Full, false)?
+            .map(|(image, _)| image))
+    }
+
+    fn sized_cover(
+        &self,
+        book: &Book,
+        sources: &[Source],
+        size: CoverSize,
+        rebuild: bool,
+    ) -> CatalogueResult<Option<(Image, Option<PageSource>)>> {
         let _permit = self.resources.acquire(Kind::Images)?;
-        self.source_cover(book, sources, |source| {
+        let mut page = None;
+        let image = self.source_cover(book, sources, |source| {
             if book.ext.eq_ignore_ascii_case("fb2") && !source.remote {
                 return self.local_books.fb2_embedded_cover(
                     &self.cache,
@@ -798,11 +823,17 @@ impl Downloads {
             {
                 return self.covers.embedded_file(&path, &self.cache);
             }
-            if !source.remote {
-                return self.covers.first_page(book, source, &self.cache);
+            if !source.remote
+                && let Some((image, origin)) =
+                    self.covers
+                        .first_page(book, source, &self.cache, size, rebuild)?
+            {
+                page = Some(origin);
+                return Ok(Some(image));
             }
             Ok(None)
-        })
+        })?;
+        Ok(image.map(|image| (image, page)))
     }
 
     pub(super) fn missing_cover(&self, generation: u64, uid: &str) -> bool {
@@ -833,7 +864,12 @@ impl Downloads {
         {
             let mut cache = self.recent_covers.lock().expect("cover cache");
             if cache.get(generation, &book.uid).is_none() {
-                cache.store(epoch, generation, &book.uid, None, Some(evidence));
+                cache.store(
+                    epoch,
+                    (generation, &book.uid, CoverSize::Full),
+                    None,
+                    Some(evidence),
+                );
             }
         }
     }
@@ -841,6 +877,7 @@ impl Downloads {
     pub(crate) fn cover(
         &self,
         uid: &str,
+        size: CoverSize,
         catalogue: &RwLock<Option<Catalogue>>,
         generation: u64,
         sources: &[Source],
@@ -859,10 +896,10 @@ impl Downloads {
         CoverCache::revalidate(&self.recent_covers, generation, uid);
         let (epoch, hit) = {
             let mut cache = self.recent_covers.lock().expect("cover cache");
-            (cache.epoch, cache.get(generation, uid))
+            (cache.epoch, cache.get_size(generation, uid, size))
         };
         let file = match hit {
-            Some(Some(file)) if file.bytes.is_some() || file.available() => file,
+            Some(Some(file)) if file.available() => file,
             Some(None) => return Err(StatusCode::NOT_FOUND),
             _ => {
                 let book = match loaded_book {
@@ -872,12 +909,12 @@ impl Downloads {
                         .ok_or(StatusCode::NOT_FOUND)?,
                 };
                 let file = self
-                    .book_cover(&book, sources)
+                    .sized_cover(&book, sources, size, false)
                     .map_err(failure)?
-                    .map(|image| CoverFile::stage(image, &self.cache))
+                    .map(|(image, page)| CoverFile::stage(image, &self.cache, page))
                     .transpose()
                     .map_err(failure)?;
-                let evidence = if file.is_none() {
+                let evidence = if file.is_none() && size == CoverSize::Full {
                     self.local_books
                         .previews
                         .missing_cover_evidence(&book, sources)
@@ -886,8 +923,7 @@ impl Downloads {
                 };
                 self.recent_covers.lock().expect("cover cache").store(
                     epoch,
-                    generation,
-                    uid,
+                    (generation, uid, size),
                     file.clone(),
                     evidence,
                 );

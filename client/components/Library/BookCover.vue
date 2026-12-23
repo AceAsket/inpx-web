@@ -37,13 +37,17 @@ import {useStore} from 'vuex';
 import {coverUrl, bookUid} from './libraryModel';
 import BookRatingBadge from './BookRatingBadge.vue';
 
-const props = defineProps({book: {type: Object, required: true}, showRating:{type:Boolean,default:true}});
+const props = defineProps({
+    book: {type: Object, required: true},
+    showRating: {type: Boolean, default: true},
+    thumbnail: Boolean,
+});
 const emit = defineEmits(['load', 'error']);
 const store = useStore();
 const element = ref(null), visible = ref(false), failed = ref(false);
 const src = computed(() => {
     const {rootPathStatic, dbConfig} = store.state.config;
-    return coverUrl(props.book, rootPathStatic, dbConfig?.indexUpdate?.updatedAt || dbConfig?.inpxHash);
+    return coverUrl(props.book, rootPathStatic, dbConfig?.indexUpdate?.updatedAt || dbConfig?.inpxHash, props.thumbnail && isScan.value);
 });
 const letter = computed(() => Array.from(props.book.title || 'К')[0].toUpperCase());
 const isScan = computed(() => /^(pdf|djvu?)$/i.test(props.book.ext));

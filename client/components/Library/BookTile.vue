@@ -1,7 +1,7 @@
 <template>
     <article class="book-tile" :class="{'book-tile--actions': quickActions}">
         <button type="button" class="book-tile__open" :aria-label="library.cardLabel(book)" @click="library.openCard(book)">
-            <BookCover :book="book" />
+            <BookCover :book="book" thumbnail />
             <span class="book-tile__title">{{ book.title || 'Без названия' }}</span>
             <span class="book-tile__author">{{ book.author || 'Автор не указан' }}</span>
             <span v-if="percent !== null" class="book-tile__progress">{{ Math.round(percent * 100) }}% прочитано</span>

@@ -53,7 +53,9 @@
                                     <button type="button" :aria-label="`Действия с книгой: ${books.current.title}`" @click="library.openActions(books.current)"><q-icon name="la la-ellipsis-v" size="23px" /></button>
                                 </div>
                                 <div class="current-book__body">
-                                    <button type="button" class="current-book__cover" :aria-label="library.cardLabel(books.current)" @click="library.openCard(books.current)"><BookCover :book="books.current" /></button>
+                                    <button type="button" class="current-book__cover" :aria-label="library.cardLabel(books.current)" @click="library.openCard(books.current)">
+                                        <BookCover :book="books.current" thumbnail />
+                                    </button>
                                     <div class="current-book__info">
                                         <button type="button" class="current-book__title" @click="library.openCard(books.current)">{{ books.current.title }}</button>
                                         <div class="current-book__author">{{ books.current.author || 'Автор не указан' }}</div>
@@ -145,7 +147,7 @@ const currentGenres = computed(() => previewMetadata.tokens(books.value.current?
     .map(code => library.genreMap.value.get(code) || code));
 const currentYear = computed(() => previewMetadata.year(books.value.current?.publishedYear)
     || previewMetadata.year(books.value.current?.year) || previewMetadata.year(currentDetails.value.publishedYear));
-watch([active, () => state.revision, () => bookUid(books.value.current || {})], async([enabled, revision, uid], previous, cleanup) => {
+watch([active, () => state.revision, () => bookUid(books.value.current || {})], async([enabled, , uid], previous, cleanup) => {
     currentDetails.value = {};
     if (!enabled || !uid) return;
     library.ensureGenres().catch(() => {});

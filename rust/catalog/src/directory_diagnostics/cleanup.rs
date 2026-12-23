@@ -225,7 +225,11 @@ pub(super) fn purge_filtered(directory: &Path, native: bool) -> io::Result<Cover
                 .iter()
                 .any(|kind| ext.eq_ignore_ascii_case(kind))
         });
-        let invalid = if native {
+        let invalid = if native
+            && let Some(valid) = crate::legacy_library_files::valid_page_reference(directory, &name)
+        {
+            !valid
+        } else if native {
             use crate::reader_document::{COVER_LIMIT, Image};
             use sha2::{Digest, Sha256};
             metadata.len() > COVER_LIMIT as u64

@@ -1,7 +1,9 @@
 <template>
     <article class="library-result-card" :class="{'library-result-card--compact': compact}">
         <div class="library-result-card__cover">
-            <button type="button" :aria-label="library.cardLabel(book)" @click="library.openCard(book)"><BookCover :book="book" :show-rating="showRates" /></button>
+            <button type="button" :aria-label="library.cardLabel(book)" @click="library.openCard(book)">
+                <BookCover :book="book" :show-rating="showRates" thumbnail />
+            </button>
             <q-checkbox v-if="selectable" :model-value="selected" dense class="library-result-card__select" :aria-label="`Выбрать: ${book.title}`" @update:model-value="$emit('selection', $event)" />
         </div>
         <div class="library-result-card__body">

@@ -1341,6 +1341,7 @@ impl State {
                 .signed_cover_filter(&cover.profile, &admission)?;
             Ok(state.downloads.cover(
                 &cover.uid,
+                inpx_catalog::legacy_library_files::CoverSize::Full,
                 &state.index.catalogue,
                 state.index.generation(),
                 &state.index.sources(),
@@ -1700,9 +1701,10 @@ impl State {
                     return Err(Rejection::Unauthorized);
                 }
                 let restriction = state.access.download_genre_filter(&grant)?;
-                let prepared = if let Some(uid) = cover {
+                let prepared = if let Some((uid, size)) = cover {
                     state.downloads.cover(
                         &uid,
+                        size,
                         &state.index.catalogue,
                         state.index.generation(),
                         &state.index.sources(),

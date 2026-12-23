@@ -97,10 +97,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(target_os = "linux")]
     inpx_catalog::book_archive::enable_decoder_worker();
-    if let [flag, input, output] = args.as_slice()
+    if let [flag, size, input, output] = args.as_slice()
         && flag == inpx_catalog::legacy_library_files::DJVU_WORKER
     {
-        return native_djvu::worker(input.as_ref(), output.as_ref());
+        use inpx_catalog::legacy_library_files::CoverSize;
+        let size = match size.to_str() {
+            Some("full") => CoverSize::Full,
+            Some("thumb") => CoverSize::Thumbnail,
+            _ => return Err("invalid cover size".into()),
+        };
+        return native_djvu::worker(input.as_ref(), output.as_ref(), size);
     }
     if let [flag, directory, count, limit] = args.as_slice()
         && flag == inpx_catalog::legacy_library_files::NATIVE_JXL_BATCH

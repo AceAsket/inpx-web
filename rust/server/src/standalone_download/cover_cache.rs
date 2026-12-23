@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hyper::body::Bytes;
 use inpx_catalog::book_preview::MissingCover;
+use inpx_catalog::legacy_library_files::{CoverSize, PageSource};
 use inpx_catalog::reader_document::Image;
 
 const CAPACITY: usize = 1024;
@@ -21,11 +22,19 @@ pub(super) struct CoverFile {
     pub bytes: Option<Bytes>,
     len: u64,
     pub modified: SystemTime,
+    page: Option<Arc<PageSource>>,
 }
 
 impl CoverFile {
-    pub(super) fn stage(image: Image, directory: &Path) -> inpx_catalog::Result<Self> {
-        let path = image.stage(directory)?;
+    pub(super) fn stage(
+        image: Image,
+        directory: &Path,
+        page: Option<PageSource>,
+    ) -> inpx_catalog::Result<Self> {
+        let path = match &page {
+            Some(source) => source.image_path.clone(),
+            None => image.stage(directory)?,
+        };
         let meta = fs::symlink_metadata(&path)?;
         Ok(Self {
             path,
@@ -33,19 +42,25 @@ impl CoverFile {
             bytes: Some(Bytes::from(image.bytes.into_boxed_slice())),
             len: meta.len(),
             modified: meta.modified()?,
+            page: page.map(Arc::new),
         })
     }
 
     pub(super) fn available(&self) -> bool {
-        fs::symlink_metadata(&self.path).is_ok_and(|meta| {
-            meta.is_file() && meta.len() == self.len && meta.modified().ok() == Some(self.modified)
-        })
+        self.page.as_ref().is_none_or(|page| page.is_current())
+            && (self.bytes.is_some()
+                || fs::symlink_metadata(&self.path).is_ok_and(|meta| {
+                    meta.is_file()
+                        && meta.len() == self.len
+                        && meta.modified().ok() == Some(self.modified)
+                }))
     }
 }
 
 struct Entry {
     generation: u64,
     uid: String,
+    size: CoverSize,
     stored: Instant,
     file: Option<CoverFile>,
     evidence: Option<Arc<MissingCover>>,
@@ -77,7 +92,10 @@ impl CoverCache {
                 .rows
                 .iter()
                 .find(|e| {
-                    e.generation == generation && e.uid == uid && e.stored.elapsed() >= MISSING_TTL
+                    e.generation == generation
+                        && e.uid == uid
+                        && e.size == CoverSize::Full
+                        && e.stored.elapsed() >= MISSING_TTL
                 })
                 .and_then(|e| e.evidence.clone())
             else {
@@ -104,17 +122,27 @@ impl CoverCache {
         self.rows.iter().any(|e| {
             e.generation == generation
                 && e.uid == uid
+                && e.size == CoverSize::Full
                 && e.file.is_none()
                 && e.stored.elapsed() < MISSING_TTL
         })
     }
 
     pub(super) fn get(&mut self, generation: u64, uid: &str) -> Option<Option<CoverFile>> {
+        self.get_size(generation, uid, CoverSize::Full)
+    }
+
+    pub(super) fn get_size(
+        &mut self,
+        generation: u64,
+        uid: &str,
+        size: CoverSize,
+    ) -> Option<Option<CoverFile>> {
         let now = Instant::now();
         let index = self
             .rows
             .iter()
-            .position(|e| e.generation == generation && e.uid == uid)?;
+            .position(|e| e.generation == generation && e.uid == uid && e.size == size)?;
         let mut entry = self.rows.remove(index)?;
         if !entry.retain(now) {
             return None;
@@ -126,14 +154,13 @@ impl CoverCache {
 
     #[cfg(test)]
     fn put(&mut self, epoch: u64, generation: u64, uid: &str, file: Option<CoverFile>) {
-        self.store(epoch, generation, uid, file, None);
+        self.store(epoch, (generation, uid, CoverSize::Full), file, None);
     }
 
     pub(super) fn store(
         &mut self,
         epoch: u64,
-        generation: u64,
-        uid: &str,
+        (generation, uid, size): (u64, &str, CoverSize),
         file: Option<CoverFile>,
         evidence: Option<MissingCover>,
     ) {
@@ -142,10 +169,11 @@ impl CoverCache {
             return;
         }
         self.rows
-            .retain(|e| e.generation != generation || e.uid != uid);
+            .retain(|e| e.generation != generation || e.uid != uid || e.size != size);
         self.rows.push_front(Entry {
             generation,
             uid: uid.to_owned(),
+            size,
             stored: Instant::now(),
             file,
             evidence: evidence.map(Arc::new),
@@ -212,6 +240,7 @@ mod tests {
             bytes: Some(Bytes::from_static(b"12345678")),
             len: 8,
             modified: SystemTime::UNIX_EPOCH,
+            page: None,
         };
         let mut cache = CoverCache::default();
         cache.put(0, 1, "first", Some(file.clone()));
@@ -278,7 +307,7 @@ mod tests {
         cache
             .lock()
             .unwrap()
-            .store(0, 1, "book", None, Some(evidence));
+            .store(0, (1, "book", CoverSize::Full), None, Some(evidence));
         for unchanged in [true, false] {
             if !unchanged {
                 fs::write(

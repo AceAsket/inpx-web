@@ -607,7 +607,10 @@ async function verifyScannedCovers(binary, root, bundled) {
     await bundle(web);
     await fs.writeFile(config,JSON.stringify({server:{host:'127.0.0.1',root:'/reader'},opds:{enabled:true,root:'/catalogue'},
         librarySources:[{id:'scans',inpx}],conversionEnabled:false,converterPaths:bundled?{}:{mutool:join(root,'missing-mutool')}}));
-    const server = await start(binary,['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin']);
+    const args = ['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
+    const cache = join(root,'data','public-files','source-verified-v1','book');
+    const generated = new Map();
+    const server = await start(binary,args);
     try {
         const feed = await (await fetch(server.url+'/catalogue/v2/search?query=Scanned')).json();
         assert.equal(feed.publications.length,entries.length);
@@ -616,24 +619,73 @@ async function verifyScannedCovers(binary, root, bundled) {
             const url = new URL(book.images[0].href,server.url);
             assert.equal(book.images[0].type,'image/png');
             assert.equal(url.pathname,'/reader/cover/by-uid');
+            const thumb = new URL(url);
+            thumb.searchParams.set('size','thumb');
+            const previews = await Promise.all([fetch(thumb),fetch(thumb)]);
             const response = await fetch(url);
             if (['Scanned 4','Scanned 5'].includes(title) || title==='Scanned 2' && !bundled) {
                 assert.equal(response.status,404,title);
+                assert(previews.every(r=>r.status===404),title);
                 continue;
             }
             assert.equal(response.status,200,title);
             assert.equal(response.headers.get('content-type'),'image/png');
             const png = await bytes(response);
-            if (title==='Scanned 3') assert.deepEqual(png,picture);
-            else {
-                const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
-                assert(width>0 && width<=512 && height<=768 && width*3===height*2,title+' '+width+'x'+height);
+            assert(previews.every(r=>r.status===200),title);
+            const small = await bytes(previews[0]);
+            assert.deepEqual(await bytes(previews[1]),small);
+            if (title==='Scanned 3') {
+                assert.deepEqual(png,picture);
+                assert.deepEqual(small,picture);
+            } else {
+                const dimensions = data=>[data.readUInt32BE(16),data.readUInt32BE(20)];
+                assert.deepEqual(dimensions(png),[512,768],title);
+                assert.deepEqual(dimensions(small),[200,300],title);
+                generated.set(url.pathname+url.search,png);
+                generated.set(thumb.pathname+thumb.search,small);
             }
             assert.deepEqual(await bytes(await fetch(url)),png);
+            assert.deepEqual(await bytes(await fetch(thumb)),small);
         }
         assert.deepEqual(await fs.readFile(archive),original);
-        console.log('ok scanned covers: DjVu, PDF '+(bundled?'first page':'without MuPDF')+', sidecar and invalid files');
     } finally { await server.stop(); }
+    const references = (await fs.readdir(cache)).filter(name=>name.startsWith('page-v1-')).map(name=>join(cache,name));
+    assert.equal(references.length,generated.size);
+    // A disk hit must not render and publish the reference a second time.
+    const past = new Date(Date.now()-60000);
+    for (const ref of references) await fs.utimes(ref,past,past);
+    const before = await Promise.all(references.map(async ref=>(await fs.stat(ref)).mtimeMs));
+    const restarted = await start(binary,args);
+    try {
+        for (const [path,expected] of generated)
+            assert.deepEqual(await bytes(await fetch(restarted.url+path)),expected);
+        assert.deepEqual(await Promise.all(references.map(async ref=>(await fs.stat(ref)).mtimeMs)),before);
+        const ws = await wsClient(restarted.url,await browserCookie(restarted.url));
+        try {
+            const {csrfToken} = await ws.request({action:'get-config'});
+            const {profileAccessToken} = await ws.request({action:'login-user-profile',login:'admin',password:'fixture-admin',csrfToken});
+            const admin = {csrfToken,profileAccessToken,userId:'admin'};
+            const repair = await ws.request({...admin,action:'admin-clean-broken-covers'});
+            assert.equal(repair.error,undefined);
+            assert.equal(repair.removed,0);
+            // Repair cleared the RAM cache. A malformed reference and a damaged PNG
+            // must both fall back to rendering, even with a valid PNG signature.
+            const digest = await fs.readFile(references[0],'utf8');
+            assert.match(digest,/^[0-9a-f]{64}$/);
+            const imagePath = join(cache,digest+'.reader-cover');
+            const image = await fs.readFile(imagePath);
+            await fs.writeFile(imagePath,image.subarray(0,image.length-1));
+            await fs.writeFile(references[1],'invalid');
+            for (const [path,expected] of generated)
+                assert.deepEqual(await bytes(await fetch(restarted.url+path)),expected);
+            assert.deepEqual(await fs.readFile(imagePath),image);
+            assert.match(await fs.readFile(references[1],'utf8'),/^[0-9a-f]{64}$/);
+        } finally { ws.close(); }
+        // Same UIDs, new archive. Both variants must stop serving the old pixels immediately.
+        await fs.writeFile(archive,await zip(entries.map(([name])=>[name,'invalid replacement'])));
+        for (const path of generated.keys()) assert.equal((await fetch(restarted.url+path)).status,404);
+    } finally { await restarted.stop(); }
+    console.log('ok scanned covers: DjVu, PDF '+(bundled?'first page':'without MuPDF')+', sizes, sidecar, restart and archive replacement');
 }
 
 async function verifyEpubReader(binary, root) {

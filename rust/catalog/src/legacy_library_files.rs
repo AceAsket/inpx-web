@@ -20,7 +20,8 @@ use crate::library_sources::Source;
 use crate::reader_document::{COVER_LIMIT, Document, Image, fb2_cover};
 
 mod first_page;
-pub use first_page::{DJVU_WORKER, MAX_DJVU_BYTES, PAGE_HEIGHT, PAGE_WIDTH};
+pub(crate) use first_page::valid_page_reference;
+pub use first_page::{CoverSize, DJVU_WORKER, MAX_DJVU_BYTES, PageSource};
 
 const FB2_LIMIT: u64 = 64 * 1024 * 1024;
 pub const NATIVE_JXL_WORKER: &str = "--inpx-native-jxl-worker";
