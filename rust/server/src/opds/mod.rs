@@ -49,6 +49,9 @@ struct Context {
     mobi: bool,
     preference: String,
     fallback_cover: Option<bool>,
+    // The Node.js bridge still serves its own legacy cover endpoint.
+    #[serde(skip)]
+    first_page_covers: bool,
     #[serde(skip)]
     signed_covers: Option<std::sync::Arc<signed_covers::SignedCovers>>,
 }
@@ -233,7 +236,7 @@ impl Context {
             signer.append(&mut href, uid, &self.scope);
         }
         let mime = match extension {
-            "pdf" | "djvu" | "djv" => "image/png",
+            "pdf" | "djvu" | "djv" if self.first_page_covers => "image/png",
             _ => "image/jpeg",
         };
         Link::new(href, IMAGE, mime)

@@ -544,6 +544,7 @@ impl Opds {
                 .map(|profile| profile.preferred_format.clone())
                 .unwrap_or_default(),
             fallback_cover: None,
+            first_page_covers: true,
             signed_covers: extras.signed_covers,
         };
         if !page.json {
