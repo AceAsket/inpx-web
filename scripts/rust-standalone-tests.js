@@ -570,6 +570,12 @@ async function verifyReaderActivity(binary, root) {
 }
 
 async function verifyEpubReader(binary, root) {
+    async function checkProbe(ws,csrfToken,expectedAnnotation) {
+        const auth = await ws.request({action:'login-user-profile',csrfToken,login:'admin',password:'fixture-admin'});
+        const probe = await ws.request({action:'probe-library-sources',csrfToken,userId:auth.userId,profileAccessToken:auth.profileAccessToken});
+        assert.equal(probe.sources?.[0]?.opened,true,JSON.stringify(probe));
+        assert.equal(probe.sources[0].annotation,expectedAnnotation,JSON.stringify(probe));
+    }
     await fs.mkdir(root);
     const archive = join(root,'epub.inpx');
     const epub = join(root,'book.epub');
@@ -595,10 +601,7 @@ async function verifyEpubReader(binary, root) {
         try {
             const config = await ws.request({action:'get-config'});
             assert.deepEqual(config.conversionFormats,['fb2']);
-            const {csrfToken} = config;
-            const auth = await ws.request({action:'login-user-profile',csrfToken,login:'admin',password:'fixture-admin'});
-            const probe = await ws.request({action:'probe-library-sources',csrfToken,userId:auth.userId,profileAccessToken:auth.profileAccessToken});
-            assert.equal(probe.sources?.[0]?.annotation,true,JSON.stringify(probe));
+            await checkProbe(ws,config.csrfToken,true);
             const response = await ws.request({action:'get-book-info',bookUid:uid,readerOnly:true});
             const info = response.bookInfo;
             assert(info,response.error);
@@ -619,6 +622,15 @@ async function verifyEpubReader(binary, root) {
         assert.equal(unchanged.status,200);
         assert((await bytes(unchanged)).equals(original));
     } finally { await server.stop(); }
+    // The probe holds the only slot for background work, so the EPUB annotation must time out.
+    const limited = await start(binary,args,{INPX_RESOURCE_TOTAL:'1',INPX_RESOURCE_TASK_TIMEOUT_MS:'1000'});
+    try {
+        const ws = await wsClient(limited.url,await browserCookie(limited.url));
+        try {
+            const {csrfToken} = await ws.request({action:'get-config'});
+            await checkProbe(ws,csrfToken,null);
+        } finally { ws.close(); }
+    } finally { await limited.stop(); }
     for (const env of [{INPX_CONVERSION_FORMATS:'epub,pdf'}, {INPX_ENABLE_CONVERSION:'false'}]) {
         const reading = await start(binary,args,env);
         try {

@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex};
 
-use inpx_catalog::{Result, access_runtime::now_ms, book_audit};
+use inpx_catalog::{
+    Result, access_runtime::now_ms, book_audit, book_delivery::Book, library_sources::Source,
+};
 use serde_json::{Value, json};
 
 use super::{Job, SOURCE_CHANGED, State, integer};
@@ -89,8 +91,34 @@ impl Audit {
     }
 }
 
+fn probe_epub_annotation(state: &State, book: &Book, sources: &[Source]) -> Value {
+    let Ok(_archive) = state
+        .resources
+        .acquire(crate::standalone::resources::Kind::Archives)
+    else {
+        return Value::Null;
+    };
+    let preview = state
+        .downloads
+        .local_books
+        .previews
+        .read_web(&book.uid, Some(book), sources);
+    let preview = &preview["bookPreview"];
+    match preview["annotationStatus"].as_str() {
+        Some("empty") => false.into(),
+        Some("ready" | "limited")
+            if preview["annotation"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            true.into()
+        }
+        _ => Value::Null,
+    }
+}
+
 pub(super) fn probe(state: &State) -> Result<Value> {
-    use inpx_catalog::{book_delivery::Book, library_media, library_sources::Kind};
+    use inpx_catalog::{library_media, library_sources::Kind};
     let _permit = state
         .resources
         .acquire(crate::standalone::resources::Kind::Background)?;
@@ -139,26 +167,7 @@ pub(super) fn probe(state: &State) -> Result<Value> {
                             item["cover"] = cover.is_some().into();
                         }
                         if book.ext.eq_ignore_ascii_case("epub") {
-                            let _archive = state
-                                .resources
-                                .acquire(crate::standalone::resources::Kind::Archives)?;
-                            let preview = state.downloads.local_books.previews.read_web(
-                                &book.uid,
-                                Some(&book),
-                                &sources,
-                            );
-                            let preview = &preview["bookPreview"];
-                            item["annotation"] = match preview["annotationStatus"].as_str() {
-                                Some("empty") => false.into(),
-                                Some("ready" | "limited")
-                                    if preview["annotation"]
-                                        .as_str()
-                                        .is_some_and(|s| !s.trim().is_empty()) =>
-                                {
-                                    true.into()
-                                }
-                                _ => Value::Null,
-                            };
+                            item["annotation"] = probe_epub_annotation(state, &book, &sources);
                         } else if let Ok(Some(card)) = state.downloads.book_info_stream(
                             &book.uid,
                             &state.index.catalogue,
