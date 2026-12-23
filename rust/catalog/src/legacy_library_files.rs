@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -20,8 +20,8 @@ use crate::library_sources::Source;
 use crate::reader_document::{COVER_LIMIT, Document, Image, fb2_cover};
 
 mod first_page;
-pub(crate) use first_page::valid_page_reference;
 pub use first_page::{CoverSize, DJVU_WORKER, MAX_DJVU_BYTES, PageSource};
+pub(crate) use first_page::{page_reference, valid_page_reference};
 
 const FB2_LIMIT: u64 = 64 * 1024 * 1024;
 pub const NATIVE_JXL_WORKER: &str = "--inpx-native-jxl-worker";
@@ -157,6 +157,52 @@ impl Covers {
             );
         }
         Ok(None)
+    }
+
+    /// OPDS only needs the image type. Reuse the current ZIP directory across
+    /// adjacent books without decoding pages, converting images or inflating solid blocks.
+    pub fn sidecar_types(
+        &self,
+        books: &[&Book],
+        sources: &[Source],
+    ) -> HashMap<String, &'static str> {
+        let mut types = HashMap::new();
+        let mut current = None;
+        for book in books {
+            let Some(source) = book.source(sources).filter(|source| !source.remote) else {
+                continue;
+            };
+            let Ok(inputs) = cover_inputs(&source.lib_dir, &book.folder, &book.file) else {
+                continue;
+            };
+            for input in inputs {
+                let Some(member) = input.member else { continue };
+                if current.as_ref().map(|(path, _)| path) != Some(&input.path) {
+                    let Ok(directory) = input_directory(&input.path, input.file) else {
+                        continue;
+                    };
+                    current = Some((input.path, directory));
+                }
+                let Some((_, directory)) = &mut current else {
+                    continue;
+                };
+                let Some(header) = directory.image_header(&member) else {
+                    if directory.has_image(&member) {
+                        break;
+                    }
+                    continue;
+                };
+                let mime = match Image::detect_type(&header) {
+                    Some("image/webp") if self.webp.is_some() => "image/png",
+                    Some(mime) => mime,
+                    None if is_jxl(&header) => "image/png",
+                    None => continue,
+                };
+                types.insert(book.uid.clone(), mime);
+                break;
+            }
+        }
+        types
     }
 
     pub(crate) fn read_sidecars(

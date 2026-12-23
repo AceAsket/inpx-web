@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -310,8 +311,11 @@ impl Downloads {
         let book: Book = serde_json::from_value(row.clone())?;
         let mut removed = 0;
         let mut rebuilt = false;
-        if let Some((image, _)) = self.sized_cover(&book, sources, CoverSize::Full, true)? {
-            removed += usize::from(image.rebuild(&self.cache)?);
+        if let Some((image, page)) = self.sized_cover(&book, sources, CoverSize::Full, true)? {
+            // Generated pages have already been staged before publishing their reference.
+            if page.is_none() {
+                removed += usize::from(image.rebuild(&self.cache)?);
+            }
             rebuilt = true;
         }
         let revision = if row["_recordHash"].is_null() {
@@ -836,6 +840,35 @@ impl Downloads {
         Ok(image.map(|image| (image, page)))
     }
 
+    pub(super) fn scan_cover_types(
+        &self,
+        generation: u64,
+        books: &[&Book],
+        sources: &[Source],
+    ) -> HashMap<String, &'static str> {
+        let mut types = HashMap::new();
+        if books.is_empty() {
+            return types;
+        }
+        let mut pending = Vec::new();
+        {
+            let cache = self.recent_covers.lock().expect("cover cache");
+            for &book in books {
+                if let Some(mime) = cache.content_type(generation, &book.uid) {
+                    types.insert(book.uid.clone(), mime);
+                } else {
+                    pending.push(book);
+                }
+            }
+        }
+        if !pending.is_empty()
+            && let Some(_permit) = self.resources.try_archive()
+        {
+            types.extend(self.covers.sidecar_types(&pending, sources));
+        }
+        types
+    }
+
     pub(super) fn missing_cover(&self, generation: u64, uid: &str) -> bool {
         CoverCache::revalidate(&self.recent_covers, generation, uid);
         self.cached_missing_cover(generation, uid)
@@ -931,6 +964,12 @@ impl Downloads {
             }
         };
         let mut headers = HeaderMap::new();
+        if file.is_first_page() {
+            headers.insert(
+                "x-inpx-cover-source",
+                HeaderValue::from_static("first-page"),
+            );
+        }
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static(file.content_type),

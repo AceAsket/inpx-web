@@ -1,8 +1,8 @@
 <template>
     <span ref="element" class="book-cover" :style="{'--cover-color': color}">
         <img
-            v-if="src && visible && !failed" :key="src" :src="src" :alt="`Обложка: ${book.title || 'Без названия'}`"
-            :class="{'book-cover__page': isScan}" loading="lazy" decoding="async" @load="loaded" @error="failed = true; emit('error')"
+            v-if="imageSrc && visible && !failed" :key="imageSrc" :src="imageSrc" :alt="`Обложка: ${book.title || 'Без названия'}`"
+            :class="{'book-cover__page': firstPage}" loading="lazy" decoding="async" @load="loaded" @error="loadFailed"
         />
         <span v-else class="book-cover__placeholder" aria-hidden="true">
             <span>{{ letter }}</span><small>{{ (book.ext || 'КНИГА').toUpperCase() }}</small>
@@ -45,18 +45,23 @@ const props = defineProps({
 const emit = defineEmits(['load', 'error']);
 const store = useStore();
 const element = ref(null), visible = ref(false), failed = ref(false);
+const isScan = computed(() => /^(pdf|djvu?)$/i.test(props.book.ext));
 const src = computed(() => {
     const {rootPathStatic, dbConfig} = store.state.config;
     return coverUrl(props.book, rootPathStatic, dbConfig?.indexUpdate?.updatedAt || dbConfig?.inpxHash, props.thumbnail && isScan.value);
 });
 const letter = computed(() => Array.from(props.book.title || 'К')[0].toUpperCase());
-const isScan = computed(() => /^(pdf|djvu?)$/i.test(props.book.ext));
+const firstPage = ref(false), imageSrc = ref('');
 const color = computed(() => {
     const colors = ['#286b64', '#405d77', '#73594f', '#5e5578', '#556c47'];
     const seed = bookUid(props.book) || props.book.title || '';
     return colors[Array.from(seed).reduce((sum, c) => sum + c.codePointAt(0), 0) % colors.length];
 });
 let retried = false;
+function loadFailed() {
+    failed.value = true;
+    emit('error');
+}
 function loaded() {
     retried = false;
     emit('load', src.value);
@@ -64,6 +69,34 @@ function loaded() {
 watch(src, () => {
     retried = false;
     failed.value = false;
+});
+// A scan can have a regular JPEG or PNG cover. Read the source marker from
+// the image response itself, without issuing a second request for metadata.
+watch([src, visible, failed, isScan], async([url, shown, error, scan], _, onCleanup) => {
+    firstPage.value = false;
+    imageSrc.value = '';
+    if (!shown || !url || error) return;
+    if (!scan || props.book.discoveryCoverUrl || !bookUid(props.book) || new URL(url, document.baseURI).origin !== location.origin) {
+        imageSrc.value = url;
+        return;
+    }
+    const controller = new AbortController();
+    let objectUrl;
+    onCleanup(() => {
+        controller.abort();
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+    });
+    try {
+        const response = await fetch(url, {signal: controller.signal});
+        if (!response.ok) throw new Error('Cover unavailable');
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        firstPage.value = response.headers.get('x-inpx-cover-source') === 'first-page';
+        objectUrl = URL.createObjectURL(blob);
+        imageSrc.value = objectUrl;
+    } catch {
+        if (!controller.signal.aborted) loadFailed();
+    }
 });
 watch(failed, (needsRetry, _, onCleanup) => {
     if (!needsRetry) return;

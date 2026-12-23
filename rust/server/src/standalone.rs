@@ -1482,6 +1482,11 @@ impl State {
                     reading.as_ref(),
                     &default_restriction,
                     BookExtras {
+                        scan_cover_types: &|books| {
+                            state
+                                .downloads
+                                .scan_cover_types(generation, books, &sources)
+                        },
                         signed_covers: if grant.authenticated
                             || admission.protected
                             || state.access.library.protected()

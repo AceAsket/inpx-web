@@ -46,6 +46,10 @@ impl CoverFile {
         })
     }
 
+    pub(super) fn is_first_page(&self) -> bool {
+        self.page.is_some()
+    }
+
     pub(super) fn available(&self) -> bool {
         self.page.as_ref().is_none_or(|page| page.is_current())
             && (self.bytes.is_some()
@@ -125,6 +129,17 @@ impl CoverCache {
                 && e.size == CoverSize::Full
                 && e.file.is_none()
                 && e.stored.elapsed() < MISSING_TTL
+        })
+    }
+
+    // OPDS links address full covers. The thumbnail also knows the type of
+    // an unmodified sidecar, including covers stored in solid 7z blocks.
+    pub(super) fn content_type(&self, generation: u64, uid: &str) -> Option<&'static str> {
+        self.rows.iter().find_map(|row| {
+            if row.generation != generation || row.uid != uid || row.stored.elapsed() >= FOUND_TTL {
+                return None;
+            }
+            row.file.as_ref().map(|file| file.content_type)
         })
     }
 

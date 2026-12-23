@@ -215,21 +215,25 @@ pub(super) fn purge_covers(directory: &Path) -> io::Result<CoverRepair> {
 pub(super) fn purge_filtered(directory: &Path, native: bool) -> io::Result<CoverRepair> {
     let mut result = CoverRepair::default();
     let mut broken = Vec::new();
+    let mut references = Vec::new();
     let Some(root) = scan(directory, true, |name, metadata| {
         if native && !name.ends_with(".reader-cover") {
             return;
         }
         result.checked += 1;
+        if native && crate::legacy_library_files::page_reference(&name).is_some() {
+            references.push(CacheFile {
+                name,
+                stamp: Stamp::read(&metadata),
+            });
+            return;
+        }
         let allowed = Path::new(&name).extension().is_some_and(|ext| {
             ["png", "jpg", "gif"]
                 .iter()
                 .any(|kind| ext.eq_ignore_ascii_case(kind))
         });
-        let invalid = if native
-            && let Some(valid) = crate::legacy_library_files::valid_page_reference(directory, &name)
-        {
-            !valid
-        } else if native {
+        let invalid = if native {
             use crate::reader_document::{COVER_LIMIT, Image};
             use sha2::{Digest, Sha256};
             metadata.len() > COVER_LIMIT as u64
@@ -257,6 +261,14 @@ pub(super) fn purge_filtered(directory: &Path, native: bool) -> io::Result<Cover
     };
     for file in broken {
         if matches!(file.remove(&root)?, Removed::Unlinked) {
+            result.removed += 1;
+        }
+    }
+    // Validate links only after removing damaged targets, regardless of traversal order.
+    for file in references {
+        if !crate::legacy_library_files::valid_page_reference(&root, &file.name)
+            && matches!(file.remove(&root)?, Removed::Unlinked)
+        {
             result.removed += 1;
         }
     }

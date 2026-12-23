@@ -1299,7 +1299,10 @@ pub(crate) fn open_directory(path: &Path) -> Extraction<Directory<impl Read + Se
     input_directory(path, File::open(path)?)
 }
 
-pub(crate) fn input_directory(path: &Path, file: File) -> Extraction<Directory<impl Read + Seek>> {
+pub(crate) fn input_directory(
+    path: &Path,
+    file: File,
+) -> Extraction<Directory<impl Read + Seek + use<>>> {
     let archive = ArchiveReader::open(path, file)?;
     Ok(archive.directory)
 }

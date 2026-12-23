@@ -6,7 +6,7 @@ pub(crate) mod standalone;
 mod urls;
 mod xml;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +51,7 @@ struct Context {
     fallback_cover: Option<bool>,
     // The Node.js bridge still serves its own legacy cover endpoint.
     #[serde(skip)]
-    first_page_covers: bool,
+    scan_cover_types: Option<HashMap<String, &'static str>>,
     #[serde(skip)]
     signed_covers: Option<std::sync::Arc<signed_covers::SignedCovers>>,
 }
@@ -84,6 +84,8 @@ struct Description {
 
 #[derive(Deserialize)]
 struct Book {
+    #[serde(skip)]
+    scan: Option<Box<inpx_catalog::book_delivery::Book>>,
     #[serde(skip)]
     missing_cover: bool,
     extension: String,
@@ -235,8 +237,8 @@ impl Context {
         if let Some(signer) = &self.signed_covers {
             signer.append(&mut href, uid, &self.scope);
         }
-        let mime = match extension {
-            "pdf" | "djvu" | "djv" if self.first_page_covers => "image/png",
+        let mime = match (&self.scan_cover_types, extension) {
+            (Some(types), "pdf" | "djvu" | "djv") => types.get(uid).copied().unwrap_or("image/png"),
             _ => "image/jpeg",
         };
         Link::new(href, IMAGE, mime)

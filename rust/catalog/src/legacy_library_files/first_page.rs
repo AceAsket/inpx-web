@@ -77,18 +77,19 @@ fn target(reference: &Path) -> Option<(String, PathBuf)> {
     Some((digest, path))
 }
 
-pub(crate) fn valid_page_reference(directory: &Path, name: &str) -> Option<bool> {
-    let key = name.strip_prefix(PREFIX)?.strip_suffix(".reader-cover")?;
-    Some(
-        key.len() == 64
-            && key.bytes().all(|b| b.is_ascii_hexdigit())
-            && target(&directory.join(name)).is_some_and(|(_, path)| {
-                book_cache::regular_file(&path, false)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            }),
-    )
+pub(crate) fn page_reference(name: &str) -> Option<&str> {
+    name.strip_prefix(PREFIX)?.strip_suffix(".reader-cover")
+}
+
+pub(crate) fn valid_page_reference(directory: &Path, name: &str) -> bool {
+    page_reference(name)
+        .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        && target(&directory.join(name)).is_some_and(|(_, path)| {
+            book_cache::regular_file(&path, false)
+                .ok()
+                .flatten()
+                .is_some()
+        })
 }
 
 fn cached(reference: &Path) -> Option<(Image, PathBuf)> {

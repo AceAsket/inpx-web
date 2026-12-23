@@ -593,7 +593,7 @@ async function verifyScannedCovers(binary, root, bundled) {
     // Generated with djvu-rs: a 2400 x 3600 portrait followed by a landscape page.
     const djvu = Buffer.from('QVQmVEZPUk0AAACgREpWTURJUk0AAAAogQACAAAAQAAAAH7//8iJKoHNSZC4VsyrQ932ximxh5VfjpD1R33neUZPUk0AAAA2REpWVUlORk8AAAAKCWAOEBgALAEWAFNqYnoAAAAX'+
         'gA6e8ShkygKwIVLLMdsbf//1epR4hHcARk9STQAAACZESlZVSU5GTwAAAAoAtAB4GAAsARYAU2piegAAAAiAyrqN/AEpHw==','base64');
-    const entries = [['1.djvu',djvu],['2.pdf',scannedPdf()],['3.djvu',djvu],['4.djvu','bad'],['5.pdf','%PDF-bad']];
+    const entries = [['1.djvu',djvu],['2.pdf',scannedPdf()],['3.djvu',djvu],['4.djvu','bad'],['5.pdf','%PDF-bad'],['6.pdf',scannedPdf()]];
     const rows = entries.map(([name,data])=>{
         const [id,ext] = name.split('.');
         return ['Test,Author:','prose:','Scanned '+id,'','0',id,data.length,id,0,ext,'2026-12-22','ru','0',''].join('\x04')+'\n';
@@ -602,8 +602,9 @@ async function verifyScannedCovers(binary, root, bundled) {
     await fs.writeFile(inpx,await zip([['collection.info','Scans'],['scans.inp',rows.join('')]]));
     await fs.writeFile(archive,original);
     const picture = await fs.readFile(join(__dirname,'../client/assets/pwa-icon-192.png'));
+    const jpeg = await fs.readFile(join(__dirname,'../client/components/Library/goals/art/compass.jpg'));
     await fs.mkdir(join(root,'covers'));
-    await fs.writeFile(join(root,'covers','scans.zip'),await zip([['3',picture]]));
+    await fs.writeFile(join(root,'covers','scans.zip'),await zip([['3',picture],['6',jpeg]]));
     await bundle(web);
     await fs.writeFile(config,JSON.stringify({server:{host:'127.0.0.1',root:'/reader'},opds:{enabled:true,root:'/catalogue'},
         librarySources:[{id:'scans',inpx}],conversionEnabled:false,converterPaths:bundled?{}:{mutool:join(root,'missing-mutool')}}));
@@ -614,10 +615,15 @@ async function verifyScannedCovers(binary, root, bundled) {
     try {
         const feed = await (await fetch(server.url+'/catalogue/v2/search?query=Scanned')).json();
         assert.equal(feed.publications.length,entries.length);
+        const atom = await (await fetch(server.url+'/catalogue/search?type=title&term=Scanned')).text();
+        assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/jpeg"/);
+        assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/png"/);
         for (const book of feed.publications) {
             const title = book.metadata.title.replace(/ \((pdf|djvu)\)$/i,'');
             const url = new URL(book.images[0].href,server.url);
-            assert.equal(book.images[0].type,'image/png');
+            const sidecar = title==='Scanned 3' ? picture : title==='Scanned 6' ? jpeg : null;
+            const mime = sidecar===jpeg ? 'image/jpeg' : 'image/png';
+            assert.equal(book.images[0].type,mime,title);
             assert.equal(url.pathname,'/reader/cover/by-uid');
             const thumb = new URL(url);
             thumb.searchParams.set('size','thumb');
@@ -629,14 +635,17 @@ async function verifyScannedCovers(binary, root, bundled) {
                 continue;
             }
             assert.equal(response.status,200,title);
-            assert.equal(response.headers.get('content-type'),'image/png');
+            for (const result of [response,...previews]) {
+                assert.equal(result.headers.get('content-type'),mime);
+                assert.equal(result.headers.get('x-inpx-cover-source'),sidecar ? null : 'first-page');
+            }
             const png = await bytes(response);
             assert(previews.every(r=>r.status===200),title);
             const small = await bytes(previews[0]);
             assert.deepEqual(await bytes(previews[1]),small);
-            if (title==='Scanned 3') {
-                assert.deepEqual(png,picture);
-                assert.deepEqual(small,picture);
+            if (sidecar) {
+                assert.deepEqual(png,sidecar);
+                assert.deepEqual(small,sidecar);
             } else {
                 const dimensions = data=>[data.readUInt32BE(16),data.readUInt32BE(20)];
                 assert.deepEqual(dimensions(png),[512,768],title);
@@ -680,6 +689,23 @@ async function verifyScannedCovers(binary, root, bundled) {
                 assert.deepEqual(await bytes(await fetch(restarted.url+path)),expected);
             assert.deepEqual(await fs.readFile(imagePath),image);
             assert.match(await fs.readFile(references[1],'utf8'),/^[0-9a-f]{64}$/);
+            // Removing a corrupt image must also remove its reference in the same pass.
+            await fs.writeFile(imagePath,image.subarray(0,image.length-1));
+            const cleaned = await ws.request({...admin,action:'admin-clean-broken-covers'});
+            assert.equal(cleaned.removed,2);
+            for (const path of [references[0],imagePath]) await assert.rejects(fs.stat(path),{code:'ENOENT'});
+            for (const [path,expected] of generated)
+                assert.deepEqual(await bytes(await fetch(restarted.url+path)),expected);
+            const [fullUrl,fullImage] = generated.entries().next().value;
+            const staged = join(cache,createHash('sha256').update(fullImage).digest('hex')+'.reader-cover');
+            await fs.utimes(staged,past,past);
+            const mtime = (await fs.stat(staged)).mtimeMs;
+            const bookUid = new URL(fullUrl,restarted.url).searchParams.get('uid');
+            const rebuilt = await ws.request({...admin,action:'admin-rebuild-cover',bookUid});
+            assert.equal(rebuilt.rebuilt,true,rebuilt.error);
+            assert.equal((await fs.stat(staged)).mtimeMs,mtime,'identical PNG must not be rewritten');
+            for (const [path,expected] of generated)
+                assert.deepEqual(await bytes(await fetch(restarted.url+path)),expected);
         } finally { ws.close(); }
         // Same UIDs, new archive. Both variants must stop serving the old pixels immediately.
         await fs.writeFile(archive,await zip(entries.map(([name])=>[name,'invalid replacement'])));

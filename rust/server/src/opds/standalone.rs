@@ -89,6 +89,8 @@ type Previews = HashMap<String, OpdsPreview>;
 type FinishList = Box<dyn FnOnce(Previews, &dyn Fn(&str) -> bool) -> Result<Response<Body>> + Send>;
 
 pub(crate) struct BookExtras<'a> {
+    pub scan_cover_types:
+        &'a dyn Fn(&[&inpx_catalog::book_delivery::Book]) -> HashMap<String, &'static str>,
     pub signed_covers: Option<std::sync::Arc<super::signed_covers::SignedCovers>>,
     pub biography: &'a dyn Fn(&str) -> Result<String>,
     pub detail: &'a dyn Fn(Value) -> Result<Previews>,
@@ -529,6 +531,27 @@ impl Opds {
                 ATOM,
             ),
         ]);
+        let (total, current, skip) = match feed.publication_page {
+            Some((total, current)) => (total, current, 0),
+            None => {
+                let total = feed.entries.len();
+                let current = page.number("v2page").min(total.div_ceil(PAGE_SIZE).max(1));
+                (total, current, (current - 1) * PAGE_SIZE)
+            }
+        };
+        if page.json {
+            feed.entries = feed
+                .entries
+                .into_iter()
+                .skip(skip)
+                .take(PAGE_SIZE)
+                .collect();
+        }
+        let scans: Vec<_> = feed
+            .entries
+            .iter()
+            .filter_map(|entry| entry.book.as_ref()?.scan.as_deref())
+            .collect();
         let context = Context {
             root: page.root.into(),
             static_root: self.static_root.clone(),
@@ -544,7 +567,7 @@ impl Opds {
                 .map(|profile| profile.preferred_format.clone())
                 .unwrap_or_default(),
             fallback_cover: None,
-            first_page_covers: true,
+            scan_cover_types: Some((extras.scan_cover_types)(&scans)),
             signed_covers: extras.signed_covers,
         };
         if !page.json {
@@ -580,14 +603,6 @@ impl Opds {
                 .map(|bytes| page.finish(bytes, media))
                 .transpose();
         }
-        let (total, current, skip) = match feed.publication_page {
-            Some((total, current)) => (total, current, 0),
-            None => {
-                let total = feed.entries.len();
-                let current = page.number("v2page").min(total.div_ceil(PAGE_SIZE).max(1));
-                (total, current, (current - 1) * PAGE_SIZE)
-            }
-        };
         let model = Model {
             context,
             is_book,
@@ -599,8 +614,6 @@ impl Opds {
             publications: feed
                 .entries
                 .into_iter()
-                .skip(skip)
-                .take(PAGE_SIZE)
                 .map(|mut entry| {
                     if let Some(book) = &mut entry.book {
                         book.missing_cover = (extras.missing_cover)(&entry.uid);
@@ -934,6 +947,11 @@ fn entry(row: &Value, listing: bool) -> Entry {
         }))
     .then(|| Book {
         missing_cover: false,
+        scan: if matches!(extension.as_str(), "pdf" | "djvu" | "djv") {
+            serde::Deserialize::deserialize(row).ok()
+        } else {
+            None
+        },
         extension,
         series: series.into(),
         position,
