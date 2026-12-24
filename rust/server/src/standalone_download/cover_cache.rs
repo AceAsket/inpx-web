@@ -47,7 +47,7 @@ impl CoverFile {
     }
 
     pub(super) fn is_first_page(&self) -> bool {
-        self.page.is_some()
+        self.page.as_ref().is_some_and(|page| page.generated)
     }
 
     pub(super) fn available(&self) -> bool {

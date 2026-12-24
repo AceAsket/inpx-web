@@ -947,7 +947,7 @@ fn entry(row: &Value, listing: bool) -> Entry {
         }))
     .then(|| Book {
         missing_cover: false,
-        scan: if matches!(extension.as_str(), "pdf" | "djvu" | "djv") {
+        scan: if matches!(extension.as_str(), "pdf" | "djvu" | "djv" | "zip") {
             serde::Deserialize::deserialize(row).ok()
         } else {
             None

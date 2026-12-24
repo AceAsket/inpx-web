@@ -46,7 +46,7 @@ const props = defineProps({
 const emit = defineEmits(['load', 'error']);
 const store = useStore();
 const element = ref(null), visible = ref(false), failed = ref(false);
-const isScan = computed(() => /^(pdf|djvu?)$/i.test(props.book.ext));
+const isScan = computed(() => /^(pdf|djvu?|zip)$/i.test(props.book.ext));
 const src = computed(() => {
     const {rootPathStatic, dbConfig} = store.state.config;
     return coverUrl(props.book, rootPathStatic, dbConfig?.indexUpdate?.updatedAt || dbConfig?.inpxHash, props.thumbnail && isScan.value);

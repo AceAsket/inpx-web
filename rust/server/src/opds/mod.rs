@@ -238,7 +238,9 @@ impl Context {
             signer.append(&mut href, uid, &self.scope);
         }
         let mime = match (&self.scan_cover_types, extension) {
-            (Some(types), "pdf" | "djvu" | "djv") => types.get(uid).copied().unwrap_or("image/png"),
+            (Some(types), "pdf" | "djvu" | "djv" | "zip") => {
+                types.get(uid).copied().unwrap_or("image/jpeg")
+            }
             _ => "image/jpeg",
         };
         Link::new(href, IMAGE, mime)

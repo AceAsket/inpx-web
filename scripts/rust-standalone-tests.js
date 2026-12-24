@@ -586,6 +586,19 @@ function scannedPdf() {
     return Buffer.from(pdf+'xref\n0 6\n'+xref+'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n'+pdf.length+'\n%%EOF\n');
 }
 
+function jpegDimensions(data) {
+    assert.equal(data.readUInt16BE(0),0xffd8);
+    for (let i=2;i+8<data.length;) {
+        const marker = data.readUInt16BE(i);
+        if (marker===0xffc0 || marker===0xffc2)
+            return [data.readUInt16BE(i+7),data.readUInt16BE(i+5)];
+        const length = data.readUInt16BE(i+2);
+        assert(length>=2);
+        i += length+2;
+    }
+    assert.fail('Missing JPEG frame');
+}
+
 async function verifyScannedCovers(binary, root, bundled) {
     await fs.mkdir(root);
     const config = join(root,'config.json'), web = join(root,'web.json');
@@ -593,7 +606,20 @@ async function verifyScannedCovers(binary, root, bundled) {
     // Generated with djvu-rs: a 2400 x 3600 portrait followed by a landscape page.
     const djvu = Buffer.from('QVQmVEZPUk0AAACgREpWTURJUk0AAAAogQACAAAAQAAAAH7//8iJKoHNSZC4VsyrQ932ximxh5VfjpD1R33neUZPUk0AAAA2REpWVUlORk8AAAAKCWAOEBgALAEWAFNqYnoAAAAX'+
         'gA6e8ShkygKwIVLLMdsbf//1epR4hHcARk9STQAAACZESlZVSU5GTwAAAAoAtAB4GAAsARYAU2piegAAAAiAyrqN/AEpHw==','base64');
-    const entries = [['1.djvu',djvu],['2.pdf',scannedPdf()],['3.djvu',djvu],['4.djvu','bad'],['5.pdf','%PDF-bad'],['6.pdf',scannedPdf()]];
+    const picture = await fs.readFile(join(__dirname,'../client/assets/pwa-icon-192.png'));
+    const jpeg = await fs.readFile(join(__dirname,'../client/components/Library/goals/art/compass.jpg'));
+    const fbd = '<FictionBook xmlns:l="http://www.w3.org/1999/xlink"><description><title-info>'+
+        '<coverpage><image l:href="#c"/></coverpage></title-info></description>'+
+        '<binary id="c" content-type="image/jpeg">'+jpeg.toString('base64')+'</binary></FictionBook>';
+    const entries = [['1.djvu',djvu],['2.pdf',scannedPdf()],['3.djvu',djvu],['4.djvu','bad'],['5.pdf','%PDF-bad'],['6.pdf',scannedPdf()],
+        ['7.zip',await zip([['scan.PDF','invalid'],['other.fbd','bad'],['scan.FBD',fbd]])],
+        ['8.zip',await zip([['sub/book.DJV',djvu],['sub/book.fbd','<FictionBook/>']])],
+        ['9.zip',await zip([['file.pdf',scannedPdf()]])],
+        ['10.zip',await zip([['deeper.zip',await zip([['file.djvu',djvu]])]])]];
+    // cjb2, 6400 × 9600. The native worker must reject this first page (>48 MP).
+    const ddjvu = process.env.INPX_TEST_DDJVU;
+    const oversized = Buffer.from('QVQmVEZPUk0AAAC3REpWVUlORk8AAAAKGQAlgBgALAEWAVNqYnoAAACZgAW/vInC8TUGy/8UAjVb0jWWMWG4n7PyIjm5wCcP////////+iclI6/rMfShwvXw4tjeyQzFFD9Aph+YDjsX///////zRAV0wz/////+j2HK7//////MbyA4/////8UAkHX////9MrI3n////3SOZv////+2AxNH////raqB5////uSHQz////ohkf5////J4ZQ////8NA5/','base64');
+    entries.push(['11.djvu',oversized]);
     const rows = entries.map(([name,data])=>{
         const [id,ext] = name.split('.');
         return ['Test,Author:','prose:','Scanned '+id,'','0',id,data.length,id,0,ext,'2026-12-22','ru','0',''].join('\x04')+'\n';
@@ -601,13 +627,13 @@ async function verifyScannedCovers(binary, root, bundled) {
     const original = await zip(entries);
     await fs.writeFile(inpx,await zip([['collection.info','Scans'],['scans.inp',rows.join('')]]));
     await fs.writeFile(archive,original);
-    const picture = await fs.readFile(join(__dirname,'../client/assets/pwa-icon-192.png'));
-    const jpeg = await fs.readFile(join(__dirname,'../client/components/Library/goals/art/compass.jpg'));
     await fs.mkdir(join(root,'covers'));
     await fs.writeFile(join(root,'covers','scans.zip'),await zip([['3',picture],['6',jpeg]]));
     await bundle(web);
     await fs.writeFile(config,JSON.stringify({server:{host:'127.0.0.1',root:'/reader'},opds:{enabled:true,root:'/catalogue'},
-        librarySources:[{id:'scans',inpx}],conversionEnabled:false,converterPaths:bundled?{}:{mutool:join(root,'missing-mutool')}}));
+        librarySources:[{id:'scans',inpx}],conversionEnabled:false,converterPaths:{
+            ddjvu:ddjvu || join(root,'missing-ddjvu'),mutool:bundled?undefined:join(root,'missing-mutool')
+        }}));
     const args = ['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
     const cache = join(root,'data','public-files','source-verified-v1','book');
     const generated = new Map();
@@ -619,17 +645,18 @@ async function verifyScannedCovers(binary, root, bundled) {
         assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/jpeg"/);
         assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/png"/);
         for (const book of feed.publications) {
-            const title = book.metadata.title.replace(/ \((pdf|djvu)\)$/i,'');
+            const title = book.metadata.title.replace(/ \((pdf|djvu|zip)\)$/i,'');
             const url = new URL(book.images[0].href,server.url);
-            const sidecar = title==='Scanned 3' ? picture : title==='Scanned 6' ? jpeg : null;
-            const mime = sidecar===jpeg ? 'image/jpeg' : 'image/png';
+            const sidecar = title==='Scanned 3' ? picture : ['Scanned 6','Scanned 7'].includes(title) ? jpeg : null;
+            const mime = sidecar===picture ? 'image/png' : 'image/jpeg';
             assert.equal(book.images[0].type,mime,title);
             assert.equal(url.pathname,'/reader/cover/by-uid');
             const thumb = new URL(url);
             thumb.searchParams.set('size','thumb');
             const previews = await Promise.all([fetch(thumb),fetch(thumb)]);
             const response = await fetch(url);
-            if (['Scanned 4','Scanned 5'].includes(title) || title==='Scanned 2' && !bundled) {
+            if (['Scanned 4','Scanned 5','Scanned 10'].includes(title) ||
+                ['Scanned 2','Scanned 9'].includes(title) && !bundled || title==='Scanned 11' && !ddjvu) {
                 assert.equal(response.status,404,title);
                 assert(previews.every(r=>r.status===404),title);
                 continue;
@@ -639,21 +666,21 @@ async function verifyScannedCovers(binary, root, bundled) {
                 assert.equal(result.headers.get('content-type'),mime);
                 assert.equal(result.headers.get('x-inpx-cover-source'),sidecar ? null : 'first-page');
             }
-            const png = await bytes(response);
+            const full = await bytes(response);
             assert(previews.every(r=>r.status===200),title);
             const small = await bytes(previews[0]);
             assert.deepEqual(await bytes(previews[1]),small);
             if (sidecar) {
-                assert.deepEqual(png,sidecar);
+                assert.deepEqual(full,sidecar);
                 assert.deepEqual(small,sidecar);
+                if (title==='Scanned 7') generated.set(url.pathname+url.search,full);
             } else {
-                const dimensions = data=>[data.readUInt32BE(16),data.readUInt32BE(20)];
-                assert.deepEqual(dimensions(png),[512,768],title);
-                assert.deepEqual(dimensions(small),[200,300],title);
-                generated.set(url.pathname+url.search,png);
+                assert.deepEqual(jpegDimensions(full),[512,768],title);
+                assert.deepEqual(jpegDimensions(small),[200,300],title);
+                generated.set(url.pathname+url.search,full);
                 generated.set(thumb.pathname+thumb.search,small);
             }
-            assert.deepEqual(await bytes(await fetch(url)),png);
+            assert.deepEqual(await bytes(await fetch(url)),full);
             assert.deepEqual(await bytes(await fetch(thumb)),small);
         }
         assert.deepEqual(await fs.readFile(archive),original);
@@ -677,8 +704,8 @@ async function verifyScannedCovers(binary, root, bundled) {
             const repair = await ws.request({...admin,action:'admin-clean-broken-covers'});
             assert.equal(repair.error,undefined);
             assert.equal(repair.removed,0);
-            // Repair cleared the RAM cache. A malformed reference and a damaged PNG
-            // must both fall back to rendering, even with a valid PNG signature.
+            // Repair cleared the RAM cache. A malformed reference and a damaged JPEG
+            // must both fall back to rendering, even with a valid JPEG signature.
             const digest = await fs.readFile(references[0],'utf8');
             assert.match(digest,/^[0-9a-f]{64}$/);
             const imagePath = join(cache,digest+'.reader-cover');
@@ -691,8 +718,9 @@ async function verifyScannedCovers(binary, root, bundled) {
             assert.match(await fs.readFile(references[1],'utf8'),/^[0-9a-f]{64}$/);
             // Removing a corrupt image must also remove its reference in the same pass.
             await fs.writeFile(imagePath,image.subarray(0,image.length-1));
+            const links = await Promise.all(references.map(ref=>fs.readFile(ref,'utf8')));
             const cleaned = await ws.request({...admin,action:'admin-clean-broken-covers'});
-            assert.equal(cleaned.removed,2);
+            assert.equal(cleaned.removed,1+links.filter(value=>value===digest).length);
             for (const path of [references[0],imagePath]) await assert.rejects(fs.stat(path),{code:'ENOENT'});
             for (const [path,expected] of generated)
                 assert.deepEqual(await bytes(await fetch(restarted.url+path)),expected);
@@ -703,7 +731,7 @@ async function verifyScannedCovers(binary, root, bundled) {
             const bookUid = new URL(fullUrl,restarted.url).searchParams.get('uid');
             const rebuilt = await ws.request({...admin,action:'admin-rebuild-cover',bookUid});
             assert.equal(rebuilt.rebuilt,true,rebuilt.error);
-            assert.equal((await fs.stat(staged)).mtimeMs,mtime,'identical PNG must not be rewritten');
+            assert.equal((await fs.stat(staged)).mtimeMs,mtime,'identical JPEG must not be rewritten');
             for (const [path,expected] of generated)
                 assert.deepEqual(await bytes(await fetch(restarted.url+path)),expected);
         } finally { ws.close(); }
@@ -711,7 +739,7 @@ async function verifyScannedCovers(binary, root, bundled) {
         await fs.writeFile(archive,await zip(entries.map(([name])=>[name,'invalid replacement'])));
         for (const path of generated.keys()) assert.equal((await fetch(restarted.url+path)).status,404);
     } finally { await restarted.stop(); }
-    console.log('ok scanned covers: DjVu, PDF '+(bundled?'first page':'without MuPDF')+', sizes, sidecar, restart and archive replacement');
+    console.log('ok scanned covers: DjVu, PDF '+(bundled?'first page':'without MuPDF')+', JPEG sizes, ZIP/FBD, sidecar, restart and archive replacement');
 }
 
 async function verifyEpubReader(binary, root) {

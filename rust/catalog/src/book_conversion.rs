@@ -1015,7 +1015,15 @@ impl Drop for WindowsJob {
     }
 }
 
-pub(crate) fn run_status(mut command: Command, deadline: Instant) -> Result<ExitStatus> {
+pub(crate) fn run_status(command: Command, deadline: Instant) -> Result<ExitStatus> {
+    run_status_with_input(command, Stdio::null(), deadline)
+}
+
+pub(crate) fn run_status_with_input(
+    mut command: Command,
+    input: Stdio,
+    deadline: Instant,
+) -> Result<ExitStatus> {
     remaining(deadline)?;
     #[cfg(unix)]
     {
@@ -1023,7 +1031,7 @@ pub(crate) fn run_status(mut command: Command, deadline: Instant) -> Result<Exit
         command.process_group(0);
     }
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
