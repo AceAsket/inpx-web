@@ -166,6 +166,36 @@ pub struct Cached {
     descriptor: Descriptor,
 }
 
+// Local fixed-layout books have no sidecar inputs. Use the same resolver and
+// open-file stamp as LocalBooks, without staging or inflating a cache entry.
+#[derive(PartialEq, Eq)]
+pub struct ScanStamp {
+    uid: String,
+    path: PathBuf,
+    member: Option<String>,
+    stamp: crate::file_stamp::FileStamp,
+}
+
+impl Book {
+    pub fn scan_stamp(&self, source: &Source) -> Result<Option<ScanStamp>> {
+        if source.remote {
+            return Ok(None);
+        }
+        let ext = self.extension().ok_or(Failure::InvalidType)?;
+        let input = book_source::resolve(
+            &source.lib_dir,
+            &self.folder,
+            &format!("{}.{ext}", self.file),
+        )?;
+        Ok(Some(ScanStamp {
+            uid: self.uid.clone(),
+            path: input.path,
+            member: input.member,
+            stamp: crate::file_stamp::stamp(&input.file)?,
+        }))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Representation {
     Raw,

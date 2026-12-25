@@ -46,7 +46,7 @@ pub(crate) struct Downloads {
     cover_root: String,
     pub(super) covers: Covers,
     recent_covers: Mutex<CoverCache>,
-    scans: Mutex<std::collections::VecDeque<Arc<scans::SourceFile>>>,
+    scans: scans::Cache,
     pub(super) local_books: book_delivery::LocalBooks,
     media: RwLock<Media>,
     remote: Option<Arc<Remote>>,
@@ -159,6 +159,7 @@ impl Downloads {
     }
 
     pub(super) fn configure_names_and_covers(&self, config: &Value, low_memory: bool) {
+        self.scans.configure(low_memory);
         *self.template.write().expect("filename template") =
             std::env::var("INPX_BOOK_FILENAME_TEMPLATE").unwrap_or_else(|_| {
                 config["bookFilenameTemplate"]
@@ -209,7 +210,7 @@ impl Downloads {
             cover_root: format!("{prefix}/cover/by-uid"),
             covers,
             recent_covers: Mutex::default(),
-            scans: Mutex::default(),
+            scans: scans::Cache::default(),
             local_books: Default::default(),
             media: RwLock::new(Media {
                 fb2: fb2_download,

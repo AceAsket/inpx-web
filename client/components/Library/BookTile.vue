@@ -10,6 +10,7 @@
         </button>
         <div v-if="quickActions" class="book-tile__toolbar" role="group" :aria-label="'Действия с книгой: ' + book.title">
             <BookSendButton v-if="available" :book="book" :config="config" compact />
+            <ZipScanButton v-if="/^zip$/i.test(book.ext)" :book="book" compact />
             <q-btn v-if="canRead || (available && config.bookReadLink)" flat dense icon="la la-book-open"
                 aria-label="Читать" title="Читать" :loading="opening" @click="read" />
             <BookQuickMenu :book="book" :history-generation="historyGeneration" compact>
@@ -30,6 +31,7 @@
 <script setup>
 import {computed, getCurrentInstance, inject, ref} from 'vue';
 import BookCover from './BookCover.vue';
+import ZipScanButton from './ZipScanButton.vue';
 import BookSendButton from './BookSendButton.vue';
 import BookQuickMenu from './BookQuickMenu.vue';
 import {openExternalReader} from './bookFileActions';

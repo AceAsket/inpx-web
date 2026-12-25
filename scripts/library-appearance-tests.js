@@ -216,7 +216,8 @@ async function testLibraryBooksUseStructuredProgressStableIdsAndRealAvailability
     assert.equal(model.readable({bookUid: 'a', ext: 'epub'}, {onlineReaderEnabled: true, conversionEnabled:false}), false);
     assert.equal(model.readable({bookUid: 'a', ext: 'fb2'}, {onlineReaderEnabled: true}), true);
     assert.equal(model.readable({bookUid: 'a', ext: 'fb2', unavailable: true}, {onlineReaderEnabled: true}), false);
-    for (const ext of ['PDF', 'djvu', 'djv', 'zip']) {
+    assert.equal(model.readable({bookUid:'unknown',ext:'zip'},{onlineReaderEnabled:true,scanReaderEnabled:true}),false);
+    for (const ext of ['PDF', 'djvu', 'djv']) {
         const scan = {bookUid:'scan',ext};
         const cfg = {onlineReaderEnabled:true,scanReaderEnabled:true};
         assert.equal(model.readable(scan, cfg), true);

@@ -36,6 +36,7 @@
                         </q-menu>
                     </q-btn>
                     <BookSendButton v-if="bookAvailable" :book="book" :config="config" />
+                    <ZipScanButton v-if="/^zip$/i.test(book.ext)" :book="book" compact @open="dialogVisible = false" />
                     <q-btn v-if="bookAvailable && canRead" outline no-caps icon="la la-book-open" :aria-label="readLabel" :title="readLabel" @click="bookEvent({action: 'readBook', book})" />
                     <BookQuickMenu :book="book" @changed="historyChanged">
                         <q-item v-if="bookAvailable || (book.unavailable && config.profileAuthorized && !book.discoveryMissingLocal)" v-close-popup clickable role="menuitem" @click="bookEvent({action: 'readingList', book})"><q-item-section avatar><BookActionIcon name="shelf" /></q-item-section><q-item-section>{{ book.unavailable ? 'Полки (убрать с полки)' : 'Добавить на полку' }}</q-item-section></q-item>
@@ -107,6 +108,7 @@
 import vueComponent from '../vueComponent';
 import BaseList from '../Search/BaseList';
 import BookCover from './BookCover.vue';
+import ZipScanButton from './ZipScanButton.vue';
 import BookActionIcon from './BookActionIcon.vue';
 import BookQuickMenu from './BookQuickMenu.vue';
 import BookSendButton from './BookSendButton.vue';
@@ -127,7 +129,7 @@ const previewMetadata = require('../../../shared/BookPreview');
 class BookActionsDialog extends BaseList {
     _props = {modelValue: Boolean, book: Object, genreMap: Object, embedded: Boolean};
     _options = {
-        components: {DialogSurface, BookImageDialog, BookCover, BookActionIcon, BookQuickMenu, BookSendButton, BookRelinkDialog, ShareLinkDialog, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
+        components: {DialogSurface, BookImageDialog, BookCover, ZipScanButton, BookActionIcon, BookQuickMenu, BookSendButton, BookRelinkDialog, ShareLinkDialog, LoadingMessage, LoadingState, QMenu, QList, QItem, QItemSection},
         emits: ['update:modelValue', 'listEvent', 'navigate', 'details', 'updated'],
         watch: {
             modelValue(value) {this.dialogVisible = value;},

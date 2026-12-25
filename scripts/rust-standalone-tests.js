@@ -645,6 +645,10 @@ async function verifyScannedCovers(binary, root, bundled) {
     const oversized = Buffer.from('QVQmVEZPUk0AAAC3REpWVUlORk8AAAAKGQAlgBgALAEWAVNqYnoAAACZgAW/vInC8TUGy/8UAjVb0jWWMWG4n7PyIjm5wCcP////////+iclI6/rMfShwvXw4tjeyQzFFD9Aph+YDjsX///////zRAV0wz/////+j2HK7//////MbyA4/////8UAkHX////9MrI3n////3SOZv////+2AxNH////raqB5////uSHQz////ohkf5////J4ZQ////8NA5/','base64');
     entries.push(['11.djvu',oversized]);
     const browser = process.argv[3] === '--scan-reader-browser';
+    if (browser) entries.push(
+        ['13.zip',await zip([['a.pdf',scannedPdf()]])],
+        ['14.zip',await zip([['b.pdf',scannedPdf()]])],
+        ['15.zip',await zip([['notes.txt','Text only']])]);
     if (browser && process.env.INPX_TEST_MUTOOL) {
         const plain = join(root,'plain.pdf'), secured = join(root,'secured.pdf');
         await fs.writeFile(plain,scannedPdf());
@@ -669,12 +673,48 @@ async function verifyScannedCovers(binary, root, bundled) {
     const args = ['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
     const cache = join(root,'data','public-files','source-verified-v1','book');
     const generated = new Map();
-    const server = await start(binary,args);
+    if (browser) args.push('--temp-dir='+join(root,'reader-work'));
+    const server = await start(binary,args,browser ? {INPX_LOW_MEMORY_MODE:'false',INPX_SCAN_CACHE_MB:'64'} : {});
     try {
         const cookie = await browserCookie(server.url);
         const feed = await (await fetch(server.url+'/catalogue/v2/search?query=Scanned')).json();
         assert.equal(feed.publications.length,entries.length);
-        if (browser) return await require('./scan-reader-browser-test')(server.url,feed.publications);
+        if (browser) {
+            await require('./scan-reader-browser-test')(server.url,feed.publications);
+            const request = (n,params,headers={})=>{
+                const book = feed.publications.find(b=>b.metadata.title.match(/\d+/)[0]===String(n));
+                const uid = new URL(book.images[0].href,server.url).searchParams.get('uid');
+                return fetch(server.url+'/reader/reader-book?uid='+encodeURIComponent(uid)+'&scan='+params,{headers:{cookie,...headers}});
+            };
+            const ids = [9,13,14];
+            const queries = [];
+            for (const id of ids) {
+                const info = await (await request(id,'info')).json();
+                assert.equal(info.format,'pdf');
+                queries.push('pdf&version='+encodeURIComponent(info.version));
+            }
+            const workspaces = async()=>(await fs.readdir(join(root,'reader-work'))).filter(s=>s.startsWith('.image-')).sort();
+            const before = await workspaces();
+            assert(before.length>=3);
+            // Simulate ordinary cache cleanup. Active ZIP members must remain
+            // readable without recreating the intermediate raw container.
+            const raw = async()=>(await fs.readdir(cache)).filter(s=>s.endsWith('.raw'));
+            for (const name of await raw()) await fs.rename(join(cache,name),join(cache,name+'.evicted'));
+            for (let pass=0; pass<3; pass++) {
+                await Promise.all(ids.map(async(id,i)=>{
+                    const response = await request(id,queries[i],{Range:'bytes=0-4'});
+                    assert.equal(response.status,206);
+                    assert.equal(await response.text(),'%PDF-');
+                }));
+            }
+            assert.deepEqual(await workspaces(),before);
+            assert.deepEqual(await raw(),[]);
+            const changed = await zip([['edited.pdf',Buffer.concat([scannedPdf(),Buffer.from('\n%changed')])]]);
+            await fs.writeFile(archive,await zip(entries.map(entry=>entry[0]==='9.zip' ? ['9.zip',changed] : entry)));
+            assert.equal((await request(9,queries[0],{Range:'bytes=0-4'})).status,409);
+            console.log('ok three concurrent ZIP books reuse extracted scans and reject stale ranges');
+            return;
+        }
         const atom = await (await fetch(server.url+'/catalogue/search?type=title&term=Scanned')).text();
         assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/jpeg"/);
         assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/png"/);

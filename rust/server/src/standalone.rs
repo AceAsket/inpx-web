@@ -646,6 +646,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
                 let state = state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     state.downloads.expire_covers();
+                    state.downloads.expire_scans();
                     if state
                         .index
                         .release_if_idle(state.resources.selected_profile())

@@ -16,6 +16,7 @@
             <div v-if="!compact && (genres.length || dateLabel)" class="library-result-card__genres"><button v-for="genre in genres" :key="genre.value" type="button" @click="$emit('genre', genre.value)">{{ genre.label }}</button><span v-if="dateLabel">{{ dateLabel }}</span></div>
             <div class="library-result-card__actions">
                 <q-btn v-if="canRead" unelevated no-caps color="primary" label="Читать" @click="$emit('action', 'readBook')" />
+                <ZipScanButton v-else-if="/^zip$/i.test(book.ext)" :book="book" />
                 <a v-if="!book.discoveryMissingLocal && !book.unavailable" :href="downloadHref" :aria-label="`Скачать: ${book.title}`"><q-icon name="la la-download" size="18px" /> Скачать</a>
                 <button v-if="showInfo" type="button" aria-label="Информация о книге" @click="library.openDetails(book)"><q-icon name="la la-info-circle" size="20px" /></button>
                 <button v-if="authorized && !book.discoveryMissingLocal" type="button" aria-label="Добавить книгу на полку" @click="$emit('action', 'readingList')"><q-icon name="la la-bookmark" size="20px" /></button>
@@ -33,6 +34,7 @@
 <script setup>
 import {computed, inject} from 'vue';
 import BookCover from './BookCover.vue';
+import ZipScanButton from './ZipScanButton.vue';
 import {libraryContextKey} from './libraryContext';
 import {readable, progress} from './libraryModel';
 

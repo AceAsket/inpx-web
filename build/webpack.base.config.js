@@ -70,8 +70,15 @@ module.exports = {
                 to: pdfPath + '/' + name + '.js', info: {minimized: true},
             })),
             {from: path.join(pdfDir, 'LICENSE'), to: pdfPath + '/LICENSE.txt'},
-            ...['cmaps','standard_fonts','wasm'].map(name => ({
+            ...['cmaps','standard_fonts'].map(name => ({
                 from: path.join(pdfDir, name), to: pdfPath + '/' + name,
+                info: {minimized: true},
+            })),
+            // With useWasm:false the worker still imports the JS decoders
+            // for scanned pages from wasmUrl. CMaps and fonts are independent.
+            ...['jbig2_nowasm_fallback.js','openjpeg_nowasm_fallback.js',
+                'LICENSE_JBIG2','LICENSE_OPENJPEG','LICENSE_PDFJS_JBIG2','LICENSE_PDFJS_OPENJPEG'].map(name => ({
+                from: path.join(pdfDir, 'wasm', name), to: pdfPath + '/wasm/' + name,
                 info: {minimized: true},
             })),
         ]}),

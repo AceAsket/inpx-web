@@ -185,10 +185,15 @@ export async function openScan(api, uid, userId, signal, requestPassword) {
             cancel.throwIfAborted();
             layer.style.setProperty('--total-scale-factor', String(scale * viewport.userUnit));
             const text = new pdf.TextLayer({textContentSource: page.streamTextContent(), container: layer, viewport});
-            cancel.addEventListener('abort', () => text.cancel(), {once: true});
-            // A damaged text layer should never hide the rendered scan.
-            await text.render().catch(() => layer.replaceChildren());
-            page.cleanup();
+            const stopText = () => text.cancel();
+            cancel.addEventListener('abort', stopText, {once: true});
+            try { await text.render(); }
+            catch { layer.replaceChildren(); } // The scan is still usable without text.
+            finally {
+                cancel.removeEventListener('abort', stopText);
+                page.cleanup();
+            }
+            cancel.throwIfAborted();
             // TextLayer lays out the unrotated page. Rotate text and links together.
             return () => pageLinks(doc, page, viewport.clone({rotation:0}), layer, cancel, jump);
         },

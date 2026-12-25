@@ -6,10 +6,11 @@ module.exports = async function verifyScanReader(url, publications) {
     const browser = await chromium.launch({executablePath:process.env.INPX_CHROMIUM_PATH || undefined,headless:true});
     const page = await browser.newPage({viewport:{width:1250,height:840}});
     page.setDefaultTimeout(18000);
-    const errors = [], ranges = [];
+    const errors = [], ranges = [], probes = [];
     page.on('pageerror',error=>errors.push(error.message));
     page.on('response',response=>{
         if (response.url().includes('scan=pdf') && response.status()===206) ranges.push(response.url());
+        if (response.url().includes('scan=probe')) probes.push(response.status());
     });
     const button = name=>page.getByRole('button',{name,exact:true});
     const sheet = n=>page.locator('.scan-sheet[aria-label="Страница '+n+'"] canvas');
@@ -129,9 +130,19 @@ module.exports = async function verifyScanReader(url, publications) {
             console.log('ok protected PDF cancellation and retry');
         }
         await page.goto(url+'/reader/#/books');
-        await page.locator('.library-result-card').filter({has:page.getByText('Scanned 10',{exact:true})})
-            .getByRole('button',{name:'Читать',exact:true}).click();
-        await page.getByText('В ZIP не найден доступный PDF или DjVu.').waitFor();
+        const zipCard = n=>page.locator('.library-result-card').filter({has:page.getByText('Scanned '+n,{exact:true})});
+        await zipCard(9).waitFor();
+        assert.deepEqual(probes,[], 'Listing books does not unpack ZIPs for reader checks');
+        await zipCard(9).getByRole('button',{name:'Проверить ZIP',exact:true}).click();
+        await page.locator('.scan-title strong').filter({hasText:'Scanned 9'}).waitFor();
+        await page.locator('.scan-sheet canvas').first().waitFor();
+        await page.goto(url+'/reader/#/books');
+        await zipCard(15).waitFor();
+        assert.equal(await zipCard(15).getByRole('button',{name:'Читать',exact:true}).count(),0);
+        await zipCard(15).getByRole('button',{name:'Проверить ZIP',exact:true}).click();
+        await zipCard(15).getByRole('button',{name:'Нет PDF или DjVu',exact:true}).waitFor();
+        assert.deepEqual(probes,[200,200]);
+        assert(page.url().includes('#/books'));
         assert(ranges.length);
         assert.deepEqual(errors,[]);
         console.log('ok browser PDF and DjVu, ZIP, bookmarks, resume, outline, search and mobile');
