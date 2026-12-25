@@ -26,6 +26,25 @@ module.exports = async function testReaderAudioPlayer() {
         for (const [name, method] of Object.entries(component.methods)) instance[name] = method.bind(instance);
         return instance;
     }
+    const files = player();
+    files.recording = {url:'/first.mp3'};
+    await files.open();
+    files.rate = 1.5;
+    files.close();
+    files.bookUid = 'book-b';
+    files.recording = {url:'/second.mp3'};
+    await files.open();
+    assert.equal(files.rate, 1, 'A manually selected recording has its own default speed');
+    files.close();
+    files.bookUid = 'book-a';
+    files.recording = {url:'/first.mp3'};
+    await files.open();
+    assert.equal(files.rate, 1.5, 'Manual selection restores the saved speed');
+    files.close();
+    await files.open(true, 1.25);
+    assert.equal(files.rate, 1.25, 'Automatic continuation overrides a saved speed');
+    files.close();
+
     const resume = player();
     const key = resume.positionKey();
     storage.set(key, JSON.stringify({chapter: 1, time: 12, rate: 0.75}));

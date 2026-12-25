@@ -83,6 +83,13 @@ module.exports = async function verifyGlobalAudio(binary,root,{start,zip,scanned
         await control('Очередь воспроизведения').click();
         await player.getByText('Вторая часть.mp3').waitFor();
         await screenshot('queue');
+        await player.locator('.ga-select').filter({hasText:'Вторая часть.mp3'}).click();
+        await active();
+        assert.equal(await audio.evaluate(a=>a.playbackRate),1,'A new file selected in the queue starts at normal speed');
+        await control('Очередь воспроизведения').click();
+        await player.locator('.ga-select').filter({hasText:'Первая часть.mp3'}).click();
+        await active();
+        assert.equal(await audio.evaluate(a=>a.playbackRate),1.25,'Manual selection restores the speed saved for that file');
         await control('Свернуть плеер').click();
         const retained = await audio.elementHandle();
         await page.goto(base+'/profile');

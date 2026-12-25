@@ -248,6 +248,10 @@ export default {
         },
         async open(start = false, continuedRate = null) {
             if (this.recording) {
+                this.rate = 1;
+                this.activeChapter = 0;
+                this.chapterIndex = 0;
+                this.skipRestoreOnce = false;
                 this.visible = true;
                 this.storageKey = this.positionKey();
                 this.positionProfileIdentity = this.profileIdentity;
