@@ -1,6 +1,6 @@
 {
   "name": "inpx-web",
-  "version": "2.0.7-rc.2",
+  "version": "2.0.7-rc.3",
   "author": "AceAsket",
   "license": "CC0-1.0",
   "repository": "AceAsket/inpx-web",
@@ -98,8 +98,11 @@
   },
   "overrides": {
     "brace-expansion@1": "^1.1.21",
+    "css-select@4": "^7.0.0",
+    "css-select@6": "^7.0.0",
     "css-what@6": "^8.1.0",
     "css-what@7": "^8.1.0",
+    "domutils@2": "^4.1.0",
     "fast-uri@3": "^3.1.9",
     "postcss-selector-parser@6": "^6.1.5",
     "serialize-javascript@7": "^7.1.3",

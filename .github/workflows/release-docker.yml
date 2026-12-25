@@ -6,9 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Git tag to build and publish
+        description: Release tag (or a commit for test-only builds)
         required: true
-        default: v2.0.7-rc.1
+      candidate_sha:
+        description: Optional full develop SHA for an RC image before creating the Git tag
+        type: string
+        required: false
       test_only:
         description: Build and test a tag or commit without publishing images
         type: boolean
@@ -53,10 +56,28 @@ jobs:
       matrix:
         component: ${{ fromJSON(inputs.component && inputs.component != 'all' && format('["{0}"]', inputs.component) || '["rust","silero"]') }}
     steps:
+      - name: Require an exact develop revision for an untagged RC
+        if: inputs.candidate_sha != ''
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/develop
+          test "$GITHUB_SHA" = "$CANDIDATE_SHA"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ inputs.candidate_sha || github.event.inputs.tag || github.ref }}
           fetch-depth: 0
+      - name: Check the RC source against any existing release tag
+        if: inputs.candidate_sha != ''
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
+          fi
       - uses: actions/setup-node@v6
         with:
           node-version: 24
