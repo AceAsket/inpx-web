@@ -5505,6 +5505,8 @@ async function verifyUploadAndShareLinks(binary, root) {
     const binary = resolve(process.argv[2]);
     const root = await fs.mkdtemp(join(tmpdir(),'inpx-standalone-'));
     try {
+        if (process.argv[3] === '--audio-player-browser')
+            return await require('./global-audio-browser-test')(binary,root,{start,zip,scannedPdf});
         const scanOnly = process.argv[3] === '--scan-covers-only';
         await verifyScannedCovers(binary,join(root,'scans'),scanOnly);
         if (scanOnly || process.argv[3] === '--scan-reader-browser') return;

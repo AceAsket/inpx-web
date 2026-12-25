@@ -16,7 +16,6 @@
                         <small>{{ labels[row.kind] }}</small><strong>{{ row.title }}</strong>
                         <span v-if="row.body">{{ row.body }}</span>
                         <q-btn v-if="actions[row.kind]" dense flat no-caps :label="actions[row.kind]" :disable="busy" @click="act(row)" />
-                        <audio v-if="audio?.id === row.id" controls :src="audio.url" />
                     </div>
                     <q-btn dense round flat icon="la la-check" :aria-label="'Отметить просмотренным: ' + row.title" :disable="busy" @click="seen([row.id])" />
                 </article>
@@ -50,9 +49,9 @@ import DialogSurface from '../share/DialogSurface.vue';
 import {libraryContextKey} from './libraryContext';
 import {profileLoginError} from './libraryModel';
 defineProps({bookCount:Number});
-const emit = defineEmits(['count','close','favorites','settings']);
+const emit = defineEmits(['count','close','favorites','settings','audio']);
 const {api} = inject(libraryContextKey);
-const page = ref(null), busy = ref(false), error = ref(''), audio = ref(null);
+const page = ref(null), busy = ref(false), error = ref('');
 const body = ref(''), recipient = ref(''), sent = ref('');
 const tabs = [{id:'all',label:'Все'},{id:'personal',label:'Личные'},{id:'server',label:'Сервер'}];
 const scope = ref('all');
@@ -103,7 +102,10 @@ async function act(row) {
         } else if (row.kind === 'audio') {
             const result = await api.getReaderAudioStatus(row.jobId);
             if (!result.url) throw Error('Аудиофайл недоступен. Откройте книгу и подготовьте озвучку ещё раз.');
-            if (active) audio.value = {id:row.id,url:result.url};
+            if (active) {
+                emit('audio',{...row,url:result.url});
+                emit('close');
+            }
         } else if (row.kind === 'archive') {
             const url = new URL(row.url,location.origin);
             if (row.expires > Date.now() && url.origin === location.origin && /\/batch\/[\w-]+$/.test(url.pathname)) {
@@ -133,5 +135,4 @@ async function act(row) {
 .inbox label {display:block; padding:4px 0}
 .inbox form, .inbox form label, .inbox select, .inbox textarea {width:100%; box-sizing:border-box}
 .inbox select, .inbox textarea {display:block; padding:8px; background:var(--app-surface); color:inherit; border:1px solid var(--app-border); border-radius:6px}
-.inbox audio {max-width:100%}
 </style>

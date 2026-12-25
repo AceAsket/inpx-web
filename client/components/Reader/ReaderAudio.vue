@@ -1,16 +1,9 @@
 <template>
-    <aside v-show="visible" class="reader-audio" :class="{'reader-audio--minimized': minimized}" aria-label="Озвучка книги" @keydown.stop>
-        <div v-show="!minimized" class="reader-audio-panel">
-            <div class="reader-audio-header">
-                <div class="reader-audio-title">
-                    {{ title || 'Озвучка книги' }}
-                </div>
-                <q-btn flat dense round icon="la la-minus" aria-label="Свернуть плеер" @click="minimized = true" />
-                <q-btn flat dense round icon="la la-times" aria-label="Закрыть и остановить озвучку" @click="close" />
-            </div>
+    <div v-show="visible" class="reader-audio" @keydown.stop>
+        <div class="reader-audio-panel">
             <q-btn v-if="browserSpeechAvailable" flat no-caps icon="la la-volume-up" label="Голоса устройства" @click="$emit('use-browser')" />
             <div class="reader-audio-options">
-                <label>Голос
+                <label v-if="!recording">Голос
                     <select v-model="speaker" :disabled="busy">
                         <option v-for="voice in voices" :key="voice.id" :value="voice.id">{{ voice.name }}</option>
                     </select>
@@ -20,8 +13,11 @@
                         <option v-for="speed in [0.75, 1, 1.25, 1.5, 2]" :key="speed" :value="speed">{{ speed }}×</option>
                     </select>
                 </label>
+                <label :class="{'reader-audio-volume':!recording}">Громкость
+                    <input type="range" min="0" max="1" step="0.05" :value="volume" @input="setVolume($event.target.value)" />
+                </label>
             </div>
-            <div class="reader-audio-mode">
+            <div v-if="!recording" class="reader-audio-mode">
                 <label>Озвучка
                     <select v-model="mode" :disabled="busy">
                         <option value="online">Слушать сразу</option>
@@ -35,18 +31,18 @@
                     </select>
                 </label>
             </div>
-            <div class="reader-audio-links">
-                <q-btn no-caps dense outline label="Слушать отсюда" :disable="busy" @click="$emit('listen-here')" />
+            <div v-if="!recording" class="reader-audio-links">
+                <q-btn v-if="followReady" no-caps dense outline label="Слушать отсюда" :disable="busy" @click="$emit('listen-here')" />
                 <q-btn v-if="src && !isPreview && mode !== 'book'" no-caps dense outline label="Читать отсюда" @click="readHere">
                     <q-tooltip>С начала текущего фрагмента</q-tooltip>
                 </q-btn>
             </div>
-            <q-checkbox v-if="mode !== 'book'" dense :model-value="followSpeech" label="Следить за озвучкой" @update:model-value="setFollowSpeech" />
+            <q-checkbox v-if="!recording && mode !== 'book'" dense :model-value="followSpeech" label="Следить за озвучкой" @update:model-value="setFollowSpeech" />
             <div class="reader-audio-options">
                 <label>Таймер сна
                     <select v-model="sleepChoice" @change="setSleep">
                         <option value="off">Выключен</option><option value="15">15 минут</option>
-                        <option value="30">30 минут</option><option value="60">60 минут</option><option value="chapter">Конец главы</option>
+                        <option value="30">30 минут</option><option value="60">60 минут</option><option value="chapter">{{ recording ? 'Конец файла' : 'Конец главы' }}</option>
                     </select>
                 </label>
                 <label>После паузы
@@ -54,9 +50,9 @@
                 </label>
             </div>
             <p v-if="sleepChoice !== 'off'" class="reader-audio-hint" role="status">
-                {{ sleepTimer.kind === 'chapter' ? 'Остановится в конце главы' : `Таймер сна: ${Math.max(0, Math.ceil((sleepTimer.deadline - sleepNow) / 60000))} мин` }}
+                {{ sleepTimer.kind === 'chapter' ? (recording ? 'Остановится в конце файла' : 'Остановится в конце главы') : `Таймер сна: ${Math.max(0, Math.ceil((sleepTimer.deadline - sleepNow) / 60000))} мин` }}
             </p>
-            <details v-if="supportsOptions" class="reader-audio-tuning">
+            <details v-if="!recording && supportsOptions" class="reader-audio-tuning">
                 <summary>
                     <q-icon name="la la-sliders-h" aria-hidden="true" />
                     <span>Настроить озвучку</span>
@@ -99,11 +95,11 @@
                     </p>
                 </fieldset>
             </details>
-            <q-btn v-if="!busy" :disabled="supportsOptions && tuningDirty" class="reader-audio-preview" no-caps outline icon="la la-volume-up" label="Послушать пробу" @click="prepare(true, true)" />
-            <p v-if="!src && !busy && !error" class="reader-audio-hint">
+            <q-btn v-if="!recording && !busy" :disabled="supportsOptions && tuningDirty" class="reader-audio-preview" no-caps outline icon="la la-volume-up" label="Послушать пробу" @click="prepare(true, true)" />
+            <p v-if="!recording && !src && !busy && !error" class="reader-audio-hint">
                 {{ mode === 'online' ? 'Начните с первого фрагмента — остальные готовятся по ходу чтения.' : mode === 'chapters' ? 'Выбранная глава готовится первой, затем следующая.' : 'Прослушивание начнётся после подготовки всей книги.' }}
             </p>
-            <p v-if="!busy && (!src || isPreview)" class="reader-audio-hint" role="status">
+            <p v-if="!recording && !busy && (!src || isPreview)" class="reader-audio-hint" role="status">
                 {{ planLoading ? 'Оцениваем время подготовки…' : estimateText }}
             </p>
             <div v-if="busy" class="reader-audio-status" role="status">
@@ -114,19 +110,18 @@
             <p v-if="error" class="reader-audio-error" role="alert">
                 {{ error }}
             </p>
-            <q-btn v-if="(!src || isPreview) && !busy" class="reader-audio-start" :disabled="planLoading || (supportsOptions && tuningDirty)" no-caps outline icon="la la-headphones" :label="error ? 'Повторить подготовку' : mode === 'book' ? 'Создать аудиокнигу' : 'Подготовить и слушать'" @click="prepare(false)" />
+            <q-btn v-if="!recording && (!src || isPreview) && !busy" class="reader-audio-start" :disabled="planLoading || (supportsOptions && tuningDirty)" no-caps outline icon="la la-headphones" :label="error ? 'Повторить подготовку' : mode === 'book' ? 'Создать аудиокнигу' : 'Подготовить и слушать'" @click="prepare(false,true)" />
             <audio
-                v-show="src" ref="audio" :src="src || undefined" controls preload="metadata"
+                ref="audio" :src="src || undefined" preload="metadata" @durationchange="updateTime"
                 @loadedmetadata="restorePosition" @play="onPlay" @playing="followCurrentClip(); goalClock?.sample()" @pause="onPause($event); goalClock?.stop()" @waiting="goalClock?.stop()"
                 @timeupdate="onTimeUpdate" @seeked="savePosition(true)" @ended="onEnded" @error="onAudioError"
             />
             <audio ref="preloadAudio" class="reader-audio-preload" :src="nextSrc || undefined" preload="auto" aria-hidden="true" />
-            <p v-if="src" class="reader-audio-hint">
+            <p v-if="src && !recording" class="reader-audio-hint">
                 {{ isPreview ? 'Проба голоса' : mode === 'book' ? 'Вся книга' : `${mode === 'online' ? 'Фрагмент' : 'Глава'} ${activeChapter + 1}/${chapters.length} · ${nextSrc ? 'следующий готов' : nextError || (activeChapter + 1 < chapters.length ? 'следующий готовится…' : 'конец книги')}` }}
             </p>
         </div>
-        <q-btn v-show="minimized" no-caps icon="la la-headphones" :label="busy ? 'Готовим озвучку…' : 'Озвучка'" @click="minimized = false" />
-    </aside>
+    </div>
 </template>
 
 <script>
@@ -135,7 +130,7 @@ const {defaultSpeechOptions, normalizeSpeechOptions, hasSpeechOptions} = require
 const sleep = require('../../../shared/AudioSleepTimer');
 const speechFollow = require('./readerSpeechFollow');
 let mediaOwner = null;
-const mediaActions = ['play', 'pause', 'seekbackward', 'seekforward', 'seekto', 'stop'];
+const mediaActions = ['play', 'pause', 'seekbackward', 'seekforward', 'seekto', 'stop', 'nexttrack', 'previoustrack'];
 const defaultSileroVoices = [
     {id: 'xenia', name: 'Ксения (Xenia)'}, {id: 'kseniya', name: 'Ксения (Kseniya)'},
     {id: 'baya', name: 'Бая'}, {id: 'aidar', name: 'Айдар'}, {id: 'eugene', name: 'Евгений'},
@@ -145,16 +140,18 @@ export default {
     name: 'ReaderAudio',
     props: {
         bookUid: {type: String, required: true},
+        recording: {type: Object, default: null},
         title: {type: String, default: ''},
         author: {type: String, default: ''},
         cover: {type: String, default: ''},
         browserSpeechAvailable: {type: Boolean, default: false},
         followReady: {type: Boolean, default: true},
     },
-    emits: ['read-here','listen-here','use-browser','follow-anchor'],
+    emits: ['read-here','listen-here','use-browser','follow-anchor','finished','skip','stop'],
     data() {
         return {
-            visible: false, minimized: false, speaker: 'xenia', rate: 1, mode: 'online',
+            visible: false, speaker: 'xenia', rate: 1, mode: 'online',
+            playing: false, elapsed: 0, duration: 0, volume: 1, objectUrl: '',
             followSpeech: false, followedGeneration: null,
             sleepChoice:'off', sleepTimer:sleep.arm('off'), sleepNow:Date.now(), sleepInterval:null, rewindSeconds:0, pausedAt:0, skipRestoreOnce:false,
             speechOptions: defaultSpeechOptions(), draftOptions: defaultSpeechOptions(), loadedTuningKey: '', engineId: '',
@@ -209,7 +206,7 @@ export default {
         this.goalClock=goalClock(()=>{
             const config=this.$store.state.config || {}, audio=this.$refs.audio;
             return {owner:this.$store.state.settings?.currentUserId || config.currentUserId,uid:this.bookUid,
-                ready:!!(this.bookUid && config.profileAuthorized && config.clientApi?.features?.includes('readingGoals') && !this.isPreview && audio && !audio.paused && !audio.ended && audio.readyState>=3)};
+                ready:!!(!this.recording && this.bookUid && config.profileAuthorized && config.clientApi?.features?.includes('readingGoals') && !this.isPreview && audio && !audio.paused && !audio.ended && audio.readyState>=3)};
         },()=>this.$root.api,'audio');
         this.pageHideHandler = () => this.close();
         window.addEventListener('pagehide', this.pageHideHandler);
@@ -249,17 +246,37 @@ export default {
         activeSpeechOptions() {
             return this.supportsOptions ? this.speechOptions : undefined;
         },
-        open() {
+        async open(start = false, continuedRate = null) {
+            if (this.recording) {
+                this.visible = true;
+                this.storageKey = this.positionKey();
+                this.positionProfileIdentity = this.profileIdentity;
+                this.positionBookUid = this.bookUid;
+                try {
+                    const saved = JSON.parse(localStorage.getItem(this.storageKey) || '{}');
+                    if ([0.75,1,1.25,1.5,2].includes(saved.rate)) this.rate = saved.rate;
+                } catch { /* Optional local position. */ }
+                if (continuedRate) this.rate = continuedRate;
+                if (this.recording.file && !this.objectUrl) this.objectUrl = URL.createObjectURL(this.recording.file);
+                this.autoPlay = start;
+                this.error = '';
+                this.src = this.objectUrl || this.recording.url;
+                return;
+            }
             this.syncProviderConfig();
             this.followSpeech = speechFollow.load();
             this.loadTuning();
             this.visible = true;
-            this.minimized = false;
-            if (!this.src) this.loadPlan();
+            if (!this.src && !this.busy) {
+                const plan = await this.loadPlan();
+                if (start && plan && this.visible && !this.src && !this.busy) await this.prepare(false,true);
+            }
         },
         close() {
             this.openAtGeneration++; this.planGeneration++; this.planLoading = false;
             this.disarmSleep(); this.clearAudio(); this.visible = false;
+            if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+            this.objectUrl = '';
         },
         setSleep() {
             clearInterval(this.sleepInterval);
@@ -273,8 +290,17 @@ export default {
             if (!sleep.expired(this.sleepTimer,this.sleepNow)) return false;
             this.stopForSleep(); return true;
         },
-        stopForSleep() {this.autoPlay = false; this.$refs.audio?.pause(); this.savePosition(true); this.cancelAudioWork(); this.disarmSleep();},
+        stopForSleep() {
+            this.autoPlay = false;
+            if (this.planLoading) { this.planGeneration++; this.planLoading = false; }
+            if (this.busy) { this.generation++; this.state = ''; }
+            this.$refs.audio?.pause();
+            this.savePosition(true);
+            this.cancelAudioWork();
+            this.disarmSleep();
+        },
         onTimeUpdate() {
+            this.updateTime();
             if (!this.isPreview && !this.checkSleep()) this.followCurrentClip();
             this.savePosition(false);
         },
@@ -287,7 +313,6 @@ export default {
             const anchor = this.currentClipAnchor();
             if (!anchor) return;
             this.$refs.audio?.pause(); this.savePosition(true);
-            this.minimized = true;
             this.$emit('read-here',anchor);
         },
         setFollowSpeech(value) {
@@ -351,6 +376,7 @@ export default {
         },
         positionKey() {
             const settings = this.$store.state.settings || {}, config = this.$store.state.config || {};
+            if (this.recording) return 'inpx.recording.' + JSON.stringify([config.rootPathStatic || '/',settings.currentUserId || config.currentUserId,this.bookUid]);
             const key = `inpx.audio.v2:${config.rootPathStatic || '/'}:${settings.currentUserId || config.currentUserId}:${this.bookUid}:${this.speaker}:${this.mode}`;
             const engineKey = this.engineId ? `${key}:engine-v1:${this.engineId}` : key;
             return this.supportsOptions && hasSpeechOptions(this.speechOptions) ? `${engineKey}:speech-v1:${JSON.stringify(this.speechOptions)}` : engineKey;
@@ -383,7 +409,18 @@ export default {
             } catch (error) { if (generation === this.planGeneration) this.fail(error); }
             finally { if (generation === this.planGeneration) this.planLoading = false; }
         },
-        changeChapter() { this.clearAudio(); },
+        changeChapter() {
+            if (this.src && !this.isPreview) {
+                this.skipRestoreOnce = true;
+                this.prepare(false,true);
+            } else this.clearAudio();
+        },
+        goChapter(index) {
+            if (this.recording || this.mode === 'book' || this.isPreview || this.busy || !this.chapters[index]) return;
+            this.chapterIndex = index;
+            this.skipRestoreOnce = true;
+            this.prepare(false,true);
+        },
         audioConsumer() {
             if (!this.consumerId)
                 this.consumerId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -410,6 +447,7 @@ export default {
             const audio = this.$refs.audio;
             if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
             this.pausedAt = 0;
+            this.playing = false; this.elapsed = 0; this.duration = 0;
             this.releaseMediaSession();
             this.src = ''; this.state = ''; this.error = ''; this.jobId = ''; this.storageKey = '';
             this.autoPlay = false;
@@ -454,7 +492,7 @@ export default {
         },
         fail(error) { this.state = 'error'; this.error = error.message || String(error); },
         async prefetchNext(generation) {
-            if (this.isPreview || this.nextJob || this.activeChapter + 1 >= this.chapters.length) return;
+            if (this.recording || this.mode === 'book' || this.isPreview || this.nextJob || this.activeChapter + 1 >= this.chapters.length) return;
             const consumerId = this.audioConsumer();
             this.nextJob = {state:'requesting'};
             try {
@@ -485,7 +523,8 @@ export default {
         },
         restorePosition() {
             const audio = this.$refs.audio;
-            if (!this.src || !audio) return;
+            if (!this.src || !audio || audio.readyState === 0) return;
+            this.updateTime();
             try {
                 const saved = this.serverPosition.revision ? this.serverPosition : JSON.parse(localStorage.getItem(this.storageKey) || '{}');
                 if (!this.skipRestoreOnce && saved.chapter === this.activeChapter && !this.isPreview && Number.isFinite(saved.time) && saved.time >= 0 && saved.time < audio.duration)
@@ -496,7 +535,7 @@ export default {
             if (this.autoPlay) {
                 this.autoPlay = false;
                 if (!this.isPreview && this.checkSleep()) return;
-                audio.play().catch(() => { this.error = 'Нажмите ▶ в плеере, чтобы начать воспроизведение.'; });
+                this.play();
             }
         },
         savePosition(force) {
@@ -504,6 +543,8 @@ export default {
             if (this.positionProfileIdentity && this.positionProfileIdentity !== this.profileIdentity) return;
             if (this.positionBookUid && this.positionBookUid !== this.bookUid) return;
             if (!this.storageKey || !this.src || !audio || !Number.isFinite(audio.currentTime)) return;
+            // A source change may still dispatch pause/seek events from the previous file.
+            if (audio.readyState === 0 || (audio.getAttribute && audio.getAttribute('src') !== this.src)) return;
             if (!force && Date.now() - this.lastSaved < 3000) return;
             this.lastSaved = Date.now();
             const position = {chapter: this.activeChapter, time: audio.currentTime, rate: this.rate};
@@ -530,8 +571,35 @@ export default {
             if (this.$refs.audio) this.$refs.audio.playbackRate = this.rate;
             this.savePosition(true);
         },
+        setVolume(value) {
+            this.volume = Math.min(1,Math.max(0,Number(value)));
+            if (this.$refs.audio) this.$refs.audio.volume = this.volume;
+        },
+        updateTime() {
+            const audio = this.$refs.audio;
+            this.duration = Number.isFinite(audio?.duration) ? audio.duration : 0;
+            this.elapsed = Number.isFinite(audio?.currentTime) ? audio.currentTime : 0;
+        },
+        play() {
+            const generation = this.generation;
+            this.$refs.audio?.play().catch(() => {
+                if (generation === this.generation && this.src)
+                    this.error = 'Нажмите ▶ в плеере, чтобы начать воспроизведение.';
+            });
+        },
+        toggle() {
+            if (!this.src) {
+                if (this.recording) this.open(true);
+                else if (!this.busy && !this.planLoading && !this.tuningDirty) this.prepare(false,true);
+                return;
+            }
+            if (this.$refs.audio.paused) this.play();
+            else this.$refs.audio.pause();
+        },
         onPlay() {
             if (!this.isPreview && this.checkSleep()) return;
+            this.playing = true;
+            if (!this.positionConflict) this.error = '';
             this.prefetchNext(this.generation);
             if (!this.isPreview && this.rewindSeconds && this.pausedAt && Date.now() - this.pausedAt > 10000)
                 this.seek(-this.rewindSeconds);
@@ -540,16 +608,18 @@ export default {
             mediaOwner = this;
             const session = navigator.mediaSession;
             if (typeof MediaMetadata !== 'undefined') session.metadata = new MediaMetadata({
-                title: this.title, artist: this.author, album: this.provider === 'openai' ? 'TTS · INPX Web' : 'Silero · INPX Web',
+                title: this.title, artist: this.author, album: this.recording ? 'INPX Web' : this.provider === 'openai' ? 'TTS · INPX Web' : 'Silero · INPX Web',
                 artwork: this.cover ? [{src: new URL(this.cover, window.location.href).href}] : [],
             });
             const handlers = {
-                play: () => this.$refs.audio.play().catch(error => this.fail(error)),
+                play: () => this.play(),
                 pause: () => this.$refs.audio.pause(),
                 seekbackward: details => this.seek(-Number(details.seekOffset || 15)),
                 seekforward: details => this.seek(Number(details.seekOffset || 15)),
                 seekto: details => { if (Number.isFinite(details.seekTime)) this.seekTo(details.seekTime); },
-                stop: () => this.close(),
+                stop: () => this.$emit('stop'),
+                nexttrack: () => this.$emit('skip',1),
+                previoustrack: () => this.$emit('skip',-1),
             };
             for (const action of mediaActions) {
                 try { session.setActionHandler(action, handlers[action]); } catch { /* Unsupported action. */ }
@@ -558,6 +628,7 @@ export default {
             this.updateMediaPosition();
         },
         onPause() {
+            this.playing = false;
             this.pausedAt = Date.now();
             this.savePosition(true);
             const audio = this.$refs.audio;
@@ -565,6 +636,8 @@ export default {
             if (mediaOwner === this && navigator.mediaSession) navigator.mediaSession.playbackState = 'paused';
         },
         onEnded() {
+            this.playing = false;
+            if (!this.isPreview && this.checkSleep()) return;
             const stopAtEnd = !this.isPreview && sleep.chapterEnded(this.sleepTimer,this.chapters[this.activeChapter]);
             if (stopAtEnd) {
                 this.stopForSleep();
@@ -576,7 +649,7 @@ export default {
             }
             if (this.$refs.audio) this.$refs.audio.currentTime = 0;
             this.savePosition(true);
-            if (!this.isPreview && this.activeChapter + 1 < this.chapters.length) {
+            if (!this.recording && this.mode !== 'book' && !this.isPreview && this.activeChapter + 1 < this.chapters.length) {
                 this.chapterIndex = this.activeChapter + 1;
                 if (typeof this.nextJob?.engineId === 'string' && this.nextJob.engineId !== this.engineId) {
                     this.clearAudio();
@@ -587,14 +660,21 @@ export default {
                     clearTimeout(this.nextTimer);
                     const next = this.nextSrc;
                     this.generation++; this.activeChapter = this.chapterIndex;
-                    this.nextSrc = ''; this.nextJob = null; this.nextError = ''; this.autoPlay = true; this.src = next;
+                    this.nextSrc = ''; this.nextJob = null; this.nextError = ''; this.autoPlay = true;
+                    if (next === this.src) this.$refs.audio.load();
+                    else this.src = next;
                 } else this.prepare(false, true, true);
-            } else { this.releaseMediaSession(); if (this.isPreview) this.loadPlan(); }
+            } else {
+                this.releaseMediaSession();
+                if (this.isPreview) this.loadPlan();
+                else this.$emit?.('finished');
+            }
         },
         seek(offset) { this.seekTo(this.$refs.audio.currentTime + offset); },
         seekTo(time) {
             const audio = this.$refs.audio;
             if (audio && Number.isFinite(audio.duration)) audio.currentTime = Math.max(0, Math.min(audio.duration, time));
+            this.updateTime();
             this.savePosition(true);
         },
         updateMediaPosition() {
@@ -614,11 +694,13 @@ export default {
         },
         onAudioError() {
             if (!this.src) return;
+            this.playing = false;
             this.savePosition(true);
             this.cancelAudioWork();
             this.releaseMediaSession();
             this.src = '';
-            this.fail(new Error('Не удалось загрузить аудио. Повторите подготовку, чтобы обновить ссылку.'));
+            this.fail(new Error(this.recording ? 'Не удалось воспроизвести файл. Проверьте формат и поддержку кодека в браузере.' :
+                'Не удалось загрузить аудио. Повторите подготовку, чтобы обновить ссылку.'));
         },
     },
 };
@@ -626,20 +708,9 @@ export default {
 
 <style scoped>
 .reader-audio-links { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
-.reader-audio {
-    position: fixed; z-index: 2100; right: max(12px, env(safe-area-inset-right));
-    bottom: max(12px, env(safe-area-inset-bottom)); width: min(420px, calc(100vw - 24px));
-    color: var(--reader-text, #222); background: var(--reader-surface, #fff);
-    border: 1px solid var(--reader-border, currentColor); border-radius: 12px; box-shadow: 0 4px 24px #0003;
-}
-.reader-audio-panel { padding: 12px; max-height: calc(100dvh - 24px); overflow-y: auto; }
-.reader-audio--minimized { width: auto; max-width: calc(100vw - 24px); }
-@media (max-width: 1023.98px) {
-    .reader-audio--minimized { top: calc(72px + env(safe-area-inset-top)); bottom: auto; }
-}
-.reader-audio-header { display: flex; align-items: center; gap: 4px; }
-.reader-audio-title { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.reader-audio-options { display: grid; grid-template-columns: minmax(0, 1fr) 100px; gap: 10px; margin: 12px 0; }
+.reader-audio-options input {min-width:0;width:100%;accent-color:var(--reader-accent)}
+.reader-audio-options { display: grid; grid-template-columns: minmax(0, 1fr) 128px; gap: 10px; margin: 12px 0; }
+.reader-audio-options .reader-audio-volume { grid-column:1/-1; grid-template-columns:72px minmax(0,1fr); align-items:center; }
 .reader-audio-options label { display: grid; gap: 4px; font-size: 12px; color: var(--reader-muted, inherit); }
 .reader-audio-options select { width: 100%; min-width: 0; }
 .reader-audio-mode { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 8px 0; }

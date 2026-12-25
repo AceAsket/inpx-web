@@ -48,7 +48,7 @@ function phraseInScrollViewport(phrase) {
             '<binary id="cover" content-type="image/png">' + png + '</binary></FictionBook>'), '1.fb2');
         zip.end(); await archived;
         const dataDir = path.join(directory, 'data');
-        await fs.copy(path.resolve('dist/tmp/public'), path.join(dataDir, 'public'));
+        await fs.copy(path.resolve(process.env.INPX_BUILD_DIST_DIR || 'dist', 'tmp/public'), path.join(dataDir, 'public'));
         const port = await unusedPort();
         child = spawn(process.execPath, [path.resolve('server'), `--data-dir=${dataDir}`, `--config=${library}/config.json`,
             `--lib-dir=${library}`, `--port=${port}`, '--host=127.0.0.1'], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
@@ -97,13 +97,13 @@ function phraseInScrollViewport(phrase) {
         await page.waitForFunction(() => document.querySelector('.reader-html')?.textContent.includes('Первая фраза книги.'));
         await page.getByRole('button', {name: 'Озвучка книги', exact: true}).click({timeout: 60000});
         await page.evaluate(() => window.__loadVoices());
-        const panel = page.getByRole('complementary', {name: 'Озвучка голосами устройства'});
+        const panel = page.getByRole('complementary', {name: 'Аудиоплеер'});
         await panel.getByRole('combobox', {name: 'Голос устройства', exact: true}).selectOption('test-local');
         await panel.getByRole('combobox', {name: 'Скорость', exact: true}).selectOption('1.5');
         await panel.getByRole('button', {name: 'Проба', exact: true}).click();
         assert.match(await page.evaluate(() => window.__spoken[0]), /выбранный голос/);
         await page.evaluate(() => window.__utterance.onend());
-        await panel.getByRole('button', {name: 'Слушать', exact: true}).click();
+        await panel.getByRole('button', {name: 'Воспроизвести', exact: true}).click();
         assert.equal(await page.evaluate(() => window.__utterance.rate), 1.5);
         assert.equal(await page.evaluate(() => window.__utterance.voice.voiceURI), 'test-local');
         for (let i = 0; i < 6 && await page.evaluate(() => window.__utterance?.text) !== 'Вторая фраза книги.'; i++) {
@@ -112,9 +112,9 @@ function phraseInScrollViewport(phrase) {
         await pause(30);
         assert.equal(await page.evaluate(() => window.__utterance.text), 'Вторая фраза книги.');
         await panel.getByRole('button', {name: 'Пауза', exact: true}).click();
-        await panel.getByRole('button', {name: 'Закрыть озвучку устройства'}).click();
+        await panel.getByRole('button', {name: 'Закрыть и остановить озвучку'}).click();
         await page.getByRole('button', {name: 'Озвучка книги', exact: true}).click();
-        await panel.getByRole('button', {name: 'Продолжить', exact: true}).click();
+        await panel.getByRole('button', {name: 'Воспроизвести', exact: true}).click();
         assert.equal(await page.evaluate(() => window.__utterance.text), 'Вторая фраза книги.');
         assert(!(await page.evaluate(() => window.__spoken.join(' '))).includes('Не читать'));
 
@@ -138,7 +138,7 @@ function phraseInScrollViewport(phrase) {
         await panel.getByRole('button', {name: 'Предыдущая фраза', exact: true}).click();
         await panel.getByRole('button', {name: 'Следующая фраза', exact: true}).click();
         assert.equal(await scrollPosition(), 0, 'Changing the phrase while paused leaves scrolling unchanged');
-        await panel.getByRole('button', {name: 'Закрыть озвучку устройства'}).click();
+        await panel.getByRole('button', {name: 'Закрыть и остановить озвучку'}).click();
 
         // Reload the app so the local book starts with paginated layout.
         await page.goto(url + '/?view=paged#/reader-lab?debugReader=1&debugReadMode=paged');
@@ -154,7 +154,7 @@ function phraseInScrollViewport(phrase) {
         await panel.getByRole('button', {name: 'Проба', exact: true}).click();
         assert.equal(await livePage.first().getAttribute('data-page-index'), originalPage, 'Voice preview leaves the page unchanged');
         await page.evaluate(() => window.__utterance.onend());
-        await panel.getByRole('button', {name: /^(Слушать|Продолжить)$/}).click();
+        await panel.getByRole('button', {name: 'Воспроизвести', exact: true}).click();
         await playThrough(page, lastAnchor);
         const spokenPage = livePage.filter({hasText: lastAnchor});
         await spokenPage.getByText(lastAnchor, {exact: true}).waitFor();
@@ -163,7 +163,7 @@ function phraseInScrollViewport(phrase) {
         await page.setViewportSize({width: 390, height: 844}); await pause(300);
         const bounds = await panel.boundingBox(); assert(bounds.x >= 0 && bounds.x + bounds.width <= 391);
         await page.screenshot({path: path.join(directory, 'browser-speech-mobile.png')});
-        await panel.getByRole('button', {name: 'Закрыть озвучку устройства'}).click();
+        await panel.getByRole('button', {name: 'Закрыть и остановить озвучку'}).click();
         assert.equal(await page.evaluate(() => window.__utterance), null);
         await page.getByRole('button', {name: 'Другой FB2'}).click();
         await page.locator('input[type=file]').last().setInputFiles({name: 'other.fb2', mimeType: 'application/xml', buffer: Buffer.from(xml.replace('Первая фраза', 'Другая книга'))});

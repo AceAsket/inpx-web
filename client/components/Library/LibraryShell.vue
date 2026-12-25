@@ -21,6 +21,9 @@
                     <q-btn flat round icon="la la-dice" class="library-shell__random-btn" aria-label="Случайная книга" @click="openRandomBook()">
                         <q-tooltip :delay="400">Случайная книга</q-tooltip>
                     </q-btn>
+                    <q-btn flat round icon="la la-headphones" aria-label="Открыть аудиоплеер" @click="root.globalAudio.show()">
+                        <q-tooltip :delay="400">Аудиоплеер</q-tooltip>
+                    </q-btn>
                     <q-btn v-if="showNews" flat round icon="la la-bell" class="library-shell__news" :class="{'has-news': bellCount > 0}" @click="openNews"
                         :aria-label="bellCount ? 'Уведомления: непросмотренных — ' + bellCount : 'Уведомления'">
                         <span v-if="bellCount > 0" class="library-shell__news-count" aria-hidden="true">{{ bellCount > 99 ? '99+' : bellCount }}</span>
@@ -63,6 +66,7 @@
             <BookInfoDialog v-if="detailsVisible" :model-value="detailsVisible" :back-to-book="returnToActions" :book-info="details" :genre-map="genreMap" @update:model-value="detailsVisibilityChanged" @navigate="navigateFromBook" />
             <BookActionsDialog v-if="actionsVisible || returnToActions" v-model="actionsVisible" :book="actionsBook" :genre-map="genreMap" @navigate="navigateFromBook" @details="book => openDetails(book, true)" @list-event="bookActionEvent" @updated="repository.invalidatePinnedShelves(); repository.loadReading(true)" />
             <NotificationInbox v-if="inboxOpen && showNews" :key="state.revision" :book-count="favoriteCount || 0"
+                @audio="root.globalAudio.openPrepared($event)"
                 @close="inboxOpen = false" @count="noticeCount = $event" @favorites="openFavoriteNews" @settings="inboxOpen = false; settingsVisible = true" />
             <CommandPaletteDialog v-model="commandPaletteVisible" @toggle-dark="toggleDarkTheme" />
             <RandomBookDialog v-if="randomBookVisible" v-model="randomBookVisible" :initial-filters="randomBookFilters" />
@@ -490,5 +494,9 @@ body[data-catalog-appearance="shelves"] .q-btn.bg-primary {color: var(--library-
 @media (max-width: 359px) {
     .library-shell__header {padding-inline: 8px; gap: 4px;}
     .library-brand {font-size: 17px; gap: 5px;}
+}
+@media (max-width: 379px) {
+    .library-brand span {display:none;}
+    .library-shell__header {padding-inline:10px;}
 }
 </style>

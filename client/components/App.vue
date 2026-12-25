@@ -1,8 +1,9 @@
 <template>
-    <div class="fit row">
+    <div class="fit row" :class="{'has-audio-bar': audioDocked}">
         <Api ref="api" v-model="accessGranted" />
         <Notify ref="notify" />
         <StdDialog ref="stdDialog" />
+        <GlobalAudio ref="globalAudio" :enabled="accessGranted || $route.path === '/reader-lab'" @docked="audioDocked = $event" />
 
         <LibraryShell v-if="accessGranted || $route.path === '/reader-lab'" class="col" :enabled="isShelvesLayout">
             <router-view v-slot="{ Component }">
@@ -23,12 +24,14 @@ import Notify from './share/Notify.vue';
 import StdDialog from './share/StdDialog.vue';
 
 import Api from './Api/Api.vue';
+import GlobalAudio from './Audio/GlobalAudio.vue';
 import LibraryShell from './Library/LibraryShell.vue';
 import uiThemes from '../../shared/UiThemes';
 
 const componentOptions = {
     components: {
         Api,
+        GlobalAudio,
         Notify,
         StdDialog,
 
@@ -51,6 +54,7 @@ const componentOptions = {
 class App {
     _options = componentOptions;
     accessGranted = false;
+    audioDocked = false;
     systemDark = false;
 
     created() {
@@ -101,6 +105,7 @@ class App {
     }
 
     mounted() {
+        this.$root.globalAudio = this.$refs.globalAudio;
         this.$root.api = this.$refs.api;
         this.$root.notify = this.$refs.notify;
         this.$root.stdDialog = this.$refs.stdDialog;

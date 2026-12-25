@@ -1743,20 +1743,6 @@
             </div>
         </q-dialog>
 
-        <reader-audio
-            v-if="bookUid && config.ttsEnabled && !isStandaloneMode"
-            ref="audioPlayer" :book-uid="bookUid" :title="title" :author="authorLine" :cover="coverSrc"
-            :follow-ready="!!readerHtml && (!isPagedMode || (!isPagedBuildPending && pagedPages.length > 0))"
-            :browser-speech-available="browserSpeechSupported" @use-browser="useBrowserAudio"
-            @listen-here="listenFromReader" @read-here="readFromAudio" @follow-anchor="followReaderAudio"
-        />
-        <reader-browser-speech
-            v-if="(bookUid || isStandaloneMode) && browserSpeechSupported"
-            ref="browserAudio" :html="readerHtml" :source-key="readerSourceKey" :title="title" :language="readerLanguage"
-            :scope-key="`${currentUserId}:${!!config.profileAuthorized}`" :silero-enabled="serverSpeechAvailable"
-            :server-tts-label="config.ttsProvider === 'openai' ? 'TTS · MP3' : 'Silero · MP3'"
-            @listen-here="listenFromReader" @use-silero="useSileroAudio" @follow-anchor="followReaderAudio"
-        />
 
         <q-dialog v-model="readerReplacementOpen" :persistent="readerReplacementSaving">
             <div class="reader-dialog reader-dialog--composer std-dialog-card--reader" :class="readerThemeClass" :style="readerDialogSurfaceStyle">
@@ -1879,8 +1865,6 @@ import debounce from 'lodash/debounce';
 import isEqual from 'lodash/isEqual';
 const _ = {cloneDeep, debounce, isEqual};
 import he from 'he';
-import ReaderAudio from './ReaderAudio.vue';
-import ReaderBrowserSpeech from './ReaderBrowserSpeech.vue';
 import ReaderSelectionToolbar from './ReaderSelectionToolbar.vue';
 import ReaderShortcuts from './ReaderShortcuts.vue';
 import {shortcut} from './readerKeys';
@@ -1942,8 +1926,6 @@ const componentOptions = {
     name: 'Reader',
     components: {
         ScanReader: defineAsyncComponent(() => import('./scans/ScanReader.vue')),
-        ReaderAudio,
-        ReaderBrowserSpeech,
         ReaderSelectionToolbar,
         SelectionLookup,
         ReaderShortcuts,
@@ -2396,6 +2378,7 @@ class Reader {
     }
 
     mounted() {
+        this.$root.globalAudio?.attach(this);
         this.goalClock = goalClock(()=>({owner:this.currentUserId,uid:this.bookUid,index:this.currentSectionIndex,
             ready:!!(this.currentUserId && this.config.profileAuthorized && this.config.clientApi?.features?.includes('readingGoals') && this.readerActive && !this.loading && !this.isStandaloneMode && this.bookUid)}),()=>this.$root.api,'text');
         window.addEventListener('beforeunload', this.handleBeforeUnload);
@@ -2430,12 +2413,14 @@ class Reader {
     }
 
     activated() {
+        this.$root.globalAudio?.attach(this);
         this.readerActive = true;
         this.scheduleBindReaderImageListeners();
         this.cacheReaderBackground();
     }
 
     deactivated() {
+        this.$root.globalAudio?.detach(this);
         this.goalClock?.stop();
         this.readerActive = false;
         this.cancelReaderLoad();
@@ -2451,6 +2436,7 @@ class Reader {
     }
 
     beforeUnmount() {
+        this.$root.globalAudio?.detach(this);
         this.goalClock?.dispose();
         this.readerActive = false;
         this.cancelReaderLoad();
@@ -7130,8 +7116,8 @@ class Reader {
         try {
             if (document.fullscreenElement) {
                 await document.exitFullscreen();
-            } else if (this.$refs.page && this.$refs.page.requestFullscreen) {
-                await this.$refs.page.requestFullscreen();
+            } else if (document.documentElement.requestFullscreen) {
+                await document.documentElement.requestFullscreen();
             }
         } catch(e) {
             // ignore browser-specific fullscreen failures
@@ -8914,8 +8900,6 @@ class Reader {
         this.pagesStreaming = false;
         this.previewPageTurned = false;
         this.pendingStreamPage = null;
-        this.$refs?.browserAudio?.close();
-        this.$refs?.audioPlayer?.close();
         this.progressPersistPendingAfterPagedBuild = false;
         this.compactChromePagedBuildPending = false;
         this.compactChromeAwaitingCalibration = false;
@@ -11172,26 +11156,28 @@ class Reader {
     }
 
     async openReaderAudio() {
+        if (this.$root.globalAudio?.resumePanel(this)) return;
         if (this.browserSpeechSupported && (this.useBrowserSpeech || !this.serverSpeechAvailable)) {
-            this.$refs.browserAudio?.open();
+            this.$root.globalAudio?.openReader(this, 'device');
             return;
         }
         if (await this.ensureReaderProfileReady())
-            this.$refs.audioPlayer?.open();
+            this.$root.globalAudio?.openReader(this, 'tts');
     }
 
     useBrowserAudio() {
-        this.$refs.audioPlayer?.close(); this.useBrowserSpeech = true;
-        this.$refs.browserAudio?.open();
+        this.useBrowserSpeech = true;
+        this.$root.globalAudio?.openReader(this, 'device');
     }
 
     async useSileroAudio() {
-        this.$refs.browserAudio?.close(); this.useBrowserSpeech = false;
-        await this.openReaderAudio();
+        this.useBrowserSpeech = false;
+        if (await this.ensureReaderProfileReady())
+            this.$root.globalAudio?.openReader(this, 'tts');
     }
 
-    async listenFromReader() {
-        const browserSpeech = this.browserSpeechSupported && (this.useBrowserSpeech || !this.serverSpeechAvailable);
+    async listenFromReader(kind) {
+        const browserSpeech = kind === 'device';
         if (!browserSpeech && !await this.ensureReaderProfileReady()) return;
         const anchor = readerSpeechUtils.captureSpeechListenAnchor({
             isPagedMode: this.isPagedMode,
@@ -11201,7 +11187,7 @@ class Reader {
             scroller: this.$refs.scroller,
         });
         if (!anchor) {this.$root.stdDialog.alert('Не удалось определить место в тексте'); return;}
-        await this.$refs[browserSpeech ? 'browserAudio' : 'audioPlayer']?.openAt({...anchor, percent: this.progress.percent});
+        await this.$root.globalAudio?.openReader(this, kind, {...anchor, percent: this.progress.percent});
     }
 
     readFromAudio(anchor) {

@@ -335,10 +335,10 @@ async function fullscreen() {
     panel.value = '';
     try {
         if (document.fullscreenElement) await document.exitFullscreen();
-        else await root.value.requestFullscreen();
+        else await document.documentElement.requestFullscreen();
     } catch { focus.value = !focus.value; }
 }
-function onFullscreen() { full.value = document.fullscreenElement === root.value; }
+function onFullscreen() { full.value = !!document.fullscreenElement; }
 function doubleClick(event) {
     if (event.target.closest('.scan-text span')) return;
     if (view.fit === 'page') view.fit = 'width';

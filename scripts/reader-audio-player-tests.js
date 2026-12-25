@@ -230,7 +230,7 @@ module.exports = async function testReaderAudioPlayer() {
     assert.equal(linked.activeChapter,2,'Listen here starts the fragment selected by the source text anchor');
     linked.chapters[2] = {...linked.chapters[2],anchor:{textSnippet:'Текущий фрагмент'}};
     linked.readHere(); assert.deepEqual(events,[['read-here',{textSnippet:'Текущий фрагмент'}]]);
-    assert.equal(linked.minimized,true,'Reading a fragment reveals the text instead of covering it with the player');
+    assert.equal(linked.$refs.audio.paused,true,'Reading a fragment pauses the audio before returning to the book');
     linked.close(); await linked.positionWrite;
     let identity = 'profile-a', writes = 0;
     const scoped = player({audioPosition:async(book,variant,progress) => {if (progress) writes++; return {progress:{revision:0}};}});

@@ -43,6 +43,10 @@
                     </BookQuickMenu>
                 </div>
                 <a v-if="bookAvailable" :href="getDirectBookDownloadHref(book, downloadFormat)" class="book-actions-download" :aria-label="'Скачать ' + downloadLabel"><span>Скачать книгу</span><span>{{ downloadLabel }}</span></a>
+                <div v-if="canListen" class="book-actions-audio">
+                    <q-btn outline no-caps icon="la la-headphones" label="Слушать" @click="listen(false)" />
+                    <q-btn flat no-caps icon="la la-plus" label="В очередь" @click="listen(true)" />
+                </div>
                 <button v-if="!embedded && bookAvailable" type="button" class="book-actions-full-description" @click="$emit('details', book); dialogVisible = false">Полное описание</button>
                 <a v-if="lightReaderUrl" :href="lightReaderUrl" class="book-actions-reader">Лёгкая читалка</a>
                 <div v-if="book.series" class="book-actions-series-box">
@@ -302,6 +306,16 @@ class BookActionsDialog extends BaseList {
 
     get sourceFormat() {return String(this.book.ext || 'Книга').toUpperCase();}
     get bookAvailable() {return !this.book.discoveryMissingLocal && !this.book.unavailable;}
+    get audioFile() {return /^(mp3|m4a|m4b|ogg|opus|flac|wav|aac|webm)$/i.test(this.book.ext);}
+    get canListen() {
+        return this.bookAvailable && this.getBookUid(this.book) && (this.audioFile ||
+            (this.config.ttsEnabled && this.config.profileAuthorized && /^(fb2|epub)$/i.test(this.book.ext)));
+    }
+    listen(queue) {
+        const url = this.audioFile ? this.getDirectBookDownloadHref(this.book,'raw') : '';
+        this.$root.globalAudio.openBook(this.book,queue,url);
+        if (!this.embedded) this.dialogVisible = false;
+    }
     get nativeShareSupported() {return typeof navigator!=='undefined' && typeof navigator.share==='function';}
     get shareLinksSupported() {return !!(this.config.profileAuthorized && this.config.clientApi?.features?.includes('shareLinks'));}
     get downloadLabel() {return this.downloadFormat === 'raw' ? this.sourceFormat : this.downloadFormat.toUpperCase();}
@@ -444,6 +458,8 @@ h1.book-actions-title {margin-bottom: 20px;}
 .book-actions-download span:last-child {font-size: 12px; font-weight: 500; opacity: .85;}
 .book-actions-full-description {width: 100%; min-height: 44px; margin-top: 14px; padding: 10px 16px; border: 1px solid var(--app-muted); border-radius: 13px; color: var(--app-link); background: transparent; font: inherit; font-size: 14px; cursor: pointer;}
 .book-actions-reader {display: inline-block; padding: 8px 0; color: var(--app-link); font-size: 14px;}
+.book-actions-audio {display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;color:var(--app-primary)}
+.book-actions-audio .q-btn {flex:1;min-height:40px;border-radius:12px;white-space:nowrap}
 .book-actions-series-box {display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 22px; margin-bottom: 20px;}
 .book-actions-series {font-size: 14px; text-decoration: none; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px;}
 .book-actions-series:hover {text-decoration: underline;}
