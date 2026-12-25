@@ -937,6 +937,35 @@ class Api {
         });
     }
 
+    // A paged reader keeps requesting ranges and pages until it is closed.
+    // Stop its worker and all pending HTTP requests at logout, too.
+    readerDocumentController() {
+        const controller = new AbortController();
+        if (this.profileSigningOut) {
+            controller.abort(new Error('Выполняется выход из профиля'));
+            return controller;
+        }
+        this.readerBookRequests.add(controller);
+        controller.signal.addEventListener('abort', () => this.readerBookRequests.delete(controller), {once:true});
+        return controller;
+    }
+
+    readerHttpSource(bookUid, userId) {
+        const settings = this.settings || {};
+        const headers = {};
+        const accessToken = settings.accessToken || this.accessToken;
+        if (accessToken)
+            headers['x-inpx-access-token'] = accessToken;
+        const profileAccessToken = settings.profileAccessToken || this.profileAccessToken;
+        if (profileAccessToken)
+            headers['x-inpx-profile-token'] = profileAccessToken;
+        const currentUserId = String(userId ?? (settings.currentUserId || this.currentUserId) ?? '').trim();
+        if (currentUserId && /^[ -~]+$/.test(currentUserId))
+            headers['x-inpx-user-id'] = currentUserId;
+        const base = String(this.$store.state.config?.rootPathStatic || '').replace(/\/+$/, '');
+        return {url: base + '/reader-book?uid=' + encodeURIComponent(String(bookUid ?? '')), headers};
+    }
+
     async requestReaderBookHttp(bookUid, options) {
         let retryCount = 0;
         const maxRetries = 5;
@@ -947,20 +976,7 @@ class Api {
                 throw new Error('Выполняется выход из профиля');
 
             const config = this.$store.state.config || {};
-            const settings = this.settings || {};
-            const headers = {};
-            const accessToken = settings.accessToken || this.accessToken;
-            if (accessToken)
-                headers['x-inpx-access-token'] = accessToken;
-            const profileAccessToken = settings.profileAccessToken || this.profileAccessToken;
-            if (profileAccessToken)
-                headers['x-inpx-profile-token'] = profileAccessToken;
-            const currentUserId = String(options.userId ?? (settings.currentUserId || this.currentUserId) ?? '').trim();
-            if (currentUserId && /^[ -~]+$/.test(currentUserId))
-                headers['x-inpx-user-id'] = currentUserId;
-
-            const base = String(config.rootPathStatic || '').replace(/\/+$/, '');
-            let url = `${base}/reader-book?uid=${encodeURIComponent(String(bookUid ?? ''))}`;
+            let {url, headers} = this.readerHttpSource(bookUid, options.userId);
             if (options.image) {
                 const {version, slot} = options.image;
                 url += `&image=${slot}&version=${encodeURIComponent(version)}`;

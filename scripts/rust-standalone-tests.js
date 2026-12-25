@@ -571,19 +571,25 @@ async function verifyReaderActivity(binary, root) {
 
 function scannedPdf() {
     // Two differently oriented pages make rendering the wrong page observable.
-    const stream = '40 50 600 800 re f\n';
+    const stream = '40 50 600 800 re f\nBT /F1 58 Tf 90 970 Td (Hello scan) Tj ET\n';
     const objects = [
-        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>',
         '<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>',
-        ...['1200 1800','1800 1200'].map(size=>'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 '+size+'] /Resources << >> /Contents 5 0 R >>'),
+        ...[' /Annots [9 0 R]',' /Rotate 90'].map(options=>'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1200 1800] /Resources << /Font << /F1 6 0 R >> >> /Contents 5 0 R'+options+' >>'),
         '<< /Length '+stream.length+' >>\nstream\n'+stream+'endstream',
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        '<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>',
+        '<< /Title (Second page) /Parent 7 0 R /Dest [4 0 R /Fit] >>',
+        '<< /Type /Annot /Subtype /Link /Rect [40 50 640 850] /Border [0 0 0] /Dest [4 0 R /Fit] >>',
     ];
     let pdf = '%PDF-1.4\n', xref = '0000000000 65535 f \n';
     for (const [i,object] of objects.entries()) {
         xref += String(pdf.length).padStart(10,'0')+' 00000 n \n';
         pdf += (i+1)+' 0 obj\n'+object+'\nendobj\n';
     }
-    return Buffer.from(pdf+'xref\n0 6\n'+xref+'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n'+pdf.length+'\n%%EOF\n');
+    if (process.argv[3] === '--scan-reader-browser') pdf += '%padding\n'.repeat(130000);
+    const count = objects.length+1;
+    return Buffer.from(pdf+'xref\n0 '+count+'\n'+xref+'trailer\n<< /Size '+count+' /Root 1 0 R >>\nstartxref\n'+pdf.length+'\n%%EOF\n');
 }
 
 function jpegDimensions(data) {
@@ -599,6 +605,24 @@ function jpegDimensions(data) {
     assert.fail('Missing JPEG frame');
 }
 
+function textDjvu(bundle) {
+    // Take the second self-contained FORM, append a TXTa word box in
+    // bottom-left coordinates and repair the length of the single-page FORM.
+    const form = bundle.subarray(bundle.readUInt32BE(31));
+    const text = Buffer.from('Пример');
+    const box = Buffer.alloc(17);
+    box[0] = 6;
+    [20,30,85,12,0].forEach((value,i)=>box.writeUInt16BE(value+32768,1+i*2));
+    box[13] = text.length;
+    const data = Buffer.concat([Buffer.from([0,0,text.length]),text,Buffer.from([1]),box]);
+    const header = Buffer.alloc(8);
+    header.write('TXTa');
+    header.writeUInt32BE(data.length,4);
+    const result = Buffer.concat([Buffer.from('AT&T'),form,header,data]);
+    result.writeUInt32BE(result.length-12,8);
+    return result;
+}
+
 async function verifyScannedCovers(binary, root, bundled) {
     await fs.mkdir(root);
     const config = join(root,'config.json'), web = join(root,'web.json');
@@ -611,7 +635,7 @@ async function verifyScannedCovers(binary, root, bundled) {
     const fbd = '<FictionBook xmlns:l="http://www.w3.org/1999/xlink"><description><title-info>'+
         '<coverpage><image l:href="#c"/></coverpage></title-info></description>'+
         '<binary id="c" content-type="image/jpeg">'+jpeg.toString('base64')+'</binary></FictionBook>';
-    const entries = [['1.djvu',djvu],['2.pdf',scannedPdf()],['3.djvu',djvu],['4.djvu','bad'],['5.pdf','%PDF-bad'],['6.pdf',scannedPdf()],
+    const entries = [['1.djvu',djvu],['2.pdf',scannedPdf()],['3.djvu',textDjvu(djvu)],['4.djvu','bad'],['5.pdf','%PDF-bad'],['6.pdf',scannedPdf()],
         ['7.zip',await zip([['scan.PDF','invalid'],['other.fbd','bad'],['scan.FBD',fbd]])],
         ['8.zip',await zip([['sub/book.DJV',djvu],['sub/book.fbd','<FictionBook/>']])],
         ['9.zip',await zip([['file.pdf',scannedPdf()]])],
@@ -620,6 +644,13 @@ async function verifyScannedCovers(binary, root, bundled) {
     const ddjvu = process.env.INPX_TEST_DDJVU;
     const oversized = Buffer.from('QVQmVEZPUk0AAAC3REpWVUlORk8AAAAKGQAlgBgALAEWAVNqYnoAAACZgAW/vInC8TUGy/8UAjVb0jWWMWG4n7PyIjm5wCcP////////+iclI6/rMfShwvXw4tjeyQzFFD9Aph+YDjsX///////zRAV0wz/////+j2HK7//////MbyA4/////8UAkHX////9MrI3n////3SOZv////+2AxNH////raqB5////uSHQz////ohkf5////J4ZQ////8NA5/','base64');
     entries.push(['11.djvu',oversized]);
+    const browser = process.argv[3] === '--scan-reader-browser';
+    if (browser && process.env.INPX_TEST_MUTOOL) {
+        const plain = join(root,'plain.pdf'), secured = join(root,'secured.pdf');
+        await fs.writeFile(plain,scannedPdf());
+        execFileSync(process.env.INPX_TEST_MUTOOL,['clean','-E','aes-256','-O','owner','-U','reader',plain,secured],{windowsHide:true});
+        entries.push(['12.pdf',await fs.readFile(secured)]);
+    }
     const rows = entries.map(([name,data])=>{
         const [id,ext] = name.split('.');
         return ['Test,Author:','prose:','Scanned '+id,'','0',id,data.length,id,0,ext,'2026-12-22','ru','0',''].join('\x04')+'\n';
@@ -629,7 +660,8 @@ async function verifyScannedCovers(binary, root, bundled) {
     await fs.writeFile(archive,original);
     await fs.mkdir(join(root,'covers'));
     await fs.writeFile(join(root,'covers','scans.zip'),await zip([['3',picture],['6',jpeg]]));
-    await bundle(web);
+    if (browser) await fs.copyFile(join(dirname(binary),'bin','public.json'),web);
+    else await bundle(web);
     await fs.writeFile(config,JSON.stringify({server:{host:'127.0.0.1',root:'/reader'},opds:{enabled:true,root:'/catalogue'},
         librarySources:[{id:'scans',inpx}],conversionEnabled:false,converterPaths:{
             ddjvu:ddjvu || join(root,'missing-ddjvu'),mutool:bundled?undefined:join(root,'missing-mutool')
@@ -639,8 +671,10 @@ async function verifyScannedCovers(binary, root, bundled) {
     const generated = new Map();
     const server = await start(binary,args);
     try {
+        const cookie = await browserCookie(server.url);
         const feed = await (await fetch(server.url+'/catalogue/v2/search?query=Scanned')).json();
         assert.equal(feed.publications.length,entries.length);
+        if (browser) return await require('./scan-reader-browser-test')(server.url,feed.publications);
         const atom = await (await fetch(server.url+'/catalogue/search?type=title&term=Scanned')).text();
         assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/jpeg"/);
         assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/png"/);
@@ -648,6 +682,46 @@ async function verifyScannedCovers(binary, root, bundled) {
             const title = book.metadata.title.replace(/ \((pdf|djvu|zip)\)$/i,'');
             const url = new URL(book.images[0].href,server.url);
             const sidecar = title==='Scanned 3' ? picture : ['Scanned 6','Scanned 7'].includes(title) ? jpeg : null;
+            const read = (params,headers={})=>fetch(server.url+'/reader/reader-book?uid='+
+                encodeURIComponent(url.searchParams.get('uid'))+'&scan='+params,{headers:{cookie,...headers}});
+            if (['Scanned 1','Scanned 2','Scanned 8','Scanned 9'].includes(title)) {
+                const info = await read('info');
+                const meta = await info.json();
+                assert.equal(info.status,200,JSON.stringify(meta));
+                assert.match(info.headers.get('cache-control'),/private, no-store/);
+                assert(meta.version);
+                const version = '&version='+encodeURIComponent(meta.version);
+                if (['Scanned 2','Scanned 9'].includes(title)) {
+                    assert.equal(meta.format,'pdf');
+                    const bytes = await read('pdf'+version,{Range:'bytes=0-4'});
+                    assert.equal(bytes.status,206);
+                    assert.equal(bytes.headers.get('content-type'),'application/pdf');
+                    assert.equal(await bytes.text(),'%PDF-');
+                    assert.equal((await read('pdf&version=stale')).status,409);
+                    assert.equal((await read('pdf'+version,{Range:'bytes=99999999-'})).status,416);
+                } else {
+                    assert.equal(meta.format,'djvu');
+                    assert.equal(meta.pages,2);
+                    const page = await read('page&page=2&edge=1024'+version);
+                    assert.equal(page.status,200);
+                    const [w,h] = jpegDimensions(await bytes(page));
+                    assert(w>h && w<=1024,'landscape second page');
+                    assert.equal((await read('page&page=3&edge=1024'+version)).status,404);
+                    assert.equal((await read('page&page=1&edge=65535'+version)).status,400);
+                    assert.equal((await read('pdf'+version)).status,415);
+                }
+            }
+            if (title==='Scanned 10') assert.equal((await read('info')).status,415);
+            if (title==='Scanned 3') {
+                const {pages,version} = await (await read('info')).json();
+                assert.equal(pages,1);
+                const page = await read('page&page=1&edge=1024&version='+version);
+                assert.equal(page.headers.get('x-inpx-text-layer'),'1');
+                await page.arrayBuffer();
+                const text = await (await read('text&page=1&version='+version)).json();
+                assert.equal(text.text,'Пример');
+                assert.deepEqual(text.boxes,[[20,78,85,12,'Пример']]);
+            }
             const mime = sidecar===picture ? 'image/png' : 'image/jpeg';
             assert.equal(book.images[0].type,mime,title);
             assert.equal(url.pathname,'/reader/cover/by-uid');
@@ -4895,6 +4969,7 @@ async function verifyProfileGenreFilters(binary, root) {
         assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
         assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
         assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(eroticaUid)}&image=0&version=test`, {headers: kidHttpHeaders})).status, 403);
+        assert.equal((await fetch(`${server.url}/reader/reader-book?uid=${encodeURIComponent(eroticaUid)}&scan=info`, {headers: kidHttpHeaders})).status, 403);
         assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
         assert.equal((await fetch(`${server.url}/reader/book/by-uid?uid=${encodeURIComponent(eroticaUid)}`, {headers: kidHttpHeaders})).status, 403);
         assert.equal((await fetch(`${server.url}/reader/cover/by-uid?uid=${encodeURIComponent(childUid)}`, {headers: kidHttpHeaders})).status, 200);
@@ -5432,7 +5507,7 @@ async function verifyUploadAndShareLinks(binary, root) {
     try {
         const scanOnly = process.argv[3] === '--scan-covers-only';
         await verifyScannedCovers(binary,join(root,'scans'),scanOnly);
-        if (scanOnly) return;
+        if (scanOnly || process.argv[3] === '--scan-reader-browser') return;
         await verifyReaderActivity(binary,join(root,'reader-activity'));
         await verifyEpubReader(binary,join(root,'epub-reader'));
         if (process.argv[3] === '--activity-only') return;

@@ -165,6 +165,7 @@ impl Socket {
             "conversionEnabled":!conversion_formats.is_empty(),"conversionFormats":conversion_formats,
             "onlineReaderEnabled":config["onlineReaderEnabled"]!=false,
             "epubReaderEnabled":config["onlineReaderEnabled"]!=false,
+            "scanReaderEnabled":config["onlineReaderEnabled"]!=false,
             "ebookReaderEnabled":config["onlineReaderEnabled"]!=false && matches!(&config["remoteLib"], Value::Null | Value::Bool(false)),
             "canRememberProfileDevice":false,
             "discovery":discovery,
@@ -1513,6 +1514,7 @@ impl Socket {
             config.insert("conversionFormats".into(), json!(formats));
             config.insert("onlineReaderEnabled".into(), online.into());
             config.insert("epubReaderEnabled".into(), online.into());
+            config.insert("scanReaderEnabled".into(), online.into());
             config.insert(
                 "ebookReaderEnabled".into(),
                 (online && state.downloads.remote().is_none()).into(),

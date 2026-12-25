@@ -1,0 +1,122 @@
+.scan-reader {
+    --paper:#fdfdfb; --ink:#233533; --muted:#60726e; --rule:#dfe6e3;
+    --accent:#19695c; --soft:#e2f1eb; --stage:#e3e8e6;
+    position:fixed; inset:0; z-index:20; display:flex; flex-direction:column;
+    color:var(--ink); background:var(--stage); font:14px/1.45 system-ui,sans-serif;
+    height:100dvh; width:100%; overflow:hidden; color-scheme:light;
+}
+.scan-reader.scan-night {
+    --paper:#1f2726; --ink:#eef3f1; --muted:#a6b5b1; --rule:#384544;
+    --accent:#9ce2c8; --soft:#304b43; --stage:#101615; color-scheme:dark;
+}
+.scan-reader button {
+    display:inline-flex; justify-content:center; align-items:center; gap:6px; cursor:pointer;
+    padding:6px 9px; min-height:38px; min-width:38px; color:inherit; font:inherit;
+    background:transparent; border:0; border-radius:8px; line-height:1.35;
+}
+.scan-reader button:disabled {opacity:.33;cursor:default}
+.scan-reader button:hover:not(:disabled,.scan-scrim), .scan-reader button[aria-pressed=true],
+.scan-reader button.active {background:var(--soft);color:var(--accent)}
+.scan-reader button.scan-primary {background:#176859;color:white;padding:8px 14px;font-weight:600}
+.scan-reader button.scan-primary:hover:not(:disabled) {background:#115446;color:white}
+.scan-reader button:focus-visible, .scan-reader input:focus-visible, .scan-reader textarea:focus-visible {outline:2px solid var(--accent);outline-offset:1px}
+.scan-reader .q-icon {font-size:21px;line-height:1}
+.scan-reader input,.scan-reader textarea {font:inherit;color:inherit;accent-color:var(--accent);min-width:0}
+.scan-reader textarea,.scan-reader input:not([type=checkbox],[type=range]) {
+    background:var(--paper);border:1px solid var(--rule);padding:8px 10px;border-radius:8px;
+}
+.scan-header,.scan-footer,.scan-header nav,.scan-actions,.scan-counter,.scan-group,.scan-panel-head,.scan-find {
+    display:flex;align-items:center;gap:6px;
+}
+.scan-header,.scan-footer {background:var(--paper);flex:none;padding:9px clamp(10px,2vw,32px);z-index:2}
+.scan-header {border-bottom:1px solid var(--rule);padding-top:max(9px,env(safe-area-inset-top))}
+.scan-title {display:flex;flex-direction:column;flex:1;min-width:0;margin-inline:6px}
+.scan-title strong,.scan-title span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.scan-title strong {font-size:15px;letter-spacing:-.02em}
+.scan-title span,.scan-subtle,.scan-link small {font-size:12px;color:var(--muted)}
+.scan-footer {border-top:1px solid var(--rule);gap:12px;justify-content:center;padding-bottom:max(9px,env(safe-area-inset-bottom))}
+.scan-counter,.scan-pct,.scan-link small {font-variant-numeric:tabular-nums;white-space:nowrap}
+.scan-counter span {color:var(--muted)}
+.scan-counter input {width:68px;text-align:center}
+.scan-reader .scan-track {flex:1;max-width:680px;cursor:pointer;height:24px}
+.scan-actions {padding-left:12px;border-left:1px solid var(--rule);gap:3px}
+.scan-reader .scan-pct {min-width:60px;font-size:13px;font-weight:600}
+.scan-body {min-height:0;flex:1;position:relative;display:flex}
+.scan-viewport {flex:1;overflow:auto;min-width:0;overscroll-behavior:contain;outline:0;touch-action:pan-y pinch-zoom}
+.scan-viewport:has(.scan-sheet) {scrollbar-width:thin}
+.scan-spread {
+    display:flex;align-items:center;justify-content:center;gap:8px;
+    width:max-content;height:max-content;min-width:100%;min-height:100%;padding:12px;box-sizing:border-box;
+}
+.scan-sheet {position:relative;overflow:hidden;background:white;box-shadow:0 2px 6px #102e2514,0 6px 26px #102e2510;flex:none}
+.scan-surface {position:absolute;top:0;left:0;transform-origin:0 0;background:white;cursor:grab}
+.scan-surface:active {cursor:grabbing}
+.scan-surface canvas {display:block;max-width:none;max-height:none;user-select:none}
+.scan-text {
+    position:absolute;inset:0;transform-origin:0 0;overflow:hidden;text-align:initial;line-height:1;
+    letter-spacing:normal;word-spacing:normal;forced-color-adjust:none;text-size-adjust:none;-webkit-text-size-adjust:none;
+    --scale-round-x:1px;--scale-round-y:1px;--min-font-size:1;
+}
+.scan-text :is(span,br) {
+    position:absolute;color:transparent;white-space:pre;cursor:text;transform-origin:0 0;
+    user-select:text;-webkit-user-select:text;
+    font-size:calc(var(--total-scale-factor) * var(--min-font-size) * var(--font-height, 0px));
+    transform:rotate(var(--rotate,0deg)) scaleX(var(--scale-x,1)) scale(calc(1 / var(--min-font-size)));
+}
+.scan-text .markedContent {display:contents}
+.scan-text[data-main-rotation="90"] {transform:rotate(90deg) translateY(-100%)}
+.scan-text[data-main-rotation="180"] {transform:rotate(180deg) translate(-100%,-100%)}
+.scan-text[data-main-rotation="270"] {transform:rotate(-90deg) translateX(-100%)}
+.scan-reader button.scan-dest {position:absolute;border-radius:0;padding:0;min-width:0;min-height:0}
+.scan-reader button.scan-dest:hover:not(:disabled) {background:#0b958326;outline:1px solid #0b958370}
+.scan-text ::selection {background:#0b958353}
+.scan-text ::highlight(scan-marks) {background:#ffc92871}
+.scan-text ::highlight(scan-matches) {background:#ff813f85}
+.scan-panel {
+    flex:none;z-index:4;width:330px;overflow:auto;overscroll-behavior:contain;
+    background:var(--paper);border-left:1px solid var(--rule);padding:0 18px 22px;
+}
+.scan-reader .scan-scrim {display:none}
+.scan-panel-head {position:sticky;top:0;background:var(--paper);justify-content:space-between;font-size:17px;padding:12px 0;margin-bottom:8px;border-bottom:1px solid var(--rule)}
+.scan-reader .scan-link {justify-content:space-between;width:100%;text-align:left;padding-block:10px;overflow-wrap:anywhere}
+.scan-reader .scan-link small {margin-left:auto}
+.scan-reader .scan-group {background:var(--stage);border-radius:9px;padding:3px;gap:2px}
+.scan-group button {flex:1;font-size:13px}
+.scan-reader .scan-group [aria-pressed=true] {background:var(--paper);box-shadow:0 1px 3px #0001}
+.scan-options,.scan-compose {display:flex;flex-direction:column;gap:12px;padding:6px 0}
+.scan-options strong {margin-top:8px}
+.scan-options label {display:flex;align-items:center;gap:10px;cursor:pointer}
+.scan-options label span {margin-left:auto;color:var(--muted)}
+.scan-options input[type=checkbox] {width:18px;height:18px}
+.scan-options>button {border:1px solid var(--rule)}
+.scan-find input {flex:1}
+.scan-mark {padding:8px 0;border-bottom:1px solid var(--rule);overflow-wrap:anywhere}
+.scan-panel blockquote {margin:8px 0;padding:6px 10px;border-left:3px solid #edba36;max-height:160px;overflow:auto;overflow-wrap:anywhere}
+.scan-mark p {margin:6px 0}
+.scan-panel .scan-subtle {margin:12px 0}
+.scan-compose textarea {resize:vertical}
+.scan-message,.scan-busy,.scan-notice,.scan-reader .scan-quote {
+    position:absolute;left:50%;transform:translateX(-50%);background:var(--paper);color:var(--ink);
+    box-shadow:0 4px 24px #17201d24;border-radius:12px;z-index:3;max-width:92%;
+}
+.scan-message {top:50%;transform:translate(-50%,-50%);text-align:center;padding:24px;width:390px}
+.scan-message strong {font-size:17px;display:block;margin:10px 0}
+.scan-message input {width:100%;margin-bottom:16px}
+.scan-message p {color:var(--muted)}
+.scan-busy,.scan-notice {display:flex;align-items:center;gap:8px;padding:10px 16px;bottom:18px;pointer-events:none}
+.scan-notice {pointer-events:auto;top:14px;bottom:auto;z-index:6}
+.scan-reader .scan-quote {bottom:18px;white-space:nowrap;background:#176859;color:white}
+.scan-focus :is(.scan-header,.scan-footer) {display:none}
+.scan-reader .scan-restore {position:absolute;right:12px;top:12px;background:var(--paper);opacity:.8}
+@media (max-width:860px) {
+    .scan-panel {position:absolute;inset:0 0 0 auto;width:min(92vw,350px)}
+    .scan-reader button.scan-scrim {display:block;position:absolute;inset:0;background:#1116;border-radius:0;z-index:3}
+    .scan-reader .scan-wide {display:none}
+    .scan-header,.scan-header nav,.scan-footer {gap:2px}
+    .scan-title {margin:0 3px}
+    .scan-header,.scan-footer {padding-inline:6px}
+    .scan-footer {gap:4px}
+    .scan-counter input {width:58px}
+    .scan-reader .scan-track {margin-inline:6px}
+    .scan-notice,.scan-busy {width:max-content}
+}

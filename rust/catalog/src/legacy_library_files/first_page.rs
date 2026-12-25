@@ -19,6 +19,7 @@ mod container;
 mod raster;
 
 pub const DJVU_WORKER: &str = "--inpx-djvu-cover";
+pub const DJVU_READER: &str = "--inpx-djvu-reader";
 const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_DJVU_BYTES: u64 = MAX_INPUT_BYTES;
 const PREFIX: &str = "page-v1-";
@@ -208,7 +209,7 @@ impl Covers {
         }
         drop(file);
         let name = if name == "book.zip" {
-            match container::open(dir, self.mutool.is_some())? {
+            match container::open(&dir.join(name), dir, self.mutool.is_some(), true)? {
                 Some(container::Content::Cover(image)) => return Ok(Some((image, false))),
                 Some(container::Content::Scan(name)) => name,
                 None => return Ok(None),
@@ -275,10 +276,24 @@ impl Covers {
         if matches!(result, Ok(Some(_))) {
             return result;
         }
-        let Some(tool) = &self.ddjvu else {
+        if self.ddjvu.is_none() {
             return result;
+        }
+        self.external_page(&dir.join("book.djvu"), dir, 1, size.dimensions(), 85)
+    }
+
+    fn external_page(
+        &self,
+        input: &Path,
+        dir: &Path,
+        page: usize,
+        (width, height): (u32, u32),
+        quality: u8,
+    ) -> Result<Option<Image>> {
+        let Some(tool) = &self.ddjvu else {
+            return Ok(None);
         };
-        let mut file = File::open(dir.join("book.djvu"))?;
+        let mut file = File::open(input)?;
         let mut header = [0; 25];
         if file.read_exact(&mut header).is_err()
             || &header[..8] != b"AT&TFORM"
@@ -289,10 +304,10 @@ impl Covers {
         }
         // Streaming input gives DjVuLibre no base path for external components.
         file.rewind()?;
-        let (width, height) = size.dimensions();
         let mut command = tool.command(dir);
         command
-            .args(["-format=ppm", "-page=1"])
+            .arg("-format=ppm")
+            .arg(format!("-page={page}"))
             .arg(format!("-size={width}x{height}"))
             .args(["-", "fallback.ppm"]);
         log::debug!(target: "inpx::cover", "decoder=native-djvu status=failed fallback=ddjvu");
@@ -305,6 +320,59 @@ impl Covers {
         {
             return Ok(None);
         }
-        raster::jpeg(&dir.join("fallback.ppm"), size)
+        raster::encode(&dir.join("fallback.ppm"), (width, height), quality)
+    }
+
+    /// Decode in an isolated child. Page zero requests metadata, edge zero requests text.
+    pub fn djvu_reader(
+        &self,
+        input: &Path,
+        cache: &Path,
+        page: usize,
+        edge: u32,
+    ) -> Result<(Vec<u8>, bool)> {
+        if page > 10_000 || edge > 2560 || input.metadata()?.len() > MAX_DJVU_BYTES {
+            return Err(Failure::Limit.into());
+        }
+        let temp = scratch::workspace(".image-", cache)?;
+        let dir = temp.path();
+        let _decoder = self.decoders.enter(dir)?;
+        let output = dir.join("page");
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg(DJVU_READER)
+            .arg(page.to_string())
+            .arg(edge.to_string())
+            .arg(input)
+            .arg(&output);
+        let status = run_status(command, Instant::now() + Duration::from_secs(30));
+        if page == 0 || edge == 0 {
+            if !status?.success() {
+                return Err(Failure::InvalidType.into());
+            }
+            let mut data = Vec::new();
+            File::open(output)?
+                .take(4 * 1024 * 1024 + 1)
+                .read_to_end(&mut data)?;
+            if data.len() > 4 * 1024 * 1024 {
+                return Err(Failure::Limit.into());
+            }
+            return Ok((data, false));
+        }
+        if status.is_ok_and(|s| s.success())
+            && let Some(image) = raster::encode(&output, (edge, edge), 91)?
+        {
+            return Ok((image.bytes, output.with_extension("ocr").is_file()));
+        }
+        self.external_page(input, dir, page, (edge, edge), 91)?
+            .map(|image| (image.bytes, false))
+            .ok_or_else(|| Failure::InvalidType.into())
+    }
+}
+
+pub fn unpack_scan(input: &Path, dir: &Path) -> Result<PathBuf> {
+    match container::open(input, dir, true, false)? {
+        Some(container::Content::Scan(name)) => Ok(dir.join(name)),
+        _ => Err(Failure::Unsupported.into()),
     }
 }

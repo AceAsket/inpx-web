@@ -5,6 +5,7 @@ use std::path::Path;
 use djvu_rs::{Bitmap, ParseOptions, ResourceLimits, Rotation, ThumbnailStrategy};
 use inpx_catalog::Result;
 use inpx_catalog::legacy_library_files::{CoverSize, MAX_DJVU_BYTES};
+use serde_json::{Value, json};
 
 mod first;
 #[cfg(test)]
@@ -13,7 +14,50 @@ mod tests;
 /// Run in a child process under the server's image budget and deadline.
 /// Only self-contained documents are accepted, never indirect file references.
 pub(crate) fn worker(input: &Path, output: &Path, size: CoverSize) -> Result<()> {
-    let (width, height) = size.dimensions();
+    render(input, output, 1, size.dimensions())
+}
+
+// Keep coordinates in display pixels, independent of the requested JPEG size.
+// Prefer word boxes over individual letters, fall back to whole lines.
+fn text_overlay(layer: &djvu_rs::TextLayer, w: u32, h: u32, rotation: Rotation) -> Value {
+    use djvu_rs::TextZoneKind::{Character, Line, Word};
+    let mut stack: Vec<_> = layer.zones.iter().rev().collect();
+    let mut boxes = Vec::new();
+    let mut remaining = 128 * 1024;
+    while let Some(zone) = stack.pop() {
+        if zone.kind != Word && !zone.children.is_empty() {
+            stack.extend(zone.children.iter().rev());
+            continue;
+        }
+        let text = zone.text.trim();
+        if text.is_empty() || !matches!(zone.kind, Line | Word | Character) {
+            continue;
+        }
+        if boxes.len() == 4096 || text.len() > remaining {
+            break;
+        }
+        remaining -= text.len();
+        let r = zone.rect.rotate(w, h, rotation);
+        boxes.push(json!([r.x, r.y, r.width, r.height, text]));
+    }
+    let (width, height) = if matches!(rotation, Rotation::Cw90 | Rotation::Ccw90) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    json!({"width":width,"height":height,"boxes":boxes,
+        "text":layer.text.chars().take(128 * 1024).collect::<String>()})
+}
+
+pub(crate) fn render(
+    input: &Path,
+    output: &Path,
+    number: usize,
+    (width, height): (u32, u32),
+) -> Result<()> {
+    if number > 10_000 || width > 2560 || height > 2560 {
+        return Err("Invalid DjVu page request".into());
+    }
     if input.metadata()?.len() > MAX_DJVU_BYTES {
         return Err("DjVu file too large".into());
     }
@@ -24,13 +68,31 @@ pub(crate) fn worker(input: &Path, output: &Path, size: CoverSize) -> Result<()>
             max_components: Some(20_000),
             max_page_pixels: Some(48_000_000),
             max_decoded_bytes: Some(256 * 1024 * 1024),
-            max_render_pixels: Some(u64::from(width) * u64::from(height)),
+            max_render_pixels: Some(u64::from(width.max(1)) * u64::from(height.max(1))),
             ..Default::default()
         }),
     };
-    let document = first::open(input, &options)?;
-    let page = document.page(0)?;
-    let raw = document.inner().page(0)?;
+    if number == 0 {
+        let metadata = first::metadata(input, &options)?;
+        serde_json::to_writer(File::create_new(output)?, &metadata)?;
+        return Ok(());
+    }
+    let (document, index) = first::open(input, &options, number - 1)?;
+    let page = document.page(index)?;
+    let raw = document.inner().page(index)?;
+    if width == 0 {
+        let data = match raw.text_layer_shared()? {
+            Some(layer) => text_overlay(&layer, page.width(), page.height(), page.rotation()),
+            None => json!({"text":"","boxes":[]}),
+        };
+        serde_json::to_writer(File::create_new(output)?, &data)?;
+        return Ok(());
+    }
+    // Signal only the presence of OCR to the parent. Decode it separately so
+    // neither broken text nor text-free scans slow down page rendering.
+    if width == height && (raw.raw_chunk(b"TXTz").is_some() || raw.raw_chunk(b"TXTa").is_some()) {
+        let _ = File::create_new(output.with_extension("ocr"));
+    }
     let bilevel = raw.raw_chunk(b"Sjbz").is_some()
         && [
             b"BG44", b"FG44", b"FGbz", b"BGjp", b"FGjp", b"BG2k", b"FG2k",

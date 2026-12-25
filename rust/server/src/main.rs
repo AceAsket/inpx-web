@@ -97,6 +97,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(target_os = "linux")]
     inpx_catalog::book_archive::enable_decoder_worker();
+    if let [flag, number, edge, input, output] = args.as_slice()
+        && flag == inpx_catalog::legacy_library_files::DJVU_READER
+    {
+        let number = number.to_str().ok_or("invalid page")?.parse()?;
+        let edge = edge.to_str().ok_or("invalid resolution")?.parse()?;
+        return native_djvu::render(input.as_ref(), output.as_ref(), number, (edge, edge));
+    }
     if let [flag, size, input, output] = args.as_slice()
         && flag == inpx_catalog::legacy_library_files::DJVU_WORKER
     {

@@ -22,13 +22,12 @@ fn number(data: &mut &[u8]) -> Option<u16> {
 
 // All three renderers emit 8-bit binary PPM. Require an exact, bounded
 // raster before passing dimensions to the encoder. Pixels can be whitespace.
-fn parse(data: &[u8], size: CoverSize) -> Option<(u16, u16, &[u8])> {
+fn parse(data: &[u8], (mw, mh): (u32, u32)) -> Option<(u16, u16, &[u8])> {
     let mut data = data.strip_prefix(b"P6")?;
     if !data.first()?.is_ascii_whitespace() {
         return None;
     }
     let (w, h) = (number(&mut data)?, number(&mut data)?);
-    let (mw, mh) = size.dimensions();
     if w == 0 || h == 0 || u32::from(w) > mw || u32::from(h) > mh || number(&mut data)? != 255 {
         return None;
     }
@@ -42,15 +41,18 @@ fn parse(data: &[u8], size: CoverSize) -> Option<(u16, u16, &[u8])> {
 }
 
 pub(super) fn jpeg(path: &Path, size: CoverSize) -> Result<Option<Image>> {
-    let (w, h) = size.dimensions();
+    encode(path, size.dimensions(), 85)
+}
+
+pub(super) fn encode(path: &Path, (w, h): (u32, u32), quality: u8) -> Result<Option<Image>> {
     let limit = u64::from(w) * u64::from(h) * 3 + 4096;
     let mut data = Vec::new();
     File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
-    let Some((width, height, pixels)) = parse(&data, size) else {
+    let Some((width, height, pixels)) = parse(&data, (w, h)) else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    Encoder::new(&mut bytes, 85).encode(pixels, width, height, ColorType::Rgb)?;
+    Encoder::new(&mut bytes, quality).encode(pixels, width, height, ColorType::Rgb)?;
     Ok(Image::from_bytes_limited(bytes, COVER_LIMIT))
 }
 
@@ -59,7 +61,7 @@ mod tests {
     use super::*;
     #[test]
     fn exact_raster_preserves_leading_whitespace() {
-        let size = CoverSize::Thumbnail;
+        let size = CoverSize::Thumbnail.dimensions();
         assert_eq!(
             parse(b"P6\n# comment\n1 1\n255\n \n#", size),
             Some((1, 1, &b" \n#"[..]))

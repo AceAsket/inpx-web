@@ -20,7 +20,9 @@ use crate::library_sources::Source;
 use crate::reader_document::{COVER_LIMIT, Document, Image, fb2_cover};
 
 mod first_page;
-pub use first_page::{CoverSize, DJVU_WORKER, MAX_DJVU_BYTES, PageSource};
+pub use first_page::{
+    CoverSize, DJVU_READER, DJVU_WORKER, MAX_DJVU_BYTES, PageSource, unpack_scan,
+};
 pub(crate) use first_page::{page_reference, valid_page_reference};
 
 const FB2_LIMIT: u64 = 64 * 1024 * 1024;

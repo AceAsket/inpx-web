@@ -26,6 +26,7 @@ function readable(book, config) {
 }
 
 function ebookReaderUrl(book, config) {
+    if (/^(pdf|djvu?|zip)$/i.test(book.ext)) return '';
     if (config.ebookReaderEnabled === false || !readable(book, config)) return '';
     const root = String(config.rootPathStatic || '').replace(/\/$/, '');
     return `${root}/ebook/read?uid=${encodeURIComponent(bookUid(book))}`;

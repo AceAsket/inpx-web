@@ -1,11 +1,14 @@
 const path = require('path');
 const DefinePlugin = require('webpack').DefinePlugin;
 const { VueLoaderPlugin } = require('vue-loader');
+const CopyWebpackPlugin = require('copy-webpack-plugin');
 
 const appdir = require('./appdir');
 const pckg = require('../package.json');
 
 const clientDir = path.resolve(__dirname, '../client');
+const pdfDir = path.dirname(require.resolve('pdfjs-dist/package.json'));
+const pdfPath = 'pdfjs-' + require('pdfjs-dist/package.json').version;
 
 module.exports = {
     resolve: {
@@ -59,7 +62,21 @@ module.exports = {
     },
 
     plugins: [
+        // Keep the PDF runtime out of the catalogue's vendor bundle. Serve all
+        // worker dependencies locally, including JPX/JBIG2 fallbacks for strict CSPs.
+        new CopyWebpackPlugin({patterns: [
+            ...['pdf', 'pdf.worker'].map(name => ({
+                from: path.join(pdfDir, 'legacy/build', name + '.min.mjs'),
+                to: pdfPath + '/' + name + '.js', info: {minimized: true},
+            })),
+            {from: path.join(pdfDir, 'LICENSE'), to: pdfPath + '/LICENSE.txt'},
+            ...['cmaps','standard_fonts','wasm'].map(name => ({
+                from: path.join(pdfDir, name), to: pdfPath + '/' + name,
+                info: {minimized: true},
+            })),
+        ]}),
         new DefinePlugin({
+            __INPX_PDF_PATH__: JSON.stringify(pdfPath),
             __INPX_WEB_VERSION__: JSON.stringify(pckg.version),
             __VUE_OPTIONS_API__: true,
             __VUE_PROD_DEVTOOLS__: false,

@@ -21,6 +21,7 @@ use super::{State, remote::Unavailable};
 use crate::http::{Body, BodyError, body};
 use crate::request_access::Admission;
 use crate::standalone_access::{self, BLOCKED_PROFILE, PROXY_SCOPE, ReaderAuthError};
+use crate::standalone_download::scans;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const CHANNEL_CAPACITY: usize = 8;
@@ -40,6 +41,11 @@ pub(super) async fn serve(
     let uid = param("uid").unwrap_or_default();
     let lazy = param("images").as_deref() == Some("lazy");
     let image = param("image");
+    let scan = match scans::Query::parse(param) {
+        Ok(query) => query,
+        Err(()) => return json_error(StatusCode::BAD_REQUEST, "Некорректный запрос страницы"),
+    };
+    let scanning = scan.is_some();
     let gzip = crate::assets::accepts_gzip(request.headers());
     let headers = request.headers().clone();
     let check = state.clone();
@@ -55,19 +61,20 @@ pub(super) async fn serve(
         if uid.is_empty() || uid.encode_utf16().count() > 1024 {
             return Err(err(StatusCode::BAD_REQUEST, "bookUid is empty"));
         }
-        if restriction.is_active() {
+        let mut selected = None;
+        if scanning || restriction.is_active() {
             match crate::standalone_download::load_book(&state.index.catalogue, &uid) {
                 Ok(Some(book)) if !restriction.allows_book_genres(&book.genre) => {
                     return Err(err(StatusCode::FORBIDDEN, RESTRICTED_BOOK_ERROR));
                 }
-                Ok(_) => (),
+                Ok(book) => selected = book,
                 Err(error) => return Err(book_info_failure(error.as_ref())),
             }
         }
-        Ok(uid)
+        Ok((uid, selected))
     })
     .await;
-    let uid = match authorized {
+    let (uid, selected) = match authorized {
         Ok(Ok(uid)) => uid,
         Ok(Err((status, message))) => return json_error(status, &message),
         Err(_) => {
@@ -82,6 +89,24 @@ pub(super) async fn serve(
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy");
     };
     let state = state.clone();
+    if let Some(query) = scan {
+        let Some(book) = selected else {
+            return json_error(StatusCode::NOT_FOUND, "Книга не найдена");
+        };
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            state.downloads.scan(&book, &state.index.sources(), query)
+        })
+        .await;
+        return match result {
+            Ok(Ok(reply)) => reply.respond(request.into_parts().0.headers).await,
+            Ok(Err((status, message))) => json_error(status, message),
+            Err(_) => json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Не удалось подготовить страницу",
+            ),
+        };
+    }
     if let Some(image) = image {
         let version = param("version").unwrap_or_default();
         let Ok(slot) = image.parse::<usize>() else {

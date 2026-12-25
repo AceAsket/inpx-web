@@ -110,11 +110,17 @@ async function testReaderHttpRequestsAbortOnNavigationAndLogout() {
     assert.equal(signals[0].aborted, true);
     assert.equal(value.readerBookRequests.size, 0);
 
+    const closed = value.readerDocumentController();
+    closed.abort();
+    assert.equal(value.readerBookRequests.size, 0);
+    const pages = value.readerDocumentController();
     const signingOut = assert.rejects(value.getReaderBook('book'), /выход из профиля/);
     await Promise.resolve();
     await value.signOutProfile();
     await signingOut;
     assert.equal(signals[1].aborted, true);
+    assert.equal(pages.signal.aborted, true);
+    assert.equal(value.readerDocumentController().signal.aborted, true);
     assert.equal(value.readerBookRequests.size, 0);
     assert.deepEqual(calls.map(call => call.action), ['logout-user-profile']);
 }

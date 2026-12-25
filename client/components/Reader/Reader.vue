@@ -1,5 +1,9 @@
 ﻿<template>
+    <scan-reader v-if="scanDocument && readerActive" :key="scanDocument.key"
+        :book="scanDocument.book" :uid="scanDocument.uid" :api="$root.api"
+        :user-id="scanDocument.userId" :initial-state="scanDocument.state" @back="goBack" />
     <div
+        v-else
         ref="page"
         class="reader-page"
         :class="[readerThemeClass, readerBackgroundClass, {'reader-page--immersive': readerChromeHidden}]"
@@ -1866,6 +1870,7 @@
 
 <script>
 import vueComponent from '../vueComponent.js';
+import {defineAsyncComponent} from 'vue';
 import Fb2Parser from '../../../server/core/fb2/Fb2Parser';
 import readerContent from '../../../server/core/fb2/ReaderContent';
 import ReaderLazyImages from './readerLazyImages';
@@ -1936,6 +1941,7 @@ const readerDeviceScopedPreferenceKeys = new Set([
 const componentOptions = {
     name: 'Reader',
     components: {
+        ScanReader: defineAsyncComponent(() => import('./scans/ScanReader.vue')),
         ReaderAudio,
         ReaderBrowserSpeech,
         ReaderSelectionToolbar,
@@ -1992,6 +1998,7 @@ class Reader {
     };
 
     readerActive = true;
+    scanDocument = null;
     loading = false;
     loadingMessage = '';
     bookPreparing = false;
@@ -2356,7 +2363,7 @@ class Reader {
             }, 500);
         };
         this.handleReaderKeydown = (event) => {
-            this.handleGlobalKeydown(event);
+            if (!this.scanDocument) this.handleGlobalKeydown(event);
         };
         this.handleReaderSelectionChange = () => {
             this.scheduleReaderSelectionToolbarUpdate();
@@ -8882,6 +8889,7 @@ class Reader {
 
     async loadReader() {
         if (!this.readerSourceKey) return;
+        this.scanDocument = null;
         this.documentSearchText?.stop();
         this._pagedHighlightBaseOffsetsCache = null;
         this._lazyImages?.disconnect();
@@ -9024,6 +9032,12 @@ class Reader {
                 // The FB2 tree is only needed to build the reader HTML. Keeping it
                 // in Vue state proxies every paragraph and retains both copies.
                 const info = bookResponse?.bookInfo || {};
+                if (this.config.scanReaderEnabled && /^(pdf|djvu?|zip)$/i.test(info.book?.ext)) {
+                    this.scanDocument = {key: this.readerSourceKey, uid: bookUid, userId: this.currentUserId,
+                        book: info.book, state: stateResponseRaw};
+                    this.loading = false;
+                    return;
+                }
                 if (!info.fb2)
                     throw new Error('Для этой книги недоступна подготовка текста для чтения.');
 
@@ -9111,7 +9125,7 @@ class Reader {
             if (loadJobId === this.readerLoadJobId)
                 this.error = e.message;
         } finally {
-            if (loadJobId === this.readerLoadJobId) {
+            if (loadJobId === this.readerLoadJobId && !this.scanDocument) {
                 this.loading = false;
                 this.bookPreparing = false;
                 this.pagesStreaming = false;
@@ -10674,7 +10688,7 @@ class Reader {
     }
 
     async persistProgress() {
-        if (!this.bookUid)
+        if (this.scanDocument || !this.bookUid)
             return;
         if (
             this.isPagedMode

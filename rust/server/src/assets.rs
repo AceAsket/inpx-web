@@ -558,6 +558,7 @@ fn content_type(name: &str) -> Option<(&'static str, bool)> {
         "woff2" => ("font/woff2", false),
         "ttf" => ("font/ttf", false),
         "wasm" => ("application/wasm", false),
+        "bcmap" | "pfb" => ("application/octet-stream", false),
         _ => return None,
     })
 }

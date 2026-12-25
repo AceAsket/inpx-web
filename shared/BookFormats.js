@@ -21,6 +21,7 @@ function available(ext, config = {}) {
 function canRead(ext, config = {}) {
     if (!config.onlineReaderEnabled) return false;
     const source = String(ext || '').trim().toLowerCase();
+    if (config.scanReaderEnabled && ['pdf','djvu','djv','zip'].includes(source)) return true;
     if (source !== 'epub') return source === 'fb2';
     // Older servers prepare EPUB through the configured FB2 download converter.
     return config.epubReaderEnabled ?? available(source, config).includes('fb2');

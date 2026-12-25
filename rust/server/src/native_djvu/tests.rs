@@ -65,9 +65,14 @@ fn shared_dictionary_ids_are_bytes() {
     let path = dir.path().join("scan.djvu");
     for data in [legacy_name(&bytes), bytes] {
         std::fs::write(&path, data).unwrap();
-        let doc = first::open(&path, &ParseOptions::default()).unwrap();
+        let (doc, _) = first::open(&path, &ParseOptions::default(), 0).unwrap();
         let actual = doc.page(0).unwrap().decode_mask().unwrap().unwrap();
         assert_eq!(actual.data, expected.data);
+        let (second, index) = first::open(&path, &ParseOptions::default(), 1).unwrap();
+        let page = second.page(index).unwrap();
+        assert_eq!((page.width(), page.height()), (10, 10));
+        assert!(page.decode_mask().unwrap().is_some());
+        assert!(first::open(&path, &ParseOptions::default(), 2).is_err());
     }
 }
 
@@ -79,7 +84,7 @@ fn different_non_utf8_ids_do_not_match() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("scan.djvu");
     std::fs::write(&path, bytes).unwrap();
-    let doc = first::open(&path, &ParseOptions::default()).unwrap();
+    let (doc, _) = first::open(&path, &ParseOptions::default(), 0).unwrap();
     assert!(doc.page(0).unwrap().decode_mask().is_err());
 }
 
@@ -91,7 +96,12 @@ fn only_first_page_counts_towards_pixel_limit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("scan.djvu");
     std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        first::metadata(&path, &ParseOptions::default()).unwrap()["pages"],
+        2
+    );
     worker(&path, &dir.path().join("cover.ppm"), CoverSize::Thumbnail).unwrap();
+    assert!(render(&path, &dir.path().join("large.ppm"), 2, (1024, 1024)).is_err());
     bytes[24] &= 0x7f;
     std::fs::write(&path, bytes).unwrap();
     assert!(

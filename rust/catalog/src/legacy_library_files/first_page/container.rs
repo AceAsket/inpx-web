@@ -11,8 +11,13 @@ pub(super) enum Content {
 }
 
 // One inner ZIP only. Never materialize entry paths from the archive.
-pub(super) fn open(dir: &Path, pdf_enabled: bool) -> Result<Option<Content>> {
-    let source = BufReader::new(File::open(dir.join("book.zip"))?);
+pub(super) fn open(
+    input: &Path,
+    dir: &Path,
+    pdf_enabled: bool,
+    prefer_cover: bool,
+) -> Result<Option<Content>> {
+    let source = BufReader::new(File::open(input)?);
     let Ok(mut zip) = Directory::open(source, false) else {
         return Ok(None);
     };
@@ -26,7 +31,7 @@ pub(super) fn open(dir: &Path, pdf_enabled: bool) -> Result<Option<Content>> {
             match ext.to_ascii_lowercase().as_str() {
                 "pdf" if scan.is_none() => scan = Some((name.to_owned(), "book.pdf")),
                 "djvu" | "djv" if scan.is_none() => scan = Some((name.to_owned(), "book.djvu")),
-                "fbd" => descriptions.push(name.to_owned()),
+                "fbd" if prefer_cover => descriptions.push(name.to_owned()),
                 _ => {}
             }
         }
