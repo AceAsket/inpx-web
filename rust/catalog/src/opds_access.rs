@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use base64::{
     Engine, alphabet,
@@ -82,6 +82,7 @@ pub enum Resource {
     Download,
 }
 
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub profile_file: &'a Path,
     pub shared: Option<&'a SharedPassword>,
@@ -119,13 +120,13 @@ pub enum Decision {
     Unavailable,
 }
 
-pub enum Prepared {
+pub enum Prepared<'a> {
     Done(Decision),
-    Verify(Box<PendingCredential>),
+    Verify(Box<PendingCredential<'a>>),
 }
 
-pub struct PendingCredential {
-    profile_file: PathBuf,
+pub struct PendingCredential<'a> {
+    request: Request<'a>,
     stamp: String,
     index: usize,
     login: String,
@@ -137,17 +138,10 @@ pub struct PendingCredential {
     fallback: Decision,
 }
 
-pub enum Verified {
-    Ready(Decision),
-    Upgrade(Box<PendingUpgrade>),
-}
-
-pub struct PendingUpgrade {
-    profile_file: PathBuf,
-    stamp: String,
-    index: usize,
-    grant: Grant,
-    patch: CredentialPatch,
+pub struct Verified<'a> {
+    pending: PendingCredential<'a>,
+    credential: Credential,
+    patch: Option<CredentialPatch>,
 }
 
 pub fn current_stamp(profile_file: &Path) -> Result<Option<String>> {
@@ -158,10 +152,7 @@ pub fn authorize(store: &mut Store, request: Request<'_>) -> Result<Decision> {
     for _ in 0..2 {
         let decision = match prepare_authorize(store, &request)? {
             Prepared::Done(decision) => decision,
-            Prepared::Verify(pending) => match verify_prepared(*pending)? {
-                Verified::Ready(decision) => decision,
-                Verified::Upgrade(upgrade) => commit_upgrade(store, *upgrade)?,
-            },
+            Prepared::Verify(pending) => finish_verified(store, verify_prepared(*pending)?)?,
         };
         if !matches!(decision, Decision::Unavailable) {
             return Ok(decision);
@@ -170,7 +161,7 @@ pub fn authorize(store: &mut Store, request: Request<'_>) -> Result<Decision> {
     Ok(Decision::Unavailable)
 }
 
-pub fn prepare_authorize(store: &mut Store, request: &Request<'_>) -> Result<Prepared> {
+pub fn prepare_authorize<'a>(store: &mut Store, request: &Request<'a>) -> Result<Prepared<'a>> {
     let (profiles, stamp) = match store.snapshot(request.profile_file)? {
         Snapshot::Ready(profiles, stamp) => (profiles, stamp),
         Snapshot::Legacy | Snapshot::Changed => return Ok(Prepared::Done(Decision::Unavailable)),
@@ -258,7 +249,7 @@ pub fn prepare_authorize(store: &mut Store, request: &Request<'_>) -> Result<Pre
             && !(needs_app_password && account.profile_totp.is_none());
         if can_verify {
             return Ok(Prepared::Verify(Box::new(PendingCredential {
-                profile_file: request.profile_file.to_path_buf(),
+                request: *request,
                 stamp,
                 index: *index,
                 login: account.login.clone(),
@@ -281,7 +272,7 @@ pub fn prepare_authorize(store: &mut Store, request: &Request<'_>) -> Result<Pre
     finish_immediate(request.profile_file, &stamp, decision).map(Prepared::Done)
 }
 
-pub fn verify_prepared(pending: PendingCredential) -> Result<Verified> {
+pub fn verify_prepared(pending: PendingCredential<'_>) -> Result<Verified<'_>> {
     let credential = if opds_password::verify(
         &pending.opds_app_password_hash,
         pending.credentials.password(),
@@ -298,52 +289,67 @@ pub fn verify_prepared(pending: PendingCredential) -> Result<Verified> {
     } else {
         Credential::Invalid
     };
-    match credential {
-        Credential::Password | Credential::AppPassword => {
-            let grant = Grant {
-                scope: Some(pending.account_scope),
-                authenticated: true,
-                profile_stamp: pending.stamp.clone(),
-            };
-            if credential == Credential::Password && pending.password_hash.len() == 64 {
-                let patch = CredentialPatch {
-                    password_hash: Some(profile_password::hash(pending.credentials.password())?),
-                    ..CredentialPatch::default()
-                };
-                return Ok(Verified::Upgrade(Box::new(PendingUpgrade {
-                    profile_file: pending.profile_file,
-                    stamp: pending.stamp,
-                    index: pending.index,
-                    grant,
-                    patch,
-                })));
-            }
-            Ok(Verified::Ready(finish_immediate(
-                &pending.profile_file,
-                &pending.stamp,
-                Decision::Allow(grant),
-            )?))
-        }
-        Credential::Invalid => Ok(Verified::Ready(finish_immediate(
-            &pending.profile_file,
-            &pending.stamp,
-            pending.fallback,
-        )?)),
-    }
+    let patch = if credential == Credential::Password && pending.password_hash.len() == 64 {
+        Some(CredentialPatch {
+            password_hash: Some(profile_password::hash(pending.credentials.password())?),
+            ..CredentialPatch::default()
+        })
+    } else {
+        None
+    };
+    Ok(Verified {
+        pending,
+        credential,
+        patch,
+    })
 }
 
-pub fn commit_upgrade(store: &mut Store, mut upgrade: PendingUpgrade) -> Result<Decision> {
+pub fn finish_verified(store: &mut Store, verified: Verified<'_>) -> Result<Decision> {
+    let Verified {
+        mut pending,
+        credential,
+        patch,
+    } = verified;
+    let file = pending.request.profile_file;
+    // Progress writes can replace the file during password verification. Resolve
+    // the same request again, including scope, account position and access policy.
+    if current_stamp(file)?.as_deref() != Some(&pending.stamp) {
+        let current = match prepare_authorize(store, &pending.request)? {
+            Prepared::Done(decision) => return Ok(decision),
+            Prepared::Verify(current) => current,
+        };
+        if current.account_scope.id != pending.account_scope.id
+            || current.login != pending.login
+            || current.password_hash != pending.password_hash
+            || current.opds_app_password_hash != pending.opds_app_password_hash
+            || current.needs_app_password != pending.needs_app_password
+        {
+            return Ok(Decision::Unavailable);
+        }
+        pending = *current;
+    }
+    if credential == Credential::Invalid {
+        return finish_immediate(file, &pending.stamp, pending.fallback);
+    }
+    let mut grant = Grant {
+        scope: Some(pending.account_scope),
+        authenticated: true,
+        profile_stamp: pending.stamp.clone(),
+    };
+    let Some(patch) = patch else {
+        return finish_immediate(file, &pending.stamp, Decision::Allow(grant));
+    };
     match store.finish_login(
-        &upgrade.profile_file,
+        file,
         Position {
-            stamp: upgrade.stamp,
-            index: upgrade.index,
+            stamp: pending.stamp,
+            index: pending.index,
         },
-        Some(&upgrade.patch),
+        Some(&patch),
     ) {
         Ok(stamp) => {
-            upgrade.grant.profile_stamp = stamp;
-            Ok(Decision::Allow(upgrade.grant))
+            grant.profile_stamp = stamp;
+            Ok(Decision::Allow(grant))
         }
         Err(error) if error.to_string() == crate::profile_store::CHANGED => {
             Ok(Decision::Unavailable)
@@ -409,4 +415,62 @@ enum Credential {
     Password,
     AppPassword,
     Invalid,
+}
+
+#[test]
+fn opds_verification_rechecks_profile_after_a_concurrent_write() -> Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("reading-lists.json");
+    let issued = opds_password::issue()?;
+    let basic = format!(
+        "Basic {}",
+        BASIC.encode([b"alice:".as_slice(), &issued.password.0].concat())
+    );
+    let request = Request {
+        profile_file: &path,
+        shared: None,
+        require_profile: false,
+        opds_enabled: true,
+        resource: Resource::Catalogue,
+        scope: "alice",
+        authorization: Some(basic.as_bytes()),
+    };
+    let original = json!({"version":5, "users":[
+        {"id":"admin","login":"admin","isAdmin":true,"passwordHash":"admin-hash","opdsEnabled":false,"opdsAuthEnabled":false},
+        {"id":"reader","login":"alice","passwordHash":"test-hash","opdsEnabled":true,
+         "opdsAuthEnabled":true,"opdsAppPasswordHash":issued.hash}
+    ]});
+    let mut store = Store::default();
+    let mut during_auth = |change: serde_json::Value| -> Result<Decision> {
+        std::fs::write(&path, original.to_string())?;
+        let Prepared::Verify(pending) = prepare_authorize(&mut store, &request)? else {
+            panic!("expected OPDS credentials");
+        };
+        let verified = verify_prepared(*pending)?;
+        let mut current = original.clone();
+        let user = &mut current["users"][1];
+        user["readerProgress"] = json!({"book":{"percent":0.5}});
+        user.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        std::fs::write(&path, current.to_string())?;
+        finish_verified(&mut store, verified)
+    };
+    let Decision::Allow(grant) = during_auth(json!({"defaultOpdsFormat":"epub"}))? else {
+        panic!("a progress update must not invalidate the same credentials");
+    };
+    assert_eq!(Some(grant.profile_stamp), current_stamp(&path)?);
+    assert_eq!(grant.scope.unwrap().preferred_format, "epub");
+    for edit in [
+        json!({"blocked":true}),
+        json!({"opdsEnabled":false}),
+        json!({"opdsAppPasswordHash":""}),
+        json!({"passwordHash":"changed"}),
+        json!({"id":"different"}),
+        json!({"otpRequired":true}),
+    ] {
+        assert!(!matches!(during_auth(edit)?, Decision::Allow(_)));
+    }
+    Ok(())
 }

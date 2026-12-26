@@ -170,6 +170,9 @@ impl Ebook {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let site = &state.ebook;
+            let Ok(reader) = state.access.browser_reader() else {
+                return site.early(Failure::busy(), head);
+            };
             let access = match state.access.browser(&browser.id, "", &admission) {
                 Ok(access) => access,
                 Err(Rejection::Blocked | Rejection::ProxyScope) => {
@@ -180,13 +183,8 @@ impl Ebook {
                 }
                 Err(_) => return site.early(Failure::busy(), head),
             };
-            let profile = match access
-                .owner
-                .as_deref()
-                .map(|owner| state.access.profile_settings(&access, owner))
-                .transpose()
-            {
-                Ok(profile) => profile.unwrap_or_default(),
+            let profile = match reader.settings(&access, access.owner.as_deref()) {
+                Ok(profile) => profile,
                 Err(error) => return site.early(error.into(), head),
             };
             let page = Page {

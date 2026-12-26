@@ -30,8 +30,8 @@ use super::{NAME, State, VERSION};
 use crate::http::{Body, error};
 use crate::request_access::{Admission, BrowserConnection};
 use crate::standalone_access::{
-    BLOCKED_PROFILE, BrowserAccess, BrowserLogin, BrowserProfileRequest, PROXY_SCOPE, Rejection,
-    profile_scope,
+    BLOCKED_PROFILE, BrowserAccess, BrowserLogin, BrowserProfileRequest, BrowserReader,
+    PROXY_SCOPE, Rejection, profile_scope,
 };
 use crate::standalone_library::Admission as LibraryAdmission;
 use inpx_catalog::genre_filter::{GenreFilter, GenreFilterMode, RESTRICTED_BOOK_ERROR};
@@ -304,11 +304,13 @@ impl Socket {
         let _timing = state.diagnostics.request(&action);
         // A progress write may replace reading-lists.json while we wait for the reader.
         // Resolve the session, genre restrictions and snapshot against the same revision.
-        let catalogue_reader = match action.as_str() {
-            "catalog-entity" | "catalog-random-book" => match state.access.catalogue_reader() {
-                Ok(reader) => Some(reader),
-                Err(error) => return fault(&error.to_string()),
-            },
+        let browser_reader = match action.as_str() {
+            "get-config" | "catalog-entity" | "catalog-random-book" => {
+                match state.access.browser_reader() {
+                    Ok(reader) => Some(reader),
+                    Err(error) => return fault(&error.to_string()),
+                }
+            }
             _ => None,
         };
         let access =
@@ -461,9 +463,17 @@ impl Socket {
             .map(|profile| profile.genre_filter.clone())
             .unwrap_or_default();
         let response = match action.as_str() {
-            _ if let Some(reader) = catalogue_reader => {
+            "get-config" if let Some(reader) = browser_reader => self.config(
+                state,
+                &access,
+                reader,
+                requested,
+                connection_access,
+                &request,
+            ),
+            _ if let Some(reader) = browser_reader => {
                 let read = || {
-                    let reading = reader.snapshot(&access, permitted_scope)?;
+                    let reading = reader.catalogue_reading(&access, permitted_scope)?;
                     let catalogue = state.index.catalogue.read().expect("open catalogue");
                     let catalogue = catalogue
                         .as_ref()
@@ -478,28 +488,6 @@ impl Socket {
                 read().unwrap_or_else(|failure| fault(&failure.to_string()))
             }
             "test" => json!({"message":format!("{NAME} project is awesome")}),
-            "get-config" => {
-                let config = self.config(state, &access, requested, connection_access, &request);
-                // Another device can publish a profile between authorization and reading
-                // its details. Refresh the whole authorization snapshot before retrying.
-                if config["profileAuthorized"] == true
-                    && config["currentUserProfile"]["uiPreferences"].is_null()
-                    && state.access.profile_changed(&access)
-                {
-                    match state
-                        .access
-                        .browser(browser, profile_request.token, admission)
-                    {
-                        Ok(fresh) => {
-                            self.config(state, &fresh, requested, connection_access, &request)
-                        }
-                        Err(Rejection::Blocked) => fault(BLOCKED_PROFILE),
-                        Err(_) => fault("need_profile_login"),
-                    }
-                } else {
-                    config
-                }
-            }
             "get-app-connection" => super::app_connection::options(state, connection_access),
             "get-worker-state" => worker_state(state, &access, text(&request, "workerId")),
             "get-user-profiles" => profiles(&access, requested),
@@ -1356,6 +1344,7 @@ impl Socket {
         &self,
         state: &State,
         access: &BrowserAccess,
+        reader: BrowserReader<'_>,
         requested: &str,
         connection_access: &BrowserConnection,
         request: &Value,
@@ -1392,6 +1381,11 @@ impl Socket {
                 && (access.owner.as_deref() == Some(profile.id.as_str())
                     || !access.required && !profile.requires_login && !profile.otp_required)
         });
+        let owner = selected.filter(|_| authorized).map(|p| p.id.as_str());
+        let details = match reader.settings(access, owner) {
+            Ok(details) => details,
+            Err(error) => return fault(&error.to_string()),
+        };
         let policy = state.request_access.current();
         let admission = &connection_access.admission;
         let binding = state.access.profile_binding(admission);
@@ -1449,9 +1443,7 @@ impl Socket {
             "userProfiles":if bare { Vec::new() } else { profile_rows(access) },
         }).as_object().expect("browser profile config").clone());
         if let Some(profile) = selected.filter(|_| authorized) {
-            if let Ok(details) = state.access.profile_settings(access, &profile.id)
-                && let Some(details) = details.as_object()
-            {
+            if let Some(details) = details.as_object() {
                 let current = config
                     .get_mut("currentUserProfile")
                     .and_then(Value::as_object_mut)

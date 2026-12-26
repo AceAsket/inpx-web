@@ -5,22 +5,11 @@ use inpx_catalog::reader_state::{INVALID_CREDENTIALS, ProfileChange, ProfileSess
 use serde_json::{Value, json};
 
 use super::{
-    Access, BLOCKED_PROFILE, BrowserAccess, BrowserProfileRequest, Identity, PROXY_SCOPE,
-    bound_profile, now_ms, profile_scope,
+    Access, BLOCKED_PROFILE, BrowserProfileRequest, Identity, PROXY_SCOPE, bound_profile, now_ms,
+    profile_scope,
 };
 
 impl Access {
-    pub(crate) fn profile_settings(
-        &self,
-        access: &BrowserAccess,
-        owner: &str,
-    ) -> inpx_catalog::Result<Value> {
-        self.reader
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?
-            .profile_settings(owner, &access.stamp)
-    }
-
     pub(crate) fn profile_command(
         &self,
         query: BrowserProfileRequest<'_>,
@@ -41,6 +30,11 @@ impl Access {
                 _ => (),
             }
         }
+        // Check the session and profile after waiting for queued progress writes.
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| "Хранилище профилей недоступно")?;
         let browser = self
             .sessions
             .load(query.browser, query.token)
@@ -112,11 +106,7 @@ impl Access {
             return Err("need_profile_login".into());
         };
         if action == "profile-totp" && operation == "status" {
-            return self
-                .reader
-                .lock()
-                .map_err(|_| "Хранилище профилей недоступно")?
-                .profile_totp_status(&owner, &profiles.stamp);
+            return reader.profile_totp_status(&owner, &profiles.stamp);
         }
         let rate_limited = matches!(
             action,
@@ -141,12 +131,8 @@ impl Access {
                 );
             }
         }
-        let stamp = &profiles.stamp;
         let result = {
-            let reader = self
-                .reader
-                .lock()
-                .map_err(|_| "Хранилище профилей недоступно")?;
+            let stamp = &profiles.stamp;
             match action {
                 "profile-totp-enrollment" => {
                     let mut profile_security = self
@@ -229,6 +215,7 @@ impl Access {
                 .map_err(|_| "Хранилище профилей недоступно")?
                 .clear_required();
         }
+        // Keep subsequent profile edits from racing credential refresh or revocation.
         match sessions {
             ProfileSessionsChange::None => (),
             ProfileSessionsChange::Revoke(user) => {
@@ -286,6 +273,7 @@ impl Access {
                 reply["profileAccessToken"] = token.into();
             }
         }
+        drop(reader);
         Ok(reply)
     }
 

@@ -1441,32 +1441,15 @@ impl State {
             let detail_cancelled = cancelled.clone();
             let prepared = tokio::task::spawn_blocking(move || {
                 let _permit = request_permit;
-                let grant = match state.access.check_with_opds(
+                let opds = opds_policy.route.as_ref().expect("OPDS enabled");
+                let (grant, reading) = match state.access.opds_catalogue(
                     &request,
                     &admission,
-                    Resource::Catalogue,
                     &opds_policy,
+                    opds.published_reading(request.uri().path()),
                 ) {
-                    Ok(grant) => grant,
+                    Ok(result) => result,
                     Err(rejected) => return Break(rejected.response()),
-                };
-                if state.access.library.protected()
-                    && !grant.authenticated
-                    && !state
-                        .access
-                        .http_library_allowed(request.headers(), admission.cookie_port)
-                {
-                    return Break(Rejection::Unauthorized.response());
-                }
-                let opds = opds_policy.route.as_ref().expect("OPDS enabled");
-                let reading = if let Some(required) = opds.published_reading(request.uri().path()) {
-                    match state.access.published_reading(&grant) {
-                        Ok(reading) => Some(reading),
-                        Err(rejected) if required => return Break(rejected.response()),
-                        Err(_) => None,
-                    }
-                } else {
-                    None
                 };
                 let default_restriction = if grant.scope.is_none() {
                     state.access.profile_genre_filter("default")

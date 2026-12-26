@@ -1294,7 +1294,8 @@ async function verifyCatalogue(binary, root) {
     try {
         await assertCatalogue(server.url,opds.root);
         const guest = await wsClient(server.url,await browserCookie(server.url));
-        const admin = await wsClient(server.url,await browserCookie(server.url));
+        const adminCookie = await browserCookie(server.url);
+        const admin = await wsClient(server.url,adminCookie);
         try {
             const titles = query=>guest.request({action:'search',from:'title',query});
             const portion = {title:'Маршрут',del:'0',offset:40,limit:40};
@@ -1386,6 +1387,7 @@ async function verifyCatalogue(binary, root) {
             assert.equal(allRead.read,105);
             assert.equal(allRead.next,null);
             assert.equal((await admin.request({...markAll,read:false})).success,true);
+            await verifyConcurrentProfileReads(server.url,adminCookie,admin,markAll);
         } finally { guest.close(); admin.close(); }
     } finally { await server.stop(); }
     console.log('ok standalone OPDS and author/series pages, scope, pagination, progress and guest isolation');
@@ -1432,6 +1434,63 @@ async function verifyCatalogue(binary, root) {
         assert.equal((await fetch(disabled.url+opds.root)).status,404);
         assert.equal((await fetch(disabled.url+opds.root+'/v2')).status,404);
     } finally { await disabled.stop(); }
+}
+
+async function verifyConcurrentProfileReads(url,cookie,admin,markAll) {
+    const tab = await wsClient(url,cookie);
+    const {userId,profileAccessToken,csrfToken} = markAll;
+    const send = async (action,fields={})=>{
+        const result = await tab.request({action,userId,profileAccessToken,csrfToken,...fields});
+        assert(!result.error,action+': '+result.error);
+        return result;
+    };
+    const mark = async read=>{
+        const result = await admin.request({...markAll,read});
+        assert(result.success,result.error);
+    };
+    const get = async (path,personal=false)=>{
+        const r = await fetch(url+path,{headers:personal?{cookie}:{},redirect:'error'});
+        assert.equal(r.status,200,path);
+        return r;
+    };
+    try {
+        const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+        const {preferences} = await send('update-reader-preferences',{preferences:{backgroundImage:image}});
+        const {user} = await send('create-user-profile',{profile:{
+            name:'Concurrent OPDS',login:'concurrent',opdsEnabled:true,opdsAuthEnabled:false,
+        }});
+        const feed = '/catalogue/v2/';
+        const scope = '?user='+encodeURIComponent(user.id);
+        for (const read of [true,false]) {
+            const [,config,totp,background,ebook,menu,lists,profiles] = await Promise.all([
+                mark(read),send('get-config'),send('profile-totp',{operation:'status'}),
+                get(preferences.backgroundImage,true).then(bytes),
+                get('/reader/ebook/',true).then(r=>r.text()),
+                get(feed+'root'+scope).then(r=>r.json()),
+                get(feed+'reading-lists'+scope).then(r=>r.json()),
+                get(feed+'reading-profiles').then(r=>r.json()),
+            ]);
+            assert(config.profileAuthorized && config.currentUserProfile.uiPreferences);
+            assert.equal(config.currentUserProfile.readerPreferences.backgroundImage,preferences.backgroundImage);
+            assert.equal(totp.otpEnabled,false);
+            assert.equal(background.toString('base64'),image.split(',')[1]);
+            assert(ebook.length>0);
+            assert(menu.navigation.some(link=>link.href.includes('/reading-lists')));
+            assert(lists.navigation && profiles.navigation);
+        }
+        const [,updated] = await Promise.all([mark(true),send('update-user-profile',{
+            targetUserId:user.id,profile:{name:'Updated OPDS'},
+        })]);
+        assert.equal(updated.user.name,'Updated OPDS');
+        const [,backup] = await Promise.all([mark(false),send('create-admin-backup'),mark(true),mark(false)]);
+        assert(backup.link);
+        const [,sync] = await Promise.all([mark(true),send('kosync-settings',{
+            operation:'set-password',password:'kosync-fixture-password',
+        })]);
+        assert.equal(sync.enabled,true);
+        await mark(false);
+    } finally {tab.close();}
+    console.log('ok concurrent progress writes, settings, reader backgrounds, ebook, OPDS, backups and KOSync');
 }
 
 async function verifySharedOpdsShelves(binary, args, data, root) {
