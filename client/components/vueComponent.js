@@ -12,7 +12,7 @@ export default function(componentClass) {
         if (['_options', '_props'].includes(prop)) {//meta props
             if (prop === '_options') {
                 const options = obj[prop];
-                for (const optName of ['name', 'components', 'watch', 'emits']) {
+                for (const optName of ['name', 'components', 'watch', 'emits', 'beforeRouteLeave', 'beforeRouteUpdate']) {
                     if (options[optName]) {
                         comp[optName] = options[optName];
                     }

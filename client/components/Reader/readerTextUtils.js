@@ -273,19 +273,36 @@ export function getReaderTextSnippetFromPosition(root = null, node = null, offse
         },
     );
 
-    let found = false;
-    let current = walker.nextNode();
-    while (current && text.length < 260) {
-        if (current === node) {
-            found = true;
-        } else if (found) {
-            text += ` ${String(current.nodeValue || '')}`;
-        }
-        current = walker.nextNode();
-    }
+    // A scroll event near the end of a book must not walk through every preceding chapter.
+    walker.currentNode = node;
+    while (text.length < 260 && walker.nextNode())
+        text += ` ${walker.currentNode.nodeValue || ''}`;
 
     const normalized = normalizeReaderSearchText(text);
     return normalized.length >= 12 ? normalized.slice(0, 180) : '';
+}
+
+export function scrollLineHeight(root) {
+    const style = getComputedStyle(root);
+    return parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+}
+
+export function visibleScrollSnippet(scroller, root) {
+    if (!root) return '';
+    const top = scroller.getBoundingClientRect().top;
+    const bounds = root.getBoundingClientRect();
+    const line = scrollLineHeight(root);
+    if (bounds.top > top + line || bounds.bottom < top) return '';
+    const position = getReaderTextPositionFromPoint(bounds.left + 2, top + line / 2);
+    if (!position || position.node.nodeType !== Node.TEXT_NODE || !root.contains(position.node))
+        return '';
+    // Hit testing over an illustration or a paragraph gap can return distant text.
+    const range = document.createRange();
+    range.setStart(position.node, position.offset);
+    range.collapse(true);
+    const rect = range.getBoundingClientRect();
+    if (!rect.height || rect.bottom <= top || rect.top > top + line) return '';
+    return getReaderTextSnippetFromPosition(root, position.node, position.offset);
 }
 
 export function findTopLeftReaderContentNode(root = null) {
@@ -509,7 +526,7 @@ export function findReaderTextPositionBySnippet(root = null, textSnippet = '') {
     return null;
 }
 
-export function findReaderTextPositionByDocumentSnippet(root = null, textSnippet = '') {
+export function findReaderTextPositionByDocumentSnippet(root = null, textSnippet = '', uniqueOnly = false) {
     if (!root || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function')
         return null;
 
@@ -530,7 +547,7 @@ export function findReaderTextPositionByDocumentSnippet(root = null, textSnippet
         return null;
 
     const targetIndex = fullText.indexOf(needle);
-    if (targetIndex < 0)
+    if (targetIndex < 0 || (uniqueOnly && fullText.indexOf(needle, targetIndex + 1) !== -1))
         return null;
 
     const walker = document.createTreeWalker(

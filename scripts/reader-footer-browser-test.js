@@ -9,6 +9,7 @@ const {pipeline} = require('stream/promises');
 const {ZipFile} = require('yazl');
 const {chromium} = require(process.env.INPX_PLAYWRIGHT_MODULE || 'playwright');
 const {createFixture, unusedPort} = require('./binary-smoke-test');
+const readerPassword = 'local-smoke-fixture';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const textHash = text => createHash('sha256').update(text.replace(/\s+/g, ' ').trim()).digest('hex');
 
@@ -77,12 +78,18 @@ function readRenderedPage(page) {
     });
 }
 
-async function stubReaderState(page, preferences, progress = {}) {
+async function stubReaderState(page, preferences, progress = {}, onSave) {
     await page.routeWebSocket('**/ws', socket => {
         const server = socket.connectToServer();
         server.onMessage(message => socket.send(message));
         socket.onMessage(message => {
             const request = JSON.parse(message);
+            if (onSave && request.action === 'update-reader-progress') {
+                onSave(request.progress, request.bookUid);
+                socket.send(JSON.stringify({requestId: request.requestId, _rok: 1}));
+                socket.send(JSON.stringify({requestId: request.requestId, progress: request.progress}));
+                return;
+            }
             if (request.action !== 'get-reader-state') return server.send(message);
             socket.send(JSON.stringify({requestId: request.requestId, _rok: 1}));
             socket.send(JSON.stringify({requestId: request.requestId, preferences, progress, bookmarks: []}));
@@ -370,6 +377,74 @@ async function checkOpeningWithWideningViewport(browser, url) {
     } finally {await context.close();}
 }
 
+async function checkScrollResume(browser, url) {
+    const prefs = {readMode:'scroll', lineHeight:1.45, showStatusBar:false, contentWidthMode:'viewport'};
+    const open = async (width, progress, onSave) => {
+        const page = await browser.newPage({viewport:{width,height:800},serviceWorkers:'block'});
+        await stubReaderState(page, prefs, progress, onSave);
+        if (onSave) {
+            await page.goto(new URL('/#/profile', url).href);
+            await page.getByRole('region', {name:'Текущий профиль'}).getByRole('button', {name:'Войти', exact:true}).click();
+            await page.getByRole('textbox', {name:'Логин', exact:true}).fill('admin');
+            await page.getByRole('textbox', {name:'Пароль', exact:true}).fill(readerPassword);
+            await page.getByRole('button', {name:'OK', exact:true}).click();
+            await page.locator('.profile-bottom .profile-logout').waitFor();
+        }
+        await page.goto(url);
+        await page.locator('.reader-scroll .reader-paragraph').first().waitFor({state:'visible'});
+        await page.evaluate(() => document.fonts.ready.then(() => true));
+        await page.waitForFunction(() => !document.querySelector('.reader-reflow-indicator--strong'));
+        return page;
+    };
+    const location = page => page.locator('.reader-scroll').evaluate(el => {
+        const target = Array.from(el.querySelectorAll('.reader-paragraph')).find(p=>p.textContent.startsWith('Абзац 6.7.'));
+        const line = parseFloat(getComputedStyle(target).lineHeight);
+        return {top:el.scrollTop, height:el.clientHeight,
+            offset:target.getBoundingClientRect().top-el.getBoundingClientRect().top, line};
+    });
+    let saved;
+    const page = await open(1280, {}, (progress, uid)=>{
+        assert.equal(uid, new URLSearchParams(new URL(url).hash.split('?')[1]).get('bookUid'));
+        saved = progress;
+    });
+    let top;
+    try {
+        await page.keyboard.press('Escape');
+        await page.locator('.reader-page--immersive').waitFor();
+        assert.equal(await page.locator('.reader-status-bar:visible').count(),0);
+        const {height,line} = await location(page);
+        const step = Math.round(height - 2*line);
+        for (const [key,expected] of [['Space',step],['Shift+Space',0],['PageDown',step],['PageUp',0]]) {
+            await page.keyboard.press(key);
+            await page.waitForFunction(y=>Math.abs(document.querySelector('.reader-scroll').scrollTop-y)<=1,expected,{timeout:3000});
+        }
+        await page.keyboard.press('Escape');
+        await page.locator('.reader-page--immersive').waitFor({state:'detached'});
+        const pos = await location(page);
+        await page.locator('.reader-scroll').evaluate((el,y)=>new Promise(resolve=>{
+            el.scrollTop=y;
+            requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()));
+        }),pos.top+pos.offset);
+        top = (await location(page)).top;
+        // Navigate before the 800 ms save timer. The request must still identify this book.
+        await page.evaluate(()=>{location.hash='#/reader';});
+        await page.locator('.reader-scroll .reader-paragraph').first().waitFor({state:'detached'});
+        assert(saved?.sectionId && saved.percent > 0 && saved.textSnippet?.startsWith('Абзац 6.7.'), JSON.stringify(saved));
+    } finally { await page.close(); }
+
+    // Fresh contexts have no local progress. Only the server payload can restore the book.
+    const repeated = 'Читатель открывает книгу и возвращается к сохранённой странице.';
+    for (const [width,progress] of [[1280,{...saved,textSnippet:''}], [1280,{...saved,textSnippet:repeated}], [1280,saved], [920,saved]]) {
+        const reopened = await open(width, progress);
+        try {
+            const state = await location(reopened);
+            if (width === 1280) assert(Math.abs(state.top-top)<=2, JSON.stringify({top,state}));
+            else assert(Math.abs(state.offset)<=state.line, JSON.stringify(state));
+        } finally { await reopened.close(); }
+    }
+    console.log('ok scroll keyboard overlap, save before leaving, chapter progress and text after reflow');
+}
+
 async function checkScrollOpening(browser, url) {
     const scenarios = [
         {widthMode: 'viewport', progress: {}},
@@ -434,7 +509,7 @@ async function checkScrollOpening(browser, url) {
         const port = await unusedPort(), base = `http://127.0.0.1:${port}`;
         child = spawn(process.execPath, [path.resolve('server'), `--data-dir=${data}`, `--config=${library}/config.json`, `--lib-dir=${library}`, `--port=${port}`, '--host=127.0.0.1'], {
             windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: {...process.env, INPX_LIBRARY_SOURCES: '', LIBRARY_SOURCES: '',
-                INPX_REQUIRE_AUTH: 'false', INPX_AUTH_MODE: 'local', INPX_ALLOW_ANONYMOUS_ACCESS: 'true',
+                INPX_REQUIRE_AUTH: 'false', INPX_AUTH_MODE: 'local', INPX_ALLOW_ANONYMOUS_ACCESS: 'true', INPX_ADMIN_PASSWORD:readerPassword,
                 INPX_TTS_ENABLED: 'false', INPX_TELEGRAM_BOT_ENABLED: 'false'},
         });
         for (const stream of [child.stdout, child.stderr]) stream.on('data', part => {output = (output + part).slice(-6000);});
@@ -451,6 +526,7 @@ async function checkScrollOpening(browser, url) {
         browser = await chromium.launch({headless: true, executablePath: process.env.INPX_CHROMIUM_PATH || undefined});
         await checkHighlightAnchors(browser);
         const illustratedUrl = `${base}/#/reader?bookUid=${encoded}&debugReader=1`;
+        await checkScrollResume(browser, illustratedUrl);
         await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 980, height: 740});
         await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 390, height: 620});
         await checkPagedIllustrations(browser, illustratedUrl, 'dark', {width: 980, height: 740});

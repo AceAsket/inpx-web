@@ -1924,6 +1924,13 @@ const readerDeviceScopedPreferenceKeys = new Set([
 
 const componentOptions = {
     name: 'Reader',
+    beforeRouteLeave() {
+        return this.saveBeforeLeavingBook();
+    },
+    beforeRouteUpdate(to, from) {
+        if (to.query.bookUid !== from.query.bookUid || to.params.bookUid !== from.params.bookUid)
+            return this.saveBeforeLeavingBook();
+    },
     components: {
         ScanReader: defineAsyncComponent(() => import('./scans/ScanReader.vue')),
         ReaderSelectionToolbar,
@@ -9153,6 +9160,30 @@ class Reader {
 
         if (this.isPagedMode && this.restoreSavedPagedLocation()) return;
 
+        // A section covers many screens. Keep its heading as a fallback for
+        // old bookmarks that have no position within the book.
+        if (!this.isPagedMode && this.progress.percent > 0) {
+            const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+            let top = maxScroll * this.progress.percent;
+            const root = this.$refs.readerHtml;
+            if (root && this.progress.textSnippet && this.progress.percent < 1) {
+                const position = readerTextUtils.findReaderTextPositionByDocumentSnippet(root, this.progress.textSnippet, true);
+                if (position) {
+                    const range = document.createRange();
+                    range.setStart(position.node, position.offset);
+                    range.setEnd(position.node, Math.min(position.offset + 1, position.node.length));
+                    const rect = range.getBoundingClientRect();
+                    const textTop = scroller.scrollTop + rect.top - scroller.getBoundingClientRect().top;
+                    // Keep the exact pixel position unless a layout change moved the line.
+                    if (rect.height && Math.abs(textTop - top) > readerTextUtils.scrollLineHeight(root))
+                        top = Math.max(0, textTop - 2);
+                }
+            }
+            scroller.scrollTop = top;
+            this.updateCurrentSectionFromScroll();
+            return;
+        }
+
         if (this.progress.sectionId) {
             const target = scroller.querySelector(`#${this.escapeCssId(this.progress.sectionId)}`);
             if (target) {
@@ -9169,8 +9200,7 @@ class Reader {
             const pageIndex = Math.round((this.totalPagedLogicalPages - 1) * (Number(this.progress.percent || 0) || 0));
             this.setCurrentPagedPage(pageIndex, false);
         } else {
-            const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-            scroller.scrollTop = maxScroll * (Number(this.progress.percent || 0) || 0);
+            scroller.scrollTop = 0;
             this.updateCurrentSectionFromScroll();
         }
     }
@@ -9294,7 +9324,7 @@ class Reader {
     }
 
     onScroll() {
-        if (this.loading || !this.$refs.scroller)
+        if (this.loading || this.restorePending || !this.readerActive || !this.$refs.scroller)
             return;
 
         if (this.isPagedMode)
@@ -9308,6 +9338,10 @@ class Reader {
         this.progress = Object.assign({}, this.progress, {
             percent,
             sectionId: this.currentSectionId || '',
+            pageIndex: 0,
+            textOffset: -1,
+            textSnippet: percent > 0 && percent < 1
+                ? readerTextUtils.visibleScrollSnippet(scroller, this.$refs.readerHtml) : '',
             updatedAt: new Date().toISOString(),
         });
         this.writeStoredReaderProgress();
@@ -9535,17 +9569,18 @@ class Reader {
             }
             return;
         }
-        if (key === ' ' || key === 'Spacebar') {
+        if (key === ' ' || key === 'Spacebar' || key === 'PageDown' || key === 'PageUp') {
             event.preventDefault();
-            this.goToRelativePage(event.shiftKey ? -1 : 1);
+            const back = key === 'PageUp' || (key !== 'PageDown' && event.shiftKey);
+            this.goToRelativePage(back ? -1 : 1);
             return;
         }
 
         if (!this.isPagedMode)
             return;
 
-        const nextKeys = ['ArrowRight', 'ArrowDown', 'PageDown'];
-        const prevKeys = ['ArrowLeft', 'ArrowUp', 'PageUp'];
+        const nextKeys = ['ArrowRight', 'ArrowDown'];
+        const prevKeys = ['ArrowLeft', 'ArrowUp'];
 
         if (nextKeys.includes(key)) {
             event.preventDefault();
@@ -10085,7 +10120,8 @@ class Reader {
             return;
         }
 
-        const pageHeight = Math.max(1, scroller.clientHeight);
+        const line = readerTextUtils.scrollLineHeight(this.$refs.readerHtml || scroller);
+        const pageHeight = Math.max(1, scroller.clientHeight / 2, scroller.clientHeight - 2 * line);
         const nextTop = Math.max(0, Math.min(
             scroller.scrollHeight - scroller.clientHeight,
             scroller.scrollTop + delta * pageHeight,
@@ -10767,8 +10803,11 @@ class Reader {
     }
 
     queuePersistProgress() {
+        const source = this.readerSourceKey;
         const previous = this.progressSavePromise || Promise.resolve();
-        const request = previous.catch(() => {}).then(() => this.persistProgress())
+        const request = previous.catch(() => {}).then(() => {
+            if (source === this.readerSourceKey) return this.persistProgress();
+        })
             .catch(() => {})
             .finally(() => {
                 if (this.progressSavePromise === request)
@@ -11249,6 +11288,20 @@ class Reader {
             return await this.promptReaderProfileLogin();
 
         return false;
+    }
+
+    async saveBeforeLeavingBook() {
+        if (!this.bookUid || this.scanDocument) return;
+        // Flush while the route still identifies this book. An offline socket
+        // must not hold up navigation until its full request timeout.
+        const pending = this.flushProgress();
+        if (!pending) return;
+        let timer;
+        try {
+            await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 1000); })]);
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     flushProgress() {
