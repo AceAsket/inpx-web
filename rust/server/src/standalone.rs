@@ -104,6 +104,7 @@ mod upload;
 
 const VERSION: &str = env!("INPX_RELEASE_VERSION");
 const NAME: &str = "inpx-web";
+const DESCRIPTION: &str = "Сервер электронной библиотеки с веб-читалкой и каталогом OPDS.";
 
 struct State {
     started: Instant,
@@ -253,6 +254,18 @@ pub(crate) fn startup_low_memory(parsed: &Args) -> bool {
         .is_ok_and(|policy| settings::low_memory(&config, policy.selected.id))
 }
 
+pub(crate) fn missing_index_message(directory: &Path) -> String {
+    format!(
+        "{NAME} v{VERSION}\n{DESCRIPTION}\n\n\
+         В папке «{}» нет файла .inpx.\n\
+         Поместите туда индекс и архивы книг или укажите папку библиотеки при запуске.\n\
+         Для папки Books с одним индексом выполните {NAME} --lib-dir=\"Books\"\n\
+         Если индексов несколько, выберите нужный файл командой {NAME} --lib-dir=\"Books\" --inpx=\"Books/library.inpx\"\n\
+         Для просмотра справки выполните {NAME} --help",
+        directory.display()
+    )
+}
+
 pub(crate) async fn run(args: Args) -> Result<()> {
     if args.version {
         println!("{NAME} v{VERSION}");
@@ -260,7 +273,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     }
     if args.help {
         println!(
-            "{NAME} v{VERSION}\nUsage: inpx-web [--host=<ip>] [--port=<port>] [--data-dir=<dir>] [--temp-dir=<dir>]\n\
+            "{NAME} v{VERSION}\n{DESCRIPTION}\nUsage: inpx-web [--host=<ip>] [--port=<port>] [--data-dir=<dir>] [--temp-dir=<dir>]\n\
             [--config=<file>] [--lib-dir=<dir>] [--inpx=<file>] [--library-sources=<sources>] [--web-bundle=<file>]\n\
             [--admin-login=<login>] [--admin-password=<password>] [--reset-admin-password] [--reset-admin-network] [--recreate]\n\
             [--log-level=<error|warn|info|debug>] [--portable]\n\

@@ -275,6 +275,17 @@ fn stable_id(value: &str, index: usize) -> String {
     format!("{fallback}-{}", hex(&digest[..4]))
 }
 
+#[derive(Debug)]
+pub struct MissingInpx(pub PathBuf);
+
+impl std::fmt::Display for MissingInpx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No .inpx files found here: {}", self.0.display())
+    }
+}
+
+impl std::error::Error for MissingInpx {}
+
 fn find_inpx(directory: &Path) -> Result<PathBuf> {
     let mut matches = Vec::new();
     for entry in ordered_entries(directory)? {
@@ -290,7 +301,7 @@ fn find_inpx(directory: &Path) -> Result<PathBuf> {
     }
     match matches.len() {
         1 => Ok(matches.pop().expect("one INPX file")),
-        0 => Err(format!("No .inpx files found here: {}", directory.display()).into()),
+        0 => Err(MissingInpx(directory.to_owned()).into()),
         _ => Err(format!(
             "Found more than one .inpx files: \n{}",
             matches

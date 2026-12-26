@@ -2,7 +2,7 @@ const assert = require('assert/strict');
 const fs = require('fs-extra');
 const path = require('path');
 const os = require('os');
-const {execFile, execFileSync, spawn} = require('child_process');
+const {execFile, execFileSync, spawn, spawnSync} = require('child_process');
 const {promisify} = require('node:util');
 const StreamZip = require('node-stream-zip');
 const {executableNames,rustProgramEntry,isWindows,experimentalTargets} = require('../build/release-archive');
@@ -101,6 +101,43 @@ async function extractArchive(archive, directory) {
     } else execFileSync('unzip', ['-q', path.resolve(archive), '-d', directory], {stdio:'inherit'});
 }
 
+async function checkFirstRun(binary) {
+    const version = require('../package.json').version;
+    const windows = process.platform === 'win32';
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-first-run-')));
+    try {
+        const exe = path.join(dir, windows ? 'inpx-web.exe' : 'inpx-web');
+        await fs.copyFile(binary, exe);
+        const env = {...process.env, INPX_LIBRARY_SOURCES:'', LIBRARY_SOURCES:'', LIBDIR:'', INPX:''};
+        const options = {cwd:dir, windowsHide:true, encoding:'utf8', timeout:20000, env};
+        if (windows) {
+            const info = JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+                '(Get-Item -LiteralPath .\\inpx-web.exe).VersionInfo | Select-Object FileVersion,ProductVersion,ProductName,' +
+                'FileDescription,OriginalFilename,CompanyName,IsPreRelease,FileMajorPart,FileMinorPart,FileBuildPart,FilePrivatePart | ConvertTo-Json -Compress',
+            ], options));
+            assert.equal(info.FileVersion, version);
+            assert.equal(info.ProductVersion, version);
+            assert.equal(info.ProductName, 'inpx-web');
+            assert.equal(info.CompanyName, 'AceAsket');
+            assert.equal(info.IsPreRelease, version.includes('-rc.'));
+            assert.match(info.FileDescription, /inpx-web/);
+            assert.equal(info.OriginalFilename, 'inpx-web.exe');
+            const parts = version.match(/\d+/g).map(Number);
+            assert.deepEqual([info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart],
+                [parts[0],parts[1],parts[2],parts[3] || 0]);
+        }
+        assert.equal(execFileSync(exe, ['--version'], options).trim(), 'inpx-web v'+version);
+        assert.match(execFileSync(exe, ['--help'], options), /OPDS[\s\S]*--inpx=/);
+        const first = spawnSync(exe, [], options);
+        if (first.error) throw first.error;
+        assert.equal(first.status, 1, first.stderr);
+        assert(first.stderr.includes('inpx-web v'+version), first.stderr);
+        assert.match(first.stderr, /OPDS[\s\S]*\.inpx[\s\S]*--lib-dir=[\s\S]*--inpx=[\s\S]*--help/);
+        assert(first.stderr.includes(dir), first.stderr);
+        console.log('ok packaged application version, help and empty first start');
+    } finally { await fs.remove(dir); }
+}
+
 // Run the actual launcher: --version exits before portable paths are processed.
 async function checkWindowsPortable(directory) {
     const {fixture, waitFor} = require('./rust-events-tests');
@@ -161,6 +198,7 @@ async function main() {
     const directory = portable ? path.join(root,'inpx-web') : root;
     try {
         await extractArchive(archive, directory);
+        if (rust) await checkFirstRun(path.join(directory, names[0]));
         if (portable) await checkWindowsPortable(directory);
         const bundledDjxl = target === 'linux' || target === 'linux-arm64';
         if (bundledDjxl) {
@@ -201,5 +239,5 @@ async function main() {
     } finally { await fs.remove(root); }
 }
 
-module.exports = {checkArchivePermissions, extractArchive};
+module.exports = {checkArchivePermissions, checkFirstRun, extractArchive};
 if (require.main === module) main().catch(error => {console.error(error); process.exitCode = 1;});

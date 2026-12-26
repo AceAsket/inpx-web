@@ -84,7 +84,21 @@ impl Config {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    match start() {
+        Ok(()) => Ok(std::process::ExitCode::SUCCESS),
+        Err(error) => {
+            let Some(missing) = error.downcast_ref::<inpx_catalog::library_sources::MissingInpx>()
+            else {
+                return Err(error);
+            };
+            eprintln!("{}", standalone::missing_index_message(&missing.0));
+            Ok(std::process::ExitCode::FAILURE)
+        }
+    }
+}
+
+fn start() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(target_os = "linux")]
     if let [flag, member, limit] = args.as_slice()
