@@ -13,7 +13,7 @@ const readerPassword = 'local-smoke-fixture';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const textHash = text => createHash('sha256').update(text.replace(/\s+/g, ' ').trim()).digest('hex');
 
-async function checkHighlightAnchors(browser) {
+async function checkReaderTextAnchors(browser) {
     const page = await browser.newPage();
     try {
         const origin = 'http://reader.test';
@@ -54,6 +54,31 @@ async function checkHighlightAnchors(browser) {
             return result;
         });
         assert.deepEqual(results, [['Son cümle.'], ['Son cümle.'], ['line', 'Second'], ['line', 'Second']]);
+        const scroll = await page.evaluate(async() => {
+            const {visibleScrollSnippet,findReaderTextPositionByDocumentSnippet:find} = await import('/readerTextUtils');
+            const scroller = document.querySelector('main');
+            scroller.style.cssText = 'width:600px;height:120px;overflow:auto;font:20px/30px Arial';
+            scroller.innerHTML = '<article><img style="float:left;width:60px;height:55px">' +
+                '<blockquote style="margin:0 80px;text-indent:24px"></blockquote></article>';
+            const root = scroller.firstChild, quote = root.lastChild;
+            const samples = [];
+            for (const length of [11,12,23,24]) {
+                quote.textContent = 'abcdefghijklmnopqrstuvwx'.slice(0,length);
+                const snippet = visibleScrollSnippet(scroller,root);
+                const match = find(root,snippet,true);
+                samples.push([snippet.length,match?.node === quote.firstChild && match.offset === 0]);
+            }
+            const short = quote.textContent.slice(0,12);
+            const strict = find(root,short);
+            const missing = find(root,short + ' never appeared in the book',true);
+            root.append(quote.cloneNode(true));
+            const duplicate = find(root,short,true);
+            root.replaceChildren(document.createElement('img'),quote);
+            root.firstChild.style.cssText = 'display:block;height:100px;width:100%';
+            return {samples,strict,missing,duplicate,gap:visibleScrollSnippet(scroller,root)};
+        });
+        assert.deepEqual(scroll, {samples:[[0,false],[12,true],[23,true],[24,true]],
+            strict:null,missing:null,duplicate:null,gap:''});
     } finally {await page.close();}
 }
 
@@ -377,6 +402,32 @@ async function checkOpeningWithWideningViewport(browser, url) {
     } finally {await context.close();}
 }
 
+async function checkReaderControlKeys(page) {
+    const intercepted = await page.evaluate(() => {
+        const controls = document.createElement('div');
+        controls.id = 'reader-control-test';
+        controls.style.cssText = 'position:fixed;top:0;left:0';
+        controls.innerHTML = '<button>Test</button><a href="#link">Link</a><span role="slider" tabindex="0"></span>';
+        document.body.append(controls);
+        const blocked = [];
+        for (const control of controls.children) {
+            control.focus();
+            for (const key of [' ', 'PageUp', 'PageDown']) {
+                const event = new KeyboardEvent('keydown', {key, bubbles:true, cancelable:true});
+                if (!control.dispatchEvent(event)) blocked.push([control.tagName,key]);
+            }
+        }
+        controls.firstChild.onclick = () => { controls.dataset.activated = 'yes'; };
+        controls.firstChild.focus();
+        return blocked;
+    });
+    assert.deepEqual(intercepted, [], 'Reader must leave navigation keys to the focused control');
+    await page.keyboard.press('Space');
+    const controls = page.locator('#reader-control-test');
+    assert.equal(await controls.getAttribute('data-activated'), 'yes', 'Space activates a focused button');
+    await controls.evaluate(el=>el.remove());
+}
+
 async function checkScrollResume(browser, url) {
     const prefs = {readMode:'scroll', lineHeight:1.45, showStatusBar:false, contentWidthMode:'viewport'};
     const open = async (width, progress, onSave) => {
@@ -409,6 +460,7 @@ async function checkScrollResume(browser, url) {
     });
     let top;
     try {
+        await checkReaderControlKeys(page);
         await page.keyboard.press('Escape');
         await page.locator('.reader-page--immersive').waitFor();
         assert.equal(await page.locator('.reader-status-bar:visible').count(),0);
@@ -524,7 +576,7 @@ async function checkScrollOpening(browser, url) {
         const encoded = catalog.match(/[?&](?:amp;)?uid=([^"&]+)/)?.[1];
         assert(encoded, 'Fixture book found in the catalog');
         browser = await chromium.launch({headless: true, executablePath: process.env.INPX_CHROMIUM_PATH || undefined});
-        await checkHighlightAnchors(browser);
+        await checkReaderTextAnchors(browser);
         const illustratedUrl = `${base}/#/reader?bookUid=${encoded}&debugReader=1`;
         await checkScrollResume(browser, illustratedUrl);
         await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 980, height: 740});
@@ -575,6 +627,11 @@ async function checkScrollOpening(browser, url) {
             return state?.visiblePage && state.total > 2 && !document.querySelector('.reader-reflow-indicator,.reader-loading');
         });
         await page.waitForFunction(() => window.__readerFooterSamples.some(state => state.busy && !state.visiblePage));
+        // The toolbar button keeps focus after the settings panel closes.
+        await settings.focus();
+        await page.keyboard.press('PageDown');
+        assert.equal(await page.evaluate(() => window.__readFooter().page), 1);
+        await settings.blur();
         await page.keyboard.press('PageDown');
         await page.waitForFunction(() => {const state = window.__readFooter(); return state?.page === 2 && !state.text.startsWith('Прочитано 0%');});
         const before = await page.evaluate(() => {window.__readerFooterSamples.length = 0; return window.__readFooter();});
@@ -658,6 +715,8 @@ async function checkScrollOpening(browser, url) {
         await viewport.send('Emulation.setDeviceMetricsOverride', {width: 1440, height: 740, deviceScaleFactor: 1, mobile: false});
         await page.waitForFunction(total => window.__readFooter()?.total === total, after.total);
         await assertReadingPosition('Exiting fullscreen restores the original text');
+        // A pointer click can focus Quasar's inner span instead of the button.
+        await page.evaluate(() => document.activeElement.blur());
 
         const current = await page.evaluate(() => window.__readFooter().page);
         for (let index = current - 1; index > 0; index--) {

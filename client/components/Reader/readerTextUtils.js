@@ -256,6 +256,8 @@ export function findTopLeftReaderTextPosition(root = null) {
     return null;
 }
 
+const minTextSnippetLength = 12;
+
 export function getReaderTextSnippetFromPosition(root = null, node = null, offset = 0) {
     if (!root || !node || node.nodeType !== Node.TEXT_NODE || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function')
         return '';
@@ -279,7 +281,7 @@ export function getReaderTextSnippetFromPosition(root = null, node = null, offse
         text += ` ${walker.currentNode.nodeValue || ''}`;
 
     const normalized = normalizeReaderSearchText(text);
-    return normalized.length >= 12 ? normalized.slice(0, 180) : '';
+    return normalized.length >= minTextSnippetLength ? normalized.slice(0, 180) : '';
 }
 
 export function scrollLineHeight(root) {
@@ -293,16 +295,28 @@ export function visibleScrollSnippet(scroller, root) {
     const bounds = root.getBoundingClientRect();
     const line = scrollLineHeight(root);
     if (bounds.top > top + line || bounds.bottom < top) return '';
-    const position = getReaderTextPositionFromPoint(bounds.left + 2, top + line / 2);
-    if (!position || position.node.nodeType !== Node.TEXT_NODE || !root.contains(position.node))
-        return '';
-    // Hit testing over an illustration or a paragraph gap can return distant text.
+    // The left margin can contain a marker or a floating image. Probe the
+    // same line further in only when the first hit misses the text.
     const range = document.createRange();
-    range.setStart(position.node, position.offset);
-    range.collapse(true);
-    const rect = range.getBoundingClientRect();
-    if (!rect.height || rect.bottom <= top || rect.top > top + line) return '';
-    return getReaderTextSnippetFromPosition(root, position.node, position.offset);
+    for (const inset of [2, bounds.width / 4, bounds.width / 2]) {
+        const hit = getReaderTextPositionFromPoint(bounds.left + inset, top + line / 2);
+        if (!hit || hit.node.nodeType !== Node.TEXT_NODE || !root.contains(hit.node)) continue;
+        const {node, offset} = hit;
+        range.setStart(node, offset);
+        range.collapse(true);
+        const rect = range.getBoundingClientRect();
+        if (!rect.height || rect.bottom <= top || rect.top > top + line) continue;
+        // A fallback hit can be at the end of a short indented line.
+        if (inset > 2 && offset > 0) {
+            range.setStart(node, 0);
+            range.collapse(true);
+            if (range.getBoundingClientRect().top === rect.top)
+                return getReaderTextSnippetFromPosition(root, node, 0);
+        }
+        const snippet = getReaderTextSnippetFromPosition(root, node, offset);
+        if (snippet) return snippet;
+    }
+    return '';
 }
 
 export function findTopLeftReaderContentNode(root = null) {
@@ -531,15 +545,16 @@ export function findReaderTextPositionByDocumentSnippet(root = null, textSnippet
         return null;
 
     const safeSnippet = normalizeReaderSearchText(textSnippet).toLowerCase();
+    // Only the unique match path may use a complete 12–23 character snippet.
+    // Never shorten a longer snippet below 24 characters to force a match.
+    if (safeSnippet.length < (uniqueOnly ? minTextSnippetLength : 24)) return null;
     const needles = [
         safeSnippet.slice(0, 160),
         safeSnippet.slice(0, 120),
         safeSnippet.slice(0, 80),
         safeSnippet.slice(0, 48),
         safeSnippet.slice(0, 24),
-    ].filter(value => value.length >= 24);
-    if (!needles.length)
-        return null;
+    ];
 
     const fullText = getReaderRootSearchText(root);
     const needle = needles.find(value => fullText.includes(value));

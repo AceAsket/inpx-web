@@ -9550,13 +9550,13 @@ class Reader {
             return;
         }
 
-        if (this.helpDialogOpen)
+        if (this.helpDialogOpen || event.defaultPrevented
+            || target?.closest?.('button, a, [role="button"], [role="link"], [role="textbox"], [role="slider"]'))
             return;
 
         const action = shortcut(this.currentUserId, event);
         if (action) {
             if (event.repeat && !['next','back'].includes(action)) return;
-            if (target?.closest?.('button, a, [role="button"], [role="textbox"], [role="slider"]')) return;
             event.preventDefault();
             switch (action) {
                 case 'next': this.goToRelativePage(1); break;
