@@ -192,6 +192,20 @@ pub(crate) struct BrowserAccess {
     stamp: String,
 }
 
+pub(crate) struct CatalogueReader<'a>(std::sync::MutexGuard<'a, ReaderState>);
+
+impl CatalogueReader<'_> {
+    // Consume the guard so the catalogue query never holds the reader lock.
+    pub(crate) fn snapshot(
+        self,
+        access: &BrowserAccess,
+        permitted: bool,
+    ) -> inpx_catalog::Result<CatalogueReading> {
+        let owner = access.owner.as_deref().filter(|_| permitted);
+        self.0.catalogue_reading(&access.stamp, owner)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct BrowserProfileRequest<'a> {
     pub browser: &'a str,
@@ -304,7 +318,8 @@ impl Access {
         Ok(())
     }
 
-    pub(super) fn write_background<T>(
+    /// Sample the profile revision after any queued reader writes have finished.
+    pub(super) fn with_reader_stamp<T>(
         &self,
         run: impl FnOnce(&ReaderState, &str) -> inpx_catalog::Result<T>,
     ) -> inpx_catalog::Result<T> {
@@ -319,12 +334,7 @@ impl Access {
         &self,
         run: impl FnOnce(&ReaderState, &str) -> inpx_catalog::Result<Value>,
     ) -> inpx_catalog::Result<Value> {
-        let stamp = self.profile_stamp()?;
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        run(&reader, &stamp)
+        self.with_reader_stamp(run)
     }
 
     pub(crate) fn profile_changed(&self, access: &BrowserAccess) -> bool {
@@ -819,16 +829,13 @@ impl Access {
         limit: usize,
         catalogue: &std::sync::RwLock<Option<inpx_catalog::standalone_catalogue::Catalogue>>,
     ) -> inpx_catalog::Result<Value> {
-        let stamp = self.profile_stamp()?;
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        let guard = catalogue.read().expect("open catalogue");
-        let catalogue = guard
-            .as_ref()
-            .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-        reader.shared_shelf_page(owner, &stamp, shelf_id, offset, limit, catalogue)
+        self.with_reader_stamp(|reader, stamp| {
+            let guard = catalogue.read().expect("open catalogue");
+            let catalogue = guard
+                .as_ref()
+                .ok_or("Каталог недоступен. Перезапустите сервер.")?;
+            reader.shared_shelf_page(owner, stamp, shelf_id, offset, limit, catalogue)
+        })
     }
 
     pub(crate) fn shared_shelf_contains(
@@ -838,58 +845,34 @@ impl Access {
         book_uid: &str,
         catalogue: &std::sync::RwLock<Option<inpx_catalog::standalone_catalogue::Catalogue>>,
     ) -> inpx_catalog::Result<bool> {
-        let stamp = self.profile_stamp()?;
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        let guard = catalogue.read().expect("open catalogue");
-        let catalogue = guard
-            .as_ref()
-            .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-        reader.shared_shelf_contains(owner, &stamp, shelf_id, book_uid, catalogue)
+        self.with_reader_stamp(|reader, stamp| {
+            let guard = catalogue.read().expect("open catalogue");
+            let catalogue = guard
+                .as_ref()
+                .ok_or("Каталог недоступен. Перезапустите сервер.")?;
+            reader.shared_shelf_contains(owner, stamp, shelf_id, book_uid, catalogue)
+        })
     }
 
-    pub(crate) fn catalogue_reading(
-        &self,
-        access: &BrowserAccess,
-        permitted: bool,
-    ) -> inpx_catalog::Result<CatalogueReading> {
-        let reader = self
-            .reader
+    pub(crate) fn catalogue_reader(&self) -> inpx_catalog::Result<CatalogueReader<'_>> {
+        self.reader
             .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        let owner = access.owner.as_deref().filter(|_| permitted);
-        reader.catalogue_reading(&access.stamp, owner)
+            .map(CatalogueReader)
+            .map_err(|_| "Хранилище профилей недоступно".into())
     }
 
     pub(crate) fn discovery_scores(
         &self,
     ) -> inpx_catalog::Result<std::collections::HashMap<String, u64>> {
-        let stamp = self.profile_stamp()?;
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        reader.discovery_scores(&stamp)
+        self.with_reader_stamp(ReaderState::discovery_scores)
     }
 
     pub(crate) fn metadata_overrides(&self) -> inpx_catalog::Result<std::sync::Arc<Value>> {
-        let stamp = self.profile_stamp()?;
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        reader.metadata_overrides(&stamp)
+        self.with_reader_stamp(ReaderState::metadata_overrides)
     }
 
     pub(crate) fn shared_discovery_config(&self) -> inpx_catalog::Result<Value> {
-        let stamp = self.profile_stamp()?;
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| "Хранилище профилей недоступно")?;
-        reader.shared_discovery_config(&stamp)
+        self.with_reader_stamp(ReaderState::shared_discovery_config)
     }
 
     fn authorize_browser_profile(
@@ -1870,7 +1853,7 @@ mod tests {
                             before,
                             "OPDS cache key must stay valid"
                         );
-                        access.write_background(|reader, stamp| {
+                        access.with_reader_stamp(|reader, stamp| {
                             reader.record_notification(stamp, "alice", json!({"id":"test"}))
                         })?;
                     }
@@ -1887,7 +1870,7 @@ mod tests {
             "KOSync unavailable after delivery"
         );
         let position = access
-            .write_background(|reader, stamp| reader.request("alice", stamp, "book", None))?;
+            .with_reader_stamp(|reader, stamp| reader.request("alice", stamp, "book", None))?;
         assert_eq!(position["progress"]["percent"], 0.3);
         let profiles: Value = serde_json::from_slice(&fs::read(&access.file)?)?;
         assert!(profiles["users"][1].get("deliveryHistory").is_none());
@@ -1897,7 +1880,7 @@ mod tests {
             "completion must survive a checkpoint"
         );
         let position = access
-            .write_background(|reader, stamp| reader.request("alice", stamp, "book", None))?;
+            .with_reader_stamp(|reader, stamp| reader.request("alice", stamp, "book", None))?;
         assert_eq!(position["progress"]["percent"], 1.0);
         assert!(matches!(sync(0.5, true), Err(Rejection::Unauthorized)));
         Ok(())

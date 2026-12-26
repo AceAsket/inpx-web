@@ -1369,7 +1369,19 @@ async function verifyCatalogue(binary, root) {
             assert.equal(afterMark.read,2);
             assert.equal(afterMark.next.title,'Маршрут 003');
             const markAll = {action:'mark-series-read',...profile,csrfToken,series:'Маршрут'};
-            assert.equal((await admin.request(markAll)).success,true);
+            // A page request can queue behind a progress write from the same or another tab.
+            const [write, personal, publicSeries, publicAuthor, random] = await Promise.all([
+                admin.request(markAll),
+                admin.request({...entity,...profile}),
+                guest.request(entity),
+                guest.request({action:'catalog-entity',options:{kind:'author',name:'Tester Smoke'}}),
+                admin.request({action:'catalog-random-book',...profile,options:{filters:{ext:'fb2'}}}),
+            ]);
+            assert.equal(write.success,true,write.error);
+            assert([2,105].includes(personal.read),personal.error);
+            assert.equal(publicSeries.read,null,publicSeries.error);
+            assert.deepEqual(publicAuthor.series,['Маршрут','Other'],publicAuthor.error);
+            assert(random.book?._uid,random.error);
             const allRead = await admin.request({...entity,...profile});
             assert.equal(allRead.read,105);
             assert.equal(allRead.next,null);

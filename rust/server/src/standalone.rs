@@ -1161,7 +1161,7 @@ impl State {
     fn refresh_collections(&self, only: Option<&str>) -> inpx_catalog::Result<()> {
         let jobs = self
             .access
-            .write_background(|store, stamp| store.pending_collections(stamp, only))?;
+            .with_reader_stamp(|store, stamp| store.pending_collections(stamp, only))?;
         for mut job in jobs {
             {
                 let catalogue = self.index.catalogue.read().expect("open catalogue");
@@ -1172,7 +1172,7 @@ impl State {
             }
             if let Err(e) = self
                 .access
-                .write_background(|store, stamp| store.apply_collections(stamp, &job))
+                .with_reader_stamp(|store, stamp| store.apply_collections(stamp, &job))
             {
                 if only.is_some() {
                     return Err(e);

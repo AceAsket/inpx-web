@@ -302,6 +302,15 @@ impl Socket {
             return fault("Некорректный запрос WebSocket");
         };
         let _timing = state.diagnostics.request(&action);
+        // A progress write may replace reading-lists.json while we wait for the reader.
+        // Resolve the session, genre restrictions and snapshot against the same revision.
+        let catalogue_reader = match action.as_str() {
+            "catalog-entity" | "catalog-random-book" => match state.access.catalogue_reader() {
+                Ok(reader) => Some(reader),
+                Err(error) => return fault(&error.to_string()),
+            },
+            _ => None,
+        };
         let access =
             match state
                 .access
@@ -452,6 +461,22 @@ impl Socket {
             .map(|profile| profile.genre_filter.clone())
             .unwrap_or_default();
         let response = match action.as_str() {
+            _ if let Some(reader) = catalogue_reader => {
+                let read = || {
+                    let reading = reader.snapshot(&access, permitted_scope)?;
+                    let catalogue = state.index.catalogue.read().expect("open catalogue");
+                    let catalogue = catalogue
+                        .as_ref()
+                        .ok_or("Каталог недоступен. Перезапустите сервер.")?;
+                    let options = &request["options"];
+                    if action == "catalog-entity" {
+                        catalogue.browser_entity_restricted(options, &reading, &restriction)
+                    } else {
+                        catalogue.browser_random_book_restricted(options, &reading, &restriction)
+                    }
+                };
+                read().unwrap_or_else(|failure| fault(&failure.to_string()))
+            }
             "test" => json!({"message":format!("{NAME} project is awesome")}),
             "get-config" => {
                 let config = self.config(state, &access, requested, connection_access, &request);
@@ -733,32 +758,6 @@ impl Socket {
                     )
                 })
                 .unwrap_or_else(|failure| fault(&failure.to_string())),
-            "catalog-entity" => {
-                let read = || {
-                    let reading = state.access.catalogue_reading(&access, permitted_scope)?;
-                    let catalogue = state.index.catalogue.read().expect("open catalogue");
-                    let catalogue = catalogue
-                        .as_ref()
-                        .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-                    catalogue.browser_entity_restricted(&request["options"], &reading, &restriction)
-                };
-                read().unwrap_or_else(|failure| fault(&failure.to_string()))
-            }
-            "catalog-random-book" => {
-                let read = || {
-                    let reading = state.access.catalogue_reading(&access, permitted_scope)?;
-                    let catalogue = state.index.catalogue.read().expect("open catalogue");
-                    let catalogue = catalogue
-                        .as_ref()
-                        .ok_or("Каталог недоступен. Перезапустите сервер.")?;
-                    catalogue.browser_random_book_restricted(
-                        &request["options"],
-                        &reading,
-                        &restriction,
-                    )
-                };
-                read().unwrap_or_else(|failure| fault(&failure.to_string()))
-            }
             "list-share-links" => {
                 let include_all = admin && request["all"] == true;
                 state
