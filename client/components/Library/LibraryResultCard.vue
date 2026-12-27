@@ -11,7 +11,7 @@
             <button type="button" class="library-result-card__title" @click="library.openCard(book)">{{ book.title || 'Без названия' }}</button>
             <button v-if="book.author" type="button" class="library-result-card__author" @click="$emit('action', 'authorClick')">{{ book.author }}</button>
             <button v-if="book.series" type="button" class="library-result-card__series" @click="$emit('action', 'seriesClick')">{{ book.series }}<span v-if="book.serno"> · {{ book.serno }}</span></button>
-            <div v-if="percent !== null" class="library-result-card__progress">{{ Math.round(percent * 100) }}% прочитано</div>
+            <div v-if="percent !== null" class="library-result-card__progress">{{ progressPercent(percent) }}% прочитано</div>
             <p v-if="reason" class="library-result-card__reason">{{ reason }}</p>
             <div v-if="!compact && (genres.length || dateLabel)" class="library-result-card__genres"><button v-for="genre in genres" :key="genre.value" type="button" @click="$emit('genre', genre.value)">{{ genre.label }}</button><span v-if="dateLabel">{{ dateLabel }}</span></div>
             <div class="library-result-card__actions">
@@ -36,7 +36,7 @@ import {computed, inject} from 'vue';
 import BookCover from './BookCover.vue';
 import ZipScanButton from './ZipScanButton.vue';
 import {libraryContextKey} from './libraryContext';
-import {readable, progress} from './libraryModel';
+import {readable, progress, progressPercent} from './libraryModel';
 
 const props = defineProps({book: {type: Object, required: true}, downloadHref: String, selectable: Boolean, selected: Boolean,
     showRates: Boolean, showInfo: Boolean, dateLabel: String, genres: {type: Array, default: () => []}, feedback: Boolean, restore: Boolean, reason: String, compact: Boolean});

@@ -22,10 +22,10 @@
                     <SeriesZipButton dense label="ZIP серии" :series="item.series" :api="api" :disabled="!!batchSeries"
                                      @busy="batchSeries = $event ? item.series : ''" />
                     <q-btn flat dense no-caps icon="la la-check-circle" @click.stop="markSeriesRead(item, true)">
-                        Прочитана
+                        Отметить серию прочитанной
                     </q-btn>
                     <q-btn flat dense no-caps icon="la la-undo" @click.stop="markSeriesRead(item, false)">
-                        Снять
+                        Снять отметки о прочтении
                     </q-btn>
                 </div>
             </div>
@@ -163,11 +163,10 @@ class SeriesList extends BaseList {
     }
 
     async markSeriesRead(item, read = true) {
-        const count = Number(item.count || 0) || 0;
         const confirmed = await this.$root.stdDialog.confirm(
             read
-                ? `Пометить всю серию «${item.series}» прочитанной${count ? ` (${count} книг)` : ''}?`
-                : `Снять отметку прочитано со всей серии «${item.series}»${count ? ` (${count} книг)` : ''}?`,
+                ? `Отметить прочитанными все доступные книги серии «${item.series}», включая книги за пределами фильтров?`
+                : `Снять отметки о прочтении всей серии «${item.series}», включая книги за пределами фильтров? Незавершённое чтение сохранится.`,
             read ? 'Серия прочитана' : 'Снять отметку',
         );
         if (!confirmed)

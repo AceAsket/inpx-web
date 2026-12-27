@@ -1876,6 +1876,7 @@ import readerPreferencesStorage from './readerPreferencesStorage';
 import {clearStoredReaderProgress, readerProgressStorageKey} from './readerProgressStorage';
 import * as pageCache from './readerPageCache';
 import * as readerTextUtils from './readerTextUtils';
+import {progressPercent as readingPercent} from '../../../shared/ReadingProgress';
 import * as readerSearchUtils from './readerSearchUtils';
 import * as readerPaginationUtils from './readerPaginationUtils';
 import * as readerProgressUtils from './readerProgressUtils';
@@ -3066,7 +3067,7 @@ class Reader {
     }
 
     get progressPercent() {
-        return Math.round((Number(this.progress.percent || 0) || 0) * 100);
+        return readingPercent(this.progress.percent);
     }
 
     get shouldUseStableReaderStatus() {

@@ -89,7 +89,7 @@ fn series(user: &Value, cat: &Catalogue, filter: &GenreFilter, name: &str) -> Re
                 "uid": uid, "title": book["title"], "author": book["author"], "ext": book["ext"],
                 "lang": book["lang"], "source": book["sourceName"], "libid": book["libid"],
                 "number": book["serno"], "channels": sent.get(uid.as_str()).cloned().unwrap_or_default(),
-                "percent": user["readerProgress"][uid.as_str()]["percent"]
+                "percent": super::visible_progress(&user["readerProgress"][uid.as_str()])
             }));
         }
     }

@@ -115,6 +115,119 @@ fn series_marking_uses_unread_numbered_volumes_across_pages_and_filters() -> Res
         1.0
     );
     assert!(page(None, &sf)?.get("firstUnreadVolume").is_none());
+    let reading = state.catalogue_reading(&stamp, Some("partial"))?;
+    let after = |id: &str, filters: Value| {
+        cat.browser_entity_restricted(
+            &json!({"kind":"series","name":"Цикл","afterBookUid":uid(id),"limit":1,"filters":filters}),
+            &reading, &sf,
+        )
+    };
+    assert_eq!(after("14", json!({}))?["next"]["serno"], 2.5);
+    assert_eq!(
+        after("14", json!({"lang":"ru"}))?["next"]["title"],
+        "Четвёртый"
+    );
+    for id in ["11", "16"] {
+        assert!(after(id, json!({}))?["next"].is_null());
+    }
+    let delivery = state
+        .activity_view(&stamp, "hidden", "series")?
+        .render(&cat, &json!({"operation":"series","name":"Цикл"}))?;
+    let hidden = delivery["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["uid"] == uid("15"))
+        .unwrap();
+    assert_eq!(hidden["percent"], 0.0);
+    Ok(())
+}
+
+#[test]
+fn series_changes_preserve_positions_and_sync_manual_shelves() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sources = [source(
+        root.path(),
+        "sample",
+        concat!(
+            "Лев:|sf:|Первый|Цикл|1|1|100|11|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Второй|Цикл|2|2|100|12|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Удалён|Цикл|3|3|100|13|1|fb2|2024-01-01|ru|4|\n",
+            "Лев:|det:|Скрыт жанром|Цикл|4|4|100|14|0|fb2|2024-01-01|ru|4|\n",
+        ),
+    )?];
+    let cat = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
+    let uids = cat.batch_series_restricted("Цикл", &GenreFilter::none())?;
+    let (a, b) = (&uids[0], &uids[1]);
+    let overview = cat.personal_overview(
+        &json!({"progress":{(a):{"percent":0.996},(b):{"percent":1,"hidden":true}},
+                "lists":[{"books":[{"bookUid":a,"read":true},{"bookUid":b,"read":true}]}]}),
+        8,
+        None,
+        false,
+    )?;
+    assert_eq!(overview[0]["items"][0]["discoveryReason"], "Прогресс 99%");
+    assert_eq!(overview[2]["items"][0]["_uid"], b.as_str());
+    assert_eq!(overview[2]["items"][0]["seriesRead"], 0);
+    let finished =
+        json!({"percent":1,"revision":7,"sectionId":"chapter","updatedAt":"2026-03-01T10:00:00Z"});
+    let partial = json!({"percent":0.59,"revision":5,"textSnippet":"Точная позиция в книге"});
+    let file = root.path().join("reading-lists.json");
+    let data = json!({"users":[{"id":"reader","genreFilter":{"mode":"allow","genres":["sf"]},
+        "readerProgress":{(a):finished,(b):partial}}],"lists":[]});
+    std::fs::write(&file, data.to_string())?;
+    let state = inpx_catalog::reader_state::ReaderState::new(root.path());
+    let request = |action: &str, body: Value| {
+        let stamp = inpx_catalog::opds_access::current_stamp(&file)?.unwrap();
+        state.shelf_request("reader", &stamp, action, &body, &cat)
+    };
+    let position = |uid: &str| -> Result<Value> {
+        let saved: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+        Ok(saved["users"][0]["readerProgress"][uid].clone())
+    };
+    let one = request("create-reading-list", json!({"name":"Один"}))?["list"]["id"].clone();
+    let two = request("create-reading-list", json!({"name":"Два"}))?["list"]["id"].clone();
+    let list = request(
+        "add-series-to-reading-list",
+        json!({"listId":one,"series":"Цикл"}),
+    )?;
+    assert_eq!(list["addedBooks"], 2);
+    assert_eq!(list["list"]["readCount"], 1);
+    request(
+        "update-reading-list-book",
+        json!({"listId":two,"bookUid":a,"enabled":true}),
+    )?;
+    let counts = || -> Result<Vec<u64>> {
+        let lists = request("get-reading-lists", json!({"bookUid":a}))?;
+        Ok(lists["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["readCount"].as_u64().unwrap())
+            .collect())
+    };
+    assert_eq!(counts()?, [1, 1]);
+    let mark = |read: bool| request("mark-series-read", json!({"series":"Цикл","read":read}));
+    let through = request(
+        "mark-series-until",
+        json!({"options":{"name":"Цикл","bookUid":a}}),
+    )?;
+    assert_eq!(through["changedBooks"], 0);
+    assert_eq!(position(a)?, finished);
+    assert_eq!(mark(false)?["changedBooks"], 1);
+    assert_eq!(position(b)?, partial);
+    assert_eq!(counts()?, [0, 0]);
+    request(
+        "set-reading-list-book-read",
+        json!({"listId":one,"bookUid":a,"read":true}),
+    )?;
+    assert_eq!(counts()?, [1, 1]);
+    let all = mark(true)?;
+    assert_eq!(all["bookUids"], json!([a, b]));
+    assert_eq!(all["changedBooks"], 1);
+    let saved = std::fs::read(&file)?;
+    assert_eq!(mark(true)?["changedBooks"], 0);
+    assert_eq!(std::fs::read(&file)?, saved);
     Ok(())
 }
 

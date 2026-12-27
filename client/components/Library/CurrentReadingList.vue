@@ -8,7 +8,7 @@
                 <div>
                     <button v-if="!book.unavailable" type="button" class="reading-title" @click="emit('read', book)">{{ book.title }}</button>
                     <strong v-else>{{ book.title }}</strong>
-                    <small>{{ [book.author, book.series, Math.round(book.percent * 100) + '%'].filter(Boolean).join(' · ') }}</small>
+                    <small>{{ [book.author, book.series, progressPercent(book.percent) + '%'].filter(Boolean).join(' · ') }}</small>
                 </div>
                 <q-btn flat dense no-caps label="Убрать" :aria-label="'Убрать из чтения: ' + book.title" :disable="loading || !!removing" :loading="removing === book.bookUid" @click="hide(book)" />
             </li>
@@ -24,6 +24,7 @@
 <script setup>
 import {computed, getCurrentInstance, onBeforeUnmount, ref, watch} from 'vue';
 import {useStore} from 'vuex';
+import {progressPercent} from './libraryModel';
 
 const emit = defineEmits(['read', 'changed']);
 const store = useStore();

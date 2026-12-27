@@ -988,23 +988,24 @@ impl Catalogue {
                 .as_ref()
                 .and_then(|entries| entries.get(uid))
         };
-        let completed = |row: &EntityBook| {
-            progress(&row.uid).is_some_and(|entry| {
-                entry["hidden"] != true && query_number(&entry["percent"]) >= 0.999
-            })
+        let fraction = |row: &EntityBook| {
+            progress(&row.uid).map_or(0.0, crate::reader_state::visible_progress)
+        };
+        let volume = |row: &EntityBook| {
+            reading.overrides[row.uid.trim()]
+                .get("serno")
+                .map(query_number)
+                .or(row.number)
+                .filter(|n| n.is_finite() && *n > 0.0)
         };
         let mut first_unread = None;
+        let mut has_unread = false;
         if personal_series {
             first_unread = rows
                 .iter()
-                .filter(|row| !completed(row))
-                .filter_map(|row| {
-                    reading.overrides[row.uid.trim()]
-                        .get("serno")
-                        .map(query_number)
-                        .or(row.number)
-                })
-                .filter(|n| n.is_finite() && *n > 0.0)
+                .filter(|row| fraction(row) < 0.999)
+                .inspect(|_| has_unread = true)
+                .filter_map(volume)
                 .reduce(f64::min);
             if let Some(selected) = self.browse_selection(filters, &GenreFilter::none())? {
                 rows.retain(|row| selected.contains(row.id));
@@ -1012,7 +1013,27 @@ impl Catalogue {
         }
         let series = order_entity(&mut rows, table == Table::Author)?;
         let ordered: Vec<_> = rows.iter().map(|row| row.id).collect();
-        let page = EntitySelection::new(&ordered, page, limit, |index| completed(&rows[index]))?;
+        let mut started = false;
+        let mut page = EntitySelection::new(&ordered, page, limit, |index| {
+            let percent = fraction(&rows[index]);
+            started |= percent > 0.0;
+            percent >= 0.999
+        })?;
+        // A book card navigates by volume, while the series page resumes the first unfinished book.
+        if table == Table::Series
+            && let Some(uid) = options["afterBookUid"].as_str()
+        {
+            page.next_id = rows
+                .iter()
+                .find(|row| row.uid == uid)
+                .and_then(volume)
+                .and_then(|current| {
+                    rows.iter()
+                        .filter_map(|row| volume(row).filter(|n| *n > current).map(|n| (n, row.id)))
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, id)| id)
+                });
+        }
         let mut books = HashMap::new();
         for mut book in self
             .store
@@ -1046,6 +1067,10 @@ impl Catalogue {
             "limit":limit,"read":reading.progress.as_ref().map(|_| page.read),"next":next,"books":books,"series":series});
         if personal_series {
             result["firstUnreadVolume"] = first_unread.into();
+            result["hasUnreadBooks"] = has_unread.into();
+        }
+        if reading.progress.is_some() {
+            result["started"] = started.into();
         }
         Ok(result)
     }

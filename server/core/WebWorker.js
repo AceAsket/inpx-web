@@ -268,11 +268,10 @@ function cleanDirMaxSize(value) {
     return (Number.isFinite(maxSize) && maxSize >= 0 ? maxSize : null);
 }
 
-// A book read to 99.9% or more counts as read, not in progress.
-const READ_PERCENT = 0.999;
+const {READ_PERCENT, progressPercent, visibleProgress} = require('../../shared/ReadingProgress');
 
 function isReadingInProgress(progress) {
-    return !!progress && progress.hidden !== true && !((Number(progress.percent) || 0) >= READ_PERCENT);
+    return !!visibleProgress(progress) && !((Number(progress.percent) || 0) >= READ_PERCENT);
 }
 
 function cleanDirTargetRatio(value) {
@@ -1281,6 +1280,9 @@ class WebWorker {
         this.checkMyState();
         const profileGenreFilter = require('../../shared/ProfileGenreFilter');
         const result = await this.dbSearcher.getSeriesBookList(series, this.withGenreRestriction(query, restriction));
+        // Restored series groups can still contain deleted records even with del=0.
+        if (String(query.del) === '0' && Array.isArray(result?.books))
+            result.books = result.books.filter(book => !Number(book.del));
         if (profileGenreFilter.isActive(restriction) && Array.isArray(result?.books))
             result.books = result.books.filter(book => profileGenreFilter.allowsBook(restriction, book));
         await this.applyMetadataOverridesToSearchResult(result);
@@ -2614,14 +2616,14 @@ class WebWorker {
             : {});
 
         for (const [bookUid, progress] of Object.entries(progressMap)) {
-            if ((Number(progress && progress.percent || 0) || 0) >= 0.999)
+            if (Number(visibleProgress(progress)?.percent) >= READ_PERCENT)
                 readBookUids.add(String(bookUid || '').trim());
         }
 
         for (const list of (Array.isArray(lists) ? lists : [])) {
             const entries = this.readingListStore.normalizeEntries(list.books);
             for (const entry of entries) {
-                if (entry.read)
+                if (entry.read && !progressMap[entry.bookUid])
                     readBookUids.add(String(entry.bookUid || '').trim());
             }
         }
@@ -2641,7 +2643,7 @@ class WebWorker {
                 bookUid: String(bookUid || '').trim(),
                 progress: Object.assign({percent: 0, sectionId: '', updatedAt: ''}, progress || {}),
             }))
-            .filter((item) => item.bookUid && item.progress.hidden !== true && !hiddenBookUids.has(item.bookUid) && Number(item.progress.percent || 0) < 0.999)
+            .filter(item => item.bookUid && !hiddenBookUids.has(item.bookUid) && isReadingInProgress(item.progress))
             .sort((a, b) => String(b.progress.updatedAt || '').localeCompare(String(a.progress.updatedAt || '')));
 
         const items = [];
@@ -2652,7 +2654,7 @@ class WebWorker {
             if (!book)
                 continue;
 
-            const percent = Math.max(0, Math.min(100, Math.round((Number(item.progress.percent || 0) || 0) * 100)));
+            const percent = progressPercent(item.progress.percent);
             const updatedLabel = this.formatPersonalDiscoveryDate(item.progress.updatedAt);
             items.push(Object.assign({}, book, {
                 discoveryReason: `\u041f\u0440\u043e\u0433\u0440\u0435\u0441\u0441 ${percent}%${updatedLabel ? ` \u00b7 \u041e\u0442\u043a\u0440\u044b\u0432\u0430\u043b\u0438 ${updatedLabel}` : ''}`,
@@ -2774,10 +2776,12 @@ class WebWorker {
             ? context.progressMap
             : (user.readerProgress && typeof(user.readerProgress) === 'object' ? user.readerProgress : {}));
         const lists = (context && Array.isArray(context.lists) ? context.lists : await this.readingListStore.getLists(user.id, {}));
-        const readBookUids = (context && context.readBookUids ? new Set(context.readBookUids) : new Set());
+        const readBookUids = context?.readBookUids || this.getPersonalReadBookSet(user, lists);
+        const restriction = require('../../shared/ProfileGenreFilter').normalizeFilter(user.genreFilter, {isAdmin: !!user.isAdmin});
         const seriesState = new Map();
 
         for (const [bookUid, progress] of Object.entries(progressMap)) {
+            if (!(Number(visibleProgress(progress)?.percent) > 0)) continue;
             const book = await this.getBookRecordByUid(bookUid);
             if (!book || !book.series || !book.serno)
                 continue;
@@ -2796,17 +2800,15 @@ class WebWorker {
                 current.lastTitle = String(book.title || current.lastTitle || '');
             }
 
-            readBookUids.add(bookUid);
             seriesState.set(key, current);
         }
 
         for (const list of lists) {
             const entries = this.readingListStore.normalizeEntries(list.books);
             for (const entry of entries) {
-                if (!entry.read)
+                if (!readBookUids.has(entry.bookUid))
                     continue;
 
-                readBookUids.add(entry.bookUid);
                 const book = await this.getBookRecordByUid(entry.bookUid);
                 if (!book || !book.series || !book.serno)
                     continue;
@@ -2837,7 +2839,7 @@ class WebWorker {
         let updatedAt = 0;
 
         for (const state of candidates) {
-            const response = await this.getSeriesBookList(state.series);
+            const response = await this.getSeriesBookList(state.series, {del:'0'}, restriction);
             const books = Array.isArray(response && response.books) ? response.books : [];
             const nextBook = books
                 .filter((book) => book && book.series && Number(book.serno || 0) > Number(state.maxSerno || 0))
@@ -5685,10 +5687,11 @@ class WebWorker {
             const byUid = new Map(rows.map(book => [book._uid, book]));
             for (const entry of chunk) {
                 const progress = progressByBook[entry.bookUid];
+                const preview = visibleProgress(progress) ? {percent:progress.percent, started:!!progress.updatedAt} : null;
                 const found = byUid.get(entry.bookUid);
                 if (found) {
                     found._readingListRead = !!entry.read;
-                    found._readerProgress = progress ? {percent: progress.percent, started: !!progress.updatedAt} : null;
+                    found._readerProgress = preview;
                     books.push(found);
                 } else {
                     const savedTitle = String(entry.bookTitle || progress?.bookTitle || '').trim();
@@ -5703,7 +5706,7 @@ class WebWorker {
                         ext: savedExt,
                         unavailable: true,
                         _readingListRead: !!entry.read,
-                        _readerProgress: progress ? {percent: progress.percent, started: !!progress.updatedAt} : null,
+                        _readerProgress: preview,
                         ...(progress ? {
                             percent: Number(progress.percent) || 0,
                             revision: Number(progress.revision) || 0,
@@ -5816,9 +5819,8 @@ class WebWorker {
 
         let item = await this.readingListStore.setBookRead(userId, listId, bookUid, read);
         if (item.filters) item = {...item, books: await this.smartShelfEntries(userId, item)};
-        else await this.readingListStore.setBooksRead(userId, [bookUid], read, {listIds: [listId]});
         return {
-            list: this.readingListStore.listStats(item),
+            list: this.readingListStore.listStats(item, bookUid),
             bookUid,
             read: !!read,
         };
@@ -5842,14 +5844,14 @@ class WebWorker {
         return await this.readingListStore.setBooksRead(userId, normalized, read, options);
     }
 
-    async markSeriesRead(userId = '', series = '', read = true) {
+    async markSeriesRead(userId = '', series = '', read = true, restriction = null) {
         this.checkMyState();
 
         const seriesName = String(series || '').trim();
         if (!seriesName)
             throw new Error('series is empty');
 
-        const result = await this.dbSearcher.getSeriesBookList(seriesName);
+        const result = await this.getSeriesBookList(seriesName, {del:'0'}, restriction);
         const bookUids = (result.books || []).map((book) => book._uid).filter(Boolean);
         const markResult = await this.readingListStore.setBooksRead(userId, bookUids, read);
 
@@ -5858,14 +5860,14 @@ class WebWorker {
         });
     }
 
-    async addSeriesToReadingList(userId = '', listId, series) {
+    async addSeriesToReadingList(userId = '', listId, series, restriction = null) {
         this.checkMyState();
 
         const seriesName = String(series || '').trim();
         if (!seriesName)
             throw new Error('series is empty');
 
-        const result = await this.dbSearcher.getSeriesBookList(seriesName);
+        const result = await this.getSeriesBookList(seriesName, {del:'0'}, restriction);
         const bookUids = (result.books || []).map((book) => book._uid).filter(Boolean);
         const added = await this.readingListStore.addBooks(userId, listId, bookUids);
 

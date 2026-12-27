@@ -65,7 +65,7 @@ import {computed, inject, nextTick, ref, watch} from 'vue';
 import {useRoute, useRouter} from 'vue-router';
 import {libraryContextKey} from './libraryContext';
 import {catalogTarget, effectiveCatalogScope} from './catalogSearchModel';
-import {bookUid} from './libraryModel';
+import {bookUid, progressPercent} from './libraryModel';
 
 const props = defineProps({modelValue: Boolean});
 const emit = defineEmits(['update:modelValue', 'toggle-dark']);
@@ -228,7 +228,7 @@ const groupedItems = computed(() => {
             key: `reading:${bookUid(item)}`,
             title: item.title || 'Без названия',
             subtitle: item.author || 'Сейчас читаю',
-            badge: Number.isFinite(Number(item.percent)) ? `${Math.round(Number(item.percent) * 100)}%` : '',
+            badge: Number.isFinite(Number(item.percent)) ? `${progressPercent(item.percent)}%` : '',
             icon: 'la la-book-open',
             run: () => library.openBook(item),
         }));

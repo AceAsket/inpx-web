@@ -1362,7 +1362,7 @@ class WebSocketController {
             throw new Error('series is empty');
 
         const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
-        const result = await this.webWorker.markSeriesRead(user.id, req.series, req.read);
+        const result = await this.webWorker.markSeriesRead(user.id, req.series, req.read, await this.requestGenreFilter(req));
         this.send(result, req, ws);
     }
 
@@ -1373,7 +1373,7 @@ class WebSocketController {
             throw new Error('series is empty');
 
         const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
-        const result = await this.webWorker.addSeriesToReadingList(user.id, req.listId, req.series);
+        const result = await this.webWorker.addSeriesToReadingList(user.id, req.listId, req.series, await this.requestGenreFilter(req));
         this.send(result, req, ws);
     }
 

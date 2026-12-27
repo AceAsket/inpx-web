@@ -6,8 +6,20 @@ const MAX_CHAR = String.fromCodePoint(0xFFFFF);
 const KINDS = ['author', 'series', 'title'];
 const Lookup = require('./CatalogLookupIndex');
 const RustEntity = require('./RustCatalogueEntity');
+const {visibleProgress, READ_PERCENT} = require('../../shared/ReadingProgress');
 const compareEntityNames = new Intl.Collator('ru').compare;
 const compareEntityUids = new Intl.Collator().compare;
+
+function fraction(entry) {
+    return Number(visibleProgress(entry)?.percent) || 0;
+}
+
+function volumeNumber(row, overrides) {
+    if (!row) return 0;
+    const override = overrides[row.uid.trim()];
+    const value = Number(override && Object.hasOwn(override,'serno') ? override.serno : row.number);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+}
 
 function encodeSelection(ids) {
     if (ids === null) return null;
@@ -287,20 +299,39 @@ class CatalogDiscovery {
         const progress = user?.readerProgress || {};
         const result = await RustEntity.page(db,ordered,progress,page,limit,Boolean(user))
             || await this.readEntityPage(db,ordered.members,progress,page,limit);
-        let overrides;
+        const after = kind === 'series' && typeof options.afterBookUid === 'string';
+        const includeUnread = user && kind === 'series' && options.includeFirstUnreadVolume === true;
+        const overrides = after || includeUnread ? await this.worker.readingListStore.getMetadataOverrides() : undefined;
         const personal = {};
-        if (user && kind === 'series' && options.includeFirstUnreadVolume === true) {
+        if (user) personal.started = ordered.members.some(row => fraction(progress[row.uid]) > 0);
+        if (includeUnread) {
             // The action covers all permitted volumes, even outside the current filter and page.
             const all = Object.keys(filters).some(key => key !== 'del') ? await orderFor(model.scope()) : ordered;
-            overrides = await this.worker.readingListStore.getMetadataOverrides();
             personal.firstUnreadVolume = null;
-            for (const {uid,number} of all.members) {
-                const entry = progress[uid];
-                if (!entry?.hidden && Number(entry?.percent) >= .999) continue;
-                const override = overrides[uid.trim()];
-                const volume = Number(override && Object.hasOwn(override,'serno') ? override.serno : number);
-                if (Number.isFinite(volume) && volume > 0 && (personal.firstUnreadVolume === null || volume < personal.firstUnreadVolume))
+            personal.hasUnreadBooks = false;
+            for (const row of all.members) {
+                if (fraction(progress[row.uid]) >= READ_PERCENT) continue;
+                personal.hasUnreadBooks = true;
+                const volume = volumeNumber(row, overrides);
+                if (volume && (personal.firstUnreadVolume === null || volume < personal.firstUnreadVolume))
                     personal.firstUnreadVolume = volume;
+            }
+        }
+        if (after) {
+            const current = volumeNumber(ordered.members.find(row => row.uid === options.afterBookUid), overrides);
+            result.nextId = null;
+            let nearest = Infinity;
+            if (current) for (const row of ordered.members) {
+                const number = volumeNumber(row, overrides);
+                if (number > current && number < nearest) {
+                    nearest = number;
+                    result.nextId = row.id;
+                }
+            }
+            if (result.nextId !== null && !result.books.some(book => book.id === result.nextId)) {
+                const ids = [result.nextId];
+                result.books.push(...(db.booksByIds ? await db.booksByIds(ids)
+                    : await db.select({table:'book',where:`@@id(${db.esc(ids)})`})));
             }
         }
         await this.worker.applyMetadataOverridesToSearchResult({found: result.books}, overrides);
@@ -313,7 +344,7 @@ class CatalogDiscovery {
     }
 
     async readEntityPage(db,ordered,progress,page,limit) {
-        const completed = row => !progress[row.uid]?.hidden && Number(progress[row.uid]?.percent) >= .999;
+        const completed = row => fraction(progress[row.uid]) >= READ_PERCENT;
         const read = ordered.filter(completed).length, nextId = ordered.find(row => !completed(row))?.id ?? null;
         const pageCount = Math.max(1, Math.ceil(ordered.length / limit)), currentPage = Math.min(page, pageCount);
         const ids = ordered.slice((currentPage - 1) * limit, currentPage * limit).map(row=>row.id);

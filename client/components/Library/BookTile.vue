@@ -5,7 +5,7 @@
             <span class="book-tile__title">{{ book.title || 'Без названия' }}</span>
             <span class="book-tile__author">{{ book.author || 'Автор не указан' }}</span>
             <span v-if="readingStatus" class="book-tile__progress">{{ readingStatus }}</span>
-            <span v-else-if="percent !== null" class="book-tile__progress">{{ Math.round(percent * 100) }}% прочитано</span>
+            <span v-else-if="percent !== null" class="book-tile__progress">{{ progressPercent(percent) }}% прочитано</span>
             <span v-else-if="book.seriesTotal > 0" class="book-tile__progress">Серия: {{ book.seriesRead || 0 }}/{{ book.seriesTotal }}</span>
             <span v-else class="book-tile__format">{{ book.discoveryMissingLocal ? 'Внешняя подборка' : (book.ext || '').toUpperCase() }}</span>
         </button>
@@ -37,7 +37,7 @@ import BookSendButton from './BookSendButton.vue';
 import BookQuickMenu from './BookQuickMenu.vue';
 import {openExternalReader} from './bookFileActions';
 import {libraryContextKey} from './libraryContext';
-import {bookUid, progress, readable} from './libraryModel';
+import {bookUid, progress, progressPercent, readable} from './libraryModel';
 
 const props = defineProps({book: {type: Object, required: true}, quickActions:Boolean, historyGeneration:Number, readingStatus:String});
 const library = inject(libraryContextKey);

@@ -66,7 +66,7 @@
                                 </div>
                                 <div class="current-book__footer">
                                     <div class="current-book__progress">
-                                        <span>{{ Math.round((progress(books.current) || 0) * 100) }}% прочитано</span>
+                                        <span>{{ progressPercent(progress(books.current)) }}% прочитано</span>
                                         <progress :value="progress(books.current) || 0" max="1" aria-label="Прогресс чтения" />
                                     </div>
                                     <q-btn unelevated no-caps color="primary" :label="readable(books.current, config) ? 'Читать' : 'Открыть'" @click="library.openBook(books.current)" />
@@ -112,7 +112,7 @@ import BookCover from './BookCover.vue';
 import BookShelf from './BookShelf.vue';
 import LibraryNotice from './LibraryNotice.vue';
 import CatalogSuggestions from './CatalogSuggestions.vue';
-import {homeBooks, progress, readable, bookUid} from './libraryModel';
+import {homeBooks, progress, progressPercent, readable, bookUid} from './libraryModel';
 import {useLibraryPage} from './useLibraryPage';
 import {catalogTarget, effectiveCatalogScope} from './catalogSearchModel';
 import previewMetadata from '../../../shared/BookPreview';

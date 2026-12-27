@@ -8,6 +8,7 @@ const trustedDevices = require('./ProfileTrustedDevices');
 const profileAuthPolicy = require('./ProfileAuthPolicy');
 const profileGenreFilter = require('../../shared/ProfileGenreFilter');
 const overviewShelves = require('../../shared/OverviewShelves');
+const {READ_PERCENT, visibleProgress} = require('../../shared/ReadingProgress');
 const uiPreferences = require('../../shared/UiPreferences');
 const bookFormats = require('../../shared/BookFormats');
 const {withFileTransaction} = require('./FilePersistence');
@@ -1795,7 +1796,7 @@ class ReadingListStore {
 
         return {
             preferences: this.normalizeReaderPreferences(user.readerPreferences),
-            progress: Object.assign({percent: 0, sectionId: '', pageIndex: 0, textOffset: -1, textSnippet: '', updatedAt: '', hidden: false}, user.readerProgress[normalizedBookUid] || {}),
+            progress: Object.assign({percent: 0, sectionId: '', pageIndex: 0, textOffset: -1, textSnippet: '', updatedAt: '', hidden: false}, user.readerProgress?.[normalizedBookUid] || {}),
             progressGeneration: Math.max(0, parseInt(user.readerProgressGeneration, 10) || 0),
             progressResetAt: String(user.readerProgressResetAt || '').trim(),
             bookmarks: (user.readerBookmarks && Array.isArray(user.readerBookmarks[normalizedBookUid]) ? user.readerBookmarks[normalizedBookUid] : []),
@@ -2584,13 +2585,33 @@ class ReadingListStore {
         };
     }
 
+    // Older shelves can carry a read flag without a corresponding reader position.
+    readBookUids(user, lists) {
+        const progress = user.readerProgress || {};
+        const read = new Set();
+        for (const [uid, row] of Object.entries(progress))
+            if (Number(visibleProgress(row)?.percent) >= READ_PERCENT) read.add(uid);
+        for (const list of lists)
+            if (list.userId === user.id)
+                for (const entry of list.books)
+                    if (entry.read && !progress[entry.bookUid]) read.add(entry.bookUid);
+        return read;
+    }
+
+    resolveShelfFlags(item, read) {
+        for (const entry of item.books) entry.read = read.has(entry.bookUid);
+        return item;
+    }
+
     async getLists(userId = '', options = {}) {
         const {data, user} = await this.resolveUser(userId, {strict: true});
         const visibility = (options && options.visibility ? this.normalizeVisibility(options.visibility) : '');
+        const read = this.readBookUids(user, data.lists);
 
         return data.lists
             .filter((item) => item.userId === user.id)
             .filter((item) => (!visibility || item.visibility === visibility))
+            .map(item => this.resolveShelfFlags(item, read))
             .sort((a, b) => a.name.localeCompare(b.name, 'ru'));
     }
 
@@ -2606,19 +2627,12 @@ class ReadingListStore {
         if (!preview) return result;
 
         const pinned = shelfIds.map(id => byId.get(id));
-        const read = new Set();
-        if (pinned.some(item => item.filters?.unreadOnly)) {
-            for (const [uid, progress] of Object.entries(user.readerProgress))
-                if (progress.percent >= 0.999) read.add(uid);
-            for (const list of lists)
-                for (const entry of list.books)
-                    if (entry.read) read.add(entry.bookUid);
-        }
+        const read = pinned.some(item => item.filters?.unreadOnly) ? this.readBookUids(user, lists) : new Set();
         const compact = pinned.map(item => ({id:item.id, name:item.name, filters:item.filters,
             bookUids:item.filters ? [] : item.books.slice(0, overviewShelfCandidateLimit).map(item => item.bookUid)}));
         // Capture only fields used by the preview. The old snapshot remains immutable when the store updates.
         const progressFor = uid => {
-            const row = Object.hasOwn(user.readerProgress, uid) ? user.readerProgress[uid] : null;
+            const row = Object.hasOwn(user.readerProgress || {}, uid) ? visibleProgress(user.readerProgress[uid]) : null;
             return row ? {percent:row.percent, started:!!row.updatedAt} : null;
         };
         const overrideFor = uid => Object.hasOwn(data.metadataOverrides, uid) ? {...data.metadataOverrides[uid]} : null;
@@ -2662,7 +2676,8 @@ class ReadingListStore {
         if (visibility && item.visibility !== visibility)
             return null;
 
-        return item;
+        const owner = data.users.find(user => user.id === item.userId);
+        return owner ? this.resolveShelfFlags(item, this.readBookUids(owner, data.lists)) : item;
     }
 
     ensureUniqueListName(lists, userId, name, excludeId = '') {
@@ -2759,34 +2774,23 @@ class ReadingListStore {
             item.books = item.books.filter((row) => row.bookUid !== normalizedBookUid);
         }
 
+        this.resolveShelfFlags(item, this.readBookUids(user, data.lists));
         item.updatedAt = this.nowIso();
         await this.save(data);
         return item;
     }
 
     async setBookRead(userId = '', listId, bookUid, read) {
-        const {data, user} = await this.resolveUser(userId);
-        const item = data.lists.find((row) => row.id === listId && row.userId === user.id);
-        if (!item)
-            throw new Error('Список не найден');
-        if (item.filters) {
-            await this.setBooksRead(userId, [bookUid], read);
-            return item;
-        }
-
-        const normalizedBookUid = this.normalizeBookUid(bookUid);
-        if (!normalizedBookUid)
-            throw new Error('bookUid is empty');
-
-        item.books = this.normalizeEntries(item.books);
-        const existing = item.books.find((row) => row.bookUid === normalizedBookUid);
-        if (!existing)
-            throw new Error('Книга не найдена в списке');
-
-        existing.read = !!read;
-        item.updatedAt = this.nowIso();
-        await this.save(data);
-        return item;
+        return this.withProgressMutation(async() => {
+            const context = await this.resolveUser(userId, {strict:true});
+            const item = context.data.lists.find(row => row.id === listId && row.userId === context.user.id);
+            if (!item) throw new Error('Список не найден');
+            const uid = this.normalizeBookUid(bookUid);
+            if (!uid) throw new Error('bookUid is empty');
+            if (!item.filters && !this.findEntry(item.books, uid)) throw new Error('Книга не найдена в списке');
+            await this.setBooksReadNow(userId, [uid], read, {}, context);
+            return this.resolveShelfFlags(item, this.readBookUids(context.user, context.data.lists));
+        });
     }
 
     async setBooksRead(userId = '', bookUids = [], read = true, options = {}) {
@@ -2795,8 +2799,8 @@ class ReadingListStore {
         );
     }
 
-    async setBooksReadNow(userId = '', bookUids = [], read = true, options = {}) {
-        const {data, user} = await this.resolveUser(userId, {strict: true});
+    async setBooksReadNow(userId = '', bookUids = [], read = true, options = {}, context = null) {
+        const {data, user} = context || await this.resolveUser(userId, {strict: true});
         const target = data.users.find((item) => item.id === user.id);
         if (!target)
             throw new Error('Пользователь не найден');
@@ -2817,9 +2821,13 @@ class ReadingListStore {
 
         const updatedAt = this.nowIso();
         const generation = Math.max(0, parseInt(target.readerProgressGeneration, 10) || 0);
+        let changedBooks = 0;
         for (const bookUid of normalizedBookUids) {
+            const existing = target.readerProgress[bookUid];
+            const completed = Number(visibleProgress(existing)?.percent) >= READ_PERCENT;
+            if (completed === !!read) continue;
+            changedBooks++;
             if (read) {
-                const existing = target.readerProgress[bookUid];
                 const revision = (Number(existing?.revision) || 0) + 1;
                 const meta = this.extractSavedBookMeta(
                     options.metaByUid?.[bookUid],
@@ -2861,13 +2869,15 @@ class ReadingListStore {
             }
         }
 
-        target.updatedAt = updatedAt;
-        await this.save(data);
+        if (changedBooks || updatedLists.length) {
+            target.updatedAt = updatedAt;
+            await this.save(data);
+        }
         return {
             success: true,
             read: !!read,
             bookUids: normalizedBookUids,
-            changedBooks: normalizedBookUids.length,
+            changedBooks,
             updatedLists,
         };
     }
@@ -2893,14 +2903,17 @@ class ReadingListStore {
             added++;
         }
 
+        this.resolveShelfFlags(item, this.readBookUids(user, data.lists));
         item.updatedAt = this.nowIso();
         await this.save(data);
         return {item, added};
     }
 
     async exportData(userId = '') {
-        const {user} = await this.resolveUser(userId);
-        const lists = await this.getLists(user.id);
+        const {data, user} = await this.resolveUser(userId);
+        // Backups preserve the stored shelf flags alongside progress, including legacy conflicts.
+        const lists = data.lists.filter(item => item.userId === user.id)
+            .sort((a, b) => a.name.localeCompare(b.name, 'ru'));
         const listNames = new Map(lists.map(item => [item.id, item.name]));
 
         return {

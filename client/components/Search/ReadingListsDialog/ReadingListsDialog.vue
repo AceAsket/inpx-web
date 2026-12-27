@@ -360,7 +360,7 @@ class ReadingListsDialog {
         await this.loadLists();
     }
 
-    async loadLists() {
+    async loadLists(refreshBooks = false) {
         this.loading = true;
         try {
             const response = await this.api.getReadingLists(this.book ? this.book._uid : '');
@@ -370,7 +370,7 @@ class ReadingListsDialog {
             const previousLists = new Map((this.lists || []).map((item) => [String(item.id), item]));
             const nextLists = (response.lists || []).map((item) => {
                 const key = String(item.id);
-                const previous = previousLists.get(key) || {};
+                const previous = refreshBooks ? {} : previousLists.get(key) || {};
                 return Object.assign({}, item, {
                     books: Array.isArray(previous.books) ? previous.books : [],
                     booksLoaded: !!previous.booksLoaded,
@@ -383,6 +383,10 @@ class ReadingListsDialog {
                 acc[key] = !!this.expandedLists[key];
                 return acc;
             }, {});
+            if (refreshBooks) {
+                for (const list of this.lists)
+                    if (this.expandedLists[String(list.id)]) await this.loadListBooks(list);
+            }
         } catch (e) {
             this.$root.stdDialog.alert(e.message, 'Ошибка');
         } finally {
@@ -469,17 +473,8 @@ class ReadingListsDialog {
 
         try {
             await this.api.updateReadingListBook(item.id, this.book._uid, enabled);
-            item.containsBook = !!enabled;
-
-            if (!enabled && item.readBook) {
-                item.readBook = false;
-                item.readCount = Math.max(0, (item.readCount || 0) - 1);
-            }
-
-            item.bookCount += (enabled ? 1 : -1);
-            if (item.bookCount < 0)
-                item.bookCount = 0;
             this.$emit('shelves-changed');
+            await this.loadLists(true);
         } catch (e) {
             this.$root.stdDialog.alert(e.message, 'Ошибка');
             await this.loadLists();
@@ -493,14 +488,7 @@ class ReadingListsDialog {
         try {
             await this.api.setReadingListBookRead(item.id, this.book._uid, read);
             this.$emit('shelves-changed');
-            if (!!item.readBook !== !!read)
-                item.readCount = Math.max(0, (item.readCount || 0) + (read ? 1 : -1));
-            item.readBook = !!read;
-            const bookUid = String(this.book._uid || '').trim();
-            const bookItem = (item.books || []).find((row) => String(row.bookUid || '').trim() === bookUid);
-            if (bookItem)
-                bookItem.read = !!read;
-            if (item.filters) await this.loadLists();
+            await this.loadLists(true);
         } catch (e) {
             this.$root.stdDialog.alert(e.message, 'Ошибка');
             await this.loadLists();
@@ -639,13 +627,7 @@ class ReadingListsDialog {
         try {
             await this.api.setReadingListBookRead(listId, bookUid, read);
             this.$emit('shelves-changed');
-            if (!!bookItem.read !== !!read)
-                list.readCount = Math.max(0, (Number(list.readCount || 0) || 0) + (read ? 1 : -1));
-            bookItem.read = !!read;
-            if (list.filters) await this.loadListBooks(list);
-
-            if (this.book && String(this.book._uid || '').trim() === bookUid)
-                list.readBook = !!read;
+            await this.loadLists(true);
         } catch (e) {
             this.$root.stdDialog.alert(e.message, this.errorTitle);
             await this.loadListBooks(list);
@@ -739,7 +721,7 @@ class ReadingListsDialog {
         try {
             const result = await this.api.addSeriesToReadingList(item.id, this.book.series);
             this.$emit('shelves-changed');
-            await this.loadLists();
+            await this.loadLists(true);
             this.$root.notify.success(`В список добавлено книг серии: ${result.addedBooks}`);
         } catch (e) {
             this.$root.stdDialog.alert(e.message, 'Ошибка');

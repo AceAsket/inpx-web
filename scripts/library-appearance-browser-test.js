@@ -596,7 +596,7 @@ if (require.main === module) (async() => {
         await screenshot('book-preview-dark-390');
         assert.equal(await dialog.locator('.book-actions-secondary, .book-actions-card-link').count(), 0);
         await dialog.getByRole('button', {name: 'Быстрые действия', exact: true}).click();
-        await page.getByRole('menuitem', {name: 'Прочитано', exact: true}).waitFor();
+        await page.getByRole('menuitem', {name: 'Отметить прочитанной', exact: true}).waitFor();
         assert.equal(await page.getByRole('menuitem', {name: 'Снять отметку', exact: true}).count(), 0);
         await page.keyboard.press('Escape');
         await page.getByRole('button', {name: 'Полное описание', exact: true}).click();

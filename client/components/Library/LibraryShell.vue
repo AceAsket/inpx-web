@@ -64,7 +64,7 @@
             <UserProfilesDialog v-if="profilesVisible" v-model="profilesVisible" :initial-tab="initialProfileTab" />
             <ReadingListsDialog v-if="listsVisible" v-model="listsVisible" :book="listsBook" @shelves-changed="shelvesChanged" />
             <BookInfoDialog v-if="detailsVisible" :model-value="detailsVisible" :back-to-book="returnToActions" :book-info="details" :genre-map="genreMap" @update:model-value="detailsVisibilityChanged" @navigate="navigateFromBook" />
-            <BookActionsDialog v-if="actionsVisible || returnToActions" v-model="actionsVisible" :book="actionsBook" :genre-map="genreMap" @navigate="navigateFromBook" @details="book => openDetails(book, true)" @list-event="bookActionEvent" @updated="repository.invalidatePinnedShelves(); repository.loadReading(true)" />
+            <BookActionsDialog v-if="actionsVisible || returnToActions" v-model="actionsVisible" :book="actionsBook" :genre-map="genreMap" @navigate="navigateFromBook" @details="book => openDetails(book, true)" @list-event="bookActionEvent" @updated="shelvesChanged" />
             <NotificationInbox v-if="inboxOpen && showNews" :key="state.revision" :book-count="favoriteCount || 0"
                 @audio="root.globalAudio.openPrepared($event)"
                 @close="inboxOpen = false" @count="noticeCount = $event" @favorites="openFavoriteNews" @settings="inboxOpen = false; settingsVisible = true" />
@@ -385,7 +385,7 @@ function bookActionEvent(event) {
     if (event.action === 'manageReadingLists') {listsBook.value = event.book; listsVisible.value = true;}
 }
 function shelvesChanged() {
-    repository.invalidatePinnedShelves();
+    repository.refreshReading();
     if (route.path === '/overview') repository.loadPinnedShelves();
 }
 async function login() {

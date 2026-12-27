@@ -42,6 +42,52 @@ async function testReadingAndAudioRevisionConflicts() {
         assert.strictEqual((await store.audioPosition(uid, 'book', 'voice-1', {time: 10, baseRevision: oldAudioRevision})).conflict, true);
     });
 }
+async function testSeriesProgressAndShelfFlags() {
+    await temporary(async dir => {
+        const store = new ReadingListStore({dataDir:dir});
+        const {id} = (await store.getUsers()).currentUser;
+        const position = async uid => (await store.getReaderState(id,uid)).progress;
+        assert.strictEqual((await position('fresh')).percent,0);
+        await store.updateReaderProgress(id,'done',{percent:1,sectionId:'ch1',textSnippet:'Сохранённая позиция',baseRevision:0});
+        await store.updateReaderProgress(id,'partial',{percent:.59,sectionId:'ch2',baseRevision:0});
+        const saved = await position('done'), partial = await position('partial');
+        const first = await store.createList(id,'Первая');
+        const second = await store.createList(id,'Вторая');
+        await store.setBookMembership(id, first.id, 'done', true);
+        await store.addBooks(id, second.id, ['done','partial']);
+        const counts = async() => {
+            const lists = await store.getLists(id);
+            return [first,second].map(shelf=>store.listStats(lists.find(row=>row.id === shelf.id)).readCount);
+        };
+        assert.deepStrictEqual(await counts(),[1,1]);
+        const mark = (books,read) => store.setBooksRead(id,books,read);
+        assert.strictEqual((await mark(['done','new'],true)).changedBooks,1);
+        assert.strictEqual((await mark(['done','new'],true)).changedBooks,0);
+        assert.deepStrictEqual(await position('done'),saved);
+        assert.strictEqual((await mark(['done','partial','new','fresh'],false)).changedBooks,2);
+        assert.deepStrictEqual(await position('partial'),partial);
+        assert.deepStrictEqual(await counts(),[0,0]);
+        await store.setBookRead(id,first.id,'done',true);
+        assert.deepStrictEqual(await counts(),[1,1]);
+        await store.setBookRead(id,second.id,'done',false);
+        assert.deepStrictEqual(await counts(),[0,0]);
+        await store.updateReaderProgress(id,'partial',{percent:1,baseRevision:partial.revision});
+        assert.deepStrictEqual(await counts(),[0,1],'Finishing in the reader updates existing shelves');
+        const books = ['partial','next','hidden'].map((_uid,i)=>({_uid,series:'Цикл',serno:i+1}));
+        const worker = Object.assign(Object.create(require('../server/core/WebWorker').prototype), {
+            readingListStore:store,
+            getBookRecordByUid:async uid=>books.find(book=>book._uid===uid),
+            getSeriesBookList:async (name,query)=>{assert.strictEqual(query.del,'0'); return {books};},
+        });
+        const reader = {id,readerProgress:{partial:{percent:.996},hidden:{percent:1,hidden:true}}};
+        const context = {lists:[{books:[{bookUid:'partial',read:true},{bookUid:'hidden',read:true}]}]};
+        const next = await worker.buildUnfinishedSeriesShelfV2(reader,8,context);
+        assert.strictEqual(next.items[0]._uid,'next');
+        assert.strictEqual(next.items[0].seriesRead,0);
+        const continued = await worker.buildContinueReadingShelfV2(reader);
+        assert.strictEqual(continued.items[0].discoveryReason,'Прогресс 99%');
+    });
+}
 async function testReaderBookReplacement() {
     await temporary(async dir => {
         const store = new ReadingListStore({dataDir: dir});
@@ -65,7 +111,10 @@ async function testReaderBookReplacement() {
         await store.audioPosition(uid, 'missing', 'voice', {chapter: 2, time: 43, baseRevision: 0});
         const shelf = await store.createList(uid, 'Избранная полка');
         await store.setBookMembership(uid, shelf.id, 'missing', true, {title: 'Старая книга', author: 'Старый автор', ext: 'fb2'});
-        await store.setBookRead(uid, shelf.id, 'missing', true);
+        // A pre-sync shelf could have a read flag alongside an unfinished position.
+        const legacy = await store.load();
+        legacy.lists.find(row => row.id === shelf.id).books[0].read = true;
+        await store.save(legacy);
         await store.updateReaderProgress(other.id, 'missing', {percent: 0.2, baseRevision: 0});
         await store.updateReaderProgress(uid, 'occupied', {percent: 0.1, baseRevision: 0});
         {
@@ -105,8 +154,9 @@ async function testReaderBookReplacement() {
         assert.strictEqual((await reopened.getReaderState(other.id, 'missing')).progress.percent, 0.2);
         assert.strictEqual((await reopened.audioPosition(uid, 'missing', 'voice')).revision, 0);
         assert.strictEqual((await reopened.audioPosition(uid, 'new', 'voice')).time, 43);
-        const relinkedShelf = await reopened.getList(uid, shelf.id);
+        const relinkedShelf = (await reopened.load()).lists.find(row => row.id === shelf.id);
         assert.deepStrictEqual(relinkedShelf.books.map(entry => ({bookUid: entry.bookUid, read: entry.read})), [{bookUid: 'new', read: true}]);
+        assert.strictEqual((await reopened.getList(uid, shelf.id)).books[0].read,false,'Reader position takes precedence over a stale shelf flag');
         const {user} = await reopened.resolveUser(uid);
         const library = await worker.getUserReadingLibrary(user, {state: 'all'});
         assert.strictEqual(library.counters.all, 2);
@@ -850,7 +900,7 @@ async function testShareLinksStoreLifecycle() {
     });
 }
 
-module.exports = [testReadingAndAudioRevisionConflicts, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions, testShareLinksStoreLifecycle, testShareLinksHttpGenreFilterAndRangeQuota];
+module.exports = [testReadingAndAudioRevisionConflicts, testSeriesProgressAndShelfFlags, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions, testShareLinksStoreLifecycle, testShareLinksHttpGenreFilterAndRangeQuota];
 if (require.main === module) {
     require('../server/core/Logger');
     (async() => {

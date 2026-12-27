@@ -119,6 +119,14 @@ async function testSeriesUnreadVolume() {
         const guest = await service.entity(options);
         assert(!Object.hasOwn(guest,'firstUnreadVolume'));
         const [first, second] = guest.books.map(book => book._uid);
+        const after = bookUid => service.entity({...options,afterBookUid:bookUid,limit:1});
+        assert.strictEqual((await after(first)).next._uid,second);
+        assert.strictEqual((await after(second)).next,null,'The last volume must not point back to the first unread one');
+        const started = await service.entity(options,{readerProgress:{[first]:{percent:.59}}});
+        assert.strictEqual(started.read,0);
+        assert.strictEqual(started.started,true);
+        const {progressPercent} = require('../client/components/Library/libraryModel');
+        assert.deepStrictEqual([0,.001,.59,.995,.996,.999,1].map(progressPercent),[0,1,59,99,99,100,100]);
         const profile = {readerProgress:{[first]:{percent:.59}, [second]:{percent:1}}};
         const page = await service.entity({...options, page:2, limit:1}, profile);
         assert.strictEqual(page.books[0]._uid, second);
@@ -126,6 +134,7 @@ async function testSeriesUnreadVolume() {
         const filtered = {...options, filters:{lang:'ru'}};
         profile.readerProgress[first].percent = .999;
         assert.strictEqual((await service.entity(filtered, profile)).firstUnreadVolume, null);
+        assert.strictEqual((await service.entity(filtered, profile)).hasUnreadBooks,false);
         profile.readerProgress[first].hidden = true;
         worker.readingListStore.getMetadataOverrides = async() => ({[first]:{serno:1.5}});
         assert.strictEqual((await service.entity(filtered, profile)).firstUnreadVolume, 1.5);

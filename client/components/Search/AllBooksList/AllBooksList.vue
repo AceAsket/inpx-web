@@ -53,7 +53,7 @@
                     Снять выбор
                 </q-btn>
                 <q-btn color="primary" dense no-caps icon="la la-check-circle" :disable="!selectedBookCount" @click="markSelectedRead(true)">
-                    Прочитаны ({{ selectedBookCount }})
+                    Отметить прочитанными ({{ selectedBookCount }})
                 </q-btn>
                 <q-btn outline color="primary" dense no-caps icon="la la-undo" :disable="!selectedBookCount" @click="markSelectedRead(false)">
                     Снять отметку

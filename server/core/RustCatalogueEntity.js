@@ -1,3 +1,5 @@
+const {visibleProgress, READ_PERCENT} = require('../../shared/ReadingProgress');
+
 async function entityNameIds(searcher,kind,name) {
     if (!searcher?.db?.nativeCatalogue || !searcher.db.bookStoreCatalogueEntities) return null;
     return searcher.exactNameIds(kind,[name.toLowerCase()]);
@@ -27,7 +29,7 @@ async function page(db,ordered,progress,page,limit,hasProfile) {
         const flags = Buffer.alloc(Math.ceil(ordered.members.length / 8));
         for (const [index,{uid}] of ordered.members.entries()) {
             const item = progress[uid];
-            if (!item?.hidden && Number(item?.percent) >= .999) flags[index >>> 3] |= 1 << (index & 7);
+            if (Number(visibleProgress(item)?.percent) >= READ_PERCENT) flags[index >>> 3] |= 1 << (index & 7);
         }
         completed = flags.toString('base64');
     }

@@ -15,7 +15,7 @@ use crate::access_runtime::now_ms;
 use crate::facets::{Facet, Label};
 use crate::genre_filter::{GenreFilter, GenreFilterMode};
 use crate::lookup::Table;
-use crate::reader_state::number;
+use crate::reader_state::{number, visible_progress};
 use crate::standalone_catalogue::Catalogue;
 
 const DAY: i64 = 86_400_000;
@@ -78,13 +78,13 @@ impl<'a> Reading<'a> {
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(_, row)| number(&row["percent"]) >= 0.999)
+            .filter(|(_, row)| visible_progress(row) >= 0.999)
             .map(|(uid, _)| uid.as_str())
             .chain(
                 lists
                     .iter()
                     .flat_map(|row| items(&row["books"]))
-                    .filter(|row| row["read"] == true)
+                    .filter(|row| row["read"] == true && progress[text(row, "bookUid")].is_null())
                     .map(|row| text(row, "bookUid")),
             )
             .collect();
@@ -136,6 +136,7 @@ impl Catalogue {
                 .flatten()
                 .filter(|(uid, row)| {
                     row["hidden"] != true
+                        && text(row, "relinkedTo").is_empty()
                         && !reading.hidden.contains(uid.as_str())
                         && number(&row["percent"]) < 0.999
                 })
@@ -147,8 +148,12 @@ impl Catalogue {
                 reading.restriction,
                 |book| {
                     let uid = text(book, "_uid");
-                    let percent =
-                        (number(&reading.progress[uid]["percent"]).clamp(0.0, 1.0) * 100.0).round();
+                    let fraction = visible_progress(&reading.progress[uid]);
+                    let percent = if fraction > 0.0 {
+                        (fraction * 100.0).round().clamp(1.0, 99.0)
+                    } else {
+                        0.0
+                    };
                     book["discoveryReason"] = format!("Прогресс {percent}%").into();
                 },
             )?;
@@ -160,6 +165,7 @@ impl Catalogue {
                 continued,
             ));
 
+            let read = &reading.read;
             let mut entries: Vec<_> = reading
                 .lists
                 .iter()
@@ -169,7 +175,8 @@ impl Catalogue {
                         .iter()
                         .enumerate()
                         .map(move |(index, row)| {
-                            (row["read"] == true, date, index, text(row, "bookUid"))
+                            let uid = text(row, "bookUid");
+                            (read.contains(uid), date, index, uid)
                         })
                 })
                 .filter(|entry| !reading.hidden.contains(entry.3))
@@ -285,14 +292,14 @@ impl Catalogue {
     fn unfinished_series(&self, reading: &Reading<'_>, limit: usize) -> Result<Vec<Value>> {
         let mut touched = HashMap::new();
         for (uid, row) in reading.progress.as_object().into_iter().flatten() {
-            if row["hidden"] != true && number(&row["percent"]) > 0.0 {
+            if visible_progress(row) > 0.0 {
                 touched.insert(uid.as_str(), text(row, "updatedAt"));
             }
         }
         for list in reading.lists {
             for entry in items(&list["books"])
                 .iter()
-                .filter(|entry| entry["read"] == true)
+                .filter(|entry| reading.read.contains(text(entry, "bookUid")))
             {
                 let date = touched.entry(text(entry, "bookUid")).or_default();
                 *date = (*date).max(list_date(list));

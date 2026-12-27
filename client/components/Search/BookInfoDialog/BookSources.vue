@@ -8,7 +8,7 @@
                 <div>
                     <strong>{{ item.ext?.toUpperCase() }} · {{ item.lang || 'язык не указан' }}</strong>
                     <div>{{ [item.source, item.libid && '#' + item.libid, item.date, item.series, size(item.size)].filter(Boolean).join(' · ') }}</div>
-                    <span v-if="item.percent != null">Прочитано {{ Math.round(100 * item.percent) }}%</span>
+                    <span v-if="item.percent != null">Прочитано {{ progressPercent(item.percent) }}%</span>
                 </div>
                 <span v-if="item.uid === uid">Открыто</span>
                 <q-btn v-else outline dense no-caps label="Открыть" color="primary" @click="$emit('open', item.uid)" />
@@ -70,6 +70,7 @@
 </template>
 <script setup>
 import {computed, getCurrentInstance, onMounted, ref} from 'vue';
+import {progressPercent} from '../../Library/libraryModel';
 const props = defineProps({uid:{type:String, required:true}, editions:Boolean});
 defineEmits(['open']);
 const root = getCurrentInstance().proxy.$root;

@@ -171,7 +171,7 @@ async function checkSeriesProgress(page, base, screenshot) {
         const {userId,profileAccessToken,error} = await request('login-user-profile',{login:'admin',password:'discovery-browser-test'});
         assert(userId,error);
         const profile = {userId,profileAccessToken};
-        for (const [name,values] of [['Пять томов',[1,1,.59]],['Рассказы',[null,null,1]]]) {
+        for (const [name,values] of [['Пять томов',[1,1,.59]],['Рассказы',[null,null,1]],['Проверка полок',[.59,.996]]]) {
             const result = await request('catalog-entity',{...profile,options:{kind:'series',name}});
             assert(result.books,result.error);
             for (const [i,percent] of values.entries()) {
@@ -181,6 +181,33 @@ async function checkSeriesProgress(page, base, screenshot) {
                 assert.equal(saved.progress?.percent,percent,saved.error);
             }
         }
+        const reader = {name:'Читатель серии',login:'series-reader',password:'series-reader-test',
+            genreFilter:{mode:'allow',genres:['prose'],child:false}};
+        const created = await request('create-user-profile',{...profile,profile:reader});
+        assert(created.user,created.error);
+        const filter = await request('set-user-genre-filter',{...profile,targetUserId:created.user.id,genreFilter:reader.genreFilter});
+        assert(!filter.error,filter.error);
+        await withBrowser(base, async login => {
+            const {userId,profileAccessToken} = await login('login-user-profile',reader);
+            assert.equal(userId,created.user.id);
+            const send = async(action,fields) => {
+                const reply = await login(action,{userId,profileAccessToken,...fields});
+                assert(!reply.error,reply.error);
+                return reply;
+            };
+            const series = 'Проверка полок';
+            const visible = await send('catalog-entity',{options:{kind:'series',name:series}});
+            const uids = visible.books.map(row=>row._uid);
+            assert.equal(uids.length,4,'The profile excludes a genre and the catalogue excludes a deleted book');
+            assert.equal((await send('get-reader-state',{bookUid:uids[0]})).progress.percent,0);
+            const marked = await send('mark-series-read',{series,read:true});
+            assert.deepEqual(marked.bookUids.sort(),uids.sort());
+            assert.equal((await send('mark-series-read',{series,read:true})).changedBooks,0);
+            const {list} = await send('create-reading-list',{name:'Книги серии'});
+            const added = await send('add-series-to-reading-list',{listId:list.id,series});
+            assert.equal(added.addedBooks,4);
+            assert.equal(added.list.readCount,4);
+        });
     });
     const statuses = page.locator('.catalog-book-grid .book-tile__progress');
     const buttons = page.locator('.catalog-volume button');
@@ -211,6 +238,30 @@ async function checkSeriesProgress(page, base, screenshot) {
     await page.goto(base + '/#/series-details?lang=ru&name=' + encodeURIComponent('Рассказы'));
     await page.getByText('Прочитано 2 из 2',{exact:false}).waitFor();
     assert.deepEqual(await actions(),[]);
+    assert.equal(await page.getByRole('button',{name:'Отметить серию прочитанной',exact:true}).count(),0);
+
+    await page.goto(base + '/#/series-details?name=' + encodeURIComponent('Проверка полок'));
+    await page.getByText('Прочитано 0 из 5',{exact:false}).waitFor();
+    await page.getByRole('button',{name:'Продолжить серию',exact:true}).waitFor();
+    assert.equal(await statuses.nth(1).innerText(),'Прочитано 99%');
+    const dialog = page.locator('.q-dialog [data-dialog-kind="book"]');
+    const open = n => page.getByRole('button',{name:'Действия с книгой: Выпуск '+n,exact:true}).click();
+    await open(2);
+    await dialog.getByText('99% прочитано',{exact:true}).waitFor();
+    await dialog.getByRole('button',{name:'Быстрые действия',exact:true}).click();
+    await page.getByRole('menuitem',{name:'Отметить прочитанной',exact:true}).click();
+    await dialog.getByText('100% прочитано',{exact:true}).waitFor();
+    await dialog.getByText('прочитано 1 из 5',{exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    await page.getByText('Прочитано 1 из 5',{exact:false}).waitFor();
+    assert.equal(await statuses.nth(1).innerText(),'✓ Прочитано');
+    await open(4);
+    await dialog.getByRole('button',{name:'Следующая в серии'}).click();
+    await page.locator('.catalog-book-details').waitFor();
+    await page.waitForFunction(()=>document.title.startsWith('Выпуск 5'));
+    await page.getByText('Прочитано 1 из 5',{exact:false}).waitFor();
+    assert.equal(await page.locator('.catalog-series-progress__next').count(),0);
 }
 
 async function fixture(directory) {
@@ -224,16 +275,17 @@ async function fixture(directory) {
         ['7 авторов', 'Числовое имя автора', '7 томов', 1, 'ru'],
         ['Δέλτα', 'Ελληνικό', 'Δέλτα', 1, 'el'],
         ...Array.from({length:5}, (_, i) => ['Автор цикла', `Часть ${i + 1}`, 'Пять томов', i + 1, 'ru']),
+        ...Array.from({length:6}, (_, i) => ['Автор цикла', `Выпуск ${i + 1}`, 'Проверка полок', i + 1, 'ru', i === 3 ? 'det:' : 'prose:', i === 5 ? '1' : '0']),
         ...Array.from({length: 240}, (_, i) => [`Корнеев Автор${String(i).padStart(4, '0')}`, `Книга указателя ${i}`, `Коллекция ${i}`, 1, 'ru']),
     ];
     const rows = [], files = [], date = new Date().toISOString().slice(0, 10);
-    for (const [index, [author, title, series, number, lang]] of entries.entries()) {
+    for (const [index, [author, title, series, number, lang, genre = 'prose:', deleted = '0']] of entries.entries()) {
         // Distinct tiny PNG payloads exercise the real preview cap without a large fixture.
         const images = index === 0 ? Array.from({length:20}, (_, id) => ({id:'illustration-' + id, data:Buffer.concat([
             Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZcQAAAAASUVORK5CYII=', 'base64'), Buffer.from([id]),
         ]).toString('base64')})) : [];
         const book = `<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><author><first-name>${author}</first-name></author><book-title>${title}</book-title><annotation><p>Аннотация для браузерной проверки.</p></annotation><lang>${lang}</lang><sequence name="${series}" number="${number}"/></title-info></description><body><section><title><p>Глава первая</p></title><p>Текст книги для проверки.</p>${images.map(image => `<image l:href="#${image.id}"/>`).join('')}</section></body>${images.map(image => `<binary id="${image.id}" content-type="image/png">${image.data}</binary>`).join('')}</FictionBook>`;
-        rows.push([author + ':', 'prose:', title, series, String(number), String(index + 1), String(Buffer.byteLength(book)), String(index + 1), '0', 'fb2', date, lang, '4', ''].join('\x04'));
+        rows.push([author + ':', genre, title, series, String(number), String(index + 1), String(Buffer.byteLength(book)), String(index + 1), deleted, 'fb2', date, lang, '4', ''].join('\x04'));
         files.push([`${index + 1}.fb2`, book]);
     }
     await archive(path.join(directory, 'sample.inpx'), [['collection.info', 'Проверка новых возможностей\n'], ['version.info', '20261107'], ['sample.inp', rows.join('\n') + '\n']]);

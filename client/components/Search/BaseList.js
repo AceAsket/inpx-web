@@ -483,7 +483,7 @@ export default class BaseList {
 
         try {
             const result = await this.api.markReaderBooksRead(normalized, read);
-            const count = (result && result.changedBooks) || normalized.length;
+            const count = result?.changedBooks ?? normalized.length;
             this.$root.notify.success(read ? `Помечено прочитанными: ${count}` : `Отметка снята: ${count}`);
             return true;
         } catch (e) {

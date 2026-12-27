@@ -1,4 +1,5 @@
 // Shared presentation rules. Keep server records intact for existing book actions.
+const {progressPercent} = require('../../../shared/ReadingProgress');
 const catalogRoutes = new Set(['/', '/author', '/series', '/title', '/books', '/for-you', '/newest', '/popular', '/bestsellers', '/extended']);
 const coverCacheVersion = 'rc13';
 
@@ -7,6 +8,7 @@ function bookUid(book = {}) {
 }
 
 function progress(book = {}) {
+    if (book._readerProgress?.hidden || book._readerProgress?.relinkedTo) return null;
     const value = book.percent ?? book._readerProgress?.percent;
     return value === undefined ? null : Math.max(0, Math.min(1, Number(value) || 0));
 }
@@ -97,5 +99,5 @@ function profileLoginError(error) {
     return error?.code === 'need_profile_login' || error?.message === 'need_profile_login';
 }
 
-module.exports = {catalogRoutes, bookUid, progress, coverUrl, coverCacheVersion,
+module.exports = {catalogRoutes, bookUid, progress, progressPercent, coverUrl, coverCacheVersion,
     readable, ebookReaderUrl, recentBooks, homeBooks, personalAccess, identity, overviewShelfColumns, discoveryOptions, normalizeShelves, genreMapFromTree, profileLoginError};

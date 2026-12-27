@@ -1128,6 +1128,8 @@ async function testUserBackupExportsAndRestoresReaderState() {
         assert.strictEqual(restored.user.telegramChatId, '12345');
         assert.strictEqual(restored.user.readerPreferences.fontFamily, 'sans');
         assert.strictEqual(restored.user.readerProgress['source:book:1'].sectionId, 'chapter-3');
+        assert.strictEqual(restored.lists[0].books[0].read, true);
+        assert.strictEqual((await store.getLists('reader-b'))[0].books[0].read, false);
         assert.strictEqual(restored.user.readerBookmarks['source:book:1'][0].note, 'Note');
         assert.deepStrictEqual(restored.user.discoveryPreferences.hiddenBooks, ['source:book:2']);
     });

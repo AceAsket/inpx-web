@@ -14,7 +14,7 @@
         </div>
         <LibraryNotice v-if="error" error title="Не удалось открыть книгу" :message="error" action-label="Повторить" @action="load" />
         <template v-if="details">
-            <BookActionsDialog :key="uid" :model-value="true" :book="details.book" :genre-map="genres" embedded @navigate="navigate" @list-event="event => event.action === 'manageReadingLists' && library.openLists(event.book)" @updated="load" />
+            <BookActionsDialog :key="uid" :model-value="true" :book="details.book" :genre-map="genres" embedded @navigate="navigate" @list-event="event => event.action === 'manageReadingLists' && library.openLists(event.book)" @updated="library.repository.refreshReading()" />
             <section class="catalog-book-details">
                 <h2>Описание и сведения</h2><BookInfoDialog :key="uid" :model-value="true" :book-info="details" :genre-map="genres" embedded hide-summary @navigate="navigate" @updated="load" />
             </section>
@@ -113,7 +113,7 @@ async function load() {
                 else delete updated._readerProgress;
                 details.value = {...details.value, book:updated};
             })] : []),
-            ...(book.series ? [library.api.catalogEntity({kind:'series',name:book.series,limit:12,filters}).then(series => {
+            ...(book.series ? [library.api.catalogEntity({kind:'series',name:book.series,afterBookUid:bookUid,limit:12,filters}).then(series => {
                 if (current()) {
                     seriesInfo.value = {
                         total: Number(series.total) || 0,
@@ -139,6 +139,6 @@ async function navigate({type, value}) {
     if (type === 'author' || type === 'series') router.push(catalogTarget(type === 'author' ? '/author-details' : '/series-details', {name:value}, route.query));
     else router.push(catalogTarget('/books', {[type === 'keyword' ? 'keywords' : type]: type === 'genre' ? value : '*' + value}, route.query));
 }
-watch(() => route.fullPath, () => {if (active.value && route.path === '/book') load();});
+watch([() => route.fullPath, () => library.state.readingRevision], () => {if (active.value && route.path === '/book') load();});
 onDeactivated(() => {request++;}); onBeforeUnmount(() => {request++;});
 </script>

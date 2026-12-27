@@ -17,7 +17,7 @@
                     <p class="book-actions-meta">{{ sourceFormat }}<template v-if="languageLabel"> · {{ languageLabel }}</template></p>
                     <p class="book-actions-availability">{{ book.discoveryMissingLocal ? 'Внешний источник' : book.unavailable ? 'Книга недоступна' : 'В библиотеке' }}</p>
                     <p v-if="publicationYear" class="book-actions-year">Год: <span>{{ publicationYear }}</span></p>
-                    <div v-if="percent !== null" class="book-actions-progress">{{ Math.round(percent * 100) }}% прочитано</div>
+                    <div v-if="percent !== null" class="book-actions-progress">{{ displayedPercent }}% прочитано</div>
                     <dl v-if="genreLabels.length" class="book-actions-details book-actions-genres"><div><dt>Жанр</dt><dd>{{ genreLabels.join(', ') }}</dd></div></dl>
                 </div>
             </div>
@@ -40,7 +40,7 @@
                     <q-btn v-if="bookAvailable && canRead" outline no-caps icon="la la-book-open" :aria-label="readLabel" :title="readLabel" @click="bookEvent({action: 'readBook', book})" />
                     <BookQuickMenu :book="book" @changed="historyChanged">
                         <q-item v-if="bookAvailable || (book.unavailable && config.profileAuthorized && !book.discoveryMissingLocal)" v-close-popup clickable role="menuitem" @click="bookEvent({action: 'readingList', book})"><q-item-section avatar><BookActionIcon name="shelf" /></q-item-section><q-item-section>{{ book.unavailable ? 'Полки (убрать с полки)' : 'Добавить на полку' }}</q-item-section></q-item>
-                        <q-item v-if="bookAvailable && config.profileAuthorized" v-close-popup clickable role="menuitem" :disable="updatingRead" @click="toggleRead"><q-item-section avatar><q-icon :name="markedRead ? 'la la-undo' : 'la la-check-circle'" /></q-item-section><q-item-section>{{ markedRead ? 'Снять отметку' : 'Прочитано' }}</q-item-section></q-item>
+                        <q-item v-if="bookAvailable && config.profileAuthorized" v-close-popup clickable role="menuitem" :disable="updatingRead" @click="toggleRead"><q-item-section avatar><q-icon :name="markedRead ? 'la la-undo' : 'la la-check-circle'" /></q-item-section><q-item-section>{{ markedRead ? 'Снять отметку' : 'Отметить прочитанной' }}</q-item-section></q-item>
                     </BookQuickMenu>
                 </div>
                 <a v-if="bookAvailable" :href="getDirectBookDownloadHref(book, downloadFormat)" class="book-actions-download" :aria-label="'Скачать ' + downloadLabel"><span>Скачать книгу</span><span>{{ downloadLabel }}</span></a>
@@ -119,7 +119,7 @@ import DialogSurface from '../share/DialogSurface.vue';
 import BookImageDialog from '../share/BookImageDialog.vue';
 import LoadingState from '../share/LoadingState.vue';
 import {QMenu, QList, QItem, QItemSection} from 'quasar';
-import {coverUrl, readable, ebookReaderUrl, progress} from './libraryModel';
+import {coverUrl, readable, ebookReaderUrl, progress, progressPercent} from './libraryModel';
 import {catalogTarget, effectiveCatalogScope} from './catalogSearchModel';
 const bookFormats = require('../../../shared/BookFormats');
 const previewMetadata = require('../../../shared/BookPreview');
@@ -142,6 +142,7 @@ class BookActionsDialog extends BaseList {
                 }
             },
             coverSource() {this.clearCover();},
+            book() {this.readOverride=null;},
             annotationIdentity() {this.invalidateAnnotation();this.readOverride=null;
                 this.downloadFormat=bookFormats.resolve(this.book.ext,this.config,bookFormats.profilePreference(this.config)) || 'raw';this.loadAnnotation();},
             settings() {this.loadSettings();},
@@ -168,6 +169,7 @@ class BookActionsDialog extends BaseList {
     annotationController = null;
     previewDetails = {};
     seriesStats = null;
+    seriesRequest = 0;
     summaryElement = null;
     stopCoverSizing = null;
 
@@ -273,8 +275,9 @@ class BookActionsDialog extends BaseList {
         const series = String(this.book?.series || '').trim();
         if (!series || this.embedded || !this.bookAvailable || !this.api?.catalogEntity) return;
         try {
-            const response = await this.api.catalogEntity({kind: 'series', name: series, limit: 1, filters: this.previewScope});
-            if (!this.annotationCurrent(generation, identity)) return;
+            const request = ++this.seriesRequest;
+            const response = await this.api.catalogEntity({kind: 'series', name: series, afterBookUid:this.getBookUid(this.book), limit: 1, filters: this.previewScope});
+            if (request !== this.seriesRequest || !this.annotationCurrent(generation, identity)) return;
             this.seriesStats = {
                 total: Number(response?.total) || 0,
                 read: typeof response?.read === 'number' ? response.read : null,
@@ -332,7 +335,8 @@ class BookActionsDialog extends BaseList {
         const uid = this.getBookUid(this.book);
         return uid && !this.book.discoveryMissingLocal ? catalogTarget('/book', {bookUid: uid}, this.previewScope) : null;
     }
-    get percent() {return progress(this.book);}
+    get percent() {return this.readOverride === null ? progress(this.book) : this.readOverride ? 1 : null;}
+    get displayedPercent() {return progressPercent(this.percent);}
     get markedRead() {return this.readOverride ?? (this.book.state === 'read' || this.book._readingListRead === true || this.book.read === true || this.percent >= .999);}
     get canRead() {return readable(this.book, this.config) || (!this.book.unavailable && !!String(this.config.bookReadLink || '').trim());}
     get lightReaderUrl() {return ebookReaderUrl(this.book, this.config);}
@@ -401,8 +405,13 @@ class BookActionsDialog extends BaseList {
     }
 
     async markBooksRead(uids, read) {
+        const identity = this.annotationIdentity;
         const saved = await super.markBooksRead(uids, read);
-        if (saved) {this.readOverride = read; this.$emit('updated');}
+        if (saved && identity === this.annotationIdentity) {
+            this.readOverride = read;
+            this.$emit('updated');
+            if (this.dialogVisible) this.loadSeriesProgress(this.annotationGeneration, identity);
+        }
         return saved;
     }
 }

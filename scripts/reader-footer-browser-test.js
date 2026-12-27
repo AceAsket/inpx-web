@@ -501,6 +501,7 @@ async function checkScrollOpening(browser, url) {
     const scenarios = [
         {widthMode: 'viewport', progress: {}},
         {widthMode: 'fixed', progress: {percent: .25, updatedAt: new Date().toISOString()}},
+        {widthMode: 'viewport', progress: {percent: .996, updatedAt: new Date().toISOString()}},
     ];
     for (const {widthMode, progress} of scenarios) {
         const context = await browser.newContext({viewport: {width: 1440, height: 900}, serviceWorkers: 'block'});
@@ -528,6 +529,10 @@ async function checkScrollOpening(browser, url) {
             if (progress.percent) {
                 assert(settled.top > 0, 'The saved scroll position is restored');
                 assert.equal(first.top, settled.top, 'The first frame already shows the saved scroll position');
+            }
+            if (progress.percent === .996) {
+                const status = await page.locator('.reader-desktop-footer .reader-status-main').innerText();
+                assert.match(status, /99%/, 'An unfinished book must not be rounded up to 100%');
             }
         } finally {await context.close();}
     }
@@ -557,7 +562,7 @@ async function checkScrollOpening(browser, url) {
         });
         zip.addBuffer(Buffer.from(`<FictionBook xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><book-title>Packaged smoke book</book-title></title-info></description><body>${sections.join('')}</body><binary id="tall" content-type="image/png">${image}</binary></FictionBook>`), '1.fb2');
         zip.end(); await archive;
-        await fs.copy(path.resolve(process.env.INPX_READER_PUBLIC_DIR || 'dist/tmp/public'), path.join(data, 'public'));
+        await fs.copy(path.resolve(process.env.INPX_READER_PUBLIC_DIR || path.join(require('../build/dist-dir'), 'tmp/public')), path.join(data, 'public'));
         const port = await unusedPort(), base = `http://127.0.0.1:${port}`;
         child = spawn(process.execPath, [path.resolve('server'), `--data-dir=${data}`, `--config=${library}/config.json`, `--lib-dir=${library}`, `--port=${port}`, '--host=127.0.0.1'], {
             windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: {...process.env, INPX_LIBRARY_SOURCES: '', LIBRARY_SOURCES: '',

@@ -570,6 +570,14 @@ pub(crate) fn number(value: &Value) -> f64 {
     numeric(value).unwrap_or_default()
 }
 
+pub(crate) fn visible_progress(row: &Value) -> f64 {
+    if row["hidden"] == true || !string(&row["relinkedTo"]).is_empty() {
+        0.0
+    } else {
+        number(&row["percent"])
+    }
+}
+
 fn timestamp(value: &str) -> Option<f64> {
     OffsetDateTime::parse(value, &Rfc3339)
         .ok()
