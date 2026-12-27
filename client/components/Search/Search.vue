@@ -1,7 +1,8 @@
 <template>
     <div class="root column fit search--shelves" style="position: relative">
         <div ref="scroller" class="col fit column no-wrap search-scroll" style="overflow: auto; position: relative">
-            <CatalogSearchPanel :search="search" :selected-list="selectedList" :list-options="listOptions"
+            <LoadingState v-if="!ready" label="Загрузка каталога" />
+            <CatalogSearchPanel v-else :search="search" :selected-list="selectedList" :list-options="listOptions"
                 :discovery="isDiscoveryList" :extended="isExtendedSearch" :ext-summary="extSearchNames" :authorized="!!config.profileAuthorized"
                 :genre-map="genreMap" :genre-tree="genreTree" :lang-list="langList" :ext-list="extList" :sources="config.librarySources || []"
                 @patch="applyCatalogSearch" @section="changeCatalogSection" @save-shelf="saveSearchShelf" @edit-extended="selectExtSearch" @clear-extended="clearExtSearch" />
@@ -151,6 +152,7 @@ import ReadingListsDialog from './ReadingListsDialog/ReadingListsDialog.vue';
 
 import authorBooksStorage from './authorBooksStorage';
 import Dialog from '../share/Dialog.vue';
+import LoadingState from '../share/LoadingState.vue';
 import CatalogSearchPanel from '../Library/CatalogSearchPanel.vue';
 import {normalizeLanguageFilter} from '../Library/catalogLanguages';
 
@@ -188,6 +190,7 @@ const componentOptions = {
         ReadingListsDialog,
         SelectExtSearchDialog,
         Dialog,
+        LoadingState,
         CatalogSearchPanel
     },
     watch: {

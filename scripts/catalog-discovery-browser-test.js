@@ -333,7 +333,7 @@ async function fixture(directory) {
         const profilePreferenceReplies = [];
         const invalidBookRequests = [];
         const inactiveReaderRequests = [];
-        let releaseBatch;
+        let releaseBatch, catalogConfigGate;
         const batchGate = new Promise(resolve => {releaseBatch = resolve;});
         await page.routeWebSocket('**', socket => {
             let batchRequest;
@@ -376,6 +376,10 @@ async function fixture(directory) {
                 if (configs.has(response.requestId) && !response._rok) {
                     configs.delete(response.requestId);
                     if (response.currentUserProfile) profilePreferenceReplies.push(response.currentUserProfile.personalRecommendationsEnabled);
+                    if (catalogConfigGate) {
+                        catalogConfigGate.then(() => socket.send(message));
+                        return;
+                    }
                     if (externalFixture) {
                         response.discovery = {...response.discovery, enabled: true, externalSource: 'web-page', externalName: 'Тестовая витрина', externalUrl: 'https://example.invalid/catalog'};
                         socket.send(JSON.stringify(response)); return;
@@ -431,9 +435,21 @@ async function fixture(directory) {
         await page.getByRole('navigation', {name: 'Разделы библиотеки'}).waitFor();
         await page.goto(base + '/#/');
         await page.waitForURL(url => url.hash === '#/overview');
-        await page.getByRole('link', {name: 'Каталог', exact: true}).click();
-        await page.goto(base + '/#/books?lang=ru');
         const input = page.locator('.catalog-search-panel__main input').first();
+        // A slow first configuration reply must not erase a query typed during initialization.
+        let releaseCatalogConfig;
+        catalogConfigGate = new Promise(resolve => { releaseCatalogConfig = resolve; });
+        try {
+            await page.getByRole('link', {name: 'Каталог', exact: true}).click();
+            await page.locator('.search--shelves').waitFor();
+            assert.equal(await input.isVisible(),false,'Wait for restored search settings before accepting a query');
+        } finally {
+            catalogConfigGate = null;
+            releaseCatalogConfig();
+        }
+        await input.waitFor();
+        await page.goto(base + '/#/books?lang=ru');
+        await page.waitForURL(url => new URLSearchParams(url.hash.split('?')[1]).get('lang') === 'ru' && url.hash.includes('limit='));
         // A lone query follows the selected field without a hidden title filter.
         // Theme changes must preserve the same primary field immediately.
         for (const [section,label,field] of [['Авторы','Автор','author'],['Серии','Серия','series'],['Названия','Название книги','title']]) {
