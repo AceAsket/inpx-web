@@ -1651,11 +1651,19 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         assert.deepEqual(lists.navigation.map(link=>link.title),['Published fixture']);
         const groups = await privateFeed(regular,listPath+'&user=alice',scoped.id,alice);
         const group = groups.navigation[0].href;
-        const owned = await (await check(regular,group,200,{headers:alice})).json();
-        assert(owned.publications[0].metadata.title.startsWith('✓ Packaged smoke book'));
-        assert.match(owned.publications[0].metadata.description,/Прочитано/);
-        const shelfAtom = await (await check(regular,group.replace('/v2/','/'),200,{headers:alice})).text();
-        assert.match(shelfAtom,/Прочитано/);
+        const checkShelfStatus = async read=>{
+            const owned = await (await check(regular,group,200,{headers:alice})).json();
+            const {title,description} = owned.publications[0].metadata;
+            const expected = read ? '✓ Packaged smoke book' : 'Packaged smoke book';
+            const status = read ? /Прочитано/ : /Не прочитано/;
+            assert(title.startsWith(expected),title);
+            assert.match(description,status);
+            const atom = await (await check(regular,group.replace('/v2/','/'),200,{headers:alice})).text();
+            assert.match(atom,status);
+            return atom;
+        };
+        // The 21% position takes precedence over a stale read flag on the shelf.
+        const shelfAtom = await checkShelfStatus(false);
         const xmlLinks = [];
         const parser = require('sax').parser(true);
         parser.onopentag = tag=>{ if (tag.name==='link') xmlLinks.push(new URL(tag.attributes.href,regular.url)); };
@@ -1667,6 +1675,17 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         assert(!JSON.stringify(progress).includes('private snippet'));
         const changedVisibility = await readJson(registry);
         const published = changedVisibility.lists.find(item=>item.id==='published-fixture');
+        const positions = changedVisibility.users.find(user=>user.id===scoped.id).readerProgress;
+        const partial = positions[uid];
+        delete positions[uid];
+        await updateProfiles(changedVisibility);
+        await checkShelfStatus(true); // Legacy shelf without a reader position.
+        positions[uid] = {...partial,percent:1};
+        published.books[0].read = false;
+        await updateProfiles(changedVisibility);
+        await checkShelfStatus(true); // Finished in the reader, stale unread flag.
+        positions[uid] = partial;
+        published.books[0].read = true;
         published.visibility = 'private';
         await updateProfiles(changedVisibility);
         await check(regular,group,404,{headers:alice});
