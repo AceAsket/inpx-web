@@ -223,6 +223,10 @@ async function testReaderFollowsAppPaletteUntilManualSelection() {
     assert.equal(reader.effectiveReaderTheme, 'warm-dark');
     await reader.setFollowAppTheme(false);
     assert.equal(reader.effectiveReaderTheme, 'eink');
+    reader.preferences.backgroundImage = 'data:image/png;base64,AAAA';
+    assert(reader.readerThemeStyle['--reader-background-image']);
+    assert.equal(reader.readerDialogStyle['--reader-background-image'], undefined);
+    assert.equal(reader.readerDialogStyle['--reader-background-overlay'], undefined);
     await reader.setFollowAppTheme(true);
     await reader.setTheme('oled');
     assert.equal(reader.readerFollowAppTheme, false);

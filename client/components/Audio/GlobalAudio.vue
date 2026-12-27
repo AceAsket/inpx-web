@@ -125,9 +125,11 @@ const readerPalette = computed(()=>{
     const r = reader.value;
     if (!r?.readerActive || r.scanDocument) return null;
     const palette = r.readerDialogStyle;
+    const accent = uiThemes.normalizeHex(palette['--reader-accent']);
     return {
         ...palette,
-        '--ga-on':uiThemes.bestTextOn(palette['--reader-accent']),
+        // E-Ink uses HSL ink. Older browsers can use its contrasting paper color.
+        '--ga-on':accent ? uiThemes.bestTextOn(accent) : 'var(--ga-contrast, var(--reader-surface))',
         colorScheme:r.isDarkReaderTheme ? 'dark' : 'light',
     };
 });

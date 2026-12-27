@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const {join,dirname} = require('node:path');
 const {createServer} = require('node:http');
 const {once} = require('node:events');
+const {contrastRatio, minWcagRatio, rgbToHex} = require('../shared/UiThemes');
 const {chromium} = require(process.env.INPX_PLAYWRIGHT_MODULE || 'playwright');
 
 // MPEG-1 Layer III frames with zeroed side information and no audio samples.
@@ -25,7 +26,20 @@ async function checkReaderPalette(player, scheme) {
         reader.append(probe);
         const {backgroundColor,color,borderTopColor} = getComputedStyle(probe);
         probe.remove();
+        const playColors = [[play.color,play.backgroundColor]];
+        if (reader.classList.contains('reader-theme-eink') && CSS.supports('color','contrast-color(black)')) {
+            // A CSS accent can resolve to light ink without changing the theme name.
+            const original = panel.style.getPropertyValue('--reader-accent');
+            panel.style.setProperty('--reader-accent','var(--reader-surface)');
+            playColors.push([play.color,play.backgroundColor]);
+            panel.style.setProperty('--reader-accent',original);
+            // Simulate a browser that skips the contrast-color() rule.
+            panel.style.setProperty('--ga-contrast','initial');
+            playColors.push([play.color,play.backgroundColor]);
+            panel.style.removeProperty('--ga-contrast');
+        }
         return {
+            playColors,
             scheme:style.colorScheme,
             actual:[style.backgroundColor,style.color,play.backgroundColor,field && getComputedStyle(field).backgroundColor],
             expected:[backgroundColor,color,borderTopColor,field && backgroundColor],
@@ -33,6 +47,13 @@ async function checkReaderPalette(player, scheme) {
     });
     assert.deepEqual(palette.actual,palette.expected,'Player and voice controls match the reader palette');
     assert.equal(palette.scheme,scheme);
+    for (const colors of palette.playColors) {
+        const hex = colors.map(value=>{
+            const [r,g,b] = value.match(/\d+/g).map(Number);
+            return rgbToHex({r,g,b});
+        });
+        assert(contrastRatio(...hex)>=minWcagRatio,'Play icon contrast for '+colors);
+    }
 }
 
 module.exports = async function verifyGlobalAudio(binary,root,{start,zip,scannedPdf}) {

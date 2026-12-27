@@ -15,6 +15,9 @@ body.body--dark .global-audio {
     --reader-surface:#192a32; --reader-text:#e3eff0; --reader-muted:#abc0c5; --reader-border:#334a53;
     --reader-surface-2:#193f40; --reader-accent:#6bdac9; --ga-on:#00382f; color-scheme:dark;
 }
+@supports (color:contrast-color(black)) {
+    .global-audio {--ga-contrast:contrast-color(var(--reader-accent))}
+}
 .global-audio .q-checkbox__inner--falsy {color:var(--ga-dim)}
 .global-audio .q-checkbox__svg {color:var(--ga-on)}
 .global-audio :is(button,input,select,textarea):focus-visible {outline:2px solid var(--ga-accent);outline-offset:-2px}

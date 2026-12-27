@@ -2909,7 +2909,10 @@ class Reader {
             return {...this.readerAppPaletteStyle, ...backgroundStyle};
         if (this.effectiveReaderTheme !== 'eink')
             return backgroundStyle;
+        return {...this.readerEinkPaletteStyle, ...backgroundStyle};
+    }
 
+    get readerEinkPaletteStyle() {
         const contrast = Math.max(72, Math.min(100, Number(this.activePreferences.einkContrast || 92) || 92));
         const paperTone = Math.max(84, Math.min(99, Number(this.activePreferences.einkPaperTone || 94) || 94));
         const inkTone = Math.max(4, Math.min(26, Number(this.activePreferences.einkInkTone || 10) || 10));
@@ -2917,7 +2920,7 @@ class Reader {
         const borderAlpha = Math.max(0.1, Math.min(0.28, (contrast - 60) / 160));
         const mutedTone = Math.max(28, Math.min(48, inkTone + 24));
 
-        return Object.assign({}, {
+        return {
             '--reader-eink-bg': `hsl(48 18% ${Math.max(80, paperTone - 4)}%)`,
             '--reader-eink-surface': `hsl(48 20% ${paperTone}%)`,
             '--reader-eink-surface-2': `hsl(48 16% ${Math.max(82, paperTone - 5)}%)`,
@@ -2925,7 +2928,7 @@ class Reader {
             '--reader-eink-muted': `hsl(40 8% ${mutedTone}%)`,
             '--reader-eink-border': `rgba(20, 20, 20, ${borderAlpha.toFixed(3)})`,
             '--reader-eink-accent-soft': `rgba(20, 20, 20, ${accentSoftAlpha.toFixed(3)})`,
-        }, backgroundStyle);
+        };
     }
 
     get readerBackgroundStyle() {
@@ -2951,7 +2954,7 @@ class Reader {
             return this.readerAppPaletteStyle;
         const theme = this.effectiveReaderTheme;
         if (theme === 'eink') {
-            const themeStyle = this.readerThemeStyle;
+            const themeStyle = this.readerEinkPaletteStyle;
             return Object.assign({}, themeStyle, {
                 '--reader-bg': themeStyle['--reader-eink-bg'],
                 '--reader-surface': themeStyle['--reader-eink-surface'],
