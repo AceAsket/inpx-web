@@ -1,6 +1,6 @@
 <template>
-    <aside v-show="shown" class="global-audio" :class="{'global-audio--mini':mini,
-        'global-audio--dark':reader?.readerActive && !reader.scanDocument && reader.isDarkReaderTheme}" aria-label="Аудиоплеер"
+    <aside v-show="shown" class="global-audio" :class="{'global-audio--mini':mini}"
+        :style="readerPalette" aria-label="Аудиоплеер"
         @keydown.esc.stop.prevent="minimize" @keydown.stop @keyup.stop @keypress.stop>
         <header class="ga-header">
             <button type="button" class="ga-info" :aria-label="mini ? 'Озвучка' : 'Показать плеер'" @click="show()">
@@ -101,6 +101,7 @@ import {computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch} 
 import {useRoute, useRouter} from 'vue-router';
 import {useStore} from 'vuex';
 import {laRedoSolid} from '@quasar/extras/line-awesome';
+import uiThemes from '../../../shared/UiThemes';
 import {bookUid,coverUrl} from '../Library/libraryModel';
 
 const props = defineProps({enabled:Boolean});
@@ -119,6 +120,17 @@ let serial = 0, selection = 0, pendingRead = null;
 
 const current = computed(()=>items.value.indexOf(item.value));
 const device = computed(()=>item.value?.kind==='device');
+// The player lives outside the reader and stays mounted when the user leaves the book.
+const readerPalette = computed(()=>{
+    const r = reader.value;
+    if (!r?.readerActive || r.scanDocument) return null;
+    const palette = r.readerDialogStyle;
+    return {
+        ...palette,
+        '--ga-on':uiThemes.bestTextOn(palette['--reader-accent']),
+        colorScheme:r.isDarkReaderTheme ? 'dark' : 'light',
+    };
+});
 const matching = computed(()=>{
     const r = reader.value, row = item.value;
     if (!r?.readerActive || !row || row.recording || r.scanDocument) return false;

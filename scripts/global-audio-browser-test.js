@@ -13,6 +13,28 @@ function silence() {
     return Buffer.concat(Array(920).fill(frame));
 }
 
+async function checkReaderPalette(player, scheme) {
+    const palette = await player.evaluate(panel=>{
+        const reader = document.querySelector('.reader-page');
+        const style = getComputedStyle(panel);
+        const play = getComputedStyle(panel.querySelector('.ga-play'));
+        const field = panel.querySelector('select');
+        // Resolve hex, HSL and custom properties to the browser's computed colors.
+        const probe = document.createElement('span');
+        probe.style.cssText = 'background:var(--reader-surface);color:var(--reader-text);border-color:var(--reader-accent)';
+        reader.append(probe);
+        const {backgroundColor,color,borderTopColor} = getComputedStyle(probe);
+        probe.remove();
+        return {
+            scheme:style.colorScheme,
+            actual:[style.backgroundColor,style.color,play.backgroundColor,field && getComputedStyle(field).backgroundColor],
+            expected:[backgroundColor,color,borderTopColor,field && backgroundColor],
+        };
+    });
+    assert.deepEqual(palette.actual,palette.expected,'Player and voice controls match the reader palette');
+    assert.equal(palette.scheme,scheme);
+}
+
 module.exports = async function verifyGlobalAudio(binary,root,{start,zip,scannedPdf}) {
     const library = join(root,'player.inpx'), config = join(root,'config.json');
     const sound = silence();
@@ -49,10 +71,11 @@ module.exports = async function verifyGlobalAudio(binary,root,{start,zip,scanned
             INPX_TTS_MODEL:'test',INPX_TTS_VOICES:'test-ru,test-en',
         });
         browser = await chromium.launch({executablePath:process.env.INPX_CHROMIUM_PATH || undefined,headless:true});
-        page = await browser.newPage({viewport:{width:1280,height:840}});
+        page = await browser.newPage({viewport:{width:1280,height:840},colorScheme:'dark'});
         page.setDefaultTimeout(14000);
         page.on('pageerror',err=>{errors.push(err.message); console.error(err.message);});
         await page.addInitScript(()=>{
+            if (!localStorage.getItem('vuex')) localStorage.setItem('vuex',JSON.stringify({settings:{themeMode:'auto',defaultsSet:true}}));
             const synth = new EventTarget();
             synth.getVoices = ()=>[];
             synth.speak = phrase=>{ window.spokenPhrase = phrase; phrase.onstart?.(); };
@@ -159,9 +182,19 @@ module.exports = async function verifyGlobalAudio(binary,root,{start,zip,scanned
         await page.locator('.inbox-row').filter({hasText:'Озвучка книги готова'}).getByRole('button',{name:'Слушать'}).click();
         await active();
         await page.locator('.inbox').waitFor({state:'hidden'});
+        await page.locator('body.body--dark').waitFor();
+        const libraryBackground = await player.evaluate(el=>getComputedStyle(el).backgroundColor);
         await control('Закрыть и остановить озвучку').click();
         await card('Экспедиция').getByRole('button',{name:'Читать',exact:true}).click();
+        const settings = page.locator('.reader-toolbar .la-sliders-h').first();
+        const theme = name=>page.locator('.reader-theme-switch--themes').getByRole('button',{name,exact:true});
+        await settings.click();
+        await theme('Сепия').click();
+        await page.locator('.reader-page.reader-theme-sepia').waitFor();
+        await settings.click();
         await button('Озвучка книги').click();
+        await control('Подготовить и слушать').waitFor();
+        await checkReaderPalette(player,'light');
         await control('Подготовить и слушать').click();
         await active();
         assert(calls>0);
@@ -171,6 +204,7 @@ module.exports = async function verifyGlobalAudio(binary,root,{start,zip,scanned
         const spoken = await audio.elementHandle();
         await page.goto(base+'/books');
         await card('Дневник').waitFor();
+        assert.equal(await player.evaluate(el=>getComputedStyle(el).backgroundColor),libraryBackground);
         assert(await spoken.evaluate(a=>a.isConnected && !a.paused && a.currentTime>=5 && a.playbackRate===1.5));
         assert.equal(await page.evaluate(()=>navigator.mediaSession.playbackState),'playing');
         await screenshot('desktop');
@@ -183,15 +217,27 @@ module.exports = async function verifyGlobalAudio(binary,root,{start,zip,scanned
         await player.getByText('Дневник').waitFor();
         await control('К плееру').click();
         await control('Читать отсюда').click();
-        await page.locator('.reader-page').waitFor();
+        await page.locator('.reader-page.reader-theme-sepia .reader-scroll').waitFor();
         await page.locator('.global-audio--mini').waitFor();
+        await checkReaderPalette(player,'light');
+        await settings.click();
+        for (const [name,scheme] of [['Тёмная','dark'],['Светлая','light'],['AMOLED','dark'],['eink','light'],['Тёплая ночь','dark']]) {
+            await theme(name).click();
+            await checkReaderPalette(player,scheme);
+        }
+        await settings.click();
         assert(await spoken.evaluate(a=>a.paused));
         await control('Воспроизвести').click();
         await active();
         await player.locator('.ga-info').click();
+        await control('Очередь воспроизведения').click();
+        await player.locator('.ga-queue').waitFor();
+        await checkReaderPalette(player,'dark');
+        await control('К плееру').click();
         await control('Голоса устройства').click();
         await control('Воспроизвести').click();
         await page.waitForFunction(()=>window.spokenPhrase?.text);
+        await checkReaderPalette(player,'dark');
         assert(await spoken.evaluate(a=>a.paused && !a.getAttribute('src')));
         await screenshot('device');
         await page.goto(base+'/profile');
