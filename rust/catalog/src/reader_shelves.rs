@@ -82,20 +82,20 @@ fn unavailable_book(uid: &str, entry: Option<&Entry>, progress: &Value) -> Value
         "unavailable": true,
     });
     if progress.is_object() {
-        let percent = number(&progress["percent"]).clamp(0.0, 1.0);
-        let hidden = progress["hidden"] == true;
-        let state = if hidden {
-            "hidden"
-        } else if percent >= 0.999 {
-            "read"
+        let preview = progress_preview(progress);
+        if preview.is_null() {
+            book["state"] = "hidden".into();
         } else {
-            "reading"
-        };
-        book["_readerProgress"] =
-            json!({"percent": percent, "started": truthy(&progress["updatedAt"])});
-        book["percent"] = percent.into();
-        book["state"] = state.into();
-        book["hidden"] = hidden.into();
+            book["percent"] = preview["percent"].clone();
+            book["state"] = if completed(progress) {
+                "read"
+            } else {
+                "reading"
+            }
+            .into();
+        }
+        book["hidden"] = preview.is_null().into();
+        book["_readerProgress"] = preview;
         book["revision"] = number(&progress["revision"]).into();
         book["textSnippet"] = string(&progress["textSnippet"]).trim().into();
     }
@@ -460,7 +460,7 @@ impl ReaderState {
             _ => (),
         }
         let updated = now();
-        let reply = match action {
+        let (reply, modified) = match action {
             "create-reading-list" => {
                 let name = shelf_name(&request["name"])?;
                 check_name(data, owner, &name, "")?;
@@ -479,7 +479,7 @@ impl ReaderState {
                     .as_array_mut()
                     .ok_or("Некорректный файл профилей")?
                     .push(item);
-                result
+                (result, true)
             }
             "mark-reader-books-read" => {
                 let raw = &request["bookUids"];
@@ -506,7 +506,7 @@ impl ReaderState {
             "mark-series-read" => {
                 let restriction = user_restriction(&data["users"][index]);
                 let (series, uids) = series_books(catalogue, request, &restriction)?;
-                let mut result = mark_books(
+                let (mut result, modified) = mark_books(
                     data,
                     index,
                     owner,
@@ -517,7 +517,7 @@ impl ReaderState {
                     &updated,
                 )?;
                 result["series"] = series.into();
-                result
+                (result, modified)
             }
             "mark-series-until" => {
                 let restriction = user_restriction(&data["users"][index]);
@@ -569,7 +569,7 @@ impl ReaderState {
                 )?
             }
         };
-        if reply["changedBooks"] != 0 || !items(&reply["updatedLists"]).is_empty() {
+        if modified {
             self.publish(snapshot, stamp)?;
         }
         Ok(reply)
@@ -778,7 +778,7 @@ fn change_list(
     request: &Value,
     catalogue: &Catalogue,
     updated: &str,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     let list_id = string(&request["listId"]);
     let uid = string(&request["bookUid"]).trim();
     if action == "delete-reading-list" {
@@ -789,7 +789,7 @@ fn change_list(
         if let Some(ids) = data["users"][user_index]["overviewShelfIds"].as_array_mut() {
             ids.retain(|id| id != list_id);
         }
-        return Ok(json!({"success":true}));
+        return Ok((json!({"success":true}), true));
     }
     let mut row = data["lists"][position].clone();
     let read = read_uids(data, &data["users"][user_index], owner);
@@ -847,7 +847,7 @@ fn change_list(
             if !row["filters"].is_object() && !entries.iter().any(|entry| entry.book_uid == uid) {
                 return Err("Книга не найдена в списке".into());
             }
-            mark_books(
+            let (_, modified) = mark_books(
                 data, user_index, owner, &uids, read, None, catalogue, updated,
             )?;
             let row = &data["lists"][position];
@@ -857,7 +857,10 @@ fn change_list(
                 catalogue,
                 &restriction,
             )?;
-            return Ok(json!({"list":stats(row, owner, &books, uid),"bookUid":uid,"read":read}));
+            return Ok((
+                json!({"list":stats(row, owner, &books, uid),"bookUid":uid,"read":read}),
+                modified,
+            ));
         }
         "add-series-to-reading-list" => {
             if row["filters"].is_object() {
@@ -893,7 +896,7 @@ fn change_list(
     row["updatedAt"] = updated.into();
     extra.insert("list".into(), stats(&row, owner, &entries, ""));
     data["lists"][position] = row;
-    Ok(extra.into())
+    Ok((extra.into(), true))
 }
 
 fn catalogue_metas(
@@ -924,7 +927,7 @@ fn mark_books(
     lists: Option<&[String]>,
     catalogue: &Catalogue,
     updated: &str,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     if uids.is_empty() {
         return Err("bookUids is empty".into());
     }
@@ -976,9 +979,11 @@ fn mark_books(
             changes.push(stats(row, owner, &books, ""));
         }
     }
-    Ok(
+    let modified = !changed.is_empty() || !changes.is_empty();
+    Ok((
         json!({"success":true,"read":read,"bookUids":uids,"changedBooks":changed.len(),"updatedLists":changes}),
-    )
+        modified,
+    ))
 }
 
 fn set_progress(
@@ -1030,7 +1035,7 @@ fn progress_preview(progress: &Value) -> Value {
     {
         return Value::Null;
     }
-    json!({"percent":number(&progress["percent"]),"started":truthy(&progress["updatedAt"])})
+    json!({"percent":number(&progress["percent"]).clamp(0.0,1.0),"started":truthy(&progress["updatedAt"])})
 }
 
 fn completed(progress: &Value) -> bool {

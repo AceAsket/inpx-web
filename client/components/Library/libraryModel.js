@@ -8,7 +8,8 @@ function bookUid(book = {}) {
 }
 
 function progress(book = {}) {
-    if (book._readerProgress?.hidden || book._readerProgress?.relinkedTo) return null;
+    if (book._readerProgress?.hidden || book._readerProgress?.relinkedTo ||
+        (book.unavailable && (book.hidden || book.relinkedTo))) return null;
     const value = book.percent ?? book._readerProgress?.percent;
     return value === undefined ? null : Math.max(0, Math.min(1, Number(value) || 0));
 }

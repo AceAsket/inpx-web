@@ -305,6 +305,7 @@ class Api {
             this.accessGranted = true;
         } catch (e) {
             if (this.profileSigningOut) return;
+            if (options.throwOnError) throw e;
             this.$root.stdDialog.alert(e.message, 'Ошибка');
         } finally {
             finishConfigFetch();

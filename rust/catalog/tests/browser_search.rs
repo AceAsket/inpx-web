@@ -226,8 +226,56 @@ fn series_changes_preserve_positions_and_sync_manual_shelves() -> Result<()> {
     assert_eq!(all["bookUids"], json!([a, b]));
     assert_eq!(all["changedBooks"], 1);
     let saved = std::fs::read(&file)?;
+    request(
+        "set-reading-list-book-read",
+        json!({"listId":one,"bookUid":a,"read":true}),
+    )?;
+    assert_eq!(
+        std::fs::read(&file)?,
+        saved,
+        "A repeated shelf mark must keep the profile checkpoint"
+    );
     assert_eq!(mark(true)?["changedBooks"], 0);
     assert_eq!(std::fs::read(&file)?, saved);
+    Ok(())
+}
+
+#[test]
+fn unavailable_shelf_books_only_expose_visible_progress() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sources = [source(
+        root.path(),
+        "sample",
+        "Лев:|sf:|Книга|Цикл|1|1|100|11|0|fb2|2024-01-01|ru|4|\n",
+    )?];
+    let cat = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
+    let file = root.path().join("reading-lists.json");
+    let data = json!({"users":[{"id":"reader","readerProgress":{
+        "hidden":{"percent":1,"hidden":true,"revision":3},
+        "old":{"percent":0.65,"relinkedTo":"new","revision":4},
+        "missing":{"percent":0.59,"revision":5}
+    }}],"lists":[{"id":"list","userId":"reader","name":"Полка","books":["hidden","old","missing"]}]});
+    std::fs::write(&file, data.to_string())?;
+    let state = inpx_catalog::reader_state::ReaderState::new(root.path());
+    let stamp = inpx_catalog::opds_access::current_stamp(&file)?.unwrap();
+    let result = state.shelf_request(
+        "reader",
+        &stamp,
+        "get-reading-list",
+        &json!({"listId":"list"}),
+        &cat,
+    )?;
+    let books = result["books"].as_array().unwrap();
+    assert_eq!(books.len(), 3);
+    for book in &books[..2] {
+        assert_eq!(book["unavailable"], true);
+        assert!(book.get("percent").is_none());
+        assert!(book["_readerProgress"].is_null());
+        assert_eq!(book["state"], "hidden");
+    }
+    assert_eq!(books[1]["revision"], 4.0);
+    assert_eq!(books[2]["percent"], 0.59);
+    assert_eq!(books[2]["_readerProgress"]["percent"], 0.59);
     Ok(())
 }
 

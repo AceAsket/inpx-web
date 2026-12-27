@@ -5708,9 +5708,9 @@ class WebWorker {
                         _readingListRead: !!entry.read,
                         _readerProgress: preview,
                         ...(progress ? {
-                            percent: Number(progress.percent) || 0,
+                            ...(preview ? {percent: Number(preview.percent) || 0} : {}),
                             revision: Number(progress.revision) || 0,
-                            hidden: progress.hidden === true,
+                            hidden: !preview,
                             textSnippet: String(progress.textSnippet || '').trim().slice(0, 240),
                         } : {}),
                     });

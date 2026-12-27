@@ -88,6 +88,37 @@ async function testSeriesProgressAndShelfFlags() {
         assert.strictEqual(continued.items[0].discoveryReason,'Прогресс 99%');
     });
 }
+async function testUnavailableShelfProgress() {
+    await temporary(async dir => {
+        const store = new ReadingListStore({dataDir:dir});
+        const {id} = (await store.getUsers()).currentUser;
+        const shelf = await store.createList(id,'Недоступные книги');
+        await store.addBooks(id,shelf.id,['hidden','old','missing']);
+        const data = await store.load();
+        data.users.find(user=>user.id===id).readerProgress = {
+            hidden:{percent:1,hidden:true,revision:3},
+            old:{percent:.65,relinkedTo:'new',revision:4},
+            missing:{percent:.59,revision:5},
+        };
+        await store.save(data);
+        const worker = Object.assign(Object.create(require('../server/core/WebWorker').prototype), {
+            readingListStore:store, myState:'normal', db:{booksByUids:async()=>[]},
+        });
+        const {books} = await worker.getReadingList(id,shelf.id);
+        const {progress} = require('../client/components/Library/libraryModel');
+        assert.strictEqual(books.length,3);
+        for (const book of books.slice(0,2)) {
+            assert(book.unavailable);
+            assert.strictEqual(book._readerProgress,null);
+            assert(!Object.hasOwn(book,'percent'));
+            assert.strictEqual(progress(book),null);
+        }
+        assert.strictEqual(books[1].revision,4);
+        assert.strictEqual(progress(books[2]),.59);
+        assert.strictEqual(progress({unavailable:true,hidden:true,percent:1}),null);
+        assert.strictEqual(progress({unavailable:true,relinkedTo:'new',percent:.65}),null);
+    });
+}
 async function testReaderBookReplacement() {
     await temporary(async dir => {
         const store = new ReadingListStore({dataDir: dir});
@@ -900,7 +931,7 @@ async function testShareLinksStoreLifecycle() {
     });
 }
 
-module.exports = [testReadingAndAudioRevisionConflicts, testSeriesProgressAndShelfFlags, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions, testShareLinksStoreLifecycle, testShareLinksHttpGenreFilterAndRangeQuota];
+module.exports = [testReadingAndAudioRevisionConflicts, testSeriesProgressAndShelfFlags, testUnavailableShelfProgress, testTitleWordMatchesSurviveListFilters, testReaderBookReplacement, testFolderIncrementalSearchAndSmartShelves, testBatchDownloadScopeAndArchive, testFolderBootAndFailedRefreshKeepsIndex, testFolderEpubAndConcurrentChanges, testImportWriteBudget, testOverviewPinnedShelvesAreOrderedBoundedAndPrivate, testCatalogRandomBookRespectsFiltersUnreadAndExclusions, testShareLinksStoreLifecycle, testShareLinksHttpGenreFilterAndRangeQuota];
 if (require.main === module) {
     require('../server/core/Logger');
     (async() => {

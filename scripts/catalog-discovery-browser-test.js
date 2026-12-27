@@ -333,7 +333,7 @@ async function fixture(directory) {
         const profilePreferenceReplies = [];
         const invalidBookRequests = [];
         const inactiveReaderRequests = [];
-        let releaseBatch, catalogConfigGate;
+        let releaseBatch, catalogConfigGate, failCatalogConfig = false;
         const batchGate = new Promise(resolve => {releaseBatch = resolve;});
         await page.routeWebSocket('**', socket => {
             let batchRequest;
@@ -375,6 +375,10 @@ async function fixture(directory) {
                 }
                 if (configs.has(response.requestId) && !response._rok) {
                     configs.delete(response.requestId);
+                    if (failCatalogConfig && page.url().includes('#/books')) {
+                        failCatalogConfig = false;
+                        message = JSON.stringify({requestId:response.requestId,error:'Тестовая ошибка конфигурации'});
+                    }
                     if (response.currentUserProfile) profilePreferenceReplies.push(response.currentUserProfile.personalRecommendationsEnabled);
                     if (catalogConfigGate) {
                         catalogConfigGate.then(() => socket.send(message));
@@ -438,6 +442,7 @@ async function fixture(directory) {
         const input = page.locator('.catalog-search-panel__main input').first();
         // A slow first configuration reply must not erase a query typed during initialization.
         let releaseCatalogConfig;
+        failCatalogConfig = true;
         catalogConfigGate = new Promise(resolve => { releaseCatalogConfig = resolve; });
         try {
             await page.getByRole('link', {name: 'Каталог', exact: true}).click();
@@ -447,7 +452,12 @@ async function fixture(directory) {
             catalogConfigGate = null;
             releaseCatalogConfig();
         }
+        const notice = page.locator('.search--shelves [role="alert"]').filter({hasText:'Тестовая ошибка конфигурации'});
+        await notice.waitFor();
+        assert.equal(await page.locator('.search--shelves .loading-state').count(),0);
+        await notice.getByRole('button',{name:'Повторить',exact:true}).click();
         await input.waitFor();
+        assert.equal(await notice.count(),0);
         await page.goto(base + '/#/books?lang=ru');
         await page.waitForURL(url => new URLSearchParams(url.hash.split('?')[1]).get('lang') === 'ru' && url.hash.includes('limit='));
         // A lone query follows the selected field without a hidden title filter.

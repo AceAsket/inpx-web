@@ -1,7 +1,9 @@
 <template>
     <div class="root column fit search--shelves" style="position: relative">
         <div ref="scroller" class="col fit column no-wrap search-scroll" style="overflow: auto; position: relative">
-            <LoadingState v-if="!ready" label="Загрузка каталога" />
+            <LibraryNotice v-if="catalogError" error title="Не удалось загрузить каталог" :message="catalogError"
+                action-label="Повторить" @action="initializeCatalog" />
+            <LoadingState v-else-if="!ready" label="Загрузка каталога" />
             <CatalogSearchPanel v-else :search="search" :selected-list="selectedList" :list-options="listOptions"
                 :discovery="isDiscoveryList" :extended="isExtendedSearch" :ext-summary="extSearchNames" :authorized="!!config.profileAuthorized"
                 :genre-map="genreMap" :genre-tree="genreTree" :lang-list="langList" :ext-list="extList" :sources="config.librarySources || []"
@@ -22,7 +24,7 @@
             </div>
 
             <!-- Формирование списка ------------------------------------------------------------------------>
-            <div v-if="selectedListComponent">
+            <div v-if="ready && selectedListComponent">
                 <div class="separator" />
                 <DiscoveryShelves
                     v-if="selectedListComponent === 'DiscoveryShelves'"
@@ -153,6 +155,7 @@ import ReadingListsDialog from './ReadingListsDialog/ReadingListsDialog.vue';
 import authorBooksStorage from './authorBooksStorage';
 import Dialog from '../share/Dialog.vue';
 import LoadingState from '../share/LoadingState.vue';
+import LibraryNotice from '../Library/LibraryNotice.vue';
 import CatalogSearchPanel from '../Library/CatalogSearchPanel.vue';
 import {normalizeLanguageFilter} from '../Library/catalogLanguages';
 
@@ -191,6 +194,7 @@ const componentOptions = {
         SelectExtSearchDialog,
         Dialog,
         LoadingState,
+        LibraryNotice,
         CatalogSearchPanel
     },
     watch: {
@@ -300,6 +304,8 @@ class Search {
     _options = componentOptions;
     
     ready = false;
+    catalogError = '';
+    catalogDisposed = false;
 
     selectedList = '';
     selectedListComponent = '';
@@ -408,9 +414,15 @@ class Search {
     }
 
     mounted() {
-        (async() => {
-            //для срабатывания watch.config
-            await this.api.updateConfig();
+        this.initializeCatalog();
+    }
+
+    async initializeCatalog() {
+        this.catalogError = '';
+        try {
+            await this.api.updateConfig({throwOnError:true});
+            await authorBooksStorage.init();
+            if (this.catalogDisposed) return;
 
             this.generateDefaults(this.extSearch, this.recStruct.map(f => f.field));
             this.extSearch.setDefaults(this.extSearch);
@@ -437,22 +449,21 @@ class Search {
 
                 this.recvMessage(event.data);
             };
-            window.addEventListener('message', this.handleWindowMessage);
-
-            //локальный кеш
-            await authorBooksStorage.init();
-
             this.updateListFromRoute(this.$route);
-
             this.ready = true;
-
-            this.sendMessage({type: 'mes', data: 'hello-from-inpx-web'});
             this.updateSearchFromRouteQuery(this.$route);
-            await this.refreshDiscoveryShelves(true);
-        })();
+            window.addEventListener('message', this.handleWindowMessage);
+            this.sendMessage({type: 'mes', data: 'hello-from-inpx-web'});
+        } catch (error) {
+            this.ready = false;
+            this.catalogError = error?.message || 'Проверьте соединение с сервером и повторите попытку.';
+            return;
+        }
+        await this.refreshDiscoveryShelves(true);
     }
 
     beforeUnmount() {
+        this.catalogDisposed = true;
         if (this.handleWindowMessage) {
             window.removeEventListener('message', this.handleWindowMessage);
             this.handleWindowMessage = null;
