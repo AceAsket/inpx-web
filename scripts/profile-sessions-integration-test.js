@@ -104,3 +104,5 @@ module.exports = async function checkProfileSessions(url,{adminPassword}) {
     });
     console.log('ok packaged profile sessions: independent browsers, logout, TOTP enrollment, recovery code and blocking');
 };
+
+module.exports.withBrowser = withBrowser;

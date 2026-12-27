@@ -214,7 +214,8 @@ class WebSocketController {
                     this.send(await this.webWorker.revokeShareLink(req.userId, req.profileAccessToken, req.linkId), req, ws); break;
                 case 'mark-series-until': {
                     const user = await this.webWorker.requireAuthorizedUser(req.userId, req.profileAccessToken);
-                    this.send(await this.webWorker.getCatalogDiscovery().markSeriesUntil(user.id, req.options || {}), req, ws); break;
+                    const restriction = await this.requestGenreFilter(req);
+                    this.send(await this.webWorker.getCatalogDiscovery().markSeriesUntil(user.id, req.options || {}, restriction), req, ws); break;
                 }
                 case 'search':
                     await this.search(req, ws); break;

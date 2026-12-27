@@ -6,6 +6,7 @@ const {spawn} = require('child_process');
 const {chromium} = require(process.env.INPX_PLAYWRIGHT_MODULE || 'playwright');
 const {unusedPort} = require('./binary-smoke-test');
 const {archive} = require('./library-appearance-browser-test');
+const {withBrowser} = require('./profile-sessions-integration-test');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function openIllustration(page, gallery, number, keyboard = false) {
@@ -162,6 +163,56 @@ async function checkRandomBook(page, base) {
     assert.equal(new URLSearchParams(page.url().split('?').pop()).get('lang'), 'el');
 }
 
+const markThrough = number => `Отметить прочитанными по том ${number} включительно`;
+
+async function checkSeriesProgress(page, base, screenshot) {
+    // Reproduce #58 using saved progress, including a completed volume after a gap in another language.
+    await withBrowser(base, async request => {
+        const {userId,profileAccessToken,error} = await request('login-user-profile',{login:'admin',password:'discovery-browser-test'});
+        assert(userId,error);
+        const profile = {userId,profileAccessToken};
+        for (const [name,values] of [['Пять томов',[1,1,.59]],['Рассказы',[null,null,1]]]) {
+            const result = await request('catalog-entity',{...profile,options:{kind:'series',name}});
+            assert(result.books,result.error);
+            for (const [i,percent] of values.entries()) {
+                if (percent === null) continue;
+                const bookUid = result.books[i]._uid;
+                const saved = await request('update-reader-progress',{...profile,bookUid,progress:{percent}});
+                assert.equal(saved.progress?.percent,percent,saved.error);
+            }
+        }
+    });
+    const statuses = page.locator('.catalog-book-grid .book-tile__progress');
+    const buttons = page.locator('.catalog-volume button');
+    const actions = async() => (await buttons.allTextContents()).map(text => text.trim());
+    await page.setViewportSize({width:1440,height:900});
+    await page.goto(base + '/#/series-details?name=' + encodeURIComponent('Пять томов'));
+    await page.getByText('Прочитано 2 из 5',{exact:false}).waitFor();
+    assert.deepEqual(await statuses.allTextContents(),['✓ Прочитано','✓ Прочитано','Прочитано 59%','Не начато','Не начато']);
+    assert.deepEqual(await actions(),[3,4,5].map(markThrough));
+    await screenshot('series-progress');
+    const third = page.getByRole('button',{name:markThrough(3),exact:true});
+    await third.click();
+    await page.getByRole('button',{name:'Отмена',exact:true}).last().click();
+    assert.equal(await statuses.nth(2).innerText(),'Прочитано 59%');
+    await third.click();
+    await page.getByRole('button',{name:'OK',exact:true}).last().click();
+    await page.getByText('Прочитано 3 из 5',{exact:false}).waitFor();
+    assert.equal(await statuses.nth(2).innerText(),'✓ Прочитано');
+    assert.deepEqual(await actions(),[4,5].map(markThrough));
+
+    await page.goto(base + '/#/series-details?lang=en&name=' + encodeURIComponent('Рассказы'));
+    await page.getByText('Прочитано 1 из 1',{exact:false}).waitFor();
+    assert.deepEqual(await actions(),[markThrough(3)],'Volume two is unfinished outside this language filter');
+    await buttons.click();
+    await page.locator('.std-dialog-text:visible').filter({hasText:'за пределами текущей страницы и фильтров'}).waitFor();
+    await page.getByRole('button',{name:'OK',exact:true}).last().click();
+    await buttons.waitFor({state:'detached'});
+    await page.goto(base + '/#/series-details?lang=ru&name=' + encodeURIComponent('Рассказы'));
+    await page.getByText('Прочитано 2 из 2',{exact:false}).waitFor();
+    assert.deepEqual(await actions(),[]);
+}
+
 async function fixture(directory) {
     await fs.ensureDir(directory);
     const entries = [
@@ -172,6 +223,7 @@ async function fixture(directory) {
         ['Alpha', 'Латинское имя автора', 'Alpha', 1, 'ru'],
         ['7 авторов', 'Числовое имя автора', '7 томов', 1, 'ru'],
         ['Δέλτα', 'Ελληνικό', 'Δέλτα', 1, 'el'],
+        ...Array.from({length:5}, (_, i) => ['Автор цикла', `Часть ${i + 1}`, 'Пять томов', i + 1, 'ru']),
         ...Array.from({length: 240}, (_, i) => [`Корнеев Автор${String(i).padStart(4, '0')}`, `Книга указателя ${i}`, `Коллекция ${i}`, 1, 'ru']),
     ];
     const rows = [], files = [], date = new Date().toISOString().slice(0, 10);
@@ -315,7 +367,9 @@ async function fixture(directory) {
             assert(result.scrollers.length <= 1, label + ': nested scrolling ' + JSON.stringify(result));
             assert.equal(await page.locator('q-menu,q-file,q-pagination').count(), 0, 'Quasar components must be registered');
         };
-        await page.goto(base + '/#/books');
+        await page.goto(base + '/#/series-details?name=' + encodeURIComponent('Пять томов'));
+        await page.locator('.catalog-volume').first().waitFor();
+        assert.equal(await page.locator('.catalog-volume button, .catalog-book-grid .book-tile__progress').count(),0,'Guests see no personal series state');
         await page.getByRole('link', {name:'Профиль', exact:true}).click();
         await page.getByRole('region', {name:'Текущий профиль'}).getByRole('button', {name:'Войти', exact:true}).click();
         await page.getByRole('textbox', {name: 'Логин', exact: true}).fill('admin');
@@ -473,11 +527,12 @@ async function fixture(directory) {
         }
         await page.getByRole('button', {name: 'Следить за новинками', exact: true}).click();
         await page.getByRole('button', {name: 'В избранном', exact: true}).waitFor();
-        await page.getByRole('button', {name: 'Прочитано до этого тома', exact: true}).first().click();
+        await page.getByRole('button', {name: markThrough(1), exact: true}).click();
         await page.getByRole('button', {name: /^(Да|OK|ОК|Подтвердить)$/}).last().click();
         await page.getByText('Прочитано 1 из 2', {exact: false}).waitFor();
         for (const width of [1440, 390, 320]) {await page.setViewportSize({width, height: 900}); await geometry('series ' + width);}
         await screenshot('series-light-320');
+        await checkSeriesProgress(page, base, screenshot);
         for(const [kind,label] of [['title','Книги'],['author','Авторы'],['series','Серии']]) {
             await page.goto(base + '/#/books?lang=ru');
             let field=input;

@@ -37,9 +37,12 @@
             </p>
             <div class="catalog-book-grid">
                 <article v-for="book in data.books" :key="book._uid">
-                    <BookTile :book="book" /><div v-if="kind === 'series'" class="catalog-volume">
-                        <span>{{ book.serno > 0 ? `Том ${book.serno}` : 'Без номера' }}</span><button v-if="book.serno > 0 && library.config.value.profileAuthorized" type="button" :disabled="marking" @click="markUntil(book)">
-                            Прочитано до этого тома
+                    <BookTile :book="book" :reading-status="personalSeries ? volumeStatus(book) : undefined" />
+                    <div v-if="kind === 'series'" class="catalog-volume">
+                        <span>{{ book.serno > 0 ? `Том ${book.serno}` : 'Без номера' }}</span>
+                        <button v-if="personalSeries && data.firstUnreadVolume > 0 && book.serno >= data.firstUnreadVolume"
+                            type="button" :disabled="marking" @click="markUntil(book)">
+                            Отметить прочитанными по том {{ book.serno }} включительно
                         </button>
                     </div>
                 </article>
@@ -54,7 +57,7 @@ import {QPagination} from 'quasar';
 import {useRoute, useRouter} from 'vue-router';
 import {useLibraryPage} from './useLibraryPage';
 import {catalogScope, catalogTarget} from './catalogSearchModel';
-import {readable} from './libraryModel';
+import {progress, readable} from './libraryModel';
 import BookTile from './BookTile.vue';
 import SeriesDelivery from './SeriesDelivery.vue';
 import SeriesZipButton from './SeriesZipButton.vue';
@@ -64,6 +67,13 @@ const route = useRoute(), router = useRouter(), root = getCurrentInstance().prox
 const data = ref(null), loading = ref(false), error = ref(''), following = ref(null), followingReady = ref(false), followBusy = ref(false), marking = ref(false);
 const kind = computed(() => route.path === '/author-details' ? 'author' : 'series'), name = computed(() => String(route.query.name || ''));
 const {library, active} = useLibraryPage('Каталог', load);
+const personalSeries = computed(() => kind.value === 'series' && library.config.value.profileAuthorized && data.value?.read != null);
+function volumeStatus(book) {
+    const fraction = progress(book);
+    if (!fraction || book._readerProgress?.hidden) return 'Не начато';
+    if (fraction >= .999) return '✓ Прочитано';
+    return `Прочитано ${Math.max(1, Math.min(99, Math.round(fraction * 100)))}%`;
+}
 let request = 0, followRevision = 0, dataKey = '';
 const canRead = book => readable(book, library.config.value);
 async function load() {
@@ -87,7 +97,8 @@ async function load() {
         }).catch(() => {});
     }
     try {
-        const result = await library.api.catalogEntity({...entity,page:Number(route.query.page) || 1,filters});
+        const result = await library.api.catalogEntity({...entity,page:Number(route.query.page) || 1,filters,
+            includeFirstUnreadVolume:entity.kind === 'series' && library.config.value.profileAuthorized});
         if (current()) data.value = result;
     } catch (e) {if (current()) error.value = e.message;}
     finally {if (current()) loading.value = false;}
@@ -119,9 +130,12 @@ async function markAll() {
     catch (e) {root.stdDialog.alert(e.message, 'Прочитанность серии');} finally {marking.value = false;}
 }
 async function markUntil(book) {
-    if (marking.value || !await root.stdDialog.confirm(`Отметить прочитанными тома до №${book.serno} включительно?`, 'Прочитанность серии')) return;
+    if (marking.value) return;
+    const series = name.value, revision = library.state.revision;
+    const message = `Отметить прочитанными все тома серии «${series}» по том ${book.serno} включительно? Это касается и томов за пределами текущей страницы и фильтров.`;
+    if (!await root.stdDialog.confirm(message, 'Прочитанность серии') || !active.value || revision !== library.state.revision || name.value !== series) return;
     marking.value = true;
-    try {await library.api.markSeriesUntil({name: name.value, bookUid: book._uid}); await load(); library.repository.loadReading(true);}
+    try {await library.api.markSeriesUntil({name: series, bookUid: book._uid}); await load(); library.repository.loadReading(true);}
     catch (e) {root.stdDialog.alert(e.message, 'Прочитанность серии');} finally {marking.value = false;}
 }
 watch(() => route.fullPath, () => {if (active.value && ['/author-details', '/series-details'].includes(route.path)) load();});

@@ -244,7 +244,7 @@ class CatalogDiscovery {
         const db = this.worker.db, generation = this.worker.libraryAssetGeneration;
         const restricted = profileGenreFilter.isActive(restriction);
         // Only public order/metadata is cached. Progress is evaluated against the current profile on every request.
-        const ordered = await this.cached(JSON.stringify(['entity', kind, name, filters, profileGenreFilter.cacheKey(restriction)]), async activeDb => {
+        const orderFor = filters => this.cached(JSON.stringify(['entity', kind, name, filters, profileGenreFilter.cacheKey(restriction)]), async activeDb => {
             if (activeDb !== db) throw new Error('Библиотека обновилась. Повторите запрос');
             let rows = restricted ? null : await RustEntity.rows(this.worker.dbSearcher,kind,name,filters);
             if (rows === null) {
@@ -279,19 +279,36 @@ class CatalogDiscovery {
                 rows.sort((a,b)=>(kind==='author' ? compareEntityNames(a.series,b.series) : 0)
                     || a.number-b.number || compareEntityNames(a.title,b.title) || compareEntityUids(a.uid,b.uid));
             }
-            const members = rows.map(({id,uid})=>({id,uid}));
+            const members = rows.map(({id,uid,number})=>kind === 'series' ? {id,uid,number} : {id,uid});
             const series = kind === 'author' ? [...new Set(rows.map(row => row.series).filter(Boolean))].slice(0,200) : [];
             return {members,series,packed:db.bookStoreCatalogueEntities ? RustEntity.packOrder(members) : null};
         });
+        const ordered = await orderFor(filters);
         const progress = user?.readerProgress || {};
         const result = await RustEntity.page(db,ordered,progress,page,limit,Boolean(user))
             || await this.readEntityPage(db,ordered.members,progress,page,limit);
-        await this.worker.applyMetadataOverridesToSearchResult({found: result.books});
+        let overrides;
+        const personal = {};
+        if (user && kind === 'series' && options.includeFirstUnreadVolume === true) {
+            // The action covers all permitted volumes, even outside the current filter and page.
+            const all = Object.keys(filters).some(key => key !== 'del') ? await orderFor(model.scope()) : ordered;
+            overrides = await this.worker.readingListStore.getMetadataOverrides();
+            personal.firstUnreadVolume = null;
+            for (const {uid,number} of all.members) {
+                const entry = progress[uid];
+                if (!entry?.hidden && Number(entry?.percent) >= .999) continue;
+                const override = overrides[uid.trim()];
+                const volume = Number(override && Object.hasOwn(override,'serno') ? override.serno : number);
+                if (Number.isFinite(volume) && volume > 0 && (personal.firstUnreadVolume === null || volume < personal.firstUnreadVolume))
+                    personal.firstUnreadVolume = volume;
+            }
+        }
+        await this.worker.applyMetadataOverridesToSearchResult({found: result.books}, overrides);
         const byId = new Map(result.books.map(book => [book.id, {...book, _readerProgress: progress[book._uid]}]));
         if (db !== this.worker.db || generation !== this.worker.libraryAssetGeneration) throw new Error('Библиотека обновилась. Повторите запрос');
         return {kind, name, total: ordered.members.length, page: result.page, pageCount: result.pageCount, limit,
             read: user ? result.read : null, next: result.nextId === null ? null : byId.get(result.nextId),
-            books: result.ids.map(id => byId.get(id)), series: ordered.series,
+            books: result.ids.map(id => byId.get(id)), series: ordered.series, ...personal,
         };
     }
 
@@ -306,16 +323,16 @@ class CatalogDiscovery {
         return {page:currentPage,pageCount,read,nextId,ids,books};
     }
 
-    async markSeriesUntil(userId, options) {
+    async markSeriesUntil(userId, options, restriction = null) {
         const name = model.text(options.name || '', 500), uid = model.text(options.bookUid || '', 512);
         if (!name || !uid) throw new Error('Выберите том серии');
-        const native = await RustEntity.seriesVolumes(this.worker,name,uid);
+        const native = profileGenreFilter.isActive(restriction) ? null : await RustEntity.seriesVolumes(this.worker,name,uid);
         if (native) {
             if (native.status === 'invalidVolume') throw new Error('Для этого тома не указан номер в серии');
             if (native.status === 'tooMany') throw new Error('В серии больше 5000 книг. Выберите меньший диапазон');
             return this.worker.readingListStore.setBooksRead(userId,native.uids,true);
         }
-        const result = await this.worker.getSeriesBookList(name, {del: '0'});
+        const result = await this.worker.getSeriesBookList(name, {del: '0'}, restriction);
         const target = result.books.find(book => book._uid === uid);
         if (!target || !Number.isFinite(Number(target.serno)) || Number(target.serno) <= 0)
             throw new Error('Для этого тома не указан номер в серии');

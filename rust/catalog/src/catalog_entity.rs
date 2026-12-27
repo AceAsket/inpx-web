@@ -28,7 +28,7 @@ pub struct EntityBook {
     #[serde(default)]
     series: Option<String>,
     #[serde(default, rename(deserialize = "serno"))]
-    number: Option<f64>,
+    pub(crate) number: Option<f64>,
     #[serde(skip_serializing)]
     pub(crate) del: Option<i64>,
 }

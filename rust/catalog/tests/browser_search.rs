@@ -50,6 +50,75 @@ fn names(
 }
 
 #[test]
+fn series_marking_uses_unread_numbered_volumes_across_pages_and_filters() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sources = [source(
+        root.path(),
+        "main",
+        concat!(
+            "Лев:|sf:|Введение|Цикл|0|1|100|11|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|det:|Первый|Цикл|1|2|100|12|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Удалён|Цикл|1|3|100|13|1|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Второй|Цикл|2|4|100|14|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Third|Цикл|3|5|100|15|0|fb2|2024-01-01|en|4|\n",
+            "Лев:|sf:|Четвёртый|Цикл|4|6|100|16|0|fb2|2024-01-01|ru|4|\n",
+        ),
+    )?];
+    let cat = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
+    let sf = GenreFilter::from_input(&json!({"mode":"allow","genres":["sf"]}), false)?;
+    let all = cat.browser_books(json!({"del":0}).as_object().unwrap())?;
+    let uid = |id: &str| {
+        all["found"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["libid"] == id)
+            .unwrap()["_uid"]
+            .as_str()
+            .unwrap()
+    };
+    let profile = |id: &str, third: Value| {
+        json!({"id":id,"readerProgress":{
+            (uid("14")):{"percent":0.999}, (uid("15")):third, (uid("16")):{"percent":1}
+        }})
+    };
+    let file = root.path().join("reading-lists.json");
+    let users = [
+        profile("partial", json!({"percent":0.59})),
+        profile("done", json!({"percent":1})),
+        profile("hidden", json!({"percent":1,"hidden":true})),
+    ];
+    std::fs::write(
+        &file,
+        json!({"users":users,"metadataOverrides":{(uid("15")):{"serno":2.5}}}).to_string(),
+    )?;
+    let state = inpx_catalog::reader_state::ReaderState::new(root.path());
+    let stamp = inpx_catalog::opds_access::current_stamp(&file)?.unwrap();
+    let page = |owner, restriction: &GenreFilter| {
+        let reading = state.catalogue_reading(&stamp, owner)?;
+        cat.browser_entity_restricted(
+            &json!({"kind":"series","name":"Цикл","filters":{"lang":"ru"},"page":3,"limit":1,
+                "includeFirstUnreadVolume":true}),
+            &reading,
+            restriction,
+        )
+    };
+    let partial = page(Some("partial"), &sf)?;
+    assert_eq!(partial["books"][0]["title"], "Четвёртый");
+    assert_eq!(partial["next"]["title"], "Введение");
+    assert_eq!(partial["read"], 2);
+    assert_eq!(partial["firstUnreadVolume"], 2.5);
+    assert_eq!(page(Some("hidden"), &sf)?["firstUnreadVolume"], 2.5);
+    assert_eq!(page(Some("done"), &sf)?["firstUnreadVolume"], Value::Null);
+    assert_eq!(
+        page(Some("done"), &GenreFilter::none())?["firstUnreadVolume"],
+        1.0
+    );
+    assert!(page(None, &sf)?.get("firstUnreadVolume").is_none());
+    Ok(())
+}
+
+#[test]
 fn editions_follow_profile_and_exclude_other_volumes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let sources = [source(

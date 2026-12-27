@@ -970,21 +970,49 @@ impl Catalogue {
             0.0 => 40,
             value => value.clamp(1.0, 100.0) as usize,
         };
-        let scoped = self.browse_selection(&options["filters"], restriction)?;
+        // Marking through a volume spans pages and catalogue filters, but respects profile access.
+        let personal_series = table == Table::Series
+            && reading.progress.is_some()
+            && options["includeFirstUnreadVolume"] == true;
+        let filters = &options["filters"];
+        let scope = if personal_series {
+            &Value::Null
+        } else {
+            filters
+        };
+        let scoped = self.browse_selection(scope, restriction)?;
         let (name, mut rows) = self.entity_books(table, original, scoped.as_ref())?;
-        let series = order_entity(&mut rows, table == Table::Author)?;
-        let ordered: Vec<_> = rows.iter().map(|row| row.id).collect();
         let progress = |uid: &str| {
             reading
                 .progress
                 .as_ref()
                 .and_then(|entries| entries.get(uid))
         };
-        let page = EntitySelection::new(&ordered, page, limit, |index| {
-            progress(&rows[index].uid).is_some_and(|entry| {
+        let completed = |row: &EntityBook| {
+            progress(&row.uid).is_some_and(|entry| {
                 entry["hidden"] != true && query_number(&entry["percent"]) >= 0.999
             })
-        })?;
+        };
+        let mut first_unread = None;
+        if personal_series {
+            first_unread = rows
+                .iter()
+                .filter(|row| !completed(row))
+                .filter_map(|row| {
+                    reading.overrides[row.uid.trim()]
+                        .get("serno")
+                        .map(query_number)
+                        .or(row.number)
+                })
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .reduce(f64::min);
+            if let Some(selected) = self.browse_selection(filters, &GenreFilter::none())? {
+                rows.retain(|row| selected.contains(row.id));
+            }
+        }
+        let series = order_entity(&mut rows, table == Table::Author)?;
+        let ordered: Vec<_> = rows.iter().map(|row| row.id).collect();
+        let page = EntitySelection::new(&ordered, page, limit, |index| completed(&rows[index]))?;
         let mut books = HashMap::new();
         for mut book in self
             .store
@@ -1014,10 +1042,12 @@ impl Catalogue {
         }
         let next = page.next_id.and_then(|id| books.get(&id)).cloned();
         let books: Vec<_> = page.ids.iter().filter_map(|id| books.remove(id)).collect();
-        Ok(
-            json!({"kind":kind,"name":name,"total":ordered.len(),"page":page.page,"pageCount":page.page_count,
-            "limit":limit,"read":reading.progress.as_ref().map(|_| page.read),"next":next,"books":books,"series":series}),
-        )
+        let mut result = json!({"kind":kind,"name":name,"total":ordered.len(),"page":page.page,"pageCount":page.page_count,
+            "limit":limit,"read":reading.progress.as_ref().map(|_| page.read),"next":next,"books":books,"series":series});
+        if personal_series {
+            result["firstUnreadVolume"] = first_unread.into();
+        }
+        Ok(result)
     }
 
     pub fn browser_random_book_restricted(

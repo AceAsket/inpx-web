@@ -44,7 +44,8 @@ async function fixture(work) {
         await fs.ensureDir(config.dataDir); await db.lock({dbPath: path.join(config.dataDir, 'db'), create: true});
         await new (require('../server/core/DbCreator'))(config).run(db, () => {}); await db.openAll();
         searcher = new (require('../server/core/DbSearcher'))(config, db); await searcher.init();
-        const worker = {db, dbSearcher: searcher, libraryAssetGeneration: 1, applyMetadataOverridesToSearchResult: async() => {}};
+        const worker = {db, dbSearcher: searcher, libraryAssetGeneration: 1, applyMetadataOverridesToSearchResult: async() => {},
+            readingListStore: {getMetadataOverrides: async() => ({})}};
         const service = new (require('../server/core/CatalogDiscovery'))(worker);
         await work(service, worker);
         await service.close();
@@ -112,6 +113,39 @@ async function testCatalogDiscoveryIndexedSuggestionsAndScopedAlphabet() {
     });
 }
 
+async function testSeriesUnreadVolume() {
+    await fixture(async(service, worker) => {
+        const options = {kind:'series', name:'Рассказы', includeFirstUnreadVolume:true};
+        const guest = await service.entity(options);
+        assert(!Object.hasOwn(guest,'firstUnreadVolume'));
+        const [first, second] = guest.books.map(book => book._uid);
+        const profile = {readerProgress:{[first]:{percent:.59}, [second]:{percent:1}}};
+        const page = await service.entity({...options, page:2, limit:1}, profile);
+        assert.strictEqual(page.books[0]._uid, second);
+        assert.strictEqual(page.firstUnreadVolume, 1, 'An unfinished earlier page keeps the action on a finished volume');
+        const filtered = {...options, filters:{lang:'ru'}};
+        profile.readerProgress[first].percent = .999;
+        assert.strictEqual((await service.entity(filtered, profile)).firstUnreadVolume, null);
+        profile.readerProgress[first].hidden = true;
+        worker.readingListStore.getMetadataOverrides = async() => ({[first]:{serno:1.5}});
+        assert.strictEqual((await service.entity(filtered, profile)).firstUnreadVolume, 1.5);
+        worker.readingListStore.getMetadataOverrides = async() => ({[first]:{serno:0}});
+        assert.strictEqual((await service.entity(filtered, profile)).firstUnreadVolume, null, 'Unnumbered volumes are outside the action');
+        assert(!Object.hasOwn(await service.entity(options),'firstUnreadVolume'), 'Public cache must not retain profile progress');
+
+        const restriction = {mode:'allow',genres:['sf']};
+        worker.getSeriesBookList = async(name, query, access) => {
+            assert.deepStrictEqual(query,{del:'0'});
+            assert.strictEqual(access,restriction);
+            return {books:[guest.books[1]]};
+        };
+        worker.readingListStore.setBooksRead = async(user, uids) => uids;
+        const mark = bookUid => service.markSeriesUntil('reader',{name:options.name,bookUid},restriction);
+        assert.deepStrictEqual(await mark(second),[second]);
+        await assert.rejects(mark(first),/не указан номер в серии/);
+    });
+}
+
 async function testCatalogDiscoveryCoalescedCache() {
     await fixture(async(service, worker) => {
         let calls = 0, release;
@@ -143,7 +177,7 @@ async function testTelegramShortSearchUsesActualIndexedCatalog() {
         }finally{bot.stop();}
     });
 }
-module.exports = {testCatalogLanguages, testCatalogDiscoveryIndexedSuggestionsAndScopedAlphabet, testCatalogDiscoveryCoalescedCache,
+module.exports = {testCatalogLanguages, testCatalogDiscoveryIndexedSuggestionsAndScopedAlphabet, testSeriesUnreadVolume, testCatalogDiscoveryCoalescedCache,
     testTelegramShortSearchUsesActualIndexedCatalog};
 if (require.main === module) (async() => {for (const test of Object.values(module.exports)) {await test(); console.log(test.name + ': OK');}})()
     .catch(error => {console.error(error); process.exitCode = 1;});

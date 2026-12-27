@@ -7240,8 +7240,8 @@ class WebWorker {
             this.applyPreparedBookSize(book, sizes.get(this.metadataBookUid(book)));
     }
 
-    async applyMetadataOverridesToSearchResult(result = {}) {
-        const overrides = await this.readingListStore.getMetadataOverrides();
+    async applyMetadataOverridesToSearchResult(result = {}, overrides = null) {
+        overrides ??= await this.readingListStore.getMetadataOverrides();
         this.applyMetadataOverridesToRows(result.found || [], overrides);
         this.applyMetadataOverridesToRows(result.books || [], overrides);
         await this.applyPreparedBookSizesToRows([...(result.found || []), ...(result.books || [])]);
