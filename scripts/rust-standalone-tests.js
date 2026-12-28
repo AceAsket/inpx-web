@@ -640,7 +640,7 @@ function storedRar(entries) {
     }
     append(header(0x73,0,13));
     for (const [name,content] of entries) {
-        const data = Buffer.from(content);
+        const data = Buffer.isBuffer(content) ? content : Buffer.from(content);
         const file = header(0x74,0x8000,32+name.length);
         file.writeUInt32LE(data.length,7);
         file.writeUInt32LE(data.length,11);
@@ -700,6 +700,18 @@ async function verifyScannedCovers(binary, root, bundled) {
         ['25.rar',Buffer.concat([
             Buffer.from('526172211a070100c51a333203010000574ef045270202c30104c30120c2e8dea5000018d0bad0bdd0b8d0b3d0b82fd0a2d0bed0bc20312e646a7675','hex'),
             oversized,Buffer.from('19b23a3503050000','hex')])]);
+    if (!browser && sevenZip) {
+        // Keep the embedded JPEG valid on both sides of the inclusive FBD limit.
+        // Only trailing XML whitespace differs by one byte.
+        const fbdLimit = 32 * 1024 * 1024;
+        const padded = Buffer.alloc(fbdLimit + 1, 0x20);
+        padded.write(fbd);
+        entries.push(
+            ['26.rar',storedRar([['book.djvu',djvu],['book.fbd','<broken']])],
+            ['27.rar',storedRar([['book.pdf',scannedPdf()],['book.fbd','<broken']])],
+            ['28.rar',storedRar([['book.djvu',djvu],['book.fbd',padded.subarray(0,fbdLimit)]])],
+            ['29.rar',storedRar([['book.djvu',djvu],['book.fbd',padded]])]);
+    }
     if (browser) entries.push(
         ['13.zip',await zip([['a.pdf',scannedPdf()]])],
         ['14.zip',await zip([['b.pdf',scannedPdf()]])],
@@ -777,7 +789,7 @@ async function verifyScannedCovers(binary, root, bundled) {
         for (const book of feed.publications) {
             const title = book.metadata.title.replace(/ \((pdf|djvu|zip|rar)\)$/i,'');
             const url = new URL(book.images[0].href,server.url);
-            const fbdCover = ['Scanned 7','Scanned 16','Scanned 17','Scanned 19','Scanned 23'].includes(title);
+            const fbdCover = ['Scanned 7','Scanned 16','Scanned 17','Scanned 19','Scanned 23','Scanned 28'].includes(title);
             const sidecar = title==='Scanned 3' ? picture : title==='Scanned 6' || fbdCover ? jpeg : null;
             const read = (params,headers={})=>fetch(server.url+'/reader/reader-book?uid='+
                 encodeURIComponent(url.searchParams.get('uid'))+'&scan='+params,{headers:{cookie,...headers}});
@@ -828,7 +840,7 @@ async function verifyScannedCovers(binary, root, bundled) {
             const response = await fetch(url);
             if (['Scanned 4','Scanned 5','Scanned 10','Scanned 21','Scanned 22','Scanned 24'].includes(title) ||
                 ['Scanned 18','Scanned 19','Scanned 20','Scanned 25'].includes(title) && !sevenZip ||
-                ['Scanned 2','Scanned 9','Scanned 20'].includes(title) && !bundled ||
+                ['Scanned 2','Scanned 9','Scanned 20','Scanned 27'].includes(title) && !bundled ||
                 ['Scanned 11','Scanned 25'].includes(title) && !ddjvu) {
                 assert.equal(response.status,404,title);
                 assert(previews.every(r=>r.status===404),title);
@@ -837,7 +849,7 @@ async function verifyScannedCovers(binary, root, bundled) {
             assert.equal(response.status,200,title);
             for (const result of [response,...previews]) {
                 assert.equal(result.headers.get('content-type'),mime);
-                assert.equal(result.headers.get('x-inpx-cover-source'),sidecar ? null : 'first-page');
+                assert.equal(result.headers.get('x-inpx-cover-source'),sidecar ? null : 'first-page',title);
             }
             const full = await bytes(response);
             assert(previews.every(r=>r.status===200),title);
@@ -913,7 +925,8 @@ async function verifyScannedCovers(binary, root, bundled) {
         for (const path of generated.keys()) assert.equal((await fetch(restarted.url+path)).status,404);
     } finally { await restarted.stop(); }
     console.log('ok scanned covers: DjVu'+(ddjvu?' + ddjvu':''), 'PDF '+(bundled?'first page':'without MuPDF'),
-        'JPEG sizes, ZIP/FBD, RAR '+(sevenZip?'with 7-Zip':'without extractor')+', sidecar, restart and archive replacement');
+        'JPEG sizes, ZIP/FBD, RAR '+(sevenZip?'with 7-Zip (broken FBD, 32 MiB boundary)':'without extractor')+
+        ', sidecar, restart and archive replacement');
 }
 
 async function verifyEpubReader(binary, root) {
