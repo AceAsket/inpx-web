@@ -623,6 +623,41 @@ function textDjvu(bundle) {
     return result;
 }
 
+// Minimal RAR 4 fixture with stored entries. No external compressor or books required.
+function storedRar(entries) {
+    const {crc32} = require('node:zlib');
+    const parts = [Buffer.from('526172211a0700','hex')];
+    function header(type,flags,length) {
+        const h = Buffer.alloc(length);
+        h[2] = type;
+        h.writeUInt16LE(flags,3);
+        h.writeUInt16LE(length,5);
+        return h;
+    }
+    function append(h) {
+        h.writeUInt16LE(crc32(h.subarray(2)) & 0xffff,0);
+        parts.push(h);
+    }
+    append(header(0x73,0,13));
+    for (const [name,content] of entries) {
+        const data = Buffer.from(content);
+        const file = header(0x74,0x8000,32+name.length);
+        file.writeUInt32LE(data.length,7);
+        file.writeUInt32LE(data.length,11);
+        file[15] = 2;
+        file.writeUInt32LE(crc32(data),16);
+        file[24] = 20;
+        file[25] = 0x30;
+        file.writeUInt16LE(name.length,26);
+        file.writeUInt32LE(32,28);
+        file.write(name,32);
+        append(file);
+        parts.push(data);
+    }
+    append(header(0x7b,0x4000,7));
+    return Buffer.concat(parts);
+}
+
 async function verifyScannedCovers(binary, root, bundled) {
     await fs.mkdir(root);
     const config = join(root,'config.json'), web = join(root,'web.json');
@@ -641,10 +676,30 @@ async function verifyScannedCovers(binary, root, bundled) {
         ['9.zip',await zip([['file.pdf',scannedPdf()]])],
         ['10.zip',await zip([['deeper.zip',await zip([['file.djvu',djvu]])]])]];
     // cjb2, 6400 × 9600. The native worker must reject this first page (>48 MP).
-    const ddjvu = process.env.INPX_TEST_DDJVU;
+    const ddjvu = bundled || process.env.INPX_TEST_DDJVU;
+    // The test server runs with an empty PATH. Pass the absolute path only
+    // when the installed 7-Zip actually includes its optional RAR decoder.
+    const locate = process.platform==='win32' ? 'where.exe' : 'which';
+    const sevenZip = process.env.INPX_TEST_7Z || ['7zz','7z'].map(name=>
+        spawnSync(locate,[name],{encoding:'utf8',windowsHide:true}).stdout?.split(/\r?\n/)[0])
+        .find(file=>file && /\bRar\s+rar\b/i.test(spawnSync(file,['i'],{encoding:'utf8',windowsHide:true}).stdout || ''));
     const oversized = Buffer.from('QVQmVEZPUk0AAAC3REpWVUlORk8AAAAKGQAlgBgALAEWAVNqYnoAAACZgAW/vInC8TUGy/8UAjVb0jWWMWG4n7PyIjm5wCcP////////+iclI6/rMfShwvXw4tjeyQzFFD9Aph+YDjsX///////zRAV0wz/////+j2HK7//////MbyA4/////8UAkHX////9MrI3n////3SOZv////+2AxNH////raqB5////uSHQz////ohkf5////J4ZQ////8NA5/','base64');
     entries.push(['11.djvu',oversized]);
     const browser = process.argv[3] === '--scan-reader-browser';
+    if (!browser) entries.push(
+        ['16.zip',await zip([['book.doc','not a scan'],['book.fbd',fbd]])],
+        ['17.zip',await zip([['other.epub','no scan'],['only.FBD',fbd]])],
+        ['18.rar',storedRar([['book.djvu',djvu]])],
+        ['19.rar',storedRar([['book.pdf','invalid'],['book.fbd',fbd]])],
+        ['20.rar',storedRar([['dir/paper.pdf',scannedPdf()]])],
+        ['21.rar',storedRar([['notes.txt','no cover']])],
+        ['22.zip',await zip([['a.doc','x'],['b.doc','y'],['a.fbd',fbd],['b.fbd',fbd]])],
+        ['23.zip',await zip([['sub/book.doc','x'],['sub/book.FBD',fbd],['other.fbd','bad']])],
+        ['24.zip',await zip([['only.fbd','bad']])],
+        // RAR5 stored member "книги/Том 1.djvu" with the same 61 MP page as #11.
+        ['25.rar',Buffer.concat([
+            Buffer.from('526172211a070100c51a333203010000574ef045270202c30104c30120c2e8dea5000018d0bad0bdd0b8d0b3d0b82fd0a2d0bed0bc20312e646a7675','hex'),
+            oversized,Buffer.from('19b23a3503050000','hex')])]);
     if (browser) entries.push(
         ['13.zip',await zip([['a.pdf',scannedPdf()]])],
         ['14.zip',await zip([['b.pdf',scannedPdf()]])],
@@ -668,7 +723,8 @@ async function verifyScannedCovers(binary, root, bundled) {
     else await bundle(web);
     await fs.writeFile(config,JSON.stringify({server:{host:'127.0.0.1',root:'/reader'},opds:{enabled:true,root:'/catalogue'},
         librarySources:[{id:'scans',inpx}],conversionEnabled:false,converterPaths:{
-            ddjvu:ddjvu || join(root,'missing-ddjvu'),mutool:bundled?undefined:join(root,'missing-mutool')
+            sevenZip:sevenZip || join(root,'missing-7z'),
+            ddjvu:bundled?undefined:ddjvu || join(root,'missing-ddjvu'),mutool:bundled?undefined:join(root,'missing-mutool')
         }}));
     const args = ['--standalone','--data-dir='+join(root,'data'),'--config='+config,'--web-bundle='+web,'--admin-password=fixture-admin'];
     const cache = join(root,'data','public-files','source-verified-v1','book');
@@ -719,9 +775,10 @@ async function verifyScannedCovers(binary, root, bundled) {
         assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/jpeg"/);
         assert.match(atom,/<link\b(?=[^>]*cover\/by-uid)[^>]*type="image\/png"/);
         for (const book of feed.publications) {
-            const title = book.metadata.title.replace(/ \((pdf|djvu|zip)\)$/i,'');
+            const title = book.metadata.title.replace(/ \((pdf|djvu|zip|rar)\)$/i,'');
             const url = new URL(book.images[0].href,server.url);
-            const sidecar = title==='Scanned 3' ? picture : ['Scanned 6','Scanned 7'].includes(title) ? jpeg : null;
+            const fbdCover = ['Scanned 7','Scanned 16','Scanned 17','Scanned 19','Scanned 23'].includes(title);
+            const sidecar = title==='Scanned 3' ? picture : title==='Scanned 6' || fbdCover ? jpeg : null;
             const read = (params,headers={})=>fetch(server.url+'/reader/reader-book?uid='+
                 encodeURIComponent(url.searchParams.get('uid'))+'&scan='+params,{headers:{cookie,...headers}});
             if (['Scanned 1','Scanned 2','Scanned 8','Scanned 9'].includes(title)) {
@@ -751,7 +808,7 @@ async function verifyScannedCovers(binary, root, bundled) {
                     assert.equal((await read('pdf'+version)).status,415);
                 }
             }
-            if (title==='Scanned 10') assert.equal((await read('info')).status,415);
+            if (['Scanned 10','Scanned 16','Scanned 17','Scanned 18'].includes(title)) assert.equal((await read('info')).status,415);
             if (title==='Scanned 3') {
                 const {pages,version} = await (await read('info')).json();
                 assert.equal(pages,1);
@@ -769,8 +826,10 @@ async function verifyScannedCovers(binary, root, bundled) {
             thumb.searchParams.set('size','thumb');
             const previews = await Promise.all([fetch(thumb),fetch(thumb)]);
             const response = await fetch(url);
-            if (['Scanned 4','Scanned 5','Scanned 10'].includes(title) ||
-                ['Scanned 2','Scanned 9'].includes(title) && !bundled || title==='Scanned 11' && !ddjvu) {
+            if (['Scanned 4','Scanned 5','Scanned 10','Scanned 21','Scanned 22','Scanned 24'].includes(title) ||
+                ['Scanned 18','Scanned 19','Scanned 20','Scanned 25'].includes(title) && !sevenZip ||
+                ['Scanned 2','Scanned 9','Scanned 20'].includes(title) && !bundled ||
+                ['Scanned 11','Scanned 25'].includes(title) && !ddjvu) {
                 assert.equal(response.status,404,title);
                 assert(previews.every(r=>r.status===404),title);
                 continue;
@@ -787,7 +846,7 @@ async function verifyScannedCovers(binary, root, bundled) {
             if (sidecar) {
                 assert.deepEqual(full,sidecar);
                 assert.deepEqual(small,sidecar);
-                if (title==='Scanned 7') generated.set(url.pathname+url.search,full);
+                if (fbdCover) generated.set(url.pathname+url.search,full);
             } else {
                 assert.deepEqual(jpegDimensions(full),[512,768],title);
                 assert.deepEqual(jpegDimensions(small),[200,300],title);
@@ -853,7 +912,8 @@ async function verifyScannedCovers(binary, root, bundled) {
         await fs.writeFile(archive,await zip(entries.map(([name])=>[name,'invalid replacement'])));
         for (const path of generated.keys()) assert.equal((await fetch(restarted.url+path)).status,404);
     } finally { await restarted.stop(); }
-    console.log('ok scanned covers: DjVu, PDF '+(bundled?'first page':'without MuPDF')+', JPEG sizes, ZIP/FBD, sidecar, restart and archive replacement');
+    console.log('ok scanned covers: DjVu'+(ddjvu?' + ddjvu':''), 'PDF '+(bundled?'first page':'without MuPDF'),
+        'JPEG sizes, ZIP/FBD, RAR '+(sevenZip?'with 7-Zip':'without extractor')+', sidecar, restart and archive replacement');
 }
 
 async function verifyEpubReader(binary, root) {

@@ -11,7 +11,8 @@ try {
         '/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS','/NOICONS','/TASKS=!desktopicon',"/DIR=`"$dir`"") -WindowStyle Hidden -Wait -PassThru
     if ($process.ExitCode) { throw "Installer exited with $($process.ExitCode)" }
     if (-not (Test-Path -LiteralPath $app)) { throw "Missing installed application in $dir" }
-    foreach ($file in 'vcruntime140.dll','bin/vcruntime140.dll','bin/djxl.exe','bin/dwebp.exe','bin/7za.exe','bin/LICENSE.quickjs') {
+    foreach ($file in 'vcruntime140.dll','bin/vcruntime140.dll','bin/djxl.exe','bin/dwebp.exe','bin/7za.exe','bin/LICENSE.quickjs',
+            'bin/ddjvu.exe','bin/LICENSE.djvulibre','bin/README.ijg','bin/ddjvu-source/BUILD.txt') {
         if (-not (Test-Path -LiteralPath (Join-Path $dir $file))) { throw "Missing installed file $file" }
     }
     & node (Join-Path $PSScriptRoot 'binary-smoke-test.js') $app --rust --require-converters

@@ -1020,21 +1020,52 @@ pub(crate) fn run_status(command: Command, deadline: Instant) -> Result<ExitStat
 }
 
 pub(crate) fn run_status_with_input(
-    mut command: Command,
+    command: Command,
     input: Stdio,
     deadline: Instant,
 ) -> Result<ExitStatus> {
+    let child = spawn_converter(command, input, Stdio::null(), deadline)?;
+    wait_converter(child, deadline)
+}
+
+/// Drain the child concurrently so a full pipe cannot block the timeout.
+/// The byte limit applies even when an archive reports an incorrect size.
+pub(crate) fn run_bounded_output(
+    command: Command,
+    output: &mut (impl io::Write + Send),
+    limit: u64,
+    deadline: Instant,
+) -> Result<Option<u64>> {
+    let mut child = spawn_converter(command, Stdio::null(), Stdio::piped(), deadline)?;
+    let stdout = child.stdout.take().expect("piped converter output");
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || io::copy(&mut stdout.take(limit + 1), output));
+        let status = wait_converter(child, deadline)?;
+        let bytes = reader.join().map_err(|_| "Archive reader failed")??;
+        Ok((status.success() && bytes <= limit).then_some(bytes))
+    })
+}
+
+fn spawn_converter(
+    mut command: Command,
+    input: Stdio,
+    output: Stdio,
+    deadline: Instant,
+) -> Result<std::process::Child> {
     remaining(deadline)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
+    Ok(command
         .stdin(input)
-        .stdout(Stdio::null())
+        .stdout(output)
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()?)
+}
+
+fn wait_converter(mut child: std::process::Child, deadline: Instant) -> Result<ExitStatus> {
     #[cfg(windows)]
     let job = WindowsJob::attach(&child);
     loop {

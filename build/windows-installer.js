@@ -56,7 +56,7 @@ function ensureInputFiles() {
     if (rust) {
         for (const file of ['vcruntime140.dll', 'bin/vcruntime140.dll', 'bin/public.json', 'bin/LICENSE.quickjs', 'bin/7za.exe',
             'bin/djxl.exe', 'bin/dwebp.exe', 'bin/fbc.exe', 'bin/kindling.exe', 'bin/LICENSE.kindling',
-            'bin/mutool.exe', 'bin/LICENSE.mupdf'])
+            'bin/mutool.exe', 'bin/LICENSE.mupdf', 'bin/ddjvu.exe', 'bin/LICENSE.djvulibre'])
             fs.accessSync(path.join(sourceDir, file));
     }
 }

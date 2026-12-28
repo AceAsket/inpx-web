@@ -229,6 +229,7 @@ jobs:
           node build/release.js ${{ matrix.target }}
           version=$(node -p "require('./package.json').version")
           node scripts/release-archive-smoke-test.js ${{ matrix.target }} "$INPX_BUILD_DIST_DIR/release/inpx-web-$version-${{ matrix.target }}.zip" --application-only --rust
+          node scripts/rust-standalone-tests.js "$INPX_BUILD_DIST_DIR/${{ matrix.target }}/inpx-web${{ runner.os == 'Windows' && '.exe' || '' }}" --scan-covers-only
       - if: matrix.target == 'linux'
         run: docker build --build-arg INPX_SERVER_RUNTIME=node --target runtime -t inpx-web:ci-full .
       - if: matrix.target == 'linux'

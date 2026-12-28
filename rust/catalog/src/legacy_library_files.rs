@@ -51,6 +51,7 @@ pub struct Covers {
     decoders: Queue,
     mutool: Option<Tool>,
     ddjvu: Option<Tool>,
+    seven_zip: Option<Tool>,
     webp: Option<Tool>,
     jxl: Option<Tool>,
     native_jxl: Option<PathBuf>,
@@ -99,6 +100,7 @@ impl Covers {
 
     pub fn new(exec: &Path, config: &Value, images: usize, queue_timeout: Duration) -> Self {
         let paths = &config["converterPaths"];
+        let seven_zip = configured(paths, &["sevenZip", "7zz", "7z"]);
         let jxl_mode = std::env::var("INPX_JXL_DECODER")
             .unwrap_or_else(|_| config["jxlDecoder"].as_str().unwrap_or_default().into());
         Self {
@@ -106,6 +108,8 @@ impl Covers {
             decoders: Queue::with_limits(images, 16, queue_timeout),
             mutool: Tool::find(exec, "mutool", &configured(paths, &["mutool", "mupdf"])),
             ddjvu: Tool::find(exec, "ddjvu", &configured(paths, &["ddjvu"])),
+            seven_zip: Tool::find(exec, "7zz", &seven_zip)
+                .or_else(|| Tool::find(exec, "7z", &seven_zip)),
             webp: Tool::find(exec, "dwebp", &configured(paths, &["dwebp", "webp"])),
             jxl: Tool::find(exec, "djxl", &configured(paths, &["djxl", "jxl"])),
             native_jxl: std::env::current_exe().ok(),

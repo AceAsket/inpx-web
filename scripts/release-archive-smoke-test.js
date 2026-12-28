@@ -7,6 +7,9 @@ const {promisify} = require('node:util');
 const StreamZip = require('node-stream-zip');
 const {executableNames,rustProgramEntry,isWindows,experimentalTargets} = require('../build/release-archive');
 
+const djvuFiles = ['bin/LICENSE.djvulibre','bin/README.ijg','bin/ddjvu-source/BUILD.txt',
+    'bin/ddjvu-source/CMakeLists.txt','bin/ddjvu-source/djvulibre_3.5.30.1.orig.tar.xz','bin/ddjvu-source/jpegsrc.v9f.tar.gz'];
+
 function checkX86Binary(binary, windows) {
     if (windows) {
         assert.equal(binary.toString('ascii',0,2),'MZ','Expected a Windows executable');
@@ -26,7 +29,7 @@ async function checkExperimentalArchive(zip, entries, target, converters) {
     const files = ['bin/LICENSE.quickjs','bin/public.json',...programs,'readme.html'];
     if (windows) files.push('start-portable.cmd');
     if (converters) files.push('bin/LICENSE.fb2cng','bin/fb2cng-source.txt','bin/LICENSE.kindling',
-        'bin/LICENSE.mupdf','bin/mupdf-source.txt','bin/mupdf-third-party.rst');
+        'bin/LICENSE.mupdf','bin/mupdf-source.txt','bin/mupdf-third-party.rst',...djvuFiles);
     const actual = Object.keys(entries).filter(name=>!entries[name].isDirectory);
     const notices = name=>name.startsWith('bin/mupdf-licenses/');
     if (converters) assert(actual.some(notices),'Missing MuPDF third-party licenses');
@@ -70,7 +73,7 @@ async function checkArchivePermissions(archive, target, converters = true, rust 
                 'Rust archive must not contain Node runtimes, addons or its authentication module');
             if (converters && !experimentalTargets.includes(target)) {
                 const required = ['bin/LICENSE.kindling', 'bin/LICENSE.quickjs', 'bin/public.json',
-                    'bin/LICENSE.mupdf', 'bin/mupdf-source.txt', 'bin/mupdf-third-party.rst'];
+                    'bin/LICENSE.mupdf', 'bin/mupdf-source.txt', 'bin/mupdf-third-party.rst', ...djvuFiles];
                 if (target.startsWith('linux'))
                     required.push('bin/djxl', 'bin/djxl-licenses/LICENSE.jpeg-xl');
                 if (target === 'win')

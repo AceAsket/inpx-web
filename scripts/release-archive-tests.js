@@ -74,7 +74,9 @@ async function testIncompleteStandaloneConverterBundlesAreRejected() {
             const archive = path.join(dir, target + '.zip');
             const programs = executableNames(target);
             const files = [...programs, 'bin/public.json', 'bin/LICENSE.quickjs', 'bin/LICENSE.kindling',
-                'bin/LICENSE.mupdf', 'bin/mupdf-source.txt', 'bin/mupdf-third-party.rst'];
+                'bin/LICENSE.mupdf', 'bin/mupdf-source.txt', 'bin/mupdf-third-party.rst',
+                'bin/LICENSE.djvulibre','bin/README.ijg','bin/ddjvu-source/BUILD.txt','bin/ddjvu-source/CMakeLists.txt',
+                'bin/ddjvu-source/djvulibre_3.5.30.1.orig.tar.xz','bin/ddjvu-source/jpegsrc.v9f.tar.gz'];
             if (target.startsWith('linux')) files.push('bin/djxl', 'bin/djxl-licenses/LICENSE.jpeg-xl');
             if (target === 'win') files.push('bin/7za.exe', 'bin/djxl.exe', 'bin/dwebp.exe', 'vcruntime140.dll', 'bin/vcruntime140.dll');
             for (const name of files) await fs.outputFile(path.join(source, name), 'payload');
@@ -89,7 +91,7 @@ async function testIncompleteStandaloneConverterBundlesAreRejected() {
                 error => error.message.includes(extraTool), target + ' must reject a separate Rust executable');
             await fs.unlink(path.join(source, extraTool));
 
-            for (const name of [...programs.slice(1), 'bin/LICENSE.kindling', 'bin/LICENSE.mupdf']) {
+            for (const name of [...programs.slice(1), 'bin/LICENSE.kindling', 'bin/LICENSE.mupdf', 'bin/LICENSE.djvulibre']) {
                 const file = path.join(source, name);
                 await fs.unlink(file);
                 await createReleaseArchive(source, archive, target);
@@ -160,7 +162,9 @@ async function testPortableAndX86Archives() {
             const programs = executableNames(target);
             for (const file of programs.slice(1)) await fs.outputFile(path.join(source,file),header);
             for (const file of ['LICENSE.fb2cng','fb2cng-source.txt','LICENSE.kindling','LICENSE.mupdf',
-                'mupdf-source.txt','mupdf-third-party.rst','mupdf-licenses/example/LICENSE'])
+                'mupdf-source.txt','mupdf-third-party.rst','mupdf-licenses/example/LICENSE',
+                'LICENSE.djvulibre','README.ijg','ddjvu-source/BUILD.txt','ddjvu-source/CMakeLists.txt',
+                'ddjvu-source/djvulibre_3.5.30.1.orig.tar.xz','ddjvu-source/jpegsrc.v9f.tar.gz'])
                 await fs.outputFile(path.join(source,'bin',file),'notice');
             execFileSync(process.execPath,[path.resolve(__dirname,'../build/release.js'),target],options);
             await checkArchivePermissions(archive,target,true,true);

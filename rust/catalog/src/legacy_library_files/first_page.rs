@@ -128,6 +128,7 @@ impl Covers {
             "pdf" => "book.pdf",
             "djvu" | "djv" => "book.djvu",
             "zip" => "book.zip",
+            "rar" if self.seven_zip.is_some() => "book.rar",
             _ => return Ok(None),
         };
         let input = book_source::resolve(
@@ -139,7 +140,8 @@ impl Covers {
         let path = input.path.clone();
         let key = reference(cache, &input, &stamp, Some(size));
         // A cover embedded in an FBD is shared by both sizes.
-        let embedded = (name == "book.zip").then(|| reference(cache, &input, &stamp, None));
+        let embedded =
+            matches!(name, "book.zip" | "book.rar").then(|| reference(cache, &input, &stamp, None));
         let _decoder = self.decoders.enter(embedded.as_ref().unwrap_or(&key))?;
         if rebuild {
             for file in [Some(CoverSize::Full), Some(CoverSize::Thumbnail), None]
@@ -208,8 +210,13 @@ impl Covers {
             Err(error) => return Err(error.into()),
         }
         drop(file);
-        let name = if name == "book.zip" {
-            match container::open(&dir.join(name), dir, self.mutool.is_some(), true)? {
+        let name = if matches!(name, "book.zip" | "book.rar") {
+            let content = if name == "book.rar" {
+                container::rar_cover(dir, self.seven_zip.as_ref(), self.mutool.is_some())?
+            } else {
+                container::open(&dir.join(name), dir, self.mutool.is_some(), true)?
+            };
+            match content {
                 Some(container::Content::Cover(image)) => return Ok(Some((image, false))),
                 Some(container::Content::Scan(name)) => name,
                 None => return Ok(None),

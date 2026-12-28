@@ -20,7 +20,7 @@ function executableNames(target, converters = true) {
     if (!releaseTargets.includes(target))
         throw new Error(`Unknown release target: ${target}`);
     const suffix = isWindows(target) ? '.exe' : '';
-    const tools = ['fbc', 'kindling', 'mutool'];
+    const tools = ['fbc', 'kindling', 'mutool', 'ddjvu'];
     return ['inpx-web' + suffix, ...(converters ? tools.map(name => 'bin/' + name + suffix) : [])];
 }
 

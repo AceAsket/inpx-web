@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -5,9 +6,65 @@ use std::path::Path;
 use super::{COVER_LIMIT, Failure, Image, MAX_INPUT_BYTES, Result};
 use crate::{book_archive::Directory, reader_document::fb2_cover};
 
+mod rar;
+pub(super) use rar::rar_cover;
+
+const MAX_ENTRIES: usize = 1024;
+const FBD_LIMIT: u64 = COVER_LIMIT as u64 * 2;
+
 pub(super) enum Content {
     Cover(Image),
     Scan(&'static str),
+}
+
+#[derive(Default)]
+struct Members {
+    scan: Option<(String, &'static str)>,
+    descriptions: Vec<String>,
+    other_stems: HashSet<String>,
+}
+
+impl Members {
+    fn add(&mut self, name: &str) {
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            return;
+        };
+        match ext.to_ascii_lowercase().as_str() {
+            "pdf" | "djvu" | "djv" => {
+                let output = if ext.eq_ignore_ascii_case("pdf") {
+                    "book.pdf"
+                } else {
+                    "book.djvu"
+                };
+                self.scan.get_or_insert_with(|| (name.to_owned(), output));
+            }
+            "fbd" => self.descriptions.push(name.to_owned()),
+            _ => {
+                self.other_stems.insert(stem.to_ascii_lowercase());
+            }
+        }
+    }
+
+    fn description(&self) -> Option<&str> {
+        if let [only] = self.descriptions.as_slice() {
+            return Some(only);
+        }
+        // Several FBDs: require an unambiguous match, including the directory.
+        let mut matches = self.descriptions.iter().filter(|name| {
+            let stem = name.rsplit_once('.').unwrap().0;
+            if let Some((scan, _)) = &self.scan {
+                stem.eq_ignore_ascii_case(scan.rsplit_once('.').unwrap().0)
+            } else {
+                self.other_stems.contains(&stem.to_ascii_lowercase())
+            }
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+}
+
+fn embedded(bytes: &[u8]) -> Option<Image> {
+    Image::from_bytes_limited(fb2_cover(bytes)?, COVER_LIMIT)
 }
 
 // One inner ZIP only. Never materialize entry paths from the archive.
@@ -21,42 +78,18 @@ pub(super) fn open(
     let Ok(mut zip) = Directory::open(source, false) else {
         return Ok(None);
     };
-    if !matches!(&zip, Directory::Zip(archive, _) if archive.len() <= 1024) {
+    if !matches!(&zip, Directory::Zip(archive, _) if archive.len() <= MAX_ENTRIES) {
         return Ok(None);
     }
-    let mut scan = None;
-    let mut descriptions = Vec::new();
+    let mut members = Members::default();
     zip.files(|name| {
-        if let Some((_, ext)) = name.rsplit_once('.') {
-            match ext.to_ascii_lowercase().as_str() {
-                "pdf" if scan.is_none() => scan = Some((name.to_owned(), "book.pdf")),
-                "djvu" | "djv" if scan.is_none() => scan = Some((name.to_owned(), "book.djvu")),
-                "fbd" if prefer_cover => descriptions.push(name.to_owned()),
-                _ => {}
-            }
-        }
-        true
+        members.add(name);
+        prefer_cover || members.scan.is_none()
     });
-    let Some((name, output)) = scan else {
-        return Ok(None);
-    };
-    let stem = name.rsplit_once('.').unwrap().0;
-    let fbd = descriptions
-        .iter()
-        .find(|f| {
-            f.rsplit_once('.')
-                .is_some_and(|(base, _)| base.eq_ignore_ascii_case(stem))
-        })
-        .or_else(|| {
-            if descriptions.len() == 1 {
-                descriptions.first()
-            } else {
-                None
-            }
-        });
-    if let Some(fbd) = fbd
+    if prefer_cover
+        && let Some(fbd) = members.description()
         && let Ok(bytes) = zip.read(fbd, None, |len, reader| {
-            if len > COVER_LIMIT as u64 * 2 {
+            if len > FBD_LIMIT {
                 return Err(Failure::Limit);
             }
             let mut bytes = Vec::new();
@@ -65,11 +98,13 @@ pub(super) fn open(
             }
             Ok(bytes)
         })
-        && let Some(bytes) = fb2_cover(&bytes)
-        && let Some(image) = Image::from_bytes_limited(bytes, COVER_LIMIT)
+        && let Some(image) = embedded(&bytes)
     {
         return Ok(Some(Content::Cover(image)));
     }
+    let Some((name, output)) = members.scan else {
+        return Ok(None);
+    };
     if output == "book.pdf" && !pdf_enabled {
         return Ok(None);
     }

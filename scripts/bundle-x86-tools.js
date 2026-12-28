@@ -7,6 +7,7 @@ const {isWindows,experimentalTargets} = require('../build/release-archive');
 const dist = require('../build/dist-dir');
 const {download, version:kindlingVersion} = require('./bundle-kindling');
 const {bundleMutool} = require('./bundle-mutool');
+const {bundleDdjvu} = require('./bundle-ddjvu');
 
 const fbcVersion = 'v2.1.1';
 const fbcAssets = {
@@ -68,6 +69,7 @@ async function main(target) {
         await fs.rm(tmp,{recursive:true,force:true,maxRetries:5,retryDelay:250});
     }
     if (isWindows(target)) await bundleMutool(target,bin);
+    await bundleDdjvu(target,bin);
 }
 
 module.exports = {bundleFbc};
