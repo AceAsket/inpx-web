@@ -561,9 +561,9 @@ impl Catalogue {
         query: &Map<String, Value>,
         search: &Search,
     ) -> Result<Arc<SearchOrder>> {
+        let count_sources =
+            search.source.is_empty() && query.get("includeSourceCounts").is_some_and(|v| v == true);
         let compute = || {
-            let count_sources = search.source.is_empty()
-                && query.get("includeSourceCounts").is_some_and(|v| v == true);
             let prepared = || {
                 let browse = self.prepared_browse()?;
                 Some((&browse.active, browse.facet_order.as_ref()?))
@@ -677,7 +677,7 @@ impl Catalogue {
                 .filter(|(key, _)| match key.as_str() {
                     "offset" | "limit" | "page" => false,
                     "sourceId" => !search.source.is_empty(),
-                    "includeSourceCounts" => search.source.is_empty(),
+                    "includeSourceCounts" => count_sources,
                     _ => true,
                 })
                 .collect::<BTreeMap<_, _>>(),
@@ -1805,14 +1805,11 @@ fn name_table(field: &str) -> Result<Table> {
     }
 }
 
-#[test]
-fn random_dates_and_filtered_manual_shelves() -> Result<()> {
+#[cfg(test)]
+fn test_catalogue(root: &std::path::Path) -> Result<Catalogue> {
     use crate::library_sources::{Kind, Source};
-    use crate::reader_state::ReaderState;
     use crate::standalone_catalogue::CatalogueFiles;
     use std::{fs, io::Write};
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
     let inpx = root.join("books.inpx");
     let mut zip = zip::ZipWriter::new(fs::File::create(&inpx)?);
     zip.start_file("books.inp", zip::write::SimpleFileOptions::default())?;
@@ -1830,12 +1827,41 @@ fn random_dates_and_filtered_manual_shelves() -> Result<()> {
         remote: false,
         enabled: true,
     };
-    let catalogue = CatalogueFiles {
+    CatalogueFiles {
         data: root.join("data"),
         filter: root.join("absent.json"),
         low_memory: true,
     }
-    .open_or_create(&[source], |_| Ok(()))?;
+    .open_or_create(&[source], |_| Ok(()))
+}
+
+#[test]
+fn disabled_source_counts_share_the_default_search_order() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let catalogue = test_catalogue(temp.path())?;
+    let search = |q: &Value| catalogue.browser_books(q.as_object().unwrap());
+    let mut query = json!({"genre":"sf","del":0});
+    let default = search(&query)?;
+    assert!(default.get("sourceCounts").is_none());
+    query["includeSourceCounts"] = false.into();
+    assert_eq!(search(&query)?, default);
+    assert_eq!(catalogue.search_orders.lock().unwrap().len(), 1);
+    query["includeSourceCounts"] = true.into();
+    assert_eq!(
+        search(&query)?["sourceCounts"],
+        json!({"total":1,"bySource":{"main":1}})
+    );
+    assert_eq!(catalogue.search_orders.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn random_dates_and_filtered_manual_shelves() -> Result<()> {
+    use crate::reader_state::ReaderState;
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let catalogue = test_catalogue(root)?;
     let reading = CatalogueReading {
         progress: None,
         overrides: Value::Null,

@@ -989,6 +989,48 @@ fn overview_keeps_ties_copy_priority_diversity_and_profile_boundaries() -> Resul
 }
 
 #[test]
+fn source_counts_keep_case_distinct_sources_sharing_a_physical_book() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let first = source(
+        root.path(),
+        "First",
+        concat!(
+            "Author:|sf:|Atlas|||10|500|101|0|fb2|2024-01-01|ru|2|\n",
+            "Author:|sf:|Companion|||10|500|102|0|fb2|2024-01-01|ru|1|\n",
+        ),
+    )?;
+    // Keep distinct directories even on case-insensitive filesystems.
+    let mut second = source(
+        root.path(),
+        "second",
+        "Author:|sf:|Atlas|||10|500|103|0|fb2|2024-01-01|ru|5|\n",
+    )?;
+    second.id = "first".into();
+    let sources = [first, second];
+    for low_memory in [false, true] {
+        let index = tempfile::tempdir()?;
+        let mut files = files(index.path());
+        files.low_memory = low_memory;
+        let catalogue = files.open_or_create(&sources, |_| Ok(()))?;
+        let search = |q: &Value| catalogue.browser_books(q.as_object().unwrap());
+        let mut query = json!({"del":0,"includeSourceCounts":true});
+        let physical = search(&query)?;
+        assert_eq!(physical["found"][0]["sourceId"], "first");
+        assert_eq!(
+            physical["sourceCounts"],
+            json!({"total":1,"bySource":{"First":1,"first":1}})
+        );
+        // Grouping by edition needs the other title omitted from the physical order.
+        query["hideCopies"] = true.into();
+        assert_eq!(
+            search(&query)?["sourceCounts"],
+            json!({"total":2,"bySource":{"First":2,"first":1}})
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn book_source_counts_ignore_only_source_and_pagination() -> Result<()> {
     let root = tempfile::tempdir()?;
     let sources = [
