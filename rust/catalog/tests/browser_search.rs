@@ -713,6 +713,10 @@ fn wide_text_pages_match_full_checks_for_copies_profiles_and_deleted_rows() -> R
         (json!({"title":"*Книга","offset":4200}), &unrestricted),
         (json!({"title":"Книга","hideCopies":true,"del":0}), &sf),
         (
+            json!({"title":"Книга","hideCopies":true,"del":0,"includeSourceCounts":true}),
+            &sf,
+        ),
+        (
             json!({"title":"Книга","series":"=Цикл","del":0,"sourceId":"books","lang":"ru"}),
             &sf,
         ),
@@ -724,6 +728,7 @@ fn wide_text_pages_match_full_checks_for_copies_profiles_and_deleted_rows() -> R
         query["size"] = "0..".into();
         let checked = catalog.browser_books_restricted(query.as_object().unwrap(), profile)?;
         assert_eq!(indexed["totalFound"], checked["totalFound"], "{query}");
+        assert_eq!(indexed["sourceCounts"], checked["sourceCounts"], "{query}");
         let uids = |page: &Value| {
             page["found"]
                 .as_array()
@@ -980,5 +985,95 @@ fn overview_keeps_ties_copy_priority_diversity_and_profile_boundaries() -> Resul
     for shelf in restricted["shelves"].as_array().unwrap() {
         assert_eq!(titles(shelf), ["Книга 163"]);
     }
+    Ok(())
+}
+
+#[test]
+fn book_source_counts_ignore_only_source_and_pagination() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sources = [
+        source(
+            root.path(),
+            "First",
+            concat!(
+                "Автор:|sf:|Quantum Atlas|||10|500|101|0|fb2|2024-01-01|ru|5|\n",
+                "Автор:|sf:|Quantum Atlas|||11|300|102|0|epub|2024-01-02|ru|4|\n",
+                "Автор:|det:|Quantum Mystery|||12|300|103|0|fb2|2024-01-03|ru|4|\n",
+                "Автор:|sf:|Other|||13|300|104|0|fb2|2024-01-04|en|4|\n",
+                "Автор:|sf:|Quantum Deleted|||14|300|105|1|fb2|2024-01-05|ru|4|\n",
+            ),
+        )?,
+        source(
+            root.path(),
+            "second",
+            concat!(
+                "Автор:|sf:|Quantum Atlas|||15|200|106|0|fb2|2024-01-01|ru|2|\n",
+                "Автор:|sf:|Quantum Handbook|||16|300|107|0|fb2|2024-01-02|en|4|\n",
+            ),
+        )?,
+    ];
+    let catalogue = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
+    let unrestricted = GenreFilter::none();
+    let sf = GenreFilter::from_input(&json!({"mode":"allow","genres":["sf"]}), false)?;
+    let search = |q: &Value, profile: &GenreFilter| {
+        catalogue.browser_books_restricted(q.as_object().unwrap(), profile)
+    };
+    for (query, profile, total, first, second) in [
+        (json!({"del":0}), &unrestricted, 6, 4, 2),
+        (json!({"del":0,"lang":"ru"}), &unrestricted, 4, 3, 1),
+        (json!({"del":0,"lang":"en"}), &unrestricted, 2, 1, 1),
+        (json!({"del":0,"title":"quantum"}), &unrestricted, 5, 3, 2),
+        (json!({"del":0,"title":"quantum"}), &sf, 4, 2, 2),
+        (json!({"del":0,"hideCopies":true}), &unrestricted, 4, 3, 2),
+        (
+            json!({"del":0,"title":"quantum","hideCopies":true}),
+            &sf,
+            2,
+            1,
+            2,
+        ),
+    ] {
+        for (source, expected) in [
+            ("", total),
+            ("First", first),
+            ("second", second),
+            ("missing", 0),
+        ] {
+            let mut q = query.clone();
+            q["limit"] = 1.into();
+            q["offset"] = 1.into();
+            if !source.is_empty() {
+                q["sourceId"] = source.into();
+            }
+            let original = search(&q, profile)?;
+            assert!(original.get("sourceCounts").is_none());
+            assert_eq!(original["totalFound"], expected, "{q}");
+            q["includeSourceCounts"] = true.into();
+            let result = search(&q, profile)?;
+            assert_eq!(result["found"], original["found"], "{q}");
+            assert_eq!(result["totalFound"], expected, "{q}");
+            assert_eq!(
+                result["sourceCounts"],
+                json!({"total":total,"bySource":{"First":first,"second":second}}),
+                "{q}"
+            );
+        }
+    }
+    // The global winner is in First. Its copy must remain available in second.
+    let page = search(
+        &json!({"del":0,"title":"Atlas","sourceId":"second",
+        "hideCopies":true,"includeSourceCounts":true}),
+        &sf,
+    )?;
+    assert_eq!(page["found"][0]["sourceId"], "second");
+    assert_eq!(
+        page["sourceCounts"],
+        json!({"total":1,"bySource":{"First":1,"second":1}})
+    );
+    let empty = search(
+        &json!({"del":0,"title":"Mystery","includeSourceCounts":true}),
+        &sf,
+    )?;
+    assert_eq!(empty["sourceCounts"], json!({"total":0,"bySource":{}}));
     Ok(())
 }

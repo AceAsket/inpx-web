@@ -173,7 +173,15 @@ class AllBooksList extends BaseList {
         super.bookEvent(event);
     }
 
+    getQuery() {
+        const query = super.getQuery();
+        if (this.config.librarySources?.length > 1)
+            query.includeSourceCounts = true;
+        return query;
+    }
+
     async updateTableData() {
+        this.list.sourceCounts = this.searchResult.sourceCounts || null;
         let result = [];
 
         const books = this.searchResult.found;

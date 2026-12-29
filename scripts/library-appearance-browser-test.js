@@ -1120,6 +1120,7 @@ if (require.main === module) (async() => {
         assert.equal(page.url(), catalogBeforePreview, 'Catalog cover previews preserve the active search URL');
         await page.locator('.library-dialog-card[data-dialog-kind="book"]').getByRole('button', {name: 'Закрыть окно', exact: true}).click();
         await page.locator('.library-result-card').first().waitFor();
+        assert.equal(await page.getByRole('group',{name:'Библиотеки',exact:true}).count(),0,'A single library needs no source selector');
         assert.equal(await page.locator('.search-scroll > .separator:visible').count(), 0, 'Pagination has no extra separator');
         assert(await page.locator('.catalog-search-panel__section').evaluate(node => node.classList.contains('q-field--outlined')), 'Catalog section has a visible outline');
         await page.locator('.catalog-search-panel__section').click();

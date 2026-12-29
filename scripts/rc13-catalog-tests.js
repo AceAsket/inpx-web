@@ -295,6 +295,105 @@ async function testWideBookSearchReadsTableOrderAndKeepsStableDedupeOrder() {
     });
 }
 
+async function testBookSearchSourceCountsFollowScopeAcrossPages() {
+    await database(async db => {
+        for (const table of ['book','query_cache','query_time']) await db.create({table});
+        const book = (id,sourceId,other={}) => ({id, sourceId, title:'Book '+id, author:'A', series:'', serno:0,
+            genre:'sf', lang:'en', del:0, folder:'books.zip', file:String(id), ext:'fb2', ...other});
+        await db.insert({table:'book',rows:[
+            book(1,'main'),book(2,'main',{file:'1'}),book(3,'second',{title:'Book 1'}),
+            book(4,'second',{title:'Book 1'}),book(5,'third',{del:1}),book(6,'third',{lang:'fr'}),
+            book(7,'third',{genre:'other'}),book(8,'third',{title:'Unrelated'}),
+            ...Array.from({length:300},(_,i)=>book(10+i,'main')),
+        ]});
+        const config = {queryCacheEnabled:true,queryCacheMemSize:32,queryCacheDiskSize:32,cacheCleanInterval:0};
+        const create = () => {
+            const searcher = new DbSearcher(config,db);
+            searcher.recStruct = [{field:'title',type:'S'},{field:'lang',type:'S'},{field:'del',type:'N'}];
+            return searcher;
+        };
+        let searcher = create();
+        try {
+            const query = {title:'book',lang:'en',del:'0',limit:2,includeSourceCounts:true,
+                [DbSearcher.profileGenreFilterKey]:{mode:'allow',genres:['sf']}};
+            const expected = {total:303,bySource:{main:301,second:2}};
+            const calls = [];
+            const scan = searcher.scanBookSearch.bind(searcher);
+            searcher.scanBookSearch = (params,limit,...args) => {
+                calls.push([params.sourceId || '',limit]);
+                return scan(params,limit,...args);
+            };
+            const first = await searcher.bookSearch({...query,sourceId:'second'});
+            assert.deepEqual(first.sourceCounts,expected);
+            assert.equal(first.totalFound,2);
+            assert(first.found.every(row=>row.sourceId==='second'));
+            assert.deepEqual(calls,[['',256],['second',256]],'One shared count pass, no full sort or search per source');
+            const deep = await searcher.bookSearch({...query,offset:300});
+            assert.deepEqual(deep.sourceCounts,expected);
+            assert.equal(deep.found.length,2);
+            assert.equal(deep.totalFound,303);
+            const none = await searcher.bookSearch({...query,sourceId:'third'});
+            assert.deepEqual(none.sourceCounts,expected);
+            assert.equal(none.totalFound,0);
+            assert.deepEqual(none.found,[]);
+            const normal = await searcher.bookSearch({...query,includeSourceCounts:false});
+            assert(!Object.hasOwn(normal,'sourceCounts'));
+            const empty = await searcher.bookSearch({...query,title:'missing'});
+            assert.deepEqual(empty.sourceCounts,{total:0,bySource:{}});
+            const unrestricted = await searcher.bookSearch({...query,[DbSearcher.profileGenreFilterKey]:null});
+            assert.deepEqual(unrestricted.sourceCounts,{total:304,bySource:{main:301,second:2,third:1}});
+            const merged = {...query,hideCopies:true};
+            calls.length = 0;
+            const [small,large] = await Promise.all([searcher.bookSearch(merged),searcher.bookSearch({...merged,offset:300})]);
+            assert.equal(large.found.length,1);
+            assert.equal(small.totalFound,301);
+            assert.deepEqual(small.sourceCounts,{total:301,bySource:{main:301,second:1}});
+            assert.deepEqual(large.sourceCounts,small.sourceCounts);
+            assert.deepEqual(calls,[['',256],['',0]],'No separate ranking of physical copies to count a merged page');
+            const selected = await searcher.bookSearch({...merged,sourceId:'second'});
+            assert.equal(selected.totalFound,1);
+            assert.deepEqual(selected.sourceCounts,small.sourceCounts);
+            await searcher.close();
+            searcher = create();
+            searcher.collectBookSourceCounts = () => {throw new Error('Expected cached counts');};
+            assert.deepEqual((await searcher.bookSearch({...merged,sourceId:'main'})).sourceCounts,small.sourceCounts);
+        } finally {await searcher.close();}
+    });
+}
+
+async function testNativeSourceCountsProjectOnlyMatchingBooks() {
+    const records = [
+        {id:1,title:'Book',author:'A',sourceId:'one',file:'one'},
+        {id:2,title:'Book',author:'A',sourceId:'two',file:'two'},
+        {id:3,title:'Book',author:'A',sourceId:'one',file:'three'},
+        {id:4,title:'Other',author:'A',sourceId:'hidden',file:'four'},
+    ];
+    const bookStore = {run:work=>work({query:async request=>{
+        assert.equal(request.copies,'ranked');
+        return request.ids.map(id=>({id,copy:'book'}));
+    }})};
+    const db = {nativeCatalogue:true,bookStore,async booksByIds(ids,fields) {
+        const rows = Array.from(ids,id=>records[id-1]);
+        if (!fields) return rows;
+        assert.deepEqual(Array.from(ids),[1,2,3],'Read matching records in storage order');
+        return rows.map(row=>Object.fromEntries(fields.map(field=>[field,row[field]])));
+    }};
+    const searcher = new DbSearcher({queryCacheEnabled:false},db);
+    searcher.recStruct = [{field:'title',type:'S'}];
+    searcher.scanBookSearch = async query => {
+        const ids = Uint32Array.from(query.hideCopies ? [3] : [3,2,1]);
+        return {ids,totalFound:ids.length};
+    };
+    try {
+        const query = {title:'Book',limit:1,includeSourceCounts:true};
+        const physical = await searcher.bookSearch(query);
+        assert.deepEqual(physical.sourceCounts,{total:3,bySource:{one:2,two:1}});
+        assert.equal(physical.found[0].id,3,'Counting does not reorder the result');
+        const merged = await searcher.bookSearch({...query,hideCopies:true});
+        assert.deepEqual(merged.sourceCounts,{total:1,bySource:{one:1,two:1}});
+    } finally {await searcher.close();}
+}
+
 async function testBookSearchEarlyPagesKeepExactCountsAndReuseCaches() {
     await database(async db => {
         for (const table of ['book', 'query_cache', 'query_time']) await db.create({table});
@@ -345,6 +444,13 @@ async function testBookSearchEarlyPagesKeepExactCountsAndReuseCaches() {
             const withoutFilter = await searcher.bookSearch({hideCopies:true, limit:2});
             assert.deepEqual(withoutFilter.found.map(row => row.id), [1, 4]);
             assert.equal(withoutFilter.totalFound, expected.length);
+            const counted = await searcher.bookSearch({hideCopies:true,limit:2,includeSourceCounts:true});
+            assert.deepEqual(counted.found,withoutFilter.found);
+            for (const sourceId of ['main','second']) {
+                const selected = await searcher.bookSearch({sourceId,hideCopies:true,limit:2});
+                assert.equal(counted.sourceCounts.bySource[sourceId],selected.totalFound,
+                    'Each source resolves conflicting physical records before merging copies');
+            }
 
             const base = await searcher.bookSearchIds({...query, hideCopies:false});
             assert.deepEqual(Array.from(base.slice(0, 3)), [3, 2, 4]);
@@ -548,6 +654,8 @@ module.exports = [testLightLibNumberedFieldsAndUnicodeInStreamedRecords,
     testRc13PriorIdentitiesStreamCompactBatchesAndReleaseCursor,
     testRc13SelectiveBookSearchUsesIndexesAndPreservesRegex,
     testWideBookSearchReadsTableOrderAndKeepsStableDedupeOrder,
+    testBookSearchSourceCountsFollowScopeAcrossPages,
+    testNativeSourceCountsProjectOnlyMatchingBooks,
     testBookSearchEarlyPagesKeepExactCountsAndReuseCaches,
     testBookSearchSharesColdRankingAcrossPagesAndFullResults,
     testBookSearchSharesFailureRetriesAndDrainsBeforeClose,

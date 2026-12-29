@@ -62,14 +62,84 @@ pub(crate) struct FacetOrder {
 }
 
 impl FacetOrder {
-    pub(crate) fn select(&self, selected: Option<SelectedBooks>, merge: bool) -> Vec<u32> {
-        let copies = if merge {
+    fn groups(&self, merge: bool) -> &[Vec<u32>] {
+        if merge {
             self.merged_copies
                 .as_deref()
                 .expect("prepared edition groups")
         } else {
             &self.physical_copies
-        };
+        }
+    }
+
+    pub(crate) fn source_counts(
+        &self,
+        catalogue: &Catalogue,
+        active: &ActiveOrders,
+        selected: Option<&SelectedBooks>,
+        merge: bool,
+    ) -> Result<HashMap<String, usize>> {
+        let matches = |id| selected.is_none_or(|rows| rows.contains(id));
+        // A filter can select a physical copy omitted from the prepared source
+        // order. Read only such rows instead of rescanning the entire catalogue.
+        let mut extra = HashMap::<String, Vec<u32>>::new();
+        if active.by_source.values().map(Vec::len).sum::<usize>() != self.rows.len() {
+            let represented = SelectedBooks::from_postings(
+                active.by_source.values().map(Vec::as_slice).collect(),
+                None,
+            );
+            let missing: Vec<_> = self
+                .physical_copies
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&id| matches(id) && !represented.contains(id))
+                .collect();
+            if !missing.is_empty() {
+                catalogue.store.visit_search_rows(
+                    &catalogue.generation,
+                    Some(&missing),
+                    |id, bytes| {
+                        let row = serde_json::from_slice(bytes)?;
+                        let source = crate::catalog_text::field(&row, "sourceId");
+                        extra.entry(source.to_owned()).or_default().push(id);
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+        // Most books are unique. Only duplicate groups need a reverse index.
+        let groups = self.groups(merge);
+        let mut group_ids = HashMap::new();
+        for (index, group) in groups.iter().enumerate() {
+            for &id in group {
+                if matches(id) {
+                    group_ids.insert(id, index);
+                }
+            }
+        }
+        let mut last_source = vec![None; groups.len()];
+        let mut counts = HashMap::new();
+        for (source, (name, ids)) in active.by_source.iter().enumerate() {
+            let count = ids
+                .iter()
+                .chain(extra.get(name).into_iter().flatten())
+                .filter(|&&id| {
+                    matches(id)
+                        && group_ids
+                            .get(&id)
+                            .is_none_or(|&group| last_source[group].replace(source) != Some(source))
+                })
+                .count();
+            if count > 0 {
+                counts.insert(name.clone(), count);
+            }
+        }
+        Ok(counts)
+    }
+
+    pub(crate) fn select(&self, selected: Option<SelectedBooks>, merge: bool) -> Vec<u32> {
+        let copies = self.groups(merge);
         let mut selected =
             selected.unwrap_or_else(|| SelectedBooks::from_postings(vec![&self.rows], None));
         let size = selected.len();

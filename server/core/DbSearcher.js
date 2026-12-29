@@ -994,11 +994,15 @@ class DbSearcher {
 
         search.scanning = true;
         const result = await this.scanBookSearch(query, search.full ? 0 : earlyPageSize);
+        await this.cacheBookSearch(bookKey,result);
+        return result;
+    }
+
+    async cacheBookSearch(bookKey,result) {
         if (result.ids.length === result.totalFound)
             await this.putCached(bookKey, result.ids);
         else
-            await this.putCached(pageKey, result);
-        return result;
+            await this.putCached(`${bookKey}:first-${earlyPageSize}`, result);
     }
 
     async nativeFacetLabels(process,table) {
@@ -1112,7 +1116,7 @@ class DbSearcher {
         },() => null);
     }
 
-    async scanBookSearch(query, prefixLimit) {
+    async scanBookSearch(query, prefixLimit, collectSources = false) {
         const db = this.db;
         const predicates = [];
         const native = db.bookStoreAdvanced ? {filters:[],localeFilters:[],terms:[[],[],[]],supported:true} : null;
@@ -1368,6 +1372,16 @@ class DbSearcher {
                     return (next.id < current.id ? next : current);
                 };
 
+                const counts = ${collectSources ? 'new Map()' : 'null'};
+                const countSource = (source, key) => {
+                    if (hideCopies) {
+                        if (!counts.has(source)) counts.set(source,new Set());
+                        counts.get(source).add(key);
+                    } else counts.set(source,(counts.get(source) || 0) + 1);
+                };
+                // A plain merged catalogue ranks by copy directly. Selecting
+                // any source first resolves conflicting records for each file.
+                const physical = ${collectSources && hideCopies && !rankPhysicalCopiesFirst ? 'new Map()' : 'null'};
                 let deduped = new Map();
                 let position = 0;
                 ${scanLoop}
@@ -1382,6 +1396,14 @@ class DbSearcher {
                     const key = dedupeKey(row, hideCopies && !rankPhysicalCopiesFirst);
                     const existing = deduped.get(key);
                     const score = rowScore(row);
+                    if (physical) {
+                        const file = physicalBookKey(row);
+                        const previous = physical.get(file);
+                        if (!previous || score > previous.score || score === previous.score && row.id < previous.id)
+                            physical.set(file,{id:row.id,score,source:row.sourceId || '',key});
+                    } else if (counts && !rankPhysicalCopiesFirst && (hideCopies || !existing)) {
+                        countSource(row.sourceId || '',key);
+                    }
                     if (existing && !(score > existing.score || score === existing.score && row.id < existing.id)) {
                         existing.order = Math.min(existing.order, order);
                         continue;
@@ -1390,6 +1412,7 @@ class DbSearcher {
                     // full rows here would pin decoded blocks through a scan.
                     const candidate = {id:row.id, author:row.author, series:row.series,
                         serno:row.serno, title:row.title, score, order:existing ? Math.min(existing.order, order) : order};
+                    if (counts && rankPhysicalCopiesFirst) candidate.source = row.sourceId || '';
                     if (rankPhysicalCopiesFirst && !String(row.title || '').trim())
                         candidate.copyKey = dedupeKey(row, true);
                     // Stable sort used the first matching occurrence of each
@@ -1408,6 +1431,7 @@ class DbSearcher {
                         // A titled result already has all fields needed for its
                         // copy key. Keep a separate rank only when it differs.
                         const copyKey = row.copyKey ?? dedupeKey(row, true);
+                        if (counts) countSource(row.source,copyKey);
                         const existing = merged.get(copyKey);
                         if (!existing) {
                             merged.set(copyKey, row);
@@ -1423,6 +1447,10 @@ class DbSearcher {
                     compare = (a, b) => compareBookFields(a, b) || compareBooks(a.firstCopy || a, b.firstCopy || b);
                 }
 
+                if (physical) {
+                    for (const row of physical.values()) countSource(row.source,row.key);
+                    physical.clear();
+                }
                 const prefixLimit = ${db.esc(prefixLimit)};
                 let ranked;
                 if (prefixLimit && deduped.size > prefixLimit) {
@@ -1434,9 +1462,69 @@ class DbSearcher {
                     ranked = Array.from(deduped.values()).sort(compare);
                 }
                 const ids = Uint32Array.from(ranked, row => row.id);
-                return {ids, totalFound:deduped.size};
+                const result = {ids, totalFound:deduped.size};
+                if (counts) result.bySource = Object.fromEntries([...counts].map(([source,value])=>[source,hideCopies ? value.size : value]));
+                return result;
             `,{ids:scanInTableOrder ? null : candidateIds});
         return rows[0].rawResult;
+    }
+
+    async bookSourceCounts(query, earlyPages) {
+        const key = 'source-counts-v1-' + this.bookSearchKey(query);
+        const cached = await this.getCached(key);
+        if (cached !== null) return {sourceCounts:cached};
+        const pending = this.bookSearches.get(key);
+        if (pending) return pending.result;
+        const result = this.collectBookSourceCounts(query,earlyPages).then(async value => {
+            await this.putCached(key,value.sourceCounts);
+            return value;
+        });
+        this.bookSearches.set(key,{result});
+        try {return await result;} finally {this.bookSearches.delete(key);}
+    }
+
+    async collectBookSourceCounts(query, earlyPages) {
+        // A copy in two libraries counts once in each, even though only one
+        // representative is shown under "All". Start with the physical winners.
+        const hide = query.hideCopies === true || query.hideCopies === 'true' || query.hideCopies === '1';
+        let all, bySource;
+        if (hide || !this.db.bookStore) {
+            // JembaDB counts the groups in the same scan, before pagination.
+            ({bySource,...all} = await this.scanBookSearch(query,earlyPages ? earlyPageSize : 0,true));
+            await this.cacheBookSearch(this.bookSearchKey(query),all);
+        }
+        if (!bySource) {
+            const physical = await this.findBookSearch({...query,hideCopies:false});
+            bySource = await this.countPhysicalSources(physical.ids,hide);
+            all ??= physical;
+        }
+        return {all,sourceCounts:{total:all.totalFound,bySource}};
+    }
+
+    async countPhysicalSources(ids,hide) {
+        const db = this.db, counts = new Map();
+        // Read winners in storage order, without reordering the cached search result.
+        const ordered = ids.slice().sort();
+        for (let offset=0;offset<ordered.length;offset+=2048) {
+            const batch = Array.from(ordered.subarray(offset,offset+2048));
+            const rows = await db.booksByIds(batch,['id','sourceId']);
+            // Rust's copy key also considers the volume and all coauthors.
+            // Request that key on the same IDs without repeating the search filters.
+            const copies = hide && await db.bookStore.run(async process => {
+                const matches = await process.query({op:'search',ids:batch,terms:[[],[],[]],copies:'ranked'});
+                return new Map(matches.map(row=>[row.id,row.copy]));
+            },()=>null);
+            for (const row of rows) {
+                const source = row.sourceId || '';
+                if (hide) {
+                    if (!counts.has(source)) counts.set(source,new Set());
+                    const key = copies?.get(row.id);
+                    if (typeof key !== 'string') throw new Error('Invalid Rust book copy key');
+                    counts.get(source).add(key);
+                } else counts.set(source,(counts.get(source) || 0) + 1);
+            }
+        }
+        return Object.fromEntries([...counts].map(([source,value])=>[source,hide ? value.size : value]));
     }
 
     //неоптимизированный поиск по всем книгам, по всем полям
@@ -1454,7 +1542,14 @@ class DbSearcher {
             const offset = (query.offset ? query.offset : 0);
             const earlyPages = Number.isSafeInteger(limit) && limit > 0
                 && Number.isSafeInteger(offset) && offset >= 0 && offset + limit <= earlyPageSize;
-            const {ids, totalFound} = await this.findBookSearch(query, earlyPages);
+            let counts;
+            if (query.includeSourceCounts === true) {
+                query = await this.prepareRatingQuery(query);
+                counts = await this.bookSourceCounts({...query,sourceId:''},earlyPages);
+            }
+            const all = !query.sourceId && counts?.all;
+            const {ids, totalFound} = all && (earlyPages || all.ids.length === all.totalFound)
+                ? all : await this.findBookSearch(query, earlyPages);
 
             const slice = ids.slice(offset, offset + limit);
 
@@ -1464,7 +1559,7 @@ class DbSearcher {
                 where: `@@id(${db.esc(Array.from(slice))})`
             });
 
-            return {found, totalFound};
+            return {found, totalFound, ...(counts && {sourceCounts:counts.sourceCounts})};
         } finally {
             this.searchFlag--;
         }

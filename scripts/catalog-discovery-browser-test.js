@@ -163,6 +163,43 @@ async function checkRandomBook(page, base) {
     assert.equal(new URLSearchParams(page.url().split('?').pop()).get('lang'), 'el');
 }
 
+async function checkSourceCounts(browser, base, directory) {
+    const page = await browser.newPage({viewport:{width:360,height:720}});
+    page.setDefaultTimeout(10000);
+    try {
+        const group = page.getByRole('group',{name:'Библиотеки',exact:true});
+        const source = (name,pressed) => group.getByRole('button',{name,exact:true,pressed});
+        const query = () => new URLSearchParams(new URL(page.url()).hash.split('?')[1]);
+        await page.goto(base + '/#/books?title=*указателя&lang=ru&limit=10&page=2');
+        await source('Все 240',true).waitFor();
+        await source('Основная 200',false).waitFor();
+        assert.equal(query().get('page'),'2');
+        await source('Вторая 40',false).click();
+        await page.locator('.result-bar').getByText('40 книг',{exact:true}).waitFor();
+        await source('Вторая 40',true).waitFor();
+        await source('Все 240',false).waitFor();
+        await source('Основная 200',false).waitFor();
+        assert.equal(query().get('sourceId'),'second');
+        assert.equal(query().get('page'),'1');
+        assert.equal(query().get('title'),'*указателя');
+        assert.equal(query().get('lang'),'ru');
+        assert(!query().has('includeSourceCounts'));
+        assert(await group.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth));
+        await page.locator('.catalog-search-panel__chips').getByText('Библиотека: Вторая',{exact:true}).waitFor();
+        await page.screenshot({path:path.join(directory,'catalog-sources-360.png')});
+
+        // A zero-result source must still offer a way back to other matches.
+        await page.goto(base + '/#/books?title=*Косточ&lang=ru&sourceId=second');
+        await source('Вторая 0',true).waitFor();
+        await source('Основная 1',false).waitFor();
+        await source('Все 1',false).click();
+        await page.locator('.result-bar').getByText('1 книга',{exact:true}).waitFor();
+        await source('Все 1',true).waitFor();
+        assert(!query().has('sourceId'));
+        assert.equal(query().get('title'),'*Косточ');
+    } finally {await page.close();}
+}
+
 const markThrough = number => `Отметить прочитанными по том ${number} включительно`;
 
 async function checkSeriesProgress(page, base, screenshot) {
@@ -301,10 +338,16 @@ async function fixture(directory) {
         rows.push([author + ':', genre, title, series, String(number), String(index + 1), String(Buffer.byteLength(book)), String(index + 1), deleted, 'fb2', date, lang, '4', ''].join('\x04'));
         files.push([`${index + 1}.fb2`, book]);
     }
-    await archive(path.join(directory, 'sample.inpx'), [['collection.info', 'Проверка новых возможностей\n'], ['version.info', '20261107'], ['sample.inp', rows.join('\n') + '\n']]);
-    await archive(path.join(directory, 'sample.zip'), files);
+    // Put the last 40 of the 240 index titles in a separate real INPX.
+    const librarySources = [];
+    for (const [id,name,start,end] of [['main','Основная',0,-40],['second','Вторая',-40,rows.length]]) {
+        const inpx = path.join(directory,id+'.inpx');
+        await archive(inpx, [['collection.info',name+'\n'], ['version.info','20261107'], [id+'.inp',rows.slice(start,end).join('\n')+'\n']]);
+        await archive(path.join(directory,id+'.zip'),files.slice(start,end));
+        librarySources.push({id,name,inpx});
+    }
     await fs.writeJson(path.join(directory, 'config.json'), {loggingEnabled: false, allowAnonymousAccess: true,
-        onlineReaderEnabled: true, discovery: {enabled: true}, telegramBotEnabled: false});
+        librarySources, onlineReaderEnabled: true, discovery: {enabled: true}, telegramBotEnabled: false});
 }
 
 (async() => {
@@ -328,6 +371,7 @@ async function fixture(directory) {
         assert(ready, output);
         assert(!await fs.pathExists(path.join(dataDir, 'db/catalog_lookup')), 'Startup must not build an unused suggestions index');
         browser = await chromium.launch({headless: true, executablePath: process.env.INPX_CHROMIUM_PATH || undefined});
+        await checkSourceCounts(browser, base, directory);
         await checkMobileCatalogFilters(browser, base);
         await checkCatalogLanguagePersistence(browser, base);
         const page = await browser.newPage({viewport: {width: 1440, height: 1000}}), errors = [];

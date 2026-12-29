@@ -12,6 +12,7 @@ use crate::catalog_entity::{
 };
 use crate::catalog_query::Filter;
 use crate::catalog_text::{field, lower, number, shorter_search_roots, words};
+use crate::catalogue_browse_cache::{ActiveOrders, FacetOrder};
 use crate::facets::{Facet, Label};
 use crate::genre_filter::{GenreFilter, GenreFilterMode};
 use crate::lookup::Table;
@@ -96,7 +97,50 @@ impl NameScope<'_> {
 
 // Order belongs to one published catalogue. A cell shares an in-flight search
 // across pages without holding the cache mutex while reading the store.
-pub(crate) type SearchOrders = VecDeque<(String, Arc<OnceCell<Arc<Vec<u32>>>>)>;
+pub(crate) struct SearchOrder {
+    ids: Vec<u32>,
+    by_source: Option<HashMap<String, usize>>,
+}
+
+impl SearchOrder {
+    fn bytes(&self) -> usize {
+        self.ids.capacity() * size_of::<u32>()
+            + self.by_source.as_ref().map_or(0, |counts| {
+                counts.capacity() * size_of::<(String, usize)>()
+                    + counts.keys().map(String::capacity).sum::<usize>()
+            })
+    }
+}
+
+enum BookOrder<'a> {
+    Prepared(&'a ActiveOrders),
+    Search(Arc<SearchOrder>),
+}
+
+impl BookOrder<'_> {
+    fn ids(&self, source: &str) -> &[u32] {
+        match self {
+            Self::Prepared(order) => order.ids(source),
+            Self::Search(order) => &order.ids,
+        }
+    }
+
+    fn source_counts(&self) -> Value {
+        let by_source = match self {
+            Self::Prepared(order) => Value::Object(
+                order
+                    .by_source
+                    .iter()
+                    .map(|(name, ids)| (name.clone(), ids.len().into()))
+                    .collect(),
+            ),
+            Self::Search(order) => json!(order.by_source),
+        };
+        json!({"total":self.ids("").len(), "bySource":by_source})
+    }
+}
+
+pub(crate) type SearchOrders = VecDeque<(String, Arc<OnceCell<Arc<SearchOrder>>>)>;
 const DIRECT_ROW_LIMIT: usize = 65_536;
 const PREPARED_ORDER_MIN: usize = 4_096;
 const SHORT_LIST: usize = 1_024;
@@ -459,13 +503,20 @@ impl Catalogue {
         restriction: &GenreFilter,
     ) -> Result<Vec<u32>> {
         let search = Search::with_restriction(query, "", restriction)?;
-        if let Some(ids) = self.prepared_order(&search) {
-            return Ok(ids.to_vec());
-        }
-        Ok(self.ordered_books(query, &search)?.as_ref().clone())
+        Ok(self
+            .book_order(query, &search)?
+            .ids(&search.source)
+            .to_vec())
     }
 
-    fn prepared_order(&self, search: &Search) -> Option<&[u32]> {
+    fn book_order(&self, query: &Map<String, Value>, search: &Search) -> Result<BookOrder<'_>> {
+        if let Some(order) = self.prepared_order(search) {
+            return Ok(BookOrder::Prepared(order));
+        }
+        Ok(BookOrder::Search(self.ordered_books(query, search)?))
+    }
+
+    fn prepared_order(&self, search: &Search) -> Option<&ActiveOrders> {
         if search.hide_copies
             || search.ratings.is_some()
             || search.isbn.is_some()
@@ -475,10 +526,7 @@ impl Catalogue {
         }
         let prepared = self.prepared_browse()?;
         let [(field, query)] = search.comparisons.as_slice() else {
-            return search
-                .comparisons
-                .is_empty()
-                .then(|| prepared.active.ids(&search.source));
+            return search.comparisons.is_empty().then_some(&prepared.active);
         };
         if field != "lang" {
             return None;
@@ -488,7 +536,7 @@ impl Catalogue {
             NameQuery::Exact(lang) => prepared.exact.get(lang),
             NameQuery::Prefix(prefix) => {
                 if let Some(order) = prepared.prefixes.get(prefix) {
-                    return Some(order.ids(&search.source));
+                    return Some(order);
                 }
                 let mut matches = prepared
                     .exact
@@ -503,11 +551,35 @@ impl Catalogue {
             }
             _ => return None,
         };
-        Some(order.map_or(&[], |order| order.ids(&search.source)))
+        static EMPTY: std::sync::LazyLock<ActiveOrders> =
+            std::sync::LazyLock::new(ActiveOrders::default);
+        Some(order.unwrap_or(&EMPTY))
     }
 
-    fn ordered_books(&self, query: &Map<String, Value>, search: &Search) -> Result<Arc<Vec<u32>>> {
+    fn ordered_books(
+        &self,
+        query: &Map<String, Value>,
+        search: &Search,
+    ) -> Result<Arc<SearchOrder>> {
         let compute = || {
+            let count_sources = search.source.is_empty()
+                && query.get("includeSourceCounts").is_some_and(|v| v == true);
+            let prepared = || {
+                let browse = self.prepared_browse()?;
+                Some((&browse.active, browse.facet_order.as_ref()?))
+            };
+            let indexed_order =
+                |active: &ActiveOrders, order: &FacetOrder, selected: Option<SelectedBooks>| {
+                    let by_source = count_sources
+                        .then(|| {
+                            order.source_counts(self, active, selected.as_ref(), search.hide_copies)
+                        })
+                        .transpose()?;
+                    Ok(Arc::new(SearchOrder {
+                        ids: order.select(selected, search.hide_copies),
+                        by_source,
+                    }))
+                };
             let mut ambiguous = HashSet::new();
             let mut candidates = self.search_candidates(search, Some(&mut ambiguous))?;
             let mut plan = self.facet_search(
@@ -521,13 +593,9 @@ impl Catalogue {
                 && plan.active_only
                 && !check_record
                 && plan.source_exact
-                && let Some(order) = self
-                    .prepared_browse()
-                    .and_then(|browse| browse.facet_order.as_ref())
+                && let Some((active, order)) = prepared()
             {
-                return Ok(Arc::new(
-                    order.select(plan.selected.take(), search.hide_copies),
-                ));
+                return indexed_order(active, order, plan.selected.take());
             }
             if let Some(selection) = &plan.selected {
                 if let Some(ids) = &mut candidates {
@@ -543,7 +611,7 @@ impl Catalogue {
                 && ids.len() > SHORT_LIST
                 && ambiguous.len() <= SHORT_LIST
                 && plan.can_use_postings()
-                && let Some(order) = self.prepared_browse().and_then(|b| b.facet_order.as_ref())
+                && let Some((active, order)) = prepared()
             {
                 if !ambiguous.is_empty() {
                     let check: Vec<_> = ids
@@ -572,32 +640,33 @@ impl Catalogue {
                         .count()
                         == ids.len()
                 {
-                    return Ok(Arc::new(order.select(Some(selected), search.hide_copies)));
+                    return indexed_order(active, order, Some(selected));
                 }
             }
-            self.store
-                .browser_search_order(
-                    &self.generation,
-                    candidates.as_deref(),
-                    plan.selected.as_ref().filter(|_| candidates.is_none()),
-                    |row, del, source| {
-                        if (!search.source.is_empty() && search.source != source)
-                            || (plan.active_only && del != Some(0))
-                        {
-                            return Ok(false);
-                        }
-                        if !check_record {
-                            return Ok(true);
-                        }
-                        let row = serde_json::from_slice(row)?;
-                        Ok(plan.filters.iter().all(|filter| filter.matches(&row))
-                            && plan.comparisons.iter().all(|(field_name, comparison)| {
-                                comparison.matches(&lower(field(&row, field_name)))
-                            }))
-                    },
-                    search.hide_copies,
-                )
-                .map(Arc::new)
+            let mut by_source = count_sources.then(HashMap::new);
+            let ids = self.store.browser_search_order(
+                &self.generation,
+                candidates.as_deref(),
+                plan.selected.as_ref().filter(|_| candidates.is_none()),
+                |row, del, source| {
+                    if (!search.source.is_empty() && search.source != source)
+                        || (plan.active_only && del != Some(0))
+                    {
+                        return Ok(false);
+                    }
+                    if !check_record {
+                        return Ok(true);
+                    }
+                    let row = serde_json::from_slice(row)?;
+                    Ok(plan.filters.iter().all(|filter| filter.matches(&row))
+                        && plan.comparisons.iter().all(|(field_name, comparison)| {
+                            comparison.matches(&lower(field(&row, field_name)))
+                        }))
+                },
+                search.hide_copies,
+                by_source.as_mut(),
+            )?;
+            Ok(Arc::new(SearchOrder { ids, by_source }))
         };
         if search.isbn.is_some() || search.ratings.is_some() {
             return compute();
@@ -605,7 +674,12 @@ impl Catalogue {
         let mut key = serde_json::to_string(
             &query
                 .iter()
-                .filter(|(key, _)| !matches!(key.as_str(), "offset" | "limit" | "page"))
+                .filter(|(key, _)| match key.as_str() {
+                    "offset" | "limit" | "page" => false,
+                    "sourceId" => !search.source.is_empty(),
+                    "includeSourceCounts" => search.source.is_empty(),
+                    _ => true,
+                })
                 .collect::<BTreeMap<_, _>>(),
         )?;
         if !search.restriction_key.is_empty() {
@@ -641,9 +715,7 @@ impl Catalogue {
             .map_err(|_| "Search cache unavailable")?;
         let mut remaining = self.store.budget.search;
         orders.retain(|(_, slot)| {
-            let bytes = slot
-                .get()
-                .map_or(0, |ids| ids.capacity() * size_of::<u32>());
+            let bytes = slot.get().map_or(0, |order| order.bytes());
             if bytes > remaining {
                 return false;
             }
@@ -812,8 +884,26 @@ impl Catalogue {
         query: &Map<String, Value>,
         restriction: &GenreFilter,
     ) -> Result<Value> {
-        let (found, total) = self.browser_book_page(query, restriction)?;
-        Ok(json!({"found":found,"totalFound":total}))
+        self.check_lease()?;
+        let search = Search::with_restriction(query, "", restriction)?;
+        let order = self.book_order(query, &search)?;
+        let (found, total) = self.book_page(&search, &order)?;
+        let mut response = json!({"found":found,"totalFound":total});
+        if query.get("includeSourceCounts").is_some_and(|v| v == true) {
+            // A source can have a different winning copy from the combined
+            // result. Keep its page intact and reuse one unscoped count for
+            // all source switches, with the same profile and other filters.
+            response["sourceCounts"] =
+                if !search.source.is_empty() && matches!(order, BookOrder::Search(_)) {
+                    let mut all = query.clone();
+                    all.remove("sourceId");
+                    let search = Search::with_restriction(&all, "", restriction)?;
+                    self.book_order(&all, &search)?.source_counts()
+                } else {
+                    order.source_counts()
+                };
+        }
+        Ok(response)
     }
 
     pub(crate) fn browser_book_page(
@@ -823,14 +913,11 @@ impl Catalogue {
     ) -> Result<(Vec<Record>, usize)> {
         self.check_lease()?;
         let search = Search::with_restriction(query, "", restriction)?;
-        let ordered;
-        let ids = match self.prepared_order(&search) {
-            Some(ids) => ids,
-            None => {
-                ordered = self.ordered_books(query, &search)?;
-                &ordered[..]
-            }
-        };
+        self.book_page(&search, &self.book_order(query, &search)?)
+    }
+
+    fn book_page(&self, search: &Search, order: &BookOrder<'_>) -> Result<(Vec<Record>, usize)> {
+        let ids = order.ids(&search.source);
         let total = ids.len();
         let page = ids
             .iter()

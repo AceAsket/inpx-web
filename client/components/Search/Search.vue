@@ -18,6 +18,16 @@
                     {{ foundCountMessage }}
                 </div>
 
+                <div v-if="sourceButtons.length" class="catalog-sources" role="group" aria-label="Библиотеки"
+                    :aria-busy="list.totalFound < 0">
+                    <button v-for="source in sourceButtons" :key="source.id" type="button"
+                        :aria-pressed="source.id === (search.sourceId || '')"
+                        @click="applyCatalogSearch({sourceId: source.id})">
+                        <span>{{ source.name }}</span>
+                        <strong>{{ source.count }}</strong>
+                    </button>
+                </div>
+
                 <div v-show="list.totalFound > 0 && isExtendedSearch" class="q-ml-md">
                     <q-checkbox v-model="showJson" size="36px" label="Показывать JSON" />
                 </div>
@@ -166,6 +176,7 @@ import pickBy from 'lodash/pickBy';
 const _ = {cloneDeep, isEqual, isObject, pickBy};
 
 const maxLimit = 1000;
+const sourceNumber = new Intl.NumberFormat('ru-RU');
 const searchRoutePaths = new Set(['/', '/author', '/series', '/title', '/books', '/for-you', '/newest', '/popular', '/bestsellers', '/extended']);
 
 const route2component = {
@@ -281,6 +292,7 @@ const componentOptions = {
             if (this.selectedListComponent) {
                 this.pageCount = 1;
                 this.list.totalFound = -1;
+                this.list.sourceCounts = null;
                 this.list.searchRequestId = 0;
             }
 
@@ -361,6 +373,7 @@ class Search {
     list = {
         queryFound: -1,
         totalFound: -1,
+        sourceCounts: null,
         inpxHash: '',
         liberamaReady: false,
     };
@@ -533,6 +546,19 @@ class Search {
 
     get config() {
         return this.$store.state.config;
+    }
+
+    get sourceButtons() {
+        const sources = this.config.librarySources || [];
+        const counts = this.list.sourceCounts;
+        if (this.selectedList !== 'books' || sources.length < 2 || !counts?.bySource) return [];
+        return [
+            {id: '', name: 'Все', count: sourceNumber.format(counts.total)},
+            ...sources.map(({id, name}) => ({
+                id, name: name || id,
+                count: sourceNumber.format(Object.hasOwn(counts.bySource, id) ? counts.bySource[id] : 0),
+            })),
+        ];
     }
 
     applyCatalogSearch(patch) {
@@ -1631,6 +1657,41 @@ export default vueComponent(Search);
 .result-scroller-wrap {
     width: 400px;
     max-width: 100%;
+}
+
+.catalog-sources {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+    padding-right: 8px;
+}
+
+.catalog-sources button {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    max-width: 100%;
+    padding: 6px 12px;
+    border: 1px solid var(--app-border);
+    border-radius: 12px;
+    color: var(--app-text);
+    background: var(--app-surface);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.catalog-sources span {overflow-wrap: anywhere;}
+.catalog-sources strong {font-variant-numeric: tabular-nums; white-space: nowrap;}
+.catalog-sources[aria-busy="true"] strong {visibility: hidden;}
+.catalog-sources button:hover {border-color: var(--app-primary);}
+.catalog-sources button:focus-visible {outline: 2px solid var(--app-primary); outline-offset: 2px;}
+.catalog-sources button[aria-pressed="true"] {
+    background: var(--app-primary);
+    color: var(--library-on-primary);
+    border-color: var(--app-primary);
 }
 
 .bottom-scroller-bar {

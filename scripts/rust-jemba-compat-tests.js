@@ -480,6 +480,12 @@ async function checkDirectFolderCatalogue(binary,directory) {
         const selectBookIds = searcher.selectBookIds.bind(searcher);
         try {
             assert.equal(db.bookStoreFacetSelection,true);
+            for (const hideCopies of [false,true]) {
+                const result = await searcher.bookSearch({del:'0',sourceId:'loose',hideCopies,limit:1,includeSourceCounts:true});
+                assert.equal(result.found.length,1);
+                assert.equal(result.totalFound,2);
+                assert.deepEqual(result.sourceCounts,{total:3,bySource:{loose:2,archive:1}});
+            }
             const cases = [
                 {kind:'author',prefix:'archive',filters:{lang:' EN ',ext:'FB2|EPUB',genre:'prose',sourceId:' Archive '}},
                 {kind:'author',filters:{lang:'en',sourceId:'loose'}},

@@ -1,13 +1,14 @@
 mod compact_browse;
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Write};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use indexmap::IndexMap;
 use once_cell::sync::OnceCell;
 use redb::{
     AccessGuard, Database, ReadOnlyDatabase, ReadOnlyTable, ReadTransaction, ReadableDatabase,
@@ -659,7 +660,7 @@ impl Match {
         self.score > other.score || self.score == other.score && self.id < other.id
     }
 
-    fn retain_best(mut self, key: String, matches: &mut HashMap<String, Match>) {
+    fn retain_best(mut self, key: String, matches: &mut HashMap<String, Match>) -> usize {
         matches
             .entry(key)
             .and_modify(|old| {
@@ -670,7 +671,8 @@ impl Match {
                     std::mem::swap(old, &mut self);
                 }
             })
-            .or_insert(self);
+            .or_insert(self)
+            .order
     }
 
     fn catalogue_fields_order(&self, right: &Self) -> std::cmp::Ordering {
@@ -1106,18 +1108,40 @@ impl BookStore {
         selection: Option<&SelectedBooks>,
         matches: impl Fn(&[u8], Option<i64>, &str) -> Result<bool>,
         merge: bool,
+        counts: Option<&mut HashMap<String, usize>>,
     ) -> Result<Vec<u32>> {
         let mut ranked = HashMap::new();
+        let mut sources = IndexMap::<String, usize>::new();
+        let mut first_sources = Vec::<u32>::new();
+        let mut other_sources = HashSet::new();
         self.visit_browser_matches(
             generation,
             candidates,
             selection,
             matches,
             merge,
-            |_, _, key, book| {
-                book.retain_best(key, &mut ranked);
+            |source, _, key, book| {
+                let group = book.retain_best(key, &mut ranked);
+                if counts.is_some() {
+                    // The first position survives a change of winner. Even a
+                    // physical key can span libraries (it folds source case).
+                    // Only cross-library duplicates need hash-set entries.
+                    let index = sources
+                        .get_index_of(source)
+                        .unwrap_or_else(|| sources.insert_full(source.to_owned(), 0).0);
+                    let ordinal = index as u32;
+                    if group == first_sources.len()
+                        || first_sources[group] != ordinal && other_sources.insert((group, ordinal))
+                    {
+                        sources[index] += 1;
+                    }
+                    first_sources.push(ordinal);
+                }
             },
         )?;
+        if let Some(counts) = counts {
+            counts.extend(sources);
+        }
         Ok(sorted_ids(ranked))
     }
 
