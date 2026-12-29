@@ -1019,20 +1019,9 @@ impl Catalogue {
             started |= percent > 0.0;
             percent >= 0.999
         })?;
-        // A book card navigates by volume, while the series page resumes the first unfinished book.
-        if table == Table::Series
-            && let Some(uid) = options["afterBookUid"].as_str()
-        {
-            page.next_id = rows
-                .iter()
-                .find(|row| row.uid == uid)
-                .and_then(volume)
-                .and_then(|current| {
-                    rows.iter()
-                        .filter_map(|row| volume(row).filter(|n| *n > current).map(|n| (n, row.id)))
-                        .min_by(|a, b| a.0.total_cmp(&b.0))
-                        .map(|(_, id)| id)
-                });
+        let after = options["afterBookUid"].as_str();
+        if table == Table::Series && (started || after.is_some()) {
+            page.next_id = series_next_id(&rows, reading, volume, after, page.next_id);
         }
         let mut books = HashMap::new();
         for mut book in self
@@ -1608,6 +1597,87 @@ impl Catalogue {
             self.store.facet_text(Facet::Ext)?,
         ))
     }
+}
+
+fn series_next_id(
+    rows: &[EntityBook],
+    reading: &CatalogueReading,
+    volume: impl Fn(&EntityBook) -> Option<f64>,
+    after: Option<&str>,
+    first_unread: Option<u32>,
+) -> Option<u32> {
+    use crate::reader_state::visible_progress;
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    let progress = |row: &EntityBook| reading.progress.as_ref()?.get(&row.uid);
+    let unread = |row: &EntityBook| progress(row).is_none_or(|p| visible_progress(p) < 0.999);
+    let following = |current: f64, unread_only: bool| {
+        rows.iter()
+            .filter_map(|row| {
+                let n = volume(row)?;
+                (n > current && (!unread_only || unread(row))).then_some((n, row.id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id)| id)
+    };
+    // A book card always navigates by number, independent of reading history.
+    if let Some(uid) = after {
+        return following(volume(rows.iter().find(|row| row.uid == uid)?)?, false);
+    }
+
+    struct Position {
+        index: usize,
+        time: Option<OffsetDateTime>,
+        partial: bool,
+        number: Option<f64>,
+    }
+    let mut last: Option<Position> = None;
+    for (index, row) in rows.iter().enumerate() {
+        let Some(entry) = progress(row) else { continue };
+        let percent = visible_progress(entry);
+        if percent <= 0.0 {
+            continue;
+        }
+        let time = entry["updatedAt"]
+            .as_str()
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
+        let partial = percent < 0.999;
+        let number = volume(row);
+        // A bulk read mark shares one timestamp. Prefer an open book on a tie,
+        // otherwise continue from the highest volume in the batch.
+        if last.as_ref().is_none_or(|prev| {
+            time > prev.time
+                || time == prev.time && !prev.partial && (partial || number >= prev.number)
+        }) {
+            last = Some(Position {
+                index,
+                time,
+                partial,
+                number,
+            });
+        }
+    }
+    let Some(last) = last else {
+        return first_unread;
+    };
+    if last.partial {
+        return Some(rows[last.index].id);
+    }
+    let next = match last.number {
+        Some(number) => following(number, true),
+        None => rows[last.index + 1..]
+            .iter()
+            .find(|row| unread(row))
+            .map(|row| row.id),
+    };
+    // Undated legacy progress cannot place an unnumbered introduction in the sequence.
+    if next.is_none() && last.time.is_none() && last.number.is_some() {
+        return first_unread.filter(|id| {
+            rows.iter()
+                .any(|row| row.id == *id && volume(row).is_none())
+        });
+    }
+    next
 }
 
 fn count_matching(ids: &[[u8; 4]], matching: &HashMap<u32, bool>) -> (usize, usize) {

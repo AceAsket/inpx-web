@@ -21,6 +21,44 @@ function volumeNumber(row, overrides) {
     return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+function seriesNextId(members, overrides, progress, afterBookUid, firstUnread) {
+    const following = (current, unreadOnly) => {
+        let nextId = null, nearest = Infinity;
+        if (current) for (const row of members) {
+            const number = volumeNumber(row, overrides);
+            if (number > current && number < nearest && (!unreadOnly || fraction(progress[row.uid]) < READ_PERCENT)) {
+                nearest = number;
+                nextId = row.id;
+            }
+        }
+        return nextId;
+    };
+    // A book card always navigates by number, independent of reading history.
+    if (typeof afterBookUid === 'string')
+        return following(volumeNumber(members.find(row => row.uid === afterBookUid), overrides), false);
+
+    let last = null;
+    for (const [index, row] of members.entries()) {
+        const entry = progress[row.uid], percent = fraction(entry);
+        if (percent <= 0) continue;
+        const parsed = Date.parse(entry.updatedAt);
+        const time = Number.isFinite(parsed) ? parsed : -Infinity;
+        const partial = percent < READ_PERCENT, number = volumeNumber(row, overrides);
+        // A bulk read mark shares one timestamp. Prefer an open book on a tie,
+        // otherwise continue from the highest volume in the batch.
+        if (!last || time > last.time || time === last.time && !last.partial && (partial || number >= last.number))
+            last = {index, time, partial, number};
+    }
+    if (!last) return firstUnread;
+    if (last.partial) return members[last.index].id;
+    const next = last.number ? following(last.number, true)
+        : members.find((row, i) => i > last.index && fraction(progress[row.uid]) < READ_PERCENT)?.id;
+    // Undated legacy progress cannot place an unnumbered introduction in the sequence.
+    if (next == null && !Number.isFinite(last.time) && last.number &&
+        members.some(row => row.id === firstUnread && !volumeNumber(row, overrides))) return firstUnread;
+    return next ?? null;
+}
+
 function encodeSelection(ids) {
     if (ids === null) return null;
     let largest = 0;
@@ -301,9 +339,10 @@ class CatalogDiscovery {
             || await this.readEntityPage(db,ordered.members,progress,page,limit);
         const after = kind === 'series' && typeof options.afterBookUid === 'string';
         const includeUnread = user && kind === 'series' && options.includeFirstUnreadVolume === true;
-        const overrides = after || includeUnread ? await this.worker.readingListStore.getMetadataOverrides() : undefined;
         const personal = {};
         if (user) personal.started = ordered.members.some(row => fraction(progress[row.uid]) > 0);
+        const selectNext = after || (kind === 'series' && personal.started);
+        const overrides = selectNext || includeUnread ? await this.worker.readingListStore.getMetadataOverrides() : undefined;
         if (includeUnread) {
             // The action covers all permitted volumes, even outside the current filter and page.
             const all = Object.keys(filters).some(key => key !== 'del') ? await orderFor(model.scope()) : ordered;
@@ -317,17 +356,8 @@ class CatalogDiscovery {
                     personal.firstUnreadVolume = volume;
             }
         }
-        if (after) {
-            const current = volumeNumber(ordered.members.find(row => row.uid === options.afterBookUid), overrides);
-            result.nextId = null;
-            let nearest = Infinity;
-            if (current) for (const row of ordered.members) {
-                const number = volumeNumber(row, overrides);
-                if (number > current && number < nearest) {
-                    nearest = number;
-                    result.nextId = row.id;
-                }
-            }
+        if (selectNext) {
+            result.nextId = seriesNextId(ordered.members, overrides, progress, options.afterBookUid, result.nextId);
             if (result.nextId !== null && !result.books.some(book => book.id === result.nextId)) {
                 const ids = [result.nextId];
                 result.books.push(...(db.booksByIds ? await db.booksByIds(ids)

@@ -144,6 +144,75 @@ fn series_marking_uses_unread_numbered_volumes_across_pages_and_filters() -> Res
 }
 
 #[test]
+fn series_continuation_follows_visible_activity_across_pages_without_wrapping() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sources = [source(
+        root.path(),
+        "main",
+        concat!(
+            "Лев:|sf:|Первый|Цикл|1|1|100|11|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Второй|Цикл|2|2|100|12|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|det:|Third|Цикл|3|3|100|13|0|fb2|2024-01-01|en|4|\n",
+            "Лев:|sf:|Четвёртый|Цикл|4|4|100|14|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Пятый|Цикл|5|5|100|15|0|fb2|2024-01-01|ru|4|\n",
+        ),
+    )?];
+    let cat = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
+    let all = GenreFilter::none();
+    let sf = GenreFilter::from_input(&json!({"mode":"allow","genres":["sf"]}), false)?;
+    let books = cat.batch_series_restricted("Цикл", &all)?;
+    let [one, two, three, four, five] = books.as_slice() else {
+        panic!("expected five volumes");
+    };
+    let done = json!({"percent":1,"updatedAt":"2026-03-01T10:00:00Z"});
+    let recent = json!({"percent":0.59,"updatedAt":"2026-03-02T10:00:00Z"});
+    let file = root.path().join("reading-lists.json");
+    let state = inpx_catalog::reader_state::ReaderState::new(root.path());
+    let reading = |progress: Value, overrides: Value| {
+        let data = json!({"users":[{"id":"reader","readerProgress":progress}],"metadataOverrides":overrides});
+        std::fs::write(&file, data.to_string())?;
+        let stamp = inpx_catalog::opds_access::current_stamp(&file)?.unwrap();
+        state.catalogue_reading(&stamp, Some("reader"))
+    };
+    let options = json!({"kind":"series","name":"Цикл","limit":1,"includeFirstUnreadVolume":true});
+    let page =
+        |progress| cat.browser_entity_restricted(&options, &reading(progress, json!({}))?, &all);
+    let finished = page(json!({(four):done}))?;
+    assert_eq!(finished["books"][0]["_uid"], one.as_str());
+    assert_eq!(finished["read"], 1);
+    assert_eq!(finished["firstUnreadVolume"], 1.0);
+    assert_eq!(finished["next"]["_uid"], five.as_str());
+    let next = |progress| -> Result<Value> { Ok(page(progress)?["next"]["_uid"].clone()) };
+    assert_eq!(next(json!({(four):recent}))?, four.as_str());
+    assert_eq!(next(json!({(four):{"percent":1}}))?, five.as_str());
+    assert_eq!(
+        next(json!({(four):{"percent":0.59},(five):{"percent":1}}))?,
+        four.as_str()
+    );
+    assert!(page(json!({(five):{"percent":1}}))?["next"].is_null());
+    assert!(page(json!({(five):done}))?["next"].is_null());
+    assert_eq!(next(json!({(two):done,(four):done}))?, five.as_str());
+    assert_eq!(next(json!({(two):recent,(four):done}))?, two.as_str());
+    let progress = json!({(two):done,(three):recent});
+    let scoped = reading(progress, json!({}))?;
+    let mut filtered = options.clone();
+    filtered["filters"] = json!({"lang":"ru"});
+    for (query, profile) in [(&filtered, &all), (&options, &sf)] {
+        let result = cat.browser_entity_restricted(query, &scoped, profile)?;
+        assert_eq!(result["next"]["_uid"], four.as_str());
+    }
+    let ignored = json!({(four):done,
+        (one):{"percent":0.4,"updatedAt":recent["updatedAt"],"hidden":true},
+        (two):{"percent":0.3,"updatedAt":recent["updatedAt"],"relinkedTo":one},
+        (three):{"percent":0,"updatedAt":recent["updatedAt"]}});
+    assert_eq!(next(ignored)?, five.as_str());
+    let revised = reading(json!({(four):done}), json!({(three):{"serno":4.5}}))?;
+    let result = cat.browser_entity_restricted(&options, &revised, &all)?;
+    assert_eq!(result["next"]["_uid"], three.as_str());
+    Ok(())
+}
+
+#[test]
 fn series_changes_preserve_positions_and_sync_manual_shelves() -> Result<()> {
     let root = tempfile::tempdir()?;
     let sources = [source(

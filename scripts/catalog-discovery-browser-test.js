@@ -167,13 +167,18 @@ const markThrough = number => `Отметить прочитанными по т
 
 async function checkSeriesProgress(page, base, screenshot) {
     // Reproduce #58 using saved progress, including a completed volume after a gap in another language.
+    const continuations = [];
     await withBrowser(base, async request => {
         const {userId,profileAccessToken,error} = await request('login-user-profile',{login:'admin',password:'discovery-browser-test'});
         assert(userId,error);
         const profile = {userId,profileAccessToken};
-        for (const [name,values] of [['Пять томов',[1,1,.59]],['Рассказы',[null,null,1]],['Проверка полок',[.59,.996]]]) {
+        for (const [name,values,resumeVolume] of [
+            ['Пять томов',[1,1,.59]], ['Рассказы',[null,null,1]], ['Проверка полок',[.59,.996]],
+            ['Начат четвёртый',[null,null,null,.59],4], ['Закончен четвёртый',[null,null,null,1],5],
+        ]) {
             const result = await request('catalog-entity',{...profile,options:{kind:'series',name}});
             assert(result.books,result.error);
+            if (resumeVolume) continuations.push({name,uid:result.books[resumeVolume - 1]._uid});
             for (const [i,percent] of values.entries()) {
                 if (percent === null) continue;
                 const bookUid = result.books[i]._uid;
@@ -213,6 +218,12 @@ async function checkSeriesProgress(page, base, screenshot) {
     const buttons = page.locator('.catalog-volume button');
     const actions = async() => (await buttons.allTextContents()).map(text => text.trim());
     await page.setViewportSize({width:1440,height:900});
+    for (const {name,uid} of continuations) {
+        await page.goto(base + '/#/series-details?name=' + encodeURIComponent(name));
+        await page.getByRole('button',{name:'Продолжить серию',exact:true}).click();
+        await page.waitForURL(url => url.hash.startsWith('#/reader?'));
+        assert.equal(new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('bookUid'),uid,name);
+    }
     await page.goto(base + '/#/series-details?name=' + encodeURIComponent('Пять томов'));
     await page.getByText('Прочитано 2 из 5',{exact:false}).waitFor();
     assert.deepEqual(await statuses.allTextContents(),['✓ Прочитано','✓ Прочитано','Прочитано 59%','Не начато','Не начато']);
@@ -275,6 +286,8 @@ async function fixture(directory) {
         ['7 авторов', 'Числовое имя автора', '7 томов', 1, 'ru'],
         ['Δέλτα', 'Ελληνικό', 'Δέλτα', 1, 'el'],
         ...Array.from({length:5}, (_, i) => ['Автор цикла', `Часть ${i + 1}`, 'Пять томов', i + 1, 'ru']),
+        ...['Начат четвёртый','Закончен четвёртый'].flatMap(series =>
+            Array.from({length:5}, (_, i) => ['Автор теста', `${series} — том ${i + 1}`, series, i + 1, 'ru'])),
         ...Array.from({length:6}, (_, i) => ['Автор цикла', `Выпуск ${i + 1}`, 'Проверка полок', i + 1, 'ru', i === 3 ? 'det:' : 'prose:', i === 5 ? '1' : '0']),
         ...Array.from({length: 240}, (_, i) => [`Корнеев Автор${String(i).padStart(4, '0')}`, `Книга указателя ${i}`, `Коллекция ${i}`, 1, 'ru']),
     ];

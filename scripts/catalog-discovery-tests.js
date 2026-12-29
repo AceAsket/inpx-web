@@ -24,13 +24,13 @@ function testCatalogLanguages() {
     assert.deepEqual(groups.map(group=>group.prefix),prefixes);
 }
 
-async function fixture(work) {
+async function fixture(work, books) {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'inpx-discovery-'));
     const db = new (require('jembadb').JembaDb)();
     let searcher;
     try {
         const library = path.join(dir, 'books'); await fs.ensureDir(library);
-        const entries = [
+        const entries = books || [
             ['Косточка', 'Толстой', 'Рассказы', 'ru'], ['Ася', 'Тургенев', 'Рассказы', 'ru'],
             ['Детство', 'Толстой', 'Трилогия', 'ru'], ['Childhood', 'Толстой', 'Trilogy', 'en'],
         ];
@@ -155,6 +155,41 @@ async function testSeriesUnreadVolume() {
     });
 }
 
+async function testSeriesResumeAfterSkippedVolumes() {
+    const books = [1,2,3,4,5].map(n => ['Том '+n, 'Автор', 'Цикл', n === 3 ? 'en' : 'ru']);
+    await fixture(async(service, worker) => {
+        const options = {kind:'series', name:'Цикл', includeFirstUnreadVolume:true};
+        const [one,two,three,four,five] = (await service.entity(options)).books.map(book => book._uid);
+        const page = (readerProgress, extra = {}) => service.entity({...options, limit:1, ...extra}, {readerProgress});
+        const next = async(...args) => (await page(...args)).next?._uid;
+        const done = {percent:1, updatedAt:'2026-03-01T10:00:00Z'};
+        const recent = {percent:.59, updatedAt:'2026-03-02T10:00:00Z'};
+        assert.strictEqual(await next({[four]:recent}), four);
+        const finished = await page({[four]:done});
+        assert.strictEqual(finished.books[0]._uid, one);
+        assert.strictEqual(finished.read, 1);
+        assert.strictEqual(finished.firstUnreadVolume, 1);
+        assert.strictEqual(finished.next._uid, five);
+        assert.strictEqual(await next({[four]:{percent:1}}), five);
+        assert.strictEqual(await next({[four]:{percent:.59}, [five]:{percent:1}}), four);
+        assert.strictEqual((await page({[five]:{percent:1}})).next, null);
+        assert.strictEqual((await page({[five]:done})).next, null, 'Do not wrap to a skipped volume');
+        assert.strictEqual(await next({[two]:done, [four]:done}), five);
+        assert.strictEqual(await next({[two]:recent, [four]:done}), two);
+        assert.strictEqual(await next({[two]:{...recent,percent:1}, [three]:done}), four);
+        assert.strictEqual(await next({[four]:done, [one]:{...recent,hidden:true},
+            [two]:{...recent,relinkedTo:one}, [three]:{...recent,percent:0}}), five);
+        assert.strictEqual(await next({[two]:done, [three]:recent}, {filters:{lang:'ru'}}), four);
+        assert.strictEqual(await next({[two]:done, [three]:done}, {afterBookUid:two}), three);
+        assert.strictEqual(await next({[four]:done}, {kind:'author',name:'Автор'}), one);
+        assert.strictEqual((await service.entity(options)).next._uid, one);
+        worker.readingListStore.getMetadataOverrides = async() => ({[three]:{serno:4.5}});
+        assert.strictEqual(await next({[four]:done}), three);
+        worker.readingListStore.getMetadataOverrides = async() => ({[one]:{serno:0}, [two]:{serno:0}, [three]:{serno:0}});
+        assert.strictEqual(await next({[two]:done}), three, 'Unnumbered books follow catalogue order');
+    }, books);
+}
+
 async function testCatalogDiscoveryCoalescedCache() {
     await fixture(async(service, worker) => {
         let calls = 0, release;
@@ -186,7 +221,7 @@ async function testTelegramShortSearchUsesActualIndexedCatalog() {
         }finally{bot.stop();}
     });
 }
-module.exports = {testCatalogLanguages, testCatalogDiscoveryIndexedSuggestionsAndScopedAlphabet, testSeriesUnreadVolume, testCatalogDiscoveryCoalescedCache,
+module.exports = {testCatalogLanguages, testCatalogDiscoveryIndexedSuggestionsAndScopedAlphabet, testSeriesUnreadVolume, testSeriesResumeAfterSkippedVolumes, testCatalogDiscoveryCoalescedCache,
     testTelegramShortSearchUsesActualIndexedCatalog};
 if (require.main === module) (async() => {for (const test of Object.values(module.exports)) {await test(); console.log(test.name + ': OK');}})()
     .catch(error => {console.error(error); process.exitCode = 1;});
