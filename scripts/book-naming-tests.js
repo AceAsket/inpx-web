@@ -130,28 +130,86 @@ async function testBookTitleOverrideKeepsConfigAndSeparatesConversionCache() {
     });
 }
 
+async function startBookDownloadServer(dir, security = null) {
+    const bookDir = path.join(dir,'book'); await fs.ensureDir(bookDir);
+    const hash = 'abcdef1234567890';
+    const records = [{id:1,_uid:'one',author:'Автор Один',title:'Название',series:'Серия',serno:2,ext:'fb2',file:'1',folder:''},
+        {id:2,_uid:'two',author:'Автор Два',title:'Вторая',serno:3,ext:'fb2',file:'2',folder:''}];
+    const source = Buffer.from('<FictionBook><body><section><p>Original source</p></section></body></FictionBook>');
+    const utils = require('../server/core/utils');
+    await fs.writeFile(path.join(bookDir,hash), await utils.gzipBuffer(source));
+    await fs.writeJson(path.join(bookDir,hash+'.d.json'), {assetVersion:'fb2-images-v7',downFileName:'old.fb2',size:source.length});
+    const worker = Object.create(require('../server/core/WebWorker').prototype);
+    const config = {bookDir,bookPathStatic:'/book',rootPathStatic:'',publicFilesDir:dir,publicDir:dir,libDir:dir,
+        bookFilenameTemplate:'[${NUMBER_PADDED} - ]${TITLE}'};
+    worker.config = config; worker.checkMyState = () => {};
+    worker.db = {esc:JSON.stringify, select:async({table,where}) => {
+        const uid = where.includes('"two"') ? 'two' : 'one';
+        return table === 'file_hash' ? [{id:uid,hash}] : [records.find(row => row._uid === uid)];
+    }};
+    const app = require('express')(); require('../server/static')(app, config, worker, security);
+    const server = require('http').createServer(app);
+    await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    return {base, server, worker, config, records, source, bookDir, hash};
+}
+
+async function testOpdsDirectDownloadsPreserveAccessAndBookNames() {
+    await fixture(async dir => {
+        const security = {
+            getSession: req => req.get('cookie') === 'sid=reader' ? {profileAccessToken:'fixture-token'} : null,
+            withLoginAttempt: (req, scope, verify) => verify(),
+        };
+        const {base, server, worker, config, records, source, hash} = await startBookDownloadServer(dir, security);
+        try {
+            const user = {id:'reader', login:'reader', genreFilter:{mode:'allow',genres:['child_sf']}};
+            records[0].genre = 'child_sf';
+            config.allowAnonymousAccess = false;
+            config.opds = {enabled:true};
+            worker.getProfileSessionUser = token => token === 'fixture-token' ? user.id : '';
+            worker.readingListStore = {
+                load: async() => ({users:[user]}),
+                findOpdsIdentity: async(login, password) => login === user.login && password === 'fixture' ? user : null,
+            };
+            const downloads = [];
+            worker.serverActivity = {record: (...args) => downloads.push(args)};
+            const headers = {authorization:'Basic ' + Buffer.from('reader:fixture').toString('base64')};
+            const request = (path, options = {}) => fetch(base + path, {redirect:'manual', headers, ...options});
+            const raw = '/book/by-uid/book.fb2?uid=one&format=raw&filename=ascii';
+            assert.equal((await request(raw, {headers:{}})).status, 401);
+            assert.equal((await request(raw + '&user=other')).status, 403);
+            assert.equal((await request('/book/by-uid?uid=two&format=raw')).status, 403);
+            assert.equal((await request('/book/by-uid?uid=one')).status, 302, 'Keep the implicit-format browser redirect');
+            assert.equal((await request(raw, {method:'HEAD'})).status, 200);
+            const part = await request(raw, {headers:{...headers, range:'bytes=0-7'}});
+            assert.equal(part.status, 206);
+            assert.equal(part.headers.get('content-range'), `bytes 0-7/${source.length}`);
+            assert.ok(Buffer.from(await part.arrayBuffer()).equals(source.subarray(0,8)));
+            assert.deepStrictEqual(downloads, [], 'Neither HEAD nor partial ranges count as complete downloads');
+
+            const response = await request(raw);
+            assert.equal(response.status, 200);
+            assert.equal(response.headers.get('location'), null);
+            assert.match(response.headers.get('cache-control'), /private.*no-store/);
+            assert.equal(response.headers.get('content-disposition'), 'attachment; filename="02 - Nazvanie.fb2"');
+            assert.ok(Buffer.from(await response.arrayBuffer()).equals(source));
+            assert.equal((await request(`/book/${hash}/raw?uid=one`, {headers:{}})).status, 401);
+
+            const archive = await request('/book/by-uid?uid=one&zip=1&user=reader', {headers:{cookie:'sid=reader'}});
+            assert.equal(archive.status, 200, 'A verified profile scope also supports direct ZIP downloads');
+            assert.equal(archive.headers.get('content-type'), 'application/zip');
+            assert.ok(archive.headers.get('content-disposition').includes(encodeURIComponent('02 - Название.fb2.zip')));
+            const file = path.join(dir,'opds.zip'); await fs.writeFile(file, Buffer.from(await archive.arrayBuffer()));
+            const zip = new ZipReader(); await zip.open(file);
+            try { assert.deepStrictEqual(Object.keys(zip.entries), ['02 - Название.fb2']); } finally {await zip.close();}
+            assert.deepStrictEqual(downloads, [['reader','downloads',1], ['reader','downloads',1]]);
+        } finally {server.closeAllConnections(); await new Promise(resolve => server.close(resolve));}
+    });
+}
+
 async function testBookNamingAppliesToLegacyCacheAndSharedHttpDownloads() {
     await fixture(async dir => {
-        const bookDir = path.join(dir,'book'); await fs.ensureDir(bookDir);
-        const hash = 'abcdef1234567890';
-        const records = [{id:1,_uid:'one',author:'Автор Один',title:'Название',series:'Серия',serno:2,ext:'fb2',file:'1',folder:''},
-            {id:2,_uid:'two',author:'Автор Два',title:'Вторая',serno:3,ext:'fb2',file:'2',folder:''}];
-        const source = Buffer.from('<FictionBook><body><section><p>Original source</p></section></body></FictionBook>');
-        const utils = require('../server/core/utils');
-        await fs.writeFile(path.join(bookDir,hash), await utils.gzipBuffer(source));
-        await fs.writeJson(path.join(bookDir,hash+'.d.json'), {assetVersion:'fb2-images-v7',downFileName:'old.fb2',size:source.length});
-        const worker = Object.create(require('../server/core/WebWorker').prototype);
-        const config = {bookDir,bookPathStatic:'/book',rootPathStatic:'',publicFilesDir:dir,publicDir:dir,libDir:dir,
-            bookFilenameTemplate:'[${NUMBER_PADDED} - ]${TITLE}'};
-        worker.config = config; worker.checkMyState = () => {};
-        worker.db = {esc:JSON.stringify, select:async({table,where}) => {
-            const uid = where.includes('"two"') ? 'two' : 'one';
-            return table === 'file_hash' ? [{id:uid,hash}] : [records.find(row => row._uid === uid)];
-        }};
-        const app = require('express')(); require('../server/static')(app, config, worker);
-        const server = require('http').createServer(app);
-        await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
-        const base = `http://127.0.0.1:${server.address().port}`;
+        const {base, server, worker, config, records, source, bookDir, hash} = await startBookDownloadServer(dir);
         try {
             for (const [uid,name] of [['one','02 - Название.fb2'],['two','03 - Вторая.fb2']]) {
                 const response = await fetch(`${base}/book/by-uid?uid=${uid}&format=raw`);
@@ -255,4 +313,5 @@ async function testBookDownloadHeadersKeepOneExtensionForLegacyAndUnicodeForMode
 
 module.exports = [testBookDownloadHeadersKeepOneExtensionForLegacyAndUnicodeForModernBrowsers,testBookNamingConditionalTemplatesAndSafeFilenames,
     testBookTitleTemplateSeparatesLaunchOverrideFromSavedConfig, testBookTitleOverrideKeepsConfigAndSeparatesConversionCache,
-    testBookNamingAppliesToLegacyCacheAndSharedHttpDownloads, testBookNamingBatchZipKeepsDistinctNames];
+    testBookNamingAppliesToLegacyCacheAndSharedHttpDownloads, testOpdsDirectDownloadsPreserveAccessAndBookNames,
+    testBookNamingBatchZipKeepsDistinctNames];

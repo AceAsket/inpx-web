@@ -65,6 +65,7 @@ pub(crate) struct Requested {
     gzip: bool,
     ascii_only: bool,
     scoped: bool,
+    pub(crate) opds: bool,
 }
 
 impl Requested {
@@ -1040,7 +1041,7 @@ impl Downloads {
                     query_format = Some(value.trim().to_ascii_lowercase())
                 }
                 "zip" => zip = value == "1",
-                "user" => scoped = true,
+                "user" if !value.trim().is_empty() => scoped = true,
                 _ => {}
             }
         }
@@ -1068,6 +1069,14 @@ impl Downloads {
             Some(_) => return Some(Err(StatusCode::BAD_REQUEST)),
             None => None,
         };
+        // OPDS readers can drop Basic credentials on a redirect. Serve the
+        // requested format in one response, including for previously saved
+        // links. Public browser downloads still redirect to a named file.
+        let opds = scoped || request.headers().contains_key(header::AUTHORIZATION);
+        let target = match target {
+            Target::ByUid if opds && format.is_some() => Target::DirectByUid,
+            other => other,
+        };
         Some(Ok(Requested {
             target,
             uid,
@@ -1075,6 +1084,7 @@ impl Downloads {
             gzip: accepts_gzip(request.headers()),
             ascii_only,
             scoped,
+            opds,
         }))
     }
 
@@ -1107,6 +1117,7 @@ impl Downloads {
             gzip,
             ascii_only: false,
             scoped: false,
+            opds: false,
         })
     }
 

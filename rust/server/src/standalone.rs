@@ -1676,6 +1676,7 @@ impl State {
                 Err(status) => return Ok(error(status)),
             };
             let download = requested.is_some() && !head;
+            let opds = requested.as_ref().is_some_and(|r| r.opds);
             // OPDS acquisitions may arrive while readers occupy every slot.
             // Queue originals and covers behind readers, keeping conversion
             // admission fail-fast when the server is saturated.
@@ -1731,19 +1732,12 @@ impl State {
                         )
                     })
                     .flatten();
-                // A browser session can have a scoped grant too. OPDS acquisition links
-                // carry the selected profile, or the client supplies HTTP credentials.
-                let opds = request.headers().contains_key("authorization")
-                    || url::form_urlencoded::parse(
-                        request.uri().query().unwrap_or_default().as_bytes(),
-                    )
-                    .any(|(key, value)| key == "user" && !value.is_empty());
-                Ok((prepared, grant.private(), owner, opds))
+                Ok((prepared, grant.private(), owner))
             })
             .await
             .unwrap_or(Err(Rejection::Unavailable));
             return Ok(match prepared {
-                Ok((mut prepared, private, owner, opds)) => {
+                Ok((mut prepared, private, owner)) => {
                     let receipt = match &mut prepared {
                         Ok(standalone_download::Prepared::File { receipt, .. }) if download => {
                             receipt.take()

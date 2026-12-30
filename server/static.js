@@ -382,7 +382,7 @@ module.exports = (app, config, webWorker = null, security = null) => {
             }
         });
     }
-    const recordDownload = async (req, count = 1) => {
+    const recordDownload = async(req, count = 1) => {
         const activity = webWorker?.serverActivity;
         if (!activity || req.method !== 'GET') return;
         const userId = req.profileAccessIdentity?.user?.id
@@ -622,8 +622,8 @@ module.exports = (app, config, webWorker = null, security = null) => {
 
         try {
             const bookUid = String(req.query.uid || '').trim();
-            const fileType = String(req.query.format || '').trim().toLowerCase();
-            const zip = String(req.query.zip || '') === '1';
+            const fileType = String(req.query.format || '').trim().toLowerCase()
+                || (String(req.query.zip || '') === '1' ? 'zip' : '');
 
             if (!bookUid) {
                 res.sendStatus(404);
@@ -637,16 +637,18 @@ module.exports = (app, config, webWorker = null, security = null) => {
 
             const restriction = await resolveHttpGenreFilter(req);
             const {link, downFileName} = await webWorker.getBookLink(bookUid, restriction);
+            // Some OPDS clients drop Authorization on redirects. Access was checked above.
+            if (fileType && (req.get('authorization') || String(req.query.user || '').trim())) {
+                res.set('Cache-Control', 'private, no-store');
+                res.vary('Authorization');
+                res.vary('Cookie');
+                return sendBookFile(req, res, path.basename(link), fileType, () => res.sendStatus(404));
+            }
+
             let href = link;
-
-            if (fileType)
-                href += `/${fileType}`;
-            else if (zip)
-                href += '/zip';
-
-            if (fileType || zip) {
-                const name = fileType === 'raw' ? downFileName : bookConverter.getConvertedFileName(downFileName || 'book', fileType || 'zip');
-                href += '/' + encodeURIComponent(bookDownloadHeaders.fallbackFilename(name));
+            if (fileType) {
+                const name = fileType === 'raw' ? downFileName : bookConverter.getConvertedFileName(downFileName || 'book', fileType);
+                href += `/${fileType}/` + encodeURIComponent(bookDownloadHeaders.fallbackFilename(name));
             }
 
             const query = new URLSearchParams({uid: bookUid});
@@ -663,15 +665,15 @@ module.exports = (app, config, webWorker = null, security = null) => {
         }
     });
 
-    app.use([`${config.bookPathStatic}/:fileName/:fileType/:downloadName`, `${config.bookPathStatic}/:fileName/:fileType`, `${config.bookPathStatic}/:fileName`], async(req, res, next) => {
+    app.use([`${config.bookPathStatic}/:fileName/:fileType/:downloadName`, `${config.bookPathStatic}/:fileName/:fileType`, `${config.bookPathStatic}/:fileName`], (req, res, next) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
             return next();
         }
+        return sendBookFile(req, res, req.params.fileName, req.params.fileType, next);
+    });
 
+    async function sendBookFile(req, res, fileName, fileType, onMissing) {
         try {
-            const fileName = req.params.fileName;
-            const fileType = req.params.fileType;
-
             // Cache names are hex hashes; anything else (an encoded "..") must never reach fs.remove below.
             if (/^[0-9a-f]+$/i.test(fileName)) {//восстановление файлов {hash}.raw, {hash}.zip
                 let bookFile = `${config.bookDir}/${fileName}`;
@@ -748,14 +750,14 @@ module.exports = (app, config, webWorker = null, security = null) => {
             }
         } catch(e) {
             log(LM_ERR, e.message);
-            if (bookConverter.canConvertTo(req.params.fileType) || config.bookFilenameTemplate || bookNaming.titleTemplate(config)) {
+            if (bookConverter.canConvertTo(fileType) || config.bookFilenameTemplate || bookNaming.titleTemplate(config)) {
                 res.status(e.message && e.message.includes('404') ? 404 : 500).send(e.message);
                 return;
             }
         }
 
-        return next();
-    });
+        return onMissing();
+    }
 
     // Raw cache files do not carry a reliable catalogue identity.
     app.use(config.bookPathStatic, async(req, res, next) => {

@@ -493,7 +493,7 @@ async function verifyReaderActivity(binary, root) {
             const basic = {authorization:'Basic '+Buffer.from('device:fixture-reader').toString('base64')};
             const profiles = join(root,'data','reading-lists.json');
             const prior = await fs.stat(profiles,{bigint:true});
-            const opds = await fetch(url+'&user='+user.id,{headers:basic});
+            const opds = await fetch(url+'&user='+user.id,{headers:basic,redirect:'manual'});
             assert.equal(opds.status,200);
             await opds.arrayBuffer();
             const guest = await wsClient(server.url,await browserCookie(server.url));
@@ -1016,6 +1016,35 @@ async function verifyEpubReader(binary, root) {
             assert.equal((await fetch(reading.url+'/reader/book/by-uid?'+query)).status,404);
         } finally { await reading.stop(); }
     }
+    // PocketBook and KOReader may not repeat Basic credentials after a redirect (#61).
+    const registry = join(root,'data','reading-lists.json');
+    const profiles = await readJson(registry);
+    profiles.users.push({id:'reader-61',name:'Reader',login:'reader61',opdsEnabled:true,opdsAuthEnabled:true,
+        passwordHash:createHash('sha256').update('reader61::fixture-password').digest('hex')});
+    await fs.writeFile(registry,JSON.stringify(profiles));
+    await fs.writeFile(config,JSON.stringify({...settings,allowAnonymousAccess:false}));
+    const closed = await start(binary,args);
+    try {
+        const headers = {authorization:'Basic '+Buffer.from('reader61:fixture-password').toString('base64')};
+        const feed = await fetch(closed.url+'/catalogue/v2/search?query=EPUB',{headers});
+        assert.equal(feed.status,200);
+        const [book] = (await feed.json()).publications;
+        for (const [type,ext] of [['application/epub+zip','epub'],['application/fb2+xml','fb2']]) {
+            const link = book.links.find(item=>item.rel==='http://opds-spec.org/acquisition' && item.type===type);
+            const url = new URL(link.href,closed.url);
+            assert.equal(url.searchParams.get('user'),'reader-61');
+            assert.equal((await fetch(url,{redirect:'manual'})).status,401);
+            const file = await fetch(url,{headers,redirect:'manual'});
+            assert.equal(file.status,200,link.href);
+            assert.equal(file.headers.get('location'),null);
+            assert.equal(file.headers.get('cache-control'),'private, no-store');
+            assert(file.headers.get('content-disposition').includes('.'+ext));
+            const data = await bytes(file);
+            assert.equal(file.headers.get('content-length'),String(data.length));
+            if (ext==='epub') assert.deepEqual(data,original);
+            else assert.match(data.toString('utf8'),/Текст второй главы/);
+        }
+    } finally { await closed.stop(); }
     await fs.writeFile(config,JSON.stringify({...settings,conversionEnabled:false,onlineReaderEnabled:false}));
     const disabled = await start(binary,args);
     try {
@@ -1701,6 +1730,7 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         return payload;
     };
 
+    let saved;
     const regular = await start(binary,args,{INPX_OPDS_SIGNED_COVERS:'true'});
     try {
         await check(regular,jsonRoot,200);
@@ -1776,9 +1806,13 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
         const atom = await (await check(regular,root+'/opensearch?user='+scoped.login,200,{headers:alice})).text();
         assert(atom.includes('&amp;user='+scoped.id));
         await privateFeed(regular,jsonRoot+'?user=publicreader','public-fixture');
+        await check(regular,byUid+'&user=publicreader',200,{redirect:'manual'});
         await check(regular,otpFeed,401,{headers:passwordOnly});
         await privateFeed(regular,otpFeed,otp.id,app);
-        await check(regular,byUid,200);
+        // A public browser URL still redirects to a filename. Recheck the
+        // same cached hash below after closing guest access.
+        saved = (await check(regular,byUid,302,{redirect:'manual'})).headers.get('location');
+        assert.match(saved,/\/book\/[a-f0-9]{64}\/raw\//);
     } finally { await regular.stop(); }
 
     const writeSettings = patch=>fs.writeFile(config,JSON.stringify({...settings,dataDir:data,...patch}));
@@ -1849,9 +1883,17 @@ async function verifyAccess(binary, args, data, settings, config, detail) {
             assert.equal((await oneTime.request({...credentials,otp:code})).errorCode,'INPX_INVALID_PROFILE_CREDENTIALS');
         } finally { oneTime.close(); }
         await privateFeed(restricted,jsonRoot,scoped.id,alice);
-        const redirected = await check(restricted,byUid,302,{headers:alice,redirect:'manual'});
-        assert.equal(redirected.headers.get('cache-control'),'private, no-store');
-        const saved = redirected.headers.get('location');
+        const direct = await check(restricted,byUid,200,{headers:alice,redirect:'manual'});
+        assert.equal(direct.headers.get('location'),null);
+        assert.equal(direct.headers.get('cache-control'),'private, no-store');
+        assert.match(await direct.text(),/FictionBook/);
+        const etag = direct.headers.get('etag');
+        assert(etag);
+        await check(restricted,byUid,304,{headers:{...alice,'if-none-match':etag},cache:'force-cache',redirect:'manual'});
+        await check(restricted,byUid,401,{headers:{'if-none-match':etag},redirect:'manual'});
+        const zip = await check(restricted,byUid.replace('format=raw','zip=1'),200,{headers:alice,redirect:'manual'});
+        assert.equal(zip.headers.get('content-type'),'application/zip');
+        assert.equal((await bytes(zip)).subarray(0,2).toString(),'PK');
         const download = await check(restricted,saved,200,{headers:alice});
         assert.equal(download.headers.get('cache-control'),'private, no-store');
         assert.match(await download.text(),/FictionBook/);
@@ -5270,12 +5312,12 @@ async function verifyProfileGenreFilters(binary, root) {
             const download=downloads.find(link=>link.rel==='http://opds-spec.org/acquisition' && link.type==='application/fb2+xml');
             const asset=new URL(download.href,server.url);
             assert.equal(asset.searchParams.get('user'),kidId);
-            const redirect=await fetch(asset,{headers:kidOpdsAuth,redirect:'manual'});
-            assert.equal(redirect.status,302);
-            const location=new URL(redirect.headers.get('location'),server.url);
-            assert.equal(location.searchParams.get('user'),kidId);
-            const received=await fetch(location,{headers:{...kidOpdsAuth,range:'bytes=0-31'}});
+            const blocked=new URL(asset);
+            blocked.searchParams.set('uid',eroticaUid);
+            assert.equal((await fetch(blocked,{headers:kidOpdsAuth,redirect:'manual'})).status,403);
+            const received=await fetch(asset,{headers:{...kidOpdsAuth,range:'bytes=0-31'},redirect:'manual'});
             assert.equal(received.status,206);
+            assert.match(received.headers.get('content-range'),/^bytes 0-31\//);
             assert.equal((await received.arrayBuffer()).byteLength,32);
             const imageUrl=new URL(cover.href,server.url);
             assert.equal(imageUrl.searchParams.get('user'),kidId);
