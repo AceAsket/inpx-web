@@ -936,7 +936,7 @@ if (require.main === module) (async() => {
 
         const hiddenTitle = await page.locator('.current-book__title').innerText();
         const hiddenUid = JSON.stringify(uids[2]);
-        const bookmark = {title:'Вернуться к цитате', sectionId:'chapter', percent:.52};
+        const bookmark = {title:'Вернуться к цитате', sectionId:'chapter', percent:.52, excerpt:'Цитата для экспорта', note:'Личная заметка'};
         await api(`return root.api.request({action:'add-reader-bookmark', bookUid:${hiddenUid}, bookmark:${JSON.stringify(bookmark)}});`);
         await page.getByRole('button', {name: 'Открыть список «Сейчас читаю»'}).click();
         const inProgress = page.getByRole('region', {name: 'Книги в чтении'});
@@ -1025,11 +1025,19 @@ if (require.main === module) (async() => {
         await page.setViewportSize({width:1100,height:730});
         await openQuick();
         await menuAction('Удалить из истории').waitFor();
+        await menuAction('Экспорт цитат').waitFor();
         await menuScreenshot('my-books-quick-menu');
         await menuAction('Открыть карточку').click();
         await dialog.getByRole('button',{name:'Быстрые действия'}).click();
         await menuAction('Вернуть в историю').waitFor();
         await menuScreenshot('my-books-card-menu');
+        await menuAction('Экспорт цитат').click();
+        await menuScreenshot('my-books-quote-formats');
+        const [quotes] = await Promise.all([page.waitForEvent('download'), quick.getByTestId('quote-export-md').click()]);
+        const markdown = await fs.readFile(await quotes.path(), 'utf8');
+        assert(markdown.includes('> ' + bookmark.excerpt) && markdown.includes(bookmark.note));
+        await quick.waitFor({state:'hidden'});
+        await dialog.getByRole('button',{name:'Быстрые действия'}).click();
         await menuAction('Вернуть в историю').click();
         await tile.waitFor({state:'detached'});
         await selectTab('Читаю');

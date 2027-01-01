@@ -501,6 +501,38 @@ async function testUiThemesContrastModesAndReaderPreferences() {
     assert.equal(sanitizeMarkdownFilename('Книга: "Тест"?'), 'Книга Тест -notes.md'.replace(' -notes.md', '-notes.md'));
 }
 
+async function testQuoteExportFormats() {
+    const {loadClient} = require('./catalog-list-filter-tests');
+    const {quoteFile} = loadClient(require.resolve('../client/components/Reader/readerBookmarksExport.js'));
+    const bookmarks = [
+        {percent:.6, title:'Страница 7', excerpt:'Финал', createdAt:'bad date'},
+        {percent:.2, sectionId:'ch', textOffset:36, excerpt:'Вторая фраза', note:'[[Ссылка]]'},
+        {percent:.2, sectionId:'ch', textOffset:2, excerpt:'Первая, "фраза"\r\nНа двух строках',
+            note:' =1+2', color:'green', createdAt:'2026-04-04T10:00:00Z'},
+        {percent:.1, title:'Обычная закладка', excerpt:'  ', note:'Без выделения'},
+    ];
+    const book = {title:'Книга: "Тест"?', author:'А. Автор', series:'Цикл #1', contents:[{id:'ch',title:'Начало'}], bookmarks};
+    for (const ext of ['md', 'csv', 'txt']) {
+        assert.equal(quoteFile({bookmarks:[bookmarks[3]]}, ext), null);
+        const {name, text} = quoteFile(book, ext);
+        assert.equal(name, 'Книга Тест-quotes.' + ext);
+        for (const part of ['А. Автор', 'Цикл #1', 'Начало', 'Страница 7', '20%', 'Зелёный', '2026-04-04'])
+            assert(text.includes(part), part);
+        assert(!/Обычная закладка|Без выделения|bad date/.test(text));
+        assert(text.indexOf('Первая') < text.indexOf('Вторая') && text.indexOf('Вторая') < text.indexOf('Финал'));
+    }
+    assert.equal(bookmarks[0].excerpt, 'Финал', 'Export does not reorder the displayed bookmarks');
+    const csv = quoteFile(book, 'csv').text;
+    assert(csv.startsWith('\uFEFF"Книга","Автор"'));
+    assert(csv.includes(`"Первая, ""фраза""\r\nНа двух строках","'=1+2"`));
+    const md = quoteFile(book, 'md').text;
+    assert.equal(md.split('## Начало').length, 2);
+    assert(md.includes('> Первая, "фраза"\n> На двух строках'));
+    assert(md.includes('\\[\\[Ссылка\\]\\]'));
+    const txt = quoteFile(book, 'txt').text;
+    assert(txt.includes('Заметка: =1+2') && txt.includes('[[Ссылка]]') && !txt.includes('## Начало'));
+}
+
 async function testReaderHighlightsDisambiguateRepeatedPhrasesAndPages() {
     const path = require('path');
     const {loadClient} = require('./catalog-list-filter-tests');
@@ -694,4 +726,4 @@ module.exports = [testLibraryHomeCachesExpensiveShelvesAndRefreshesReadingIndepe
     testLibrarySearchPreservesMatchingModesAndNeverSearchesBlankWildcards, testOverviewSearchUsesEffectiveCatalogLanguageScope,
     testLibraryDialogsSupportLazyInitialOpening,
     testLibraryPaginationHandlesLargeCatalogsWithoutUnboundedButtons, testLibraryBookActionsHideUnsupportedReadingAndUnknownSize,
-    testUiThemesContrastModesAndReaderPreferences, testReaderHighlightsDisambiguateRepeatedPhrasesAndPages];
+    testUiThemesContrastModesAndReaderPreferences, testQuoteExportFormats, testReaderHighlightsDisambiguateRepeatedPhrasesAndPages];

@@ -103,7 +103,7 @@ function readRenderedPage(page) {
     });
 }
 
-async function stubReaderState(page, preferences, progress = {}, onSave) {
+async function stubReaderState(page, preferences, progress = {}, {onSave, bookmarks = []} = {}) {
     await page.routeWebSocket('**/ws', socket => {
         const server = socket.connectToServer();
         server.onMessage(message => socket.send(message));
@@ -117,9 +117,39 @@ async function stubReaderState(page, preferences, progress = {}, onSave) {
             }
             if (request.action !== 'get-reader-state') return server.send(message);
             socket.send(JSON.stringify({requestId: request.requestId, _rok: 1}));
-            socket.send(JSON.stringify({requestId: request.requestId, preferences, progress, bookmarks: []}));
+            socket.send(JSON.stringify({requestId: request.requestId, preferences, progress, bookmarks}));
         });
     });
+}
+
+async function checkQuoteDownloads(browser, url) {
+    const page = await browser.newPage({serviceWorkers: 'block'});
+    try {
+        const bookmarks = [
+            {id: 'plain', title: 'Закладка без выделения', percent: .1},
+            {id: 'quote', title: 'Глава 2', percent: .2, color: 'blue',
+                excerpt: 'Читатель открывает книгу', note: 'Моя заметка', createdAt: '2026-03-01T10:00:00Z'},
+        ];
+        await stubReaderState(page, {readMode: 'scroll'}, {}, {bookmarks});
+        await page.goto(url);
+        await page.locator('.reader-book-progress.is-clickable').click();
+        for (const ext of ['csv', 'md', 'txt']) {
+            await page.getByTestId('reader-quote-export').click();
+            const [file] = await Promise.all([
+                page.waitForEvent('download'),
+                page.getByTestId(`quote-export-${ext}`).click(),
+            ]);
+            assert.equal(path.extname(file.suggestedFilename()), '.' + ext);
+            const text = await fs.readFile(await file.path(), 'utf8');
+            assert.match(text, /Packaged smoke book/);
+            assert.match(text, /Читатель открывает книгу/);
+            assert.match(text, /Моя заметка/);
+            assert.doesNotMatch(text, /Закладка без выделения/);
+            if (ext === 'csv') assert.equal(text.trim().split(/\r?\n/).length, 2, 'CSV header and one quote');
+            if (ext === 'md') assert.match(text, /^> Читатель открывает книгу/m);
+        }
+        console.log('ok quote downloads from My Places in CSV, Markdown and TXT');
+    } finally {await page.close();}
 }
 
 async function checkPagedIllustrations(browser, url, theme, viewport, slowImage = '') {
@@ -432,7 +462,7 @@ async function checkScrollResume(browser, url) {
     const prefs = {readMode:'scroll', lineHeight:1.45, showStatusBar:false, contentWidthMode:'viewport'};
     const open = async (width, progress, onSave) => {
         const page = await browser.newPage({viewport:{width,height:800},serviceWorkers:'block'});
-        await stubReaderState(page, prefs, progress, onSave);
+        await stubReaderState(page, prefs, progress, {onSave});
         if (onSave) {
             await page.goto(new URL('/#/profile', url).href);
             await page.getByRole('region', {name:'Текущий профиль'}).getByRole('button', {name:'Войти', exact:true}).click();
@@ -583,6 +613,7 @@ async function checkScrollOpening(browser, url) {
         browser = await chromium.launch({headless: true, executablePath: process.env.INPX_CHROMIUM_PATH || undefined});
         await checkReaderTextAnchors(browser);
         const illustratedUrl = `${base}/#/reader?bookUid=${encoded}&debugReader=1`;
+        await checkQuoteDownloads(browser, illustratedUrl);
         await checkScrollResume(browser, illustratedUrl);
         await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 980, height: 740});
         await checkPagedIllustrations(browser, illustratedUrl, 'eink', {width: 390, height: 620});

@@ -1,13 +1,14 @@
 <template>
     <q-btn :flat="compact" :dense="compact" :outline="!compact" icon="la la-ellipsis-v"
         aria-label="Быстрые действия" title="Быстрые действия" aria-haspopup="menu" :aria-expanded="open" :loading="busy">
-        <q-menu v-model="open" class="book-actions-menu" anchor="bottom right" self="top right" @before-show="loadHistory">
+        <q-menu v-model="open" class="book-actions-menu" anchor="bottom right" self="top right" @before-show="loadReaderState" @hide="bookmarks = []">
             <q-list role="menu" aria-label="Быстрые действия">
                 <slot />
-                <q-item v-if="loadError" clickable role="menuitem" @click="loadHistory">
+                <q-item v-if="loadError" clickable role="menuitem" @click="loadReaderState">
                     <q-item-section avatar><q-icon name="la la-sync" /></q-item-section>
-                    <q-item-section>Повторить загрузку истории</q-item-section>
+                    <q-item-section>Повторить загрузку данных</q-item-section>
                 </q-item>
+                <QuoteExport v-if="open && bookmarks.length" menu :book="book" :bookmarks="bookmarks" @downloaded="open = false" />
                 <template v-if="history">
                     <q-separator spaced />
                     <q-item v-close-popup clickable role="menuitem" @click="changeHistory(false)">
@@ -25,9 +26,10 @@
 </template>
 
 <script setup>
-import {computed, getCurrentInstance, inject, onBeforeUnmount, onDeactivated, ref, watch} from 'vue';
+import {computed, getCurrentInstance, inject, onBeforeUnmount, onDeactivated, ref, shallowRef, watch} from 'vue';
 import {QMenu, QList, QSeparator} from 'quasar';
 import {clearStoredReaderProgress} from '../Reader/readerProgressStorage';
+import QuoteExport from '../Reader/QuoteExport.vue';
 import {libraryContextKey} from './libraryContext';
 import {bookUid, profileLoginError} from './libraryModel';
 
@@ -36,30 +38,32 @@ const emit = defineEmits(['changed']);
 const library = inject(libraryContextKey);
 const root = getCurrentInstance().proxy.$root;
 const open = ref(false), history = ref(null), busy = ref(false), loadError = ref(false);
+const bookmarks = shallowRef([]);
 const uid = computed(() => bookUid(props.book));
 const owner = computed(() => library.config.value.profileAuthorized && library.config.value.currentUserId);
 let request = 0;
-function reset() {request++; open.value = false; history.value = null; loadError.value = false;}
+function reset() {request++; open.value = false; history.value = null; bookmarks.value = []; loadError.value = false;}
 watch([uid, owner, () => library.state.revision], reset);
 onDeactivated(reset);
 onBeforeUnmount(reset);
 
-async function loadHistory() {
+async function loadReaderState() {
     const id = ++request;
     history.value = null;
+    bookmarks.value = [];
     loadError.value = false;
     if (!owner.value || !uid.value || props.book.discoveryMissingLocal) return;
-    if (props.historyGeneration !== undefined) {
-        if (['hidden', 'reading'].includes(props.book.state))
-            history.value = {hidden:!!props.book.hidden, revision:props.book.revision, generation:props.historyGeneration};
-        return;
-    }
+    if (props.historyGeneration !== undefined && ['hidden', 'reading'].includes(props.book.state))
+        history.value = {hidden:!!props.book.hidden, revision:props.book.revision, generation:props.historyGeneration};
     try {
-        const {progress, progressGeneration} = await library.api.getReaderState(uid.value, {userId:owner.value, suppressProfileLogin:true});
-        if (id === request && !progress?.relinkedTo && (progress?.hidden || (progress?.updatedAt && progress.percent < .999)))
+        const state = await library.api.getReaderState(uid.value, {userId:owner.value, suppressProfileLogin:true});
+        if (id !== request || !open.value || state.progress?.relinkedTo) return;
+        const {progress, progressGeneration} = state;
+        bookmarks.value = Array.isArray(state.bookmarks) ? state.bookmarks : [];
+        if (props.historyGeneration === undefined && (progress?.hidden || (progress?.updatedAt && progress.percent < .999)))
             history.value = {hidden:!!progress.hidden, revision:progress.revision || 0, generation:progressGeneration};
     } catch (error) {
-        if (id !== request) return;
+        if (id !== request || !open.value) return;
         if (profileLoginError(error)) library.repository.requireLogin('reading');
         else loadError.value = true;
     }

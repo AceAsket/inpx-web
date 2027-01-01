@@ -74,6 +74,10 @@ module.exports = async function verifyScanReader(url, publications) {
         await page.getByText('test note').waitFor();
         assert.equal(await page.locator('.scan-mark blockquote').innerText(),'Hello scan');
         assert.equal(await page.evaluate(()=>CSS.highlights.get('scan-marks')?.size),1);
+        await button('Экспорт цитат').click();
+        const [file] = await Promise.all([page.waitForEvent('download'),page.getByTestId('quote-export-txt').click()]);
+        const text = await require('node:fs/promises').readFile(await file.path(),'utf8');
+        assert(text.includes('Страница 2') && text.includes('Hello scan') && text.includes('test note'));
         await button('Закрыть').click();
         await button('Вид').click();
         await page.getByText('Разворот',{exact:true}).click();

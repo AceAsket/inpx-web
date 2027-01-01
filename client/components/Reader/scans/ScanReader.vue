@@ -71,6 +71,7 @@
                     </form>
                     <button v-else class="scan-primary" :disabled="!pages" @click="compose()"><q-icon name="la la-plus"/> Закладка на стр. {{ page }}</button>
                     <p v-if="!server" class="scan-subtle">Без активного профиля закладки хранятся в этом браузере.</p>
+                    <QuoteExport v-if="!draft" :book="book" :bookmarks="bookmarks" />
                     <p v-if="!bookmarks.length && !draft" class="scan-subtle">Здесь появятся закладки и выделения.</p>
                     <div v-for="mark in bookmarks" :key="mark.id" class="scan-mark">
                         <button class="scan-link" @click="jump(markPage(mark))"><strong>{{ mark.title }}</strong>
@@ -134,6 +135,7 @@
 import {computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch} from 'vue';
 import {useRoute} from 'vue-router';
 import {shortcut} from '../readerKeys';
+import QuoteExport from '../QuoteExport.vue';
 import {laArrowsAltHSolid, laHighlighterSolid, laRedoAltSolid} from '@quasar/extras/line-awesome';
 import {openScan} from './scanDocument';
 import {useScanState} from './scanState';

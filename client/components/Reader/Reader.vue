@@ -1268,6 +1268,7 @@
                     </button>
                 </div>
 
+                <quote-export :book="bookmarkBook" :bookmarks="bookmarks" :contents="contents" />
                 <div v-if="currentPlacesTab !== 'progress' && hasColoredBookmarks" class="reader-color-filter">
                     <button
                         type="button"
@@ -1565,6 +1566,7 @@
                         </button>
                     </div>
 
+                    <quote-export :book="bookmarkBook" :bookmarks="bookmarks" :contents="contents" />
                     <div v-if="currentPlacesTab !== 'progress' && hasColoredBookmarks" class="reader-color-filter">
                         <button
                             type="button"
@@ -1871,6 +1873,7 @@ import {shortcut} from './readerKeys';
 import SelectionLookup from './SelectionLookup.vue';
 import {earlierMentions} from './selectionLookup';
 import ReaderFootnotePopup from './ReaderFootnotePopup.vue';
+import QuoteExport from './QuoteExport.vue';
 import {goalClock} from './readingGoalClock';
 import readerPreferencesStorage from './readerPreferencesStorage';
 import {clearStoredReaderProgress, readerProgressStorageKey} from './readerProgressStorage';
@@ -1938,6 +1941,7 @@ const componentOptions = {
         SelectionLookup,
         ReaderShortcuts,
         ReaderFootnotePopup,
+        QuoteExport,
     },
     watch: {
         readerSessionKey: {
@@ -10456,13 +10460,15 @@ class Reader {
             await this.removeBookmark(bookmarkId);
     }
 
+    get bookmarkBook() {
+        return {title: this.title, author: this.authorLine, series: this.seriesLine};
+    }
+
     exportBookmarksToMarkdown() {
         if (!this.bookmarks.length)
             return;
         const ok = downloadBookmarksMarkdown({
-            title: this.title,
-            author: this.authorLine,
-            series: this.seriesLine,
+            ...this.bookmarkBook,
             bookmarks: this.bookmarks,
             contents: this.contents,
         });
@@ -10475,9 +10481,7 @@ class Reader {
             return;
         try {
             await copyBookmarksMarkdown({
-                title: this.title,
-                author: this.authorLine,
-                series: this.seriesLine,
+                ...this.bookmarkBook,
                 bookmarks: this.bookmarks,
                 contents: this.contents,
             });
