@@ -21,12 +21,19 @@ function volumeNumber(row, overrides) {
     return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-function seriesNextId(members, overrides, progress, afterBookUid, firstUnread) {
-    const following = (current, unreadOnly) => {
+function seriesKey(row, overrides) {
+    const override = overrides[row.uid.trim()];
+    const name = override && Object.hasOwn(override, 'series') ? override.series : row.series;
+    const key = String(name || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+    return key === '?' ? '' : key;
+}
+
+function entityNextId(kind, members, overrides, progress, afterBookUid, firstUnread) {
+    const following = (current, accept = () => true) => {
         let nextId = null, nearest = Infinity;
         if (current) for (const row of members) {
             const number = volumeNumber(row, overrides);
-            if (number > current && number < nearest && (!unreadOnly || fraction(progress[row.uid]) < READ_PERCENT)) {
+            if (number > current && number < nearest && accept(row)) {
                 nearest = number;
                 nextId = row.id;
             }
@@ -34,8 +41,8 @@ function seriesNextId(members, overrides, progress, afterBookUid, firstUnread) {
         return nextId;
     };
     // A book card always navigates by number, independent of reading history.
-    if (typeof afterBookUid === 'string')
-        return following(volumeNumber(members.find(row => row.uid === afterBookUid), overrides), false);
+    if (kind === 'series' && typeof afterBookUid === 'string')
+        return following(volumeNumber(members.find(row => row.uid === afterBookUid), overrides));
 
     let last = null;
     for (const [index, row] of members.entries()) {
@@ -50,12 +57,19 @@ function seriesNextId(members, overrides, progress, afterBookUid, firstUnread) {
             last = {index, time, partial, number};
     }
     if (!last) return firstUnread;
-    if (last.partial) return members[last.index].id;
-    const next = last.number ? following(last.number, true)
-        : members.find((row, i) => i > last.index && fraction(progress[row.uid]) < READ_PERCENT)?.id;
+    const active = members[last.index];
+    const key = kind === 'author' ? seriesKey(active, overrides) : '';
+    if (kind === 'author' && !key) return firstUnread;
+    if (last.partial) return active.id;
+    // On an author page keep the active cycle within the already filtered books.
+    const unread = row => fraction(progress[row.uid]) < READ_PERCENT && (!key || seriesKey(row, overrides) === key);
+    const next = last.number ? following(last.number, unread)
+        : members.find((row, i) => i > last.index && unread(row))?.id;
     // Undated legacy progress cannot place an unnumbered introduction in the sequence.
-    if (next == null && !Number.isFinite(last.time) && last.number &&
-        members.some(row => row.id === firstUnread && !volumeNumber(row, overrides))) return firstUnread;
+    if (next == null && !Number.isFinite(last.time) && last.number) {
+        const intro = members.find(unread);
+        if (intro && !volumeNumber(intro, overrides)) return intro.id;
+    }
     return next ?? null;
 }
 
@@ -329,7 +343,7 @@ class CatalogDiscovery {
                 rows.sort((a,b)=>(kind==='author' ? compareEntityNames(a.series,b.series) : 0)
                     || a.number-b.number || compareEntityNames(a.title,b.title) || compareEntityUids(a.uid,b.uid));
             }
-            const members = rows.map(({id,uid,number})=>kind === 'series' ? {id,uid,number} : {id,uid});
+            const members = rows.map(({id,uid,number,series})=>kind === 'series' ? {id,uid,number} : {id,uid,number,series});
             const series = kind === 'author' ? [...new Set(rows.map(row => row.series).filter(Boolean))].slice(0,200) : [];
             return {members,series,packed:db.bookStoreCatalogueEntities ? RustEntity.packOrder(members) : null};
         });
@@ -341,7 +355,7 @@ class CatalogDiscovery {
         const includeUnread = user && kind === 'series' && options.includeFirstUnreadVolume === true;
         const personal = {};
         if (user) personal.started = ordered.members.some(row => fraction(progress[row.uid]) > 0);
-        const selectNext = after || (kind === 'series' && personal.started);
+        const selectNext = after || personal.started;
         const overrides = selectNext || includeUnread ? await this.worker.readingListStore.getMetadataOverrides() : undefined;
         if (includeUnread) {
             // The action covers all permitted volumes, even outside the current filter and page.
@@ -357,7 +371,7 @@ class CatalogDiscovery {
             }
         }
         if (selectNext) {
-            result.nextId = seriesNextId(ordered.members, overrides, progress, options.afterBookUid, result.nextId);
+            result.nextId = entityNextId(kind, ordered.members, overrides, progress, options.afterBookUid, result.nextId);
             if (result.nextId !== null && !result.books.some(book => book.id === result.nextId)) {
                 const ids = [result.nextId];
                 result.books.push(...(db.booksByIds ? await db.booksByIds(ids)

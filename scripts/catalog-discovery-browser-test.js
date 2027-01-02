@@ -215,7 +215,7 @@ async function checkSeriesProgress(page, base, screenshot) {
         ]) {
             const result = await request('catalog-entity',{...profile,options:{kind:'series',name}});
             assert(result.books,result.error);
-            if (resumeVolume) continuations.push({name,uid:result.books[resumeVolume - 1]._uid});
+            if (resumeVolume) continuations.push({name,uid:result.books[resumeVolume - 1]._uid, last:result.books.at(-1)});
             for (const [i,percent] of values.entries()) {
                 if (percent === null) continue;
                 const bookUid = result.books[i]._uid;
@@ -261,6 +261,23 @@ async function checkSeriesProgress(page, base, screenshot) {
         await page.waitForURL(url => url.hash.startsWith('#/reader?'));
         assert.equal(new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('bookUid'),uid,name);
     }
+    // #58: finish volume four in the reader, then return to the library before autosave fires.
+    const {uid, last} = continuations[0];
+    await page.goto(base + '/#/reader?bookUid=' + encodeURIComponent(uid));
+    const progress = page.locator('.reader-book-progress');
+    await progress.filter({hasText:'59%'}).waitFor();
+    await page.locator('.reader-scroll').evaluate(el => {el.scrollTop = el.scrollHeight;});
+    await progress.filter({hasText:'100%'}).waitFor();
+    await page.goto(base + '/#/my-books');
+    const reading = page.locator('.books-results[aria-busy="false"] .book-tile');
+    await reading.first().waitFor();
+    const queued = await reading.filter({hasText:last.title}).allTextContents();
+    await page.goto(base + '/#/author-details?name=' + encodeURIComponent('Автор теста'));
+    await page.getByRole('button',{name:'Продолжить чтение',exact:true}).click();
+    await page.waitForURL(url => url.hash.startsWith('#/reader?'));
+    assert.deepEqual({uid:new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('bookUid'),queued:queued.length},
+        {uid:last._uid,queued:1}, 'The author and the reading queue both continue with volume five');
+    assert.match(queued[0],/0% прочитано/);
     await page.goto(base + '/#/series-details?name=' + encodeURIComponent('Пять томов'));
     await page.getByText('Прочитано 2 из 5',{exact:false}).waitFor();
     assert.deepEqual(await statuses.allTextContents(),['✓ Прочитано','✓ Прочитано','Прочитано 59%','Не начато','Не начато']);
@@ -275,6 +292,16 @@ async function checkSeriesProgress(page, base, screenshot) {
     await page.getByText('Прочитано 3 из 5',{exact:false}).waitFor();
     assert.equal(await statuses.nth(2).innerText(),'✓ Прочитано');
     assert.deepEqual(await actions(),[4,5].map(markThrough));
+    await page.goto(base + '/#/my-books');
+    await reading.first().waitFor();
+    assert.equal(await reading.filter({hasText:'Часть 4'}).count(),0,'A batch mark must not queue the next book');
+    await page.goto(base + '/#/series-details?name=' + encodeURIComponent('Пять томов'));
+    await page.getByRole('button',{name:'Продолжить серию',exact:true}).click();
+    await page.locator('.reader-toolbar').filter({hasText:'Часть 4'}).waitFor();
+    await page.locator('.reader-toolbar').getByRole('button',{name:'Отметить прочитанной',exact:true}).click();
+    await progress.filter({hasText:'100%'}).waitFor();
+    await page.goto(base + '/#/my-books');
+    await reading.filter({hasText:'Часть 5'}).waitFor();
 
     await page.goto(base + '/#/series-details?lang=en&name=' + encodeURIComponent('Рассказы'));
     await page.getByText('Прочитано 1 из 1',{exact:false}).waitFor();
@@ -335,8 +362,10 @@ async function fixture(directory) {
             Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZcQAAAAASUVORK5CYII=', 'base64'), Buffer.from([id]),
         ]).toString('base64')})) : [];
         const book = `<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><author><first-name>${author}</first-name></author><book-title>${title}</book-title><annotation><p>Аннотация для браузерной проверки.</p></annotation><lang>${lang}</lang><sequence name="${series}" number="${number}"/></title-info></description><body><section><title><p>Глава первая</p></title><p>Текст книги для проверки.</p>${images.map(image => `<image l:href="#${image.id}"/>`).join('')}</section></body>${images.map(image => `<binary id="${image.id}" content-type="image/png">${image.data}</binary>`).join('')}</FictionBook>`;
-        rows.push([author + ':', genre, title, series, String(number), String(index + 1), String(Buffer.byteLength(book)), String(index + 1), deleted, 'fb2', date, lang, '4', ''].join('\x04'));
-        files.push([`${index + 1}.fb2`, book]);
+        const content = series === 'Начат четвёртый' && number === 4
+            ? book.replace('</section>', '<p>Текст книги для проверки.</p>'.repeat(120) + '</section>') : book;
+        rows.push([author + ':', genre, title, series, String(number), String(index + 1), String(Buffer.byteLength(content)), String(index + 1), deleted, 'fb2', date, lang, '4', ''].join('\x04'));
+        files.push([`${index + 1}.fb2`, content]);
     }
     // Put the last 40 of the 240 index titles in a separate real INPX.
     const librarySources = [];

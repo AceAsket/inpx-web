@@ -157,6 +157,7 @@ async function testSeriesUnreadVolume() {
 
 async function testSeriesResumeAfterSkippedVolumes() {
     const books = [1,2,3,4,5].map(n => ['Том '+n, 'Автор', 'Цикл', n === 3 ? 'en' : 'ru']);
+    books.push(['Альманах', 'Автор', '', 'ru'], ['Другая история', 'Автор', 'Другой цикл', 'ru']);
     await fixture(async(service, worker) => {
         const options = {kind:'series', name:'Цикл', includeFirstUnreadVolume:true};
         const [one,two,three,four,five] = (await service.entity(options)).books.map(book => book._uid);
@@ -181,13 +182,73 @@ async function testSeriesResumeAfterSkippedVolumes() {
             [two]:{...recent,relinkedTo:one}, [three]:{...recent,percent:0}}), five);
         assert.strictEqual(await next({[two]:done, [three]:recent}, {filters:{lang:'ru'}}), four);
         assert.strictEqual(await next({[two]:done, [three]:done}, {afterBookUid:two}), three);
-        assert.strictEqual(await next({[four]:done}, {kind:'author',name:'Автор'}), one);
+        const author = {kind:'author',name:'Автор'};
+        const first = (await page({}, author)).next;
+        assert.strictEqual(first.title, 'Альманах');
+        const continued = await page({[four]:done}, author);
+        assert.strictEqual(continued.books[0].title, first.title);
+        assert.strictEqual(continued.next?.title, 'Том 5', 'Continue from the author page stays in the active series');
+        assert.strictEqual(await next({[four]:recent}, author), four);
+        assert.strictEqual(await next({[two]:done}, {...author,filters:{lang:'ru'}}), four);
+        assert.strictEqual(await next({[four]:done, [one]:{...recent,hidden:true}}, author), five);
+        assert.strictEqual(await next({[five]:done}, author), undefined, 'Do not continue with a different cycle');
+        assert.strictEqual(await next({[first._uid]:done}, author), (await service.entity(author)).books[1]._uid);
         assert.strictEqual((await service.entity(options)).next._uid, one);
-        worker.readingListStore.getMetadataOverrides = async() => ({[three]:{serno:4.5}});
+        worker.readingListStore.getMetadataOverrides = async() => ({[three]:{serno:4.5,series:'  ЦИКЛ '}});
         assert.strictEqual(await next({[four]:done}), three);
+        assert.strictEqual(await next({[four]:done}, author), three);
+        worker.readingListStore.getMetadataOverrides = async() => ({[five]:{series:'Другой цикл'}});
+        assert.strictEqual(await next({[four]:done}, author), undefined);
         worker.readingListStore.getMetadataOverrides = async() => ({[one]:{serno:0}, [two]:{serno:0}, [three]:{serno:0}});
         assert.strictEqual(await next({[two]:done}), three, 'Unnumbered books follow catalogue order');
+        assert.strictEqual(await next({[two]:done}, author), three);
     }, books);
+}
+
+async function testReaderSeriesQueue() {
+    const {loadClient} = require('./catalog-list-filter-tests');
+    const {finishedInReader,queueNextVolume} = loadClient(require.resolve('../client/components/Reader/readerContinuation'));
+    assert(finishedInReader(.998,{percent:.999}));
+    assert(!finishedInReader(1,{percent:1}));
+    assert(!finishedInReader(0,{percent:.998}));
+    for (const flag of ['conflict','reset','generationMismatch','hidden','relinkedTo'])
+        assert(!finishedInReader(.9,{percent:1,[flag]:true}),flag);
+
+    const config = {onlineReaderEnabled:true,profileAuthorized:true,currentUserId:'reader'};
+    const source = {book:{series:'Цикл',serno:4},uid:'four',userId:'reader',generation:3,config};
+    const next = {_uid:'five',ext:'fb2',serno:5};
+    const calls = [];
+    async function run({book = next, progress = {}, generation = 3, switchAt = '', current = true} = {}) {
+        const api = {
+            async catalogEntity(options, access) {
+                assert.equal(access.userId,'reader');
+                assert.deepStrictEqual(options,{kind:'series',name:'Цикл',limit:1});
+                if (switchAt === 'catalog') current = false;
+                return {read:1,next:book};
+            },
+            async getReaderState(uid, access) {
+                assert(current);
+                assert.equal(uid,'five');
+                assert.equal(access.userId,'reader');
+                if (switchAt === 'progress') current = false;
+                return {progress,progressGeneration:generation};
+            },
+            async updateReaderProgress(uid, patch, access) {
+                calls.push({uid,patch,userId:access.userId});
+            },
+        };
+        await queueNextVolume(api,source,()=>current);
+    }
+    for (const progress of [{hidden:true},{relinkedTo:'replacement'},{revision:1},{updatedAt:'2026-02-01'},{percent:.5},{percent:1}])
+        await run({progress});
+    for (const book of [null,{...next,serno:1},{...next,_uid:'four'},{...next,ext:'doc'},{...next,_readerProgress:{percent:.2}}])
+        await run({book});
+    await run({switchAt:'catalog'});
+    await run({switchAt:'progress'});
+    await run({generation:4});
+    assert.deepStrictEqual(calls,[]);
+    await run();
+    assert.deepStrictEqual(calls,[{uid:'five',userId:'reader',patch:{percent:0,baseRevision:0,generation:3}}]);
 }
 
 async function testCatalogDiscoveryCoalescedCache() {
@@ -221,7 +282,7 @@ async function testTelegramShortSearchUsesActualIndexedCatalog() {
         }finally{bot.stop();}
     });
 }
-module.exports = {testCatalogLanguages, testCatalogDiscoveryIndexedSuggestionsAndScopedAlphabet, testSeriesUnreadVolume, testSeriesResumeAfterSkippedVolumes, testCatalogDiscoveryCoalescedCache,
+module.exports = {testCatalogLanguages, testCatalogDiscoveryIndexedSuggestionsAndScopedAlphabet, testSeriesUnreadVolume, testSeriesResumeAfterSkippedVolumes, testReaderSeriesQueue, testCatalogDiscoveryCoalescedCache,
     testTelegramShortSearchUsesActualIndexedCatalog};
 if (require.main === module) (async() => {for (const test of Object.values(module.exports)) {await test(); console.log(test.name + ': OK');}})()
     .catch(error => {console.error(error); process.exitCode = 1;});

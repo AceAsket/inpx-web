@@ -512,8 +512,8 @@ class Api {
         return this.request({action: 'catalog-random-book', options}, 30, {suppressProfileLogin: true, ...requestOptions});
     }
 
-    async catalogEntity(options) {
-        return this.request({action: 'catalog-entity', options}, 60);
+    async catalogEntity(options, requestOptions = {}) {
+        return this.request({action: 'catalog-entity', options}, 60, requestOptions);
     }
 
     async markSeriesUntil(options) {

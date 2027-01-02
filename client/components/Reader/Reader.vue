@@ -1,7 +1,7 @@
 ﻿<template>
     <scan-reader v-if="scanDocument && readerActive" :key="scanDocument.key"
         :book="scanDocument.book" :uid="scanDocument.uid" :api="$root.api"
-        :user-id="scanDocument.userId" :initial-state="scanDocument.state" @back="goBack" />
+        :user-id="scanDocument.userId" :config="config" :initial-state="scanDocument.state" @back="goBack" />
     <div
         v-else
         ref="page"
@@ -107,6 +107,8 @@
                         dense
                         round
                         :icon="isBookMarkedRead ? 'la la-undo' : 'la la-check-circle'"
+                        :aria-label="isBookMarkedRead ? 'Снять отметку о прочтении' : 'Отметить прочитанной'"
+                        :disable="!!markingReadPromise"
                         class="reader-icon-btn"
                         @click="toggleCurrentBookRead"
                     />
@@ -1883,6 +1885,7 @@ import {progressPercent as readingPercent} from '../../../shared/ReadingProgress
 import * as readerSearchUtils from './readerSearchUtils';
 import * as readerPaginationUtils from './readerPaginationUtils';
 import * as readerProgressUtils from './readerProgressUtils';
+import {finishedInReader, queueNextVolume} from './readerContinuation';
 import * as readerSpeechUtils from './readerSpeechUtils';
 import {
     HIGHLIGHT_COLORS,
@@ -2202,9 +2205,12 @@ class Reader {
     saveProgressDebounced = null;
     savePreferencesDebounced = null;
     progressSavePromise = null;
+    markingReadPromise = null;
     pendingReaderProgressUpload = false;
     readerProgressGeneration = 0;
     readerProgressRevision = 0;
+    savedPercent = 0;
+    seriesBook = null;
     readerLoadJobId = 0;
     readerRequestController = null;
     readerBackgroundMaxBytes = 4 * 1024 * 1024;
@@ -8824,6 +8830,8 @@ class Reader {
             progressGeneration,
         ) || Object.assign({}, emptyProgress);
         const serverProgress = this.normalizeReaderProgress(stateProgress);
+        this.savedPercent = serverProgress.percent;
+        this.seriesBook = book.series && !this.isStandaloneMode ? {series:book.series, serno:book.serno} : null;
         this.readerProgressRevision = Number(stateProgress.revision) || 0;
         const emptyOnServer = !this.isStandaloneMode && stateResponse?.progressGeneration != null &&
             !stateProgress.updatedAt && !serverProgress.revision && !this.hasReaderProgressPlace(stateProgress);
@@ -8966,6 +8974,7 @@ class Reader {
         this.readerNotesAnchorId = '';
         this.readerPageFootnotes.clear();
         this.documentSearchText = null;
+        this.seriesBook = null;
         this.contents = [];
         this.bookmarks = [];
         this.currentPlacesTab = 'progress';
@@ -10700,6 +10709,7 @@ class Reader {
         if (rawResponseProgress.reset !== true && rawResponseProgress.generationMismatch !== true)
             return false;
 
+        this.savedPercent = rawResponseProgress.reset ? 0 : rawResponseProgress.percent;
         if (rawResponseProgress.reset === true) {
             this.progress = this.normalizeReaderProgress({
                 generation: this.readerProgressGeneration,
@@ -10749,12 +10759,13 @@ class Reader {
             generation: this.readerProgressGeneration,
         };
         progressPatch.baseRevision = this.readerProgressRevision;
-        const uid = this.bookUid, scope = this.currentUserId;
-        let response = await api.updateReaderProgress(uid, progressPatch, {suppressProfileLogin: true});
-        if (uid !== this.bookUid || scope !== this.currentUserId) return;
+        const uid = this.bookUid, scope = this.currentUserId, source = this.readerSourceKey;
+        let response = await api.updateReaderProgress(uid, progressPatch, {userId:scope, suppressProfileLogin: true});
+        if (source !== this.readerSourceKey) return;
         let rawResponseProgress = (response && response.progress ? response.progress : {});
         this.readerProgressRevision = Number(rawResponseProgress.revision) || 0;
         if (rawResponseProgress.conflict) {
+            this.savedPercent = rawResponseProgress.percent;
             this.progress = this.normalizeReaderProgress(rawResponseProgress);
             this.currentSectionId = this.progress.sectionId || '';
             this.writeStoredReaderProgress();
@@ -10793,7 +10804,8 @@ class Reader {
             || String(responseProgress.sectionId || '') !== String(requestProgress.sectionId || '')
         );
         if (responseDiffers && rawResponseProgress.revision === undefined) {
-            response = await api.updateReaderProgress(this.bookUid, Object.assign({}, progressPatch, {force: true}), {suppressProfileLogin: true});
+            response = await api.updateReaderProgress(uid, Object.assign({}, progressPatch, {force: true}), {userId:scope, suppressProfileLogin: true});
+            if (source !== this.readerSourceKey) return;
             rawResponseProgress = (response && response.progress ? response.progress : {});
             const forcedGeneration = Number(rawResponseProgress && rawResponseProgress.generation);
             if (Number.isFinite(forcedGeneration))
@@ -10808,6 +10820,23 @@ class Reader {
         this.progress = Object.assign({}, this.progress, savedProgress);
         this.currentSectionId = String(this.progress.sectionId || this.currentSectionId || '').trim();
         this.writeStoredReaderProgress();
+        await this.continueFinishedSeries(rawResponseProgress);
+    }
+
+    async continueFinishedSeries(saved) {
+        const finished = finishedInReader(this.savedPercent, saved);
+        this.savedPercent = saved.percent;
+        if (!finished || !this.seriesBook) return;
+        const source = this.readerSourceKey;
+        const current = () => source === this.readerSourceKey && this.isBookMarkedRead;
+        try {
+            await queueNextVolume(this.$root.api, {
+                book:this.seriesBook, uid:this.bookUid, userId:this.currentUserId,
+                generation:this.readerProgressGeneration, config:this.config,
+            }, current);
+        } catch {
+            if (current()) this.$root.notify.warning('Не удалось проверить следующий том серии.');
+        }
     }
 
     queuePersistProgress() {
@@ -10825,7 +10854,13 @@ class Reader {
         return request;
     }
 
-    async toggleCurrentBookRead() {
+    toggleCurrentBookRead() {
+        if (!this.markingReadPromise)
+            this.markingReadPromise = this.changeReadStatus().finally(() => { this.markingReadPromise = null; });
+        return this.markingReadPromise;
+    }
+
+    async changeReadStatus() {
         if (!this.bookUid)
             return;
 
@@ -10837,8 +10872,10 @@ class Reader {
             return;
 
         const read = !this.isBookMarkedRead;
+        const source = this.readerSourceKey;
         try {
-            await api.markReaderBooksRead([this.bookUid], read);
+            const result = await api.markReaderBooksRead([this.bookUid], read);
+            if (source !== this.readerSourceKey) return;
             this.progress = Object.assign({}, this.progress, {
                 percent: (read ? 1 : 0),
                 sectionId: '',
@@ -10849,6 +10886,8 @@ class Reader {
             });
             this.currentSectionId = '';
             this.$root.notify.success(read ? this.uiText.readMarked : this.uiText.readUnmarked, '', this.readerNotifyOptions);
+            if (result?.changedBooks) await this.continueFinishedSeries(this.progress);
+            else this.savedPercent = this.progress.percent;
         } catch (e) {
             this.$root.stdDialog.alert(e.message, this.uiText.error);
         }
@@ -11303,10 +11342,13 @@ class Reader {
         // Flush while the route still identifies this book. An offline socket
         // must not hold up navigation until its full request timeout.
         const pending = this.flushProgress();
-        if (!pending) return;
+        if (!pending && !this.markingReadPromise) return;
         let timer;
         try {
-            await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 1000); })]);
+            await Promise.race([
+                Promise.all([pending, this.markingReadPromise]),
+                new Promise(resolve => { timer = setTimeout(resolve, 1000); }),
+            ]);
         } finally {
             clearTimeout(timer);
         }

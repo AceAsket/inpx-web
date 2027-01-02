@@ -26,7 +26,7 @@ pub struct EntityBook {
     pub(crate) uid: String,
     title: String,
     #[serde(default)]
-    series: Option<String>,
+    pub(crate) series: Option<String>,
     #[serde(default, rename(deserialize = "serno"))]
     pub(crate) number: Option<f64>,
     #[serde(skip_serializing)]

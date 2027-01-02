@@ -213,6 +213,89 @@ fn series_continuation_follows_visible_activity_across_pages_without_wrapping() 
 }
 
 #[test]
+fn author_continuation_stays_in_the_last_active_series() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sources = [source(
+        root.path(),
+        "main",
+        concat!(
+            "Лев:|sf:|Альманах||0|1|100|11|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Введение|Цикл|0|2|100|12|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Четвёртый|Цикл|4|3|100|13|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|det:|Пятый|Цикл|5|4|100|14|0|fb2|2024-01-01|en|4|\n",
+            "Лев:|sf:|Шестой|Цикл|6|5|100|15|0|fb2|2024-01-01|ru|4|\n",
+            "Лев:|sf:|Другой пятый|Другой цикл|5|6|100|16|0|fb2|2024-01-01|ru|4|\n",
+        ),
+    )?];
+    let cat = files(root.path()).open_or_create(&sources, |_| Ok(()))?;
+    let all = GenreFilter::none();
+    let sf = GenreFilter::from_input(&json!({"mode":"allow","genres":["sf"]}), false)?;
+    let books = cat.batch_series_restricted("Цикл", &all)?;
+    let [intro, four, five, six] = books.as_slice() else {
+        panic!("expected four volumes");
+    };
+    let done = json!({"percent":1,"updatedAt":"2026-03-01T10:00:00Z"});
+    let file = root.path().join("reading-lists.json");
+    let state = inpx_catalog::reader_state::ReaderState::new(root.path());
+    let reading = |progress: Value, overrides: Value| {
+        let data = json!({"users":[{"id":"reader","readerProgress":progress}],"metadataOverrides":overrides});
+        std::fs::write(&file, data.to_string())?;
+        let stamp = inpx_catalog::opds_access::current_stamp(&file)?.unwrap();
+        state.catalogue_reading(&stamp, Some("reader"))
+    };
+    let author = json!({"kind":"author","name":"Лев","limit":1});
+    let finished = reading(json!({(four):done}), json!({}))?;
+    let page = cat.browser_entity_restricted(&author, &finished, &all)?;
+    assert_eq!(page["books"][0]["title"], "Альманах");
+    let standalone = page["books"][0]["_uid"].as_str().unwrap();
+    assert_eq!(page["next"]["title"], "Пятый");
+    let mut filtered = author.clone();
+    filtered["filters"] = json!({"lang":"ru"});
+    for (query, profile) in [(&filtered, &all), (&author, &sf)] {
+        let result = cat.browser_entity_restricted(query, &finished, profile)?;
+        assert_eq!(result["next"]["title"], "Шестой");
+    }
+    let next = |progress, overrides| -> Result<Value> {
+        let profile = reading(progress, overrides)?;
+        Ok(cat.browser_entity_restricted(&author, &profile, &all)?["next"]["title"].clone())
+    };
+    assert_eq!(next(json!({}), json!({}))?, "Альманах");
+    assert_eq!(next(json!({(standalone):done}), json!({}))?, "Другой пятый");
+    assert_eq!(
+        next(json!({(four):done}), json!({(four):{"series":""}}))?,
+        "Альманах"
+    );
+    assert_eq!(next(json!({(intro):done}), json!({}))?, "Четвёртый");
+    assert_eq!(
+        next(json!({(four):{"percent":0.55}}), json!({}))?,
+        "Четвёртый"
+    );
+    assert_eq!(next(json!({(four):done,(five):done}), json!({}))?, "Шестой");
+    assert!(next(json!({(six):done}), json!({}))?.is_null());
+    assert_eq!(next(json!({(six):{"percent":1}}), json!({}))?, "Введение");
+    let hidden = json!({"percent":0.5,"hidden":true,"updatedAt":"2026-03-02T10:00:00Z"});
+    assert_eq!(
+        next(json!({(four):done, (standalone):hidden}), json!({}))?,
+        "Пятый"
+    );
+    assert_eq!(
+        next(
+            json!({(four):done}),
+            json!({(five):{"series":"Другой цикл"}})
+        )?,
+        "Шестой"
+    );
+    assert_eq!(
+        next(
+            json!({(four):done}),
+            json!({(six):{"series":" ЦИКЛ ","serno":4.5}})
+        )?,
+        "Шестой"
+    );
+    Ok(())
+}
+
+#[test]
 fn series_changes_preserve_positions_and_sync_manual_shelves() -> Result<()> {
     let root = tempfile::tempdir()?;
     let sources = [source(

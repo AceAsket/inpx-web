@@ -1106,9 +1106,11 @@ impl Catalogue {
             started |= percent > 0.0;
             percent >= 0.999
         })?;
-        let after = options["afterBookUid"].as_str();
-        if table == Table::Series && (started || after.is_some()) {
-            page.next_id = series_next_id(&rows, reading, volume, after, page.next_id);
+        let after = options["afterBookUid"]
+            .as_str()
+            .filter(|_| table == Table::Series);
+        if started || after.is_some() {
+            page.next_id = entity_next_id(&rows, reading, volume, table, after, page.next_id);
         }
         let mut books = HashMap::new();
         for mut book in self
@@ -1686,10 +1688,11 @@ impl Catalogue {
     }
 }
 
-fn series_next_id(
+fn entity_next_id(
     rows: &[EntityBook],
     reading: &CatalogueReading,
     volume: impl Fn(&EntityBook) -> Option<f64>,
+    table: Table,
     after: Option<&str>,
     first_unread: Option<u32>,
 ) -> Option<u32> {
@@ -1698,18 +1701,32 @@ fn series_next_id(
 
     let progress = |row: &EntityBook| reading.progress.as_ref()?.get(&row.uid);
     let unread = |row: &EntityBook| progress(row).is_none_or(|p| visible_progress(p) < 0.999);
-    let following = |current: f64, unread_only: bool| {
+    let series_name = |row: &EntityBook| {
+        let name = reading.overrides[row.uid.trim()]["series"]
+            .as_str()
+            .or(row.series.as_deref())
+            .unwrap_or_default();
+        normalize_entity_text(name).to_lowercase()
+    };
+    let in_series =
+        |row: &EntityBook, series: Option<&str>| series.is_none_or(|name| series_name(row) == name);
+    let following = |current: f64, unread_only: bool, series: Option<&str>| {
         rows.iter()
             .filter_map(|row| {
                 let n = volume(row)?;
-                (n > current && (!unread_only || unread(row))).then_some((n, row.id))
+                (n > current && (!unread_only || unread(row)) && in_series(row, series))
+                    .then_some((n, row.id))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, id)| id)
     };
     // A book card always navigates by number, independent of reading history.
     if let Some(uid) = after {
-        return following(volume(rows.iter().find(|row| row.uid == uid)?)?, false);
+        return following(
+            volume(rows.iter().find(|row| row.uid == uid)?)?,
+            false,
+            None,
+        );
     }
 
     struct Position {
@@ -1747,22 +1764,30 @@ fn series_next_id(
     let Some(last) = last else {
         return first_unread;
     };
+    // On an author page only continue the most recently active series, within
+    // the already filtered books by this author. Standalone titles keep the default order.
+    let series = (table == Table::Author).then(|| series_name(&rows[last.index]));
+    let series = series.as_deref();
+    if matches!(series, Some("" | "?")) {
+        return first_unread;
+    }
     if last.partial {
         return Some(rows[last.index].id);
     }
     let next = match last.number {
-        Some(number) => following(number, true),
+        Some(number) => following(number, true, series),
         None => rows[last.index + 1..]
             .iter()
-            .find(|row| unread(row))
+            .find(|row| unread(row) && in_series(row, series))
             .map(|row| row.id),
     };
     // Undated legacy progress cannot place an unnumbered introduction in the sequence.
     if next.is_none() && last.time.is_none() && last.number.is_some() {
-        return first_unread.filter(|id| {
-            rows.iter()
-                .any(|row| row.id == *id && volume(row).is_none())
-        });
+        return rows
+            .iter()
+            .find(|row| unread(row) && in_series(row, series))
+            .filter(|row| volume(row).is_none())
+            .map(|row| row.id);
     }
     next
 }

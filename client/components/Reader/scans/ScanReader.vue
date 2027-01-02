@@ -145,6 +145,7 @@ const props = defineProps({
     book: {type: Object, required: true},
     uid: {type: String, required: true},
     api: {type: Object, required: true},
+    config: {type: Object, required: true},
     initialState: Object,
     userId: String,
 });
