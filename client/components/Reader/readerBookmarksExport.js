@@ -121,7 +121,7 @@ function renderMarkdown({title, author, series, rows}, quotesOnly = false) {
 
 function csvCell(value) {
     // Double quotes alone do not prevent spreadsheet formula evaluation.
-    const safe = /^[=+\-@]/.test(value) ? "'" + value : value;
+    const safe = /^[=+\-@\t]/.test(value) ? "'" + value : value;
     return '"' + safe.replace(/"/g, '""').replace(/\n/g, '\r\n') + '"';
 }
 

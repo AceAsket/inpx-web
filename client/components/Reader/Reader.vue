@@ -1885,7 +1885,7 @@ import {progressPercent as readingPercent} from '../../../shared/ReadingProgress
 import * as readerSearchUtils from './readerSearchUtils';
 import * as readerPaginationUtils from './readerPaginationUtils';
 import * as readerProgressUtils from './readerProgressUtils';
-import {finishedInReader, queueNextVolume} from './readerContinuation';
+import {readerCompletion, queueNextVolume} from './readerContinuation';
 import * as readerSpeechUtils from './readerSpeechUtils';
 import {
     HIGHLIGHT_COLORS,
@@ -10709,8 +10709,8 @@ class Reader {
         if (rawResponseProgress.reset !== true && rawResponseProgress.generationMismatch !== true)
             return false;
 
-        this.savedPercent = rawResponseProgress.reset ? 0 : rawResponseProgress.percent;
         if (rawResponseProgress.reset === true) {
+            this.savedPercent = 0;
             this.progress = this.normalizeReaderProgress({
                 generation: this.readerProgressGeneration,
             });
@@ -10720,6 +10720,7 @@ class Reader {
         }
 
         this.progress = this.normalizeReaderProgress(rawResponseProgress);
+        this.savedPercent = this.progress.percent;
         this.currentSectionId = String(this.progress.sectionId || '').trim();
         this.writeStoredReaderProgress(this.progress);
         return true;
@@ -10765,8 +10766,8 @@ class Reader {
         let rawResponseProgress = (response && response.progress ? response.progress : {});
         this.readerProgressRevision = Number(rawResponseProgress.revision) || 0;
         if (rawResponseProgress.conflict) {
-            this.savedPercent = rawResponseProgress.percent;
             this.progress = this.normalizeReaderProgress(rawResponseProgress);
+            this.savedPercent = this.progress.percent;
             this.currentSectionId = this.progress.sectionId || '';
             this.writeStoredReaderProgress();
             this.jumpToProgress();
@@ -10824,8 +10825,8 @@ class Reader {
     }
 
     async continueFinishedSeries(saved) {
-        const finished = finishedInReader(this.savedPercent, saved);
-        this.savedPercent = saved.percent;
+        const {percent, finished} = readerCompletion(this.savedPercent, saved);
+        this.savedPercent = percent;
         if (!finished || !this.seriesBook) return;
         const source = this.readerSourceKey;
         const current = () => source === this.readerSourceKey && this.isBookMarkedRead;

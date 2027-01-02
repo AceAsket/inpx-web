@@ -207,12 +207,20 @@ async function testSeriesResumeAfterSkippedVolumes() {
 
 async function testReaderSeriesQueue() {
     const {loadClient} = require('./catalog-list-filter-tests');
-    const {finishedInReader,queueNextVolume} = loadClient(require.resolve('../client/components/Reader/readerContinuation'));
-    assert(finishedInReader(.998,{percent:.999}));
-    assert(!finishedInReader(1,{percent:1}));
-    assert(!finishedInReader(0,{percent:.998}));
+    const {readerCompletion,queueNextVolume} = loadClient(require.resolve('../client/components/Reader/readerContinuation'));
+    assert(readerCompletion(.998,{percent:.999}).finished);
+    assert(!readerCompletion(1,{percent:1}).finished);
+    assert(!readerCompletion(0,{percent:.998}).finished);
+    for (const percent of [undefined, null, NaN, Infinity, '1', -1, 2]) {
+        const partial = readerCompletion(.8, {percent});
+        assert.deepStrictEqual(partial, {percent:.8, finished:false});
+        assert(readerCompletion(partial.percent, {percent:1}).finished);
+        const completed = readerCompletion(1, {percent});
+        assert.deepStrictEqual(completed, {percent:1, finished:false});
+        assert(!readerCompletion(completed.percent, {percent:1}).finished);
+    }
     for (const flag of ['conflict','reset','generationMismatch','hidden','relinkedTo'])
-        assert(!finishedInReader(.9,{percent:1,[flag]:true}),flag);
+        assert(!readerCompletion(.9,{percent:1,[flag]:true}).finished,flag);
 
     const config = {onlineReaderEnabled:true,profileAuthorized:true,currentUserId:'reader'};
     const source = {book:{series:'Цикл',serno:4},uid:'four',userId:'reader',generation:3,config};

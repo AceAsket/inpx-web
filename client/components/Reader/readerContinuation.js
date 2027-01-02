@@ -20,7 +20,12 @@ export async function queueNextVolume(api, {book, uid, userId, generation, confi
     await api.updateReaderProgress(next._uid, {percent:0, baseRevision:0, generation}, access);
 }
 
-export function finishedInReader(previous, saved) {
-    return previous < READ_PERCENT && saved?.percent >= READ_PERCENT &&
+export function readerCompletion(previous, saved) {
+    // A partial response must not erase the last confirmed position or repeat a completion.
+    const percent = saved?.percent;
+    if (!Number.isFinite(percent) || percent < 0 || percent > 1)
+        return {percent:previous, finished:false};
+    const finished = previous < READ_PERCENT && percent >= READ_PERCENT &&
         !saved.conflict && !saved.reset && !saved.generationMismatch && !saved.hidden && !saved.relinkedTo;
+    return {percent, finished};
 }

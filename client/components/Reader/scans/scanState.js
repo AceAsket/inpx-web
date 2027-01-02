@@ -1,5 +1,5 @@
 import {reactive, ref} from 'vue';
-import {finishedInReader, queueNextVolume} from '../readerContinuation';
+import {readerCompletion, queueNextVolume} from '../readerContinuation';
 
 export function useScanState(props) {
     const key = 'inpx.scan.' + JSON.stringify([location.pathname, props.userId, props.uid]);
@@ -24,7 +24,7 @@ export function useScanState(props) {
     const conflict = ref(null);
     const generation = props.initialState?.progressGeneration || 0;
     let revision = progress?.revision || 0;
-    let savedPercent = progress?.percent || 0;
+    let savedPercent = readerCompletion(0, progress).percent;
     let pending = null, timer, saving = false;
 
     function writeLocal() {
@@ -54,8 +54,8 @@ export function useScanState(props) {
             } else if (current) {
                 revision = current.revision;
                 notice.value = '';
-                const finished = finishedInReader(savedPercent, current);
-                savedPercent = current.percent;
+                const {percent, finished} = readerCompletion(savedPercent, current);
+                savedPercent = percent;
                 if (finished && props.book.series) {
                     const {book, uid, userId, config} = props;
                     const active = () => (!pending || pending.percent >= .999) &&

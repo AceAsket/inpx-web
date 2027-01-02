@@ -503,7 +503,7 @@ async function testUiThemesContrastModesAndReaderPreferences() {
 
 async function testQuoteExportFormats() {
     const {loadClient} = require('./catalog-list-filter-tests');
-    const {quoteFile} = loadClient(require.resolve('../client/components/Reader/readerBookmarksExport.js'));
+    const {quoteFile, quoteFormats} = loadClient(require.resolve('../client/components/Reader/readerBookmarksExport.js'));
     const bookmarks = [
         {percent:.6, title:'Страница 7', excerpt:'Финал', createdAt:'bad date'},
         {percent:.2, sectionId:'ch', textOffset:36, excerpt:'Вторая фраза', note:'[[Ссылка]]'},
@@ -525,6 +525,11 @@ async function testQuoteExportFormats() {
     const csv = quoteFile(book, 'csv').text;
     assert(csv.startsWith('\uFEFF"Книга","Автор"'));
     assert(csv.includes(`"Первая, ""фраза""\r\nНа двух строках","'=1+2"`));
+    // Test the CSV renderer independently of quoteFile's whitespace trimming.
+    const rawCsv = quoteFormats.find(format => format.id === 'csv').render({
+        ...book, rows:[{chapter:'Начало', percent:'20%', excerpt:'\t=1+2', note:'А\tБ', date:''}],
+    });
+    assert(rawCsv.includes(`"'\t=1+2","А\tБ"`));
     const md = quoteFile(book, 'md').text;
     assert.equal(md.split('## Начало').length, 2);
     assert(md.includes('> Первая, "фраза"\n> На двух строках'));
